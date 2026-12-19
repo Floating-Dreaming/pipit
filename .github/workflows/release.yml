@@ -55,7 +55,17 @@ jobs:
       - name: Install Rust toolchain
         shell: pwsh
         run: |
-          rustup toolchain install
+          $line = Select-String -LiteralPath "rust-toolchain.toml" -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Missing channel in rust-toolchain.toml" }
+          $toolchain = $line.Matches[0].Groups[1].Value
+          Push-Location $env:RUNNER_TEMP
+          try {
+            rustup toolchain install $toolchain --profile minimal --component clippy --component rustfmt
+            $code = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          if ($code -ne 0) { exit $code }
           rustup --version
           rustc --version
           cargo --version
