@@ -1,0 +1,117 @@
+import { Theme } from "theme.slint";
+
+export component FloatingScrollbar inherits Rectangle {
+    in property <bool> enabled: true;
+    in-out property <length> maximum: 0px;
+    in-out property <length> page-size: 0px;
+    in-out property <length> value: 0px;
+
+    callback scrolled();
+
+    private property <length> track-offset: 4px;
+    private property <length> track-size: max(0px, root.height - 2 * root.track-offset);
+    private property <length> thumb-height: root.maximum <= 0phx
+        ? 0phx
+        : max(min(28px, root.track-size), root.track-size * (root.page-size / (root.maximum + root.page-size)));
+    private property <length> thumb-width: (touch.has-hover || touch.pressed) ? 5.5px : 3.5px;
+
+    width: 10px;
+    background: transparent;
+    visible: root.maximum > 1px;
+
+    thumb := Rectangle {
+        x: parent.width - self.width - 2.5px;
+        y: root.maximum <= 0phx
+            ? root.track-offset
+            : root.track-offset + (root.track-size - root.thumb-height) * (-root.value / root.maximum);
+        width: root.thumb-width;
+        height: root.thumb-height;
+        border-radius: self.width / 2;
+        background: (touch.has-hover || touch.pressed)
+            ? Theme.scrollbar-thumb-hover
+            : Theme.scrollbar-thumb;
+
+        animate width { duration: 110ms; easing: ease-out; }
+        animate background { duration: 110ms; }
+    }
+
+    touch := TouchArea {
+        property <{ pressed-value: length, maximum: length, y: length }> saved-values;
+
+        function snapshot() {
+            self.saved-values = {
+                pressed-value: -root.value,
+                maximum: root.maximum,
+                y: self.mouse-y,
+            };
+        }
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                self.snapshot();
+            }
+        }
+
+        moved => {
+            if (root.enabled && self.pressed && root.track-size > root.thumb-height) {
+                if (self.saved-values.maximum != root.maximum) {
+                    self.snapshot();
+                }
+                root.value = -max(
+                    0px,
+                    min(
+                        root.maximum,
+                        self.saved-values.pressed-value
+                            + (self.mouse-y - self.saved-values.y)
+                                * (root.maximum / (root.track-size - root.thumb-height))
+                    )
+                );
+                root.scrolled();
+            }
+        }
+
+        scroll-event(event) => {
+            if (event.delta-y != 0) {
+                root.value = max(-root.maximum, min(0px, root.value + event.delta-y));
+                root.scrolled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component PipitScrollView inherits Rectangle {
+    in-out property <length> content-y <=> flick.content-y;
+    out property <length> visible-height <=> flick.height;
+    in property <length> inner-height: 0px;
+
+    clip: true;
+    background: transparent;
+
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        mouse-drag-pan-enabled: false;
+        content-width: parent.width;
+        content-height: max(parent.height, max(root.inner-height, inner.preferred-height));
+
+        inner := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            @children
+        }
+    }
+
+    FloatingScrollbar {
+        x: parent.width - self.width;
+        y: 2px;
+        height: parent.height - 4px;
+        maximum: max(0px, flick.content-height - flick.height);
+        page-size: flick.height;
+        value <=> flick.content-y;
+    }
+}

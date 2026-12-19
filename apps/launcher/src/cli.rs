@@ -1,0 +1,340 @@
+use std::path::PathBuf;
+
+pub const HELP: &str = "\
+Pipit M0-01 launcher prototype
+
+USAGE:
+    pipit [OPTIONS]
+    pipit plugin <SUBCOMMAND> [ARG]
+
+PLUGIN SUBCOMMANDS:
+    plugin validate <PATH>  Validate a .pipitpkg plugin package file
+    plugin install <PATH>   Validate and install a .pipitpkg plugin package
+    plugin list             List installed third-party plugins
+    plugin enable <ID>      Enable an installed plugin
+    plugin disable <ID>     Disable an installed plugin
+    plugin uninstall <ID>   Uninstall an installed plugin
+
+OPTIONS:
+    --items <N>             Synthetic results for the benchmark/demo list (default: 0)
+    --ime-log <PATH>        Write privacy-safe IME commit metadata as CSV
+    --auto-close-ms <N>     Hide and exit after N milliseconds
+    --hidden                Start minimized to the tray; show with the global hotkey
+    --query <TEXT>          Start with TEXT committed in the search field
+    --actions               Open the action panel for the first result
+    --action-index <N>      Select an action before the verification screenshot
+    --benchmark-dir <DIR>   Run the deterministic UI benchmark and write CSV files
+    --samples <N>           Query updates in the benchmark (default: 100)
+    --idle-ms <N>           Visible idle observation window in benchmark (default: 1000)
+    -h, --help              Show this help
+    -V, --version           Show the version
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cli {
+    pub items: usize,
+    pub ime_log: Option<PathBuf>,
+    pub auto_close_ms: Option<u64>,
+    pub hidden: bool,
+    pub initial_query: Option<String>,
+    pub open_actions: bool,
+    pub initial_action: Option<usize>,
+    pub benchmark_dir: Option<PathBuf>,
+    pub samples: u32,
+    pub idle_ms: u64,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            items: 0,
+            ime_log: None,
+            auto_close_ms: None,
+            hidden: false,
+            initial_query: None,
+            open_actions: false,
+            initial_action: None,
+            benchmark_dir: None,
+            samples: 100,
+            idle_ms: 1_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginSubcommand {
+    Validate(PathBuf),
+    Install(PathBuf),
+    List,
+    Enable(String),
+    Disable(String),
+    Uninstall(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseOutcome {
+    Run(Cli),
+    Plugin(PluginSubcommand),
+    Help,
+    Version,
+}
+
+pub fn parse<I>(arguments: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    let mut cli = Cli::default();
+    let mut arguments = arguments.into_iter().map(Into::into).peekable();
+
+    if arguments.peek().map(String::as_str) == Some("plugin") {
+        let _ = arguments.next();
+        return parse_plugin_subcommand(&mut arguments).map(ParseOutcome::Plugin);
+    }
+
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "-V" | "--version" => return Ok(ParseOutcome::Version),
+            "--items" => {
+                cli.items = take_value(&mut arguments, "--items")?
+                    .parse()
+                    .map_err(|_| "`--items` requires a non-negative integer".to_owned())?;
+            }
+            "--ime-log" => {
+                cli.ime_log = Some(PathBuf::from(take_value(&mut arguments, "--ime-log")?));
+            }
+            "--auto-close-ms" => {
+                cli.auto_close_ms = Some(
+                    take_value(&mut arguments, "--auto-close-ms")?
+                        .parse()
+                        .map_err(|_| "`--auto-close-ms` requires a positive integer".to_owned())?,
+                );
+            }
+            "--hidden" => cli.hidden = true,
+            "--query" => {
+                cli.initial_query = Some(take_value(&mut arguments, "--query")?);
+            }
+            "--actions" => cli.open_actions = true,
+            "--action-index" => {
+                cli.initial_action = Some(
+                    take_value(&mut arguments, "--action-index")?
+                        .parse()
+                        .map_err(|_| {
+                            "`--action-index` requires a non-negative integer".to_owned()
+                        })?,
+                );
+            }
+            "--benchmark-dir" => {
+                cli.benchmark_dir = Some(PathBuf::from(take_value(
+                    &mut arguments,
+                    "--benchmark-dir",
+                )?));
+            }
+            "--samples" => {
+                cli.samples = take_value(&mut arguments, "--samples")?
+                    .parse()
+                    .map_err(|_| "`--samples` requires a positive integer".to_owned())?;
+            }
+            "--idle-ms" => {
+                cli.idle_ms = take_value(&mut arguments, "--idle-ms")?
+                    .parse()
+                    .map_err(|_| "`--idle-ms` requires a non-negative integer".to_owned())?;
+            }
+            _ if argument.starts_with('-') => {
+                return Err(format!("unknown option: `{argument}`"));
+            }
+            _ => return Err(format!("unexpected positional argument: `{argument}`")),
+        }
+    }
+
+    validate(&cli)?;
+    Ok(ParseOutcome::Run(cli))
+}
+
+fn parse_plugin_subcommand<I>(
+    arguments: &mut std::iter::Peekable<I>,
+) -> Result<PluginSubcommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let sub = arguments.next().ok_or_else(|| {
+        "missing plugin subcommand (expected validate/install/list/enable/disable/uninstall)"
+            .to_owned()
+    })?;
+    let cmd = match sub.as_str() {
+        "validate" => {
+            let path = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin validate` requires a .pipitpkg path".to_owned())?;
+            PluginSubcommand::Validate(PathBuf::from(path))
+        }
+        "install" => {
+            let path = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin install` requires a .pipitpkg path".to_owned())?;
+            PluginSubcommand::Install(PathBuf::from(path))
+        }
+        "list" => PluginSubcommand::List,
+        "enable" => {
+            let id = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin enable` requires a plugin ID".to_owned())?;
+            PluginSubcommand::Enable(id)
+        }
+        "disable" => {
+            let id = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin disable` requires a plugin ID".to_owned())?;
+            PluginSubcommand::Disable(id)
+        }
+        "uninstall" => {
+            let id = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin uninstall` requires a plugin ID".to_owned())?;
+            PluginSubcommand::Uninstall(id)
+        }
+        other => return Err(format!("unknown plugin subcommand: `{other}`")),
+    };
+    if let Some(extra) = arguments.next() {
+        return Err(format!("unexpected extra argument: `{extra}`"));
+    }
+    Ok(cmd)
+}
+
+fn take_value<I>(arguments: &mut std::iter::Peekable<I>, option: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    arguments
+        .next()
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| format!("`{option}` requires a value"))
+}
+
+fn validate(cli: &Cli) -> Result<(), String> {
+    if cli.items > 100_000 {
+        return Err("`--items` must be no greater than 100000".to_owned());
+    }
+    if !(1..=10_000).contains(&cli.samples) {
+        return Err("`--samples` must be between 1 and 10000".to_owned());
+    }
+    if cli.idle_ms > 3_600_000 {
+        return Err("`--idle-ms` must be no greater than 3600000".to_owned());
+    }
+    if cli.auto_close_ms == Some(0) {
+        return Err("`--auto-close-ms` must be positive".to_owned());
+    }
+    if cli
+        .initial_query
+        .as_ref()
+        .is_some_and(|query| query.chars().count() > 512)
+    {
+        return Err("`--query` must be no longer than 512 characters".to_owned());
+    }
+    if cli.initial_action.is_some() && !cli.open_actions {
+        return Err("`--action-index` requires `--actions`".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, ParseOutcome, parse};
+
+    #[test]
+    fn defaults_are_product_mode_and_benchmarks_can_request_data() {
+        assert_eq!(
+            parse(Vec::<String>::new()),
+            Ok(ParseOutcome::Run(Cli::default()))
+        );
+        assert_eq!(Cli::default().items, 0);
+        assert_eq!(Cli::default().samples, 100);
+    }
+
+    #[test]
+    fn parses_benchmark_options() {
+        let result = parse([
+            "--items",
+            "0",
+            "--benchmark-dir",
+            "out",
+            "--samples",
+            "25",
+            "--idle-ms",
+            "0",
+        ]);
+
+        let ParseOutcome::Run(cli) = result.expect("arguments should parse") else {
+            panic!("expected a runnable command");
+        };
+        assert_eq!(cli.items, 0);
+        assert_eq!(
+            cli.benchmark_dir.as_deref(),
+            Some(std::path::Path::new("out"))
+        );
+        assert_eq!(cli.samples, 25);
+        assert_eq!(cli.idle_ms, 0);
+    }
+
+    #[test]
+    fn parses_hidden_background_start() {
+        let ParseOutcome::Run(cli) = parse(["--hidden"]).expect("hidden startup flag should parse")
+        else {
+            panic!("expected a runnable command");
+        };
+        assert!(cli.hidden);
+    }
+
+    #[test]
+    fn rejects_unbounded_or_missing_values() {
+        assert!(parse(["--items", "100001"]).is_err());
+        assert!(parse(["--samples", "0"]).is_err());
+        assert!(parse(["--items"]).is_err());
+        assert!(parse(["--benchmark-dir", "--items", "2"]).is_err());
+        assert!(parse(["unexpected"]).is_err());
+    }
+
+    #[test]
+    fn parses_plugin_subcommands() {
+        use super::PluginSubcommand;
+        assert_eq!(
+            parse(["plugin", "list"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::List))
+        );
+        assert_eq!(
+            parse(["plugin", "install", "demo.pipitpkg"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::Install(
+                std::path::PathBuf::from("demo.pipitpkg")
+            )))
+        );
+        assert_eq!(
+            parse(["plugin", "validate", "demo.pipitpkg"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::Validate(
+                std::path::PathBuf::from("demo.pipitpkg")
+            )))
+        );
+        assert_eq!(
+            parse(["plugin", "enable", "com.example.demo"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::Enable(
+                "com.example.demo".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse(["plugin", "disable", "com.example.demo"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::Disable(
+                "com.example.demo".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse(["plugin", "uninstall", "com.example.demo"]),
+            Ok(ParseOutcome::Plugin(PluginSubcommand::Uninstall(
+                "com.example.demo".to_owned()
+            )))
+        );
+        assert!(parse(["plugin"]).is_err());
+        assert!(parse(["plugin", "install"]).is_err());
+        assert!(parse(["plugin", "list", "extra"]).is_err());
+        assert!(parse(["plugin", "open-dir"]).is_err());
+    }
+}

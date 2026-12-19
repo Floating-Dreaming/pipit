@@ -1,0 +1,1178 @@
+//! Windows platform services for Pipit.
+//!
+//! This crate owns Win32 interactions so the launcher and UI can call a small,
+//! safe interface without spreading platform handles through the rest of the
+//! application.
+
+pub mod apps;
+pub mod clipboard;
+pub mod clipboard_store;
+pub mod icons;
+pub mod instance;
+pub mod windows_shell;
+
+/// Virtual key supported by Pipit's configurable global hotkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyKey {
+    Space,
+    Backquote,
+    Letter(char),
+    Digit(char),
+    F(u8),
+}
+
+impl HotkeyKey {
+    pub fn label(self) -> String {
+        match self {
+            Self::Space => "Space".to_owned(),
+            Self::Backquote => "`".to_owned(),
+            Self::Letter(ch) => ch.to_ascii_uppercase().to_string(),
+            Self::Digit(ch) => ch.to_string(),
+            Self::F(num) => format!("F{num}"),
+        }
+    }
+
+    pub fn parse(token: &str) -> Result<Self, String> {
+        let trimmed = token.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        match upper.as_str() {
+            "SPACE" => Ok(Self::Space),
+            "`" | "BACKQUOTE" | "GRAVE" | "TILDE" => Ok(Self::Backquote),
+            _ if upper.len() == 1 => {
+                let ch = upper.chars().next().unwrap_or_default();
+                if ch.is_ascii_uppercase() {
+                    Ok(Self::Letter(ch))
+                } else if ch.is_ascii_digit() {
+                    Ok(Self::Digit(ch))
+                } else {
+                    Err(format!("不支持的按键：{trimmed}"))
+                }
+            }
+            _ => {
+                if let Some(rest) = upper.strip_prefix('F')
+                    && let Ok(num) = rest.parse::<u8>()
+                    && (1..=12).contains(&num)
+                {
+                    return Ok(Self::F(num));
+                }
+                Err(format!("不支持的按键：{trimmed}"))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn virtual_key(self) -> u32 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_OEM_3, VK_SPACE};
+        match self {
+            Self::Space => u32::from(VK_SPACE),
+            Self::Backquote => u32::from(VK_OEM_3),
+            Self::Letter(ch) => u32::from(ch.to_ascii_uppercase() as u8),
+            Self::Digit(ch) => u32::from(ch as u8),
+            Self::F(num) => u32::from(VK_F1) + u32::from(num.saturating_sub(1)),
+        }
+    }
+}
+
+/// Platform-independent specification for a global hotkey chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: HotkeyKey,
+}
+
+impl Default for HotkeySpec {
+    fn default() -> Self {
+        Self::default_alt_space()
+    }
+}
+
+impl HotkeySpec {
+    pub const fn default_alt_space() -> Self {
+        Self {
+            alt: true,
+            ctrl: false,
+            shift: false,
+            win: false,
+            key: HotkeyKey::Space,
+        }
+    }
+
+    pub const fn fallback_ctrl_alt_space() -> Self {
+        Self {
+            alt: true,
+            ctrl: true,
+            shift: false,
+            win: false,
+            key: HotkeyKey::Space,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.alt || self.ctrl || self.shift || self.win
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.alt {
+            parts.push("Alt".to_owned());
+        }
+        if self.shift {
+            parts.push("Shift".to_owned());
+        }
+        if self.win {
+            parts.push("Win".to_owned());
+        }
+        parts.push(self.key.label());
+        parts.join("+")
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut alt = false;
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut win = false;
+        let mut key = None;
+
+        for raw in text.split('+') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match token.to_ascii_uppercase().as_str() {
+                "CTRL" | "CONTROL" => ctrl = true,
+                "ALT" => alt = true,
+                "SHIFT" => shift = true,
+                "WIN" | "SUPER" | "META" => win = true,
+                _ => {
+                    if key.is_some() {
+                        return Err(format!("快捷键只能包含一个主键：{text}"));
+                    }
+                    key = Some(HotkeyKey::parse(token)?);
+                }
+            }
+        }
+
+        let Some(key) = key else {
+            return Err("请选择一个主键，例如 Space、Q、K 或 F8".to_owned());
+        };
+        let spec = Self {
+            alt,
+            ctrl,
+            shift,
+            win,
+            key,
+        };
+        if !spec.is_valid() {
+            return Err("快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned());
+        }
+        Ok(spec)
+    }
+
+    #[cfg(windows)]
+    fn modifiers(self) -> u32 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+        };
+        let mut flags = MOD_NOREPEAT;
+        if self.alt {
+            flags |= MOD_ALT;
+        }
+        if self.ctrl {
+            flags |= MOD_CONTROL;
+        }
+        if self.shift {
+            flags |= MOD_SHIFT;
+        }
+        if self.win {
+            flags |= MOD_WIN;
+        }
+        flags
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        ptr::{null, null_mut},
+        sync::mpsc::{self, SyncSender},
+        thread::{self, JoinHandle},
+    };
+
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, HWND},
+        Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        },
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{
+                BringWindowToTop, GetMessageW, IDYES, IsWindow, MB_ICONQUESTION, MB_SETFOREGROUND,
+                MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, PM_NOREMOVE, PeekMessageW,
+                PostThreadMessageW, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+                WM_HOTKEY, WM_QUIT,
+            },
+        },
+    };
+
+    use super::HotkeySpec;
+
+    const HOTKEY_ID: i32 = 0x4D30;
+    const HOTKEY_ID_AS_WPARAM: usize = 0x4D30;
+    const HOTKEY_THREAD_NAME: &str = "pipit-global-hotkey";
+    const SCOPE_HOTKEY_ID_BASE: i32 = 0x4D31;
+    const MAX_SCOPE_HOTKEYS: usize = 16;
+    const SCOPE_HOTKEY_THREAD_NAME: &str = "pipit-scope-hotkeys";
+
+    /// An active system-wide hotkey and the message-loop thread that owns it.
+    ///
+    /// Dropping the value asks the worker thread to quit and waits for it to
+    /// unregister the hotkey. The callback runs on the hotkey thread and should
+    /// only hand work to the UI or kernel rather than block.
+    pub struct GlobalHotkey {
+        worker: Option<JoinHandle<()>>,
+        thread_id: u32,
+        shortcut: String,
+        spec: HotkeySpec,
+    }
+
+    impl GlobalHotkey {
+        /// Returns the shortcut that was actually registered.
+        pub fn shortcut(&self) -> &str {
+            &self.shortcut
+        }
+
+        /// Returns the parsed specification that was registered.
+        pub fn spec(&self) -> HotkeySpec {
+            self.spec
+        }
+    }
+
+    impl Drop for GlobalHotkey {
+        fn drop(&mut self) {
+            // SAFETY: `thread_id` is the live worker thread's Win32 thread ID.
+            // PostThreadMessageW takes only scalar values and never dereferences
+            // pointers. A failed post means the worker has already left its loop.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+
+            // A callback can drop an externally shared handle to this hotkey.
+            // Joining from the worker itself would deadlock, so let its handle
+            // detach and allow the worker to unregister when it exits.
+            if current_thread_id() == self.thread_id {
+                return;
+            }
+
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    struct RegisteredHotkey {
+        thread_id: u32,
+        shortcut: String,
+        spec: HotkeySpec,
+    }
+
+    /// Registers `Alt+Space`, falling back to `Ctrl+Alt+Space`.
+    ///
+    /// Returns only after the worker thread owns a registered hotkey and a
+    /// message queue that can accept `WM_QUIT`.
+    pub fn register<F>(callback: F) -> Result<GlobalHotkey, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        register_candidates(
+            vec![
+                HotkeySpec::default_alt_space(),
+                HotkeySpec::fallback_ctrl_alt_space(),
+            ],
+            callback,
+        )
+    }
+
+    /// Registers a specific global hotkey chord without falling back.
+    pub fn register_spec<F>(spec: HotkeySpec, callback: F) -> Result<GlobalHotkey, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        if !spec.is_valid() {
+            return Err("快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned());
+        }
+        register_candidates(vec![spec], callback)
+    }
+
+    fn register_candidates<F>(
+        candidates: Vec<HotkeySpec>,
+        callback: F,
+    ) -> Result<GlobalHotkey, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name(HOTKEY_THREAD_NAME.to_owned())
+            .spawn(move || hotkey_thread(candidates, callback, sender))
+            .map_err(|error| format!("failed to start global hotkey thread: {error}"))?;
+
+        match receiver.recv() {
+            Ok(Ok(registration)) => Ok(GlobalHotkey {
+                worker: Some(worker),
+                thread_id: registration.thread_id,
+                shortcut: registration.shortcut,
+                spec: registration.spec,
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(error) => {
+                let _ = worker.join();
+                Err(format!(
+                    "global hotkey thread stopped before reporting registration: {error}"
+                ))
+            }
+        }
+    }
+
+    fn hotkey_thread<F>(
+        candidates: Vec<HotkeySpec>,
+        callback: F,
+        sender: SyncSender<Result<RegisteredHotkey, String>>,
+    ) where
+        F: Fn() + 'static,
+    {
+        let spec = match register_first_available(&candidates) {
+            Ok(spec) => spec,
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                return;
+            }
+        };
+
+        let _registration = HotkeyRegistrationGuard;
+
+        // RegisterHotKey targets this thread when no window is supplied. Create
+        // its message queue before publishing success so an immediate Drop can
+        // reliably post WM_QUIT. This is a one-time setup, not a polling loop.
+        let mut message = MSG::default();
+        // SAFETY: `message` is a live, properly aligned MSG buffer. A null HWND
+        // with PM_NOREMOVE inspects no window and leaves any message queued.
+        unsafe {
+            let _ = PeekMessageW(&raw mut message, null_mut(), 0, 0, PM_NOREMOVE);
+        }
+
+        let registration = RegisteredHotkey {
+            thread_id: current_thread_id(),
+            shortcut: spec.label(),
+            spec,
+        };
+        if sender.send(Ok(registration)).is_err() {
+            return;
+        }
+
+        run_message_loop(callback);
+    }
+
+    fn run_message_loop<F>(callback: F)
+    where
+        F: Fn(),
+    {
+        let mut message = MSG::default();
+        loop {
+            // SAFETY: `message` points to a live, aligned MSG value. Null filters
+            // retrieve messages for the current thread, and GetMessageW blocks
+            // until a message, WM_QUIT, or an error occurs.
+            let result = unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) };
+
+            if result == 0 || result == -1 {
+                break;
+            }
+            if is_hotkey_message(message.message, message.wParam) {
+                callback();
+            }
+        }
+    }
+
+    fn register_first_available(candidates: &[HotkeySpec]) -> Result<HotkeySpec, String> {
+        let mut failures = Vec::with_capacity(candidates.len());
+        for &spec in candidates {
+            match register_spec_native(spec) {
+                Ok(()) => return Ok(spec),
+                Err(error) => failures.push(format!("{} (Win32 error {error})", spec.label())),
+            }
+        }
+
+        Err(format!("无法注册全局热键：{}", failures.join("；")))
+    }
+
+    fn register_spec_native(spec: HotkeySpec) -> Result<(), u32> {
+        register_spec_native_id(HOTKEY_ID, spec)
+    }
+
+    fn register_spec_native_id(id: i32, spec: HotkeySpec) -> Result<(), u32> {
+        // SAFETY: A null HWND associates the hotkey with the calling thread.
+        // RegisterHotKey validates the ID, modifier flags, and virtual-key code;
+        // all are passed by value.
+        let registered =
+            unsafe { RegisterHotKey(null_mut(), id, spec.modifiers(), spec.key.virtual_key()) };
+        if registered == 0 {
+            Err(last_windows_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn scope_hotkey_id(index: usize) -> Option<i32> {
+        if index < MAX_SCOPE_HOTKEYS {
+            Some(SCOPE_HOTKEY_ID_BASE + index as i32)
+        } else {
+            None
+        }
+    }
+
+    fn lookup_binding_id(
+        message: u32,
+        wparam: usize,
+        registered: &[(i32, String)],
+    ) -> Option<&str> {
+        if message != WM_HOTKEY {
+            return None;
+        }
+        registered
+            .iter()
+            .find(|(id, _)| usize::try_from(*id).ok() == Some(wparam))
+            .map(|(_, binding_id)| binding_id.as_str())
+    }
+
+    /// A set of up to 16 system-wide scope hotkeys owned by a single
+    /// event-driven Win32 message-loop thread.
+    pub struct GlobalHotkeySet {
+        worker: Option<JoinHandle<()>>,
+        thread_id: u32,
+        count: usize,
+    }
+
+    impl GlobalHotkeySet {
+        /// Returns the number of actively registered bindings.
+        pub fn count(&self) -> usize {
+            self.count
+        }
+    }
+
+    impl Drop for GlobalHotkeySet {
+        fn drop(&mut self) {
+            if self.thread_id != 0 {
+                // SAFETY: `thread_id` belongs to our live worker thread.
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+                if current_thread_id() == self.thread_id {
+                    return;
+                }
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    struct HotkeySetGuard {
+        ids: Vec<i32>,
+    }
+
+    impl Drop for HotkeySetGuard {
+        fn drop(&mut self) {
+            for &id in &self.ids {
+                // SAFETY: Runs on the worker thread that registered each `id`.
+                unsafe {
+                    let _ = UnregisterHotKey(null_mut(), id);
+                }
+            }
+        }
+    }
+
+    struct RegisteredHotkeySet {
+        thread_id: u32,
+        count: usize,
+        warnings: Vec<(String, String)>,
+    }
+
+    /// Registers up to 16 named global hotkey bindings on a single
+    /// event-driven thread. Individual registration failures are returned as
+    /// warnings without aborting valid bindings.
+    pub fn register_bindings<F>(
+        bindings: Vec<(String, HotkeySpec)>,
+        callback: F,
+    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), String>
+    where
+        F: Fn(&str) + Send + 'static,
+    {
+        if bindings.is_empty() {
+            return Ok((
+                GlobalHotkeySet {
+                    worker: None,
+                    thread_id: 0,
+                    count: 0,
+                },
+                Vec::new(),
+            ));
+        }
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name(SCOPE_HOTKEY_THREAD_NAME.to_owned())
+            .spawn(move || hotkey_set_thread(bindings, callback, sender))
+            .map_err(|error| format!("failed to start scope hotkey thread: {error}"))?;
+
+        match receiver.recv() {
+            Ok(registration) => {
+                if registration.count == 0 {
+                    let _ = worker.join();
+                    return Ok((
+                        GlobalHotkeySet {
+                            worker: None,
+                            thread_id: 0,
+                            count: 0,
+                        },
+                        registration.warnings,
+                    ));
+                }
+                Ok((
+                    GlobalHotkeySet {
+                        worker: Some(worker),
+                        thread_id: registration.thread_id,
+                        count: registration.count,
+                    },
+                    registration.warnings,
+                ))
+            }
+            Err(error) => {
+                let _ = worker.join();
+                Err(format!(
+                    "scope hotkey thread stopped before reporting registration: {error}"
+                ))
+            }
+        }
+    }
+
+    fn hotkey_set_thread<F>(
+        bindings: Vec<(String, HotkeySpec)>,
+        callback: F,
+        sender: SyncSender<RegisteredHotkeySet>,
+    ) where
+        F: Fn(&str) + 'static,
+    {
+        let mut registered: Vec<(i32, String)> = Vec::new();
+        let mut warnings: Vec<(String, String)> = Vec::new();
+
+        for (binding_id, spec) in bindings {
+            if !spec.is_valid() {
+                warnings.push((
+                    binding_id,
+                    "快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned(),
+                ));
+                continue;
+            }
+            let Some(native_id) = scope_hotkey_id(registered.len()) else {
+                warnings.push((
+                    binding_id,
+                    format!("作用域快捷键数量超过上限（最多 {MAX_SCOPE_HOTKEYS} 个）"),
+                ));
+                continue;
+            };
+            match register_spec_native_id(native_id, spec) {
+                Ok(()) => registered.push((native_id, binding_id)),
+                Err(error) => warnings.push((
+                    binding_id,
+                    format!("{} 注册失败 (Win32 error {error})", spec.label()),
+                )),
+            }
+        }
+
+        if registered.is_empty() {
+            let _ = sender.send(RegisteredHotkeySet {
+                thread_id: 0,
+                count: 0,
+                warnings,
+            });
+            return;
+        }
+
+        let _guard = HotkeySetGuard {
+            ids: registered.iter().map(|(id, _)| *id).collect(),
+        };
+
+        let mut message = MSG::default();
+        // SAFETY: Initialize the thread message queue once before signaling ready.
+        unsafe {
+            let _ = PeekMessageW(&raw mut message, null_mut(), 0, 0, PM_NOREMOVE);
+        }
+
+        let count = registered.len();
+        if sender
+            .send(RegisteredHotkeySet {
+                thread_id: current_thread_id(),
+                count,
+                warnings,
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        let mut message = MSG::default();
+        loop {
+            // SAFETY: Blocks on the calling thread's message queue with zero polling.
+            let result = unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) };
+            if result == 0 || result == -1 {
+                break;
+            }
+            if let Some(binding_id) =
+                lookup_binding_id(message.message, message.wParam, &registered)
+            {
+                callback(binding_id);
+            }
+        }
+    }
+
+    /// Unregisters on the thread that called `RegisterHotKey`.
+    struct HotkeyRegistrationGuard;
+
+    impl Drop for HotkeyRegistrationGuard {
+        fn drop(&mut self) {
+            // SAFETY: The guard lives on the worker thread after its matching
+            // RegisterHotKey call succeeded. A null HWND addresses the hotkey
+            // associated with this current thread; failure has no unsafe effect.
+            unsafe {
+                let _ = UnregisterHotKey(null_mut(), HOTKEY_ID);
+            }
+        }
+    }
+
+    fn is_hotkey_message(message: u32, wparam: usize) -> bool {
+        message == WM_HOTKEY && wparam == HOTKEY_ID_AS_WPARAM
+    }
+
+    fn current_thread_id() -> u32 {
+        // SAFETY: GetCurrentThreadId has no preconditions and returns a scalar
+        // identifier for the calling thread.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    fn last_windows_error() -> u32 {
+        // SAFETY: GetLastError has no preconditions and reads thread-local state.
+        // Callers invoke this immediately after the failed Win32 API call.
+        unsafe { GetLastError() }
+    }
+
+    /// Disables Windows 11 DWM rounded corners and outer border stroke so a
+    /// transparent, custom-drawn frameless window never shows a white/light rim.
+    pub fn configure_frameless_window(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let window = hwnd as HWND;
+        // SAFETY: IsWindow checks handle validity without dereferencing caller memory.
+        if unsafe { IsWindow(window) } == 0 {
+            return;
+        }
+        let corner_preference: u32 = DWMWCP_DONOTROUND as u32;
+        let border_color: u32 = DWMWA_COLOR_NONE;
+        // SAFETY: `window` was validated by IsWindow above; both attribute values
+        // are live stack scalars matching the documented 4-byte size for
+        // DWMWA_WINDOW_CORNER_PREFERENCE and DWMWA_BORDER_COLOR. On older OS
+        // builds DwmSetWindowAttribute safely returns an error HRESULT which we ignore.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_preference).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_BORDER_COLOR as u32,
+                (&raw const border_color).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    /// Reads Windows app theme preference from HKCU Personalize registry key.
+    /// Returns `true` for light mode, `false` for dark mode (or when unavailable).
+    pub fn system_uses_light_theme() -> bool {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+        };
+        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value = wide_null("AppsUseLightTheme");
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: Both key/value strings are NUL-terminated UTF-16 buffers, `data` is
+        // a live aligned u32, and `size` holds its byte size. RRF_RT_REG_DWORD restricts
+        // the write to a single DWORD.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&raw mut data).cast(),
+                &raw mut size,
+            )
+        };
+        status == 0 && data != 0
+    }
+
+    /// Opens the native Windows file picker filtered to `.pipitpkg` plugin packages.
+    pub fn pick_pipitpkg_file() -> Option<std::path::PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let mut file_buf = vec![0u16; 1024];
+        let filter: Vec<u16> = "Pipit 插件包 (*.pipitpkg)\0*.pipitpkg\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = wide_null("选择 Pipit 插件包 (.pipitpkg)");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..OPENFILENAMEW::default()
+        };
+        // SAFETY: All pointers in OPENFILENAMEW refer to live buffers that outlive the
+        // synchronous GetOpenFileNameW call, and lStructSize matches OPENFILENAMEW.
+        let ok = unsafe { GetOpenFileNameW(&raw mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..end]);
+        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+    }
+
+    /// Best-effort foreground activation for a Win32 window handle.
+    pub fn activate_window(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+
+        let window = hwnd as HWND;
+        // SAFETY: IsWindow accepts a handle value and returns zero for invalid
+        // handles without dereferencing caller memory.
+        if unsafe { IsWindow(window) } == 0 {
+            return;
+        }
+
+        // SAFETY: The non-null value was recognized as a window handle above.
+        // These USER APIs accept the HWND by value and report failure rather
+        // than exposing raw memory to Rust. The window may still disappear due
+        // to a normal cross-thread race, so activation remains best-effort.
+        unsafe {
+            let _ = ShowWindow(window, SW_SHOW);
+            let _ = BringWindowToTop(window);
+            let _ = SetForegroundWindow(window);
+        }
+    }
+
+    /// Opens a trusted Windows Settings URI through `ShellExecuteW`.
+    ///
+    /// Only the `ms-settings:` scheme is accepted. No shell command line is
+    /// constructed, and `lpParameters` is always null.
+    pub fn shell_open(target: &str) -> Result<(), String> {
+        if !is_ms_settings_target(target) {
+            return Err("shell_open only accepts targets with the ms-settings: scheme".to_owned());
+        }
+        if target.as_bytes().contains(&0) {
+            return Err("ms-settings target contains an embedded NUL".to_owned());
+        }
+
+        let operation = wide_null("open");
+        let file = wide_null(target);
+
+        // SAFETY: Both UTF-16 buffers are live and NUL-terminated for this call.
+        // Optional parameters and directory pointers are null, and the HWND is
+        // intentionally null because Settings opens as a separate top-level UI.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let error_code = result as usize;
+        if error_code <= 32 {
+            Err(format!(
+                "ShellExecuteW failed to open ms-settings target (code {error_code})"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn confirm_message(title: &str, message: &str) -> bool {
+        let title = wide_null(title);
+        let message = wide_null(message);
+        // SAFETY: Both UTF-16 buffers are live and NUL-terminated. A null owner
+        // is valid and gives the dialog a normal desktop-owned message box.
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+            ) == IDYES
+        }
+    }
+
+    fn is_ms_settings_target(target: &str) -> bool {
+        const SCHEME: &[u8] = b"ms-settings:";
+        target
+            .as_bytes()
+            .get(..SCHEME.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
+    }
+
+    fn wide_null(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{HotkeyKey, HotkeySpec};
+        use super::*;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F8, VK_OEM_3, VK_SPACE,
+        };
+
+        #[test]
+        fn fallback_order_prefers_alt_space_then_ctrl_alt_space() {
+            assert_eq!(HotkeySpec::default_alt_space().label(), "Alt+Space");
+            assert_eq!(
+                HotkeySpec::fallback_ctrl_alt_space().label(),
+                "Ctrl+Alt+Space"
+            );
+        }
+
+        #[test]
+        fn modifier_masks_and_virtual_keys_match_win32_constants() {
+            let alt_space = HotkeySpec::default_alt_space();
+            assert_eq!(alt_space.modifiers(), MOD_ALT | MOD_NOREPEAT);
+            assert_eq!(alt_space.key.virtual_key(), u32::from(VK_SPACE));
+
+            let ctrl_alt_space = HotkeySpec::fallback_ctrl_alt_space();
+            assert_eq!(
+                ctrl_alt_space.modifiers(),
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+            );
+
+            let custom = HotkeySpec::parse("ctrl + shift + win + F8").unwrap();
+            assert_eq!(custom.label(), "Ctrl+Shift+Win+F8");
+            assert_eq!(
+                custom.modifiers(),
+                MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
+            );
+            assert_eq!(custom.key.virtual_key(), u32::from(VK_F8));
+            assert_eq!(HotkeyKey::Backquote.virtual_key(), u32::from(VK_OEM_3));
+            assert_eq!(HotkeyKey::Letter('k').virtual_key(), u32::from(b'K'));
+            assert_eq!(HotkeyKey::Digit('5').virtual_key(), u32::from(b'5'));
+        }
+
+        #[test]
+        fn hotkey_spec_parsing_validates_modifiers_and_keys() {
+            let parsed = HotkeySpec::parse("alt + q").unwrap();
+            assert_eq!(parsed.label(), "Alt+Q");
+            assert!(parsed.is_valid());
+            assert!(HotkeySpec::parse("Space").is_err());
+            assert!(HotkeySpec::parse("Ctrl+Alt").is_err());
+            assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
+            assert!(HotkeySpec::parse("Ctrl+F13").is_err());
+            assert_eq!(HotkeySpec::parse("Ctrl+`").unwrap().label(), "Ctrl+`");
+        }
+
+        #[test]
+        fn hotkey_constants_convert_to_the_message_expectations() {
+            assert_eq!(u32::from(VK_SPACE), 0x20);
+            assert!((0..=0xBFFF).contains(&HOTKEY_ID));
+            assert_eq!(usize::try_from(HOTKEY_ID), Ok(HOTKEY_ID_AS_WPARAM));
+            assert!(is_hotkey_message(WM_HOTKEY, HOTKEY_ID_AS_WPARAM));
+            assert!(!is_hotkey_message(WM_HOTKEY, HOTKEY_ID_AS_WPARAM + 1));
+            assert!(!is_hotkey_message(WM_QUIT, HOTKEY_ID_AS_WPARAM));
+        }
+
+        #[test]
+        fn settings_scheme_validation_is_restricted_and_case_insensitive() {
+            assert!(is_ms_settings_target("ms-settings:"));
+            assert!(is_ms_settings_target("ms-settings:display"));
+            assert!(is_ms_settings_target("MS-SETTINGS:privacy"));
+            assert!(!is_ms_settings_target(""));
+            assert!(!is_ms_settings_target("ms-settings"));
+            assert!(!is_ms_settings_target("https://example.com"));
+            assert!(!is_ms_settings_target("cmd.exe /c ms-settings:"));
+        }
+
+        #[test]
+        fn null_window_is_ignored() {
+            activate_window(0);
+            configure_frameless_window(0);
+        }
+
+        #[test]
+        fn scope_hotkey_ids_are_disjoint_and_bounded() {
+            assert_eq!(scope_hotkey_id(0), Some(0x4D31));
+            assert_eq!(scope_hotkey_id(MAX_SCOPE_HOTKEYS - 1), Some(0x4D40));
+            assert_eq!(scope_hotkey_id(MAX_SCOPE_HOTKEYS), None);
+            for i in 0..MAX_SCOPE_HOTKEYS {
+                let id = scope_hotkey_id(i).unwrap();
+                assert_ne!(id, HOTKEY_ID);
+                assert!((0..=0xBFFF).contains(&id));
+            }
+        }
+
+        #[test]
+        fn lookup_binding_id_matches_only_wm_hotkey() {
+            let registered = vec![(0x4D31, "files".to_owned()), (0x4D32, "content".to_owned())];
+            assert_eq!(
+                lookup_binding_id(WM_HOTKEY, 0x4D31, &registered),
+                Some("files")
+            );
+            assert_eq!(
+                lookup_binding_id(WM_HOTKEY, 0x4D32, &registered),
+                Some("content")
+            );
+            assert_eq!(
+                lookup_binding_id(WM_HOTKEY, HOTKEY_ID_AS_WPARAM, &registered),
+                None
+            );
+            assert_eq!(lookup_binding_id(WM_QUIT, 0x4D31, &registered), None);
+        }
+
+        #[test]
+        fn system_theme_query_does_not_panic() {
+            let _ = system_uses_light_theme();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows::{
+    GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
+    register, register_bindings, register_spec, shell_open, system_uses_light_theme,
+};
+
+#[cfg(not(windows))]
+mod stub {
+    use super::HotkeySpec;
+
+    /// Placeholder for the unavailable Windows global hotkey on other targets.
+    pub struct GlobalHotkey;
+
+    impl GlobalHotkey {
+        pub fn shortcut(&self) -> &str {
+            ""
+        }
+
+        pub fn spec(&self) -> HotkeySpec {
+            HotkeySpec::default_alt_space()
+        }
+    }
+
+    pub fn register<F>(_callback: F) -> Result<GlobalHotkey, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        Err("global hotkeys are only available on Windows".to_owned())
+    }
+
+    pub fn register_spec<F>(_spec: HotkeySpec, _callback: F) -> Result<GlobalHotkey, String>
+    where
+        F: Fn() + Send + 'static,
+    {
+        Err("global hotkeys are only available on Windows".to_owned())
+    }
+
+    /// Placeholder for the unavailable Windows global hotkey set on other targets.
+    pub struct GlobalHotkeySet;
+
+    impl GlobalHotkeySet {
+        pub fn count(&self) -> usize {
+            0
+        }
+    }
+
+    pub fn register_bindings<F>(
+        _bindings: Vec<(String, HotkeySpec)>,
+        _callback: F,
+    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), String>
+    where
+        F: Fn(&str) + Send + 'static,
+    {
+        Err("global hotkeys are only available on Windows".to_owned())
+    }
+
+    pub fn activate_window(_hwnd: isize) {}
+
+    pub fn configure_frameless_window(_hwnd: isize) {}
+
+    pub fn shell_open(_target: &str) -> Result<(), String> {
+        Err("shell_open is only available on Windows".to_owned())
+    }
+
+    pub fn system_uses_light_theme() -> bool {
+        false
+    }
+
+    pub fn pick_pipitpkg_file() -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub use stub::{
+    GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
+    register, register_bindings, register_spec, shell_open, system_uses_light_theme,
+};
+
+pub use apps::{
+    InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,
+    reveal_path, scan_installed_apps,
+};
+pub use clipboard::{ClipboardText, ClipboardWatcher, start as start_clipboard_watcher};
+pub use clipboard_store::{
+    StoredClipboardEntry, clear as clear_clipboard_store, load as load_clipboard_store,
+    persist as persist_clipboard_store,
+};
+pub use icons::{IconRaster, load_or_extract_icon as load_or_extract_icon_raster};
+pub use instance::{
+    InstanceAcquisition, PrimaryInstance, acquire as acquire_single_instance,
+    signal_existing as signal_existing_instance,
+};
+pub use windows_shell::{
+    ProcessInfo, WindowInfo, center_window_on_monitor, cursor_monitor_bounds, empty_recycle_bin,
+    find_window_by_process_names, focus_window, foreground_is_lock_screen, foreground_window,
+    list_processes, list_windows, lock_workstation, log_off_user, maximize_window, minimize_window,
+    open_recycle_bin, power_off_system, restart_system, restore_window, sleep_system,
+    snap_window_left, snap_window_right, snap_window_top_left, snap_window_top_right,
+    terminate_process,
+};
+
+pub fn confirm(title: &str, message: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows::confirm_message(title, message)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (title, message);
+        false
+    }
+}
+
+static LAST_EXTERNAL_WINDOW: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Remembers the window that was foreground immediately before Pipit opened.
+pub fn remember_foreground_window() {
+    let hwnd = windows_shell::foreground_window();
+    if hwnd != 0 {
+        LAST_EXTERNAL_WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Returns the last remembered external window handle, or zero when none exists.
+pub fn last_foreground_window() -> isize {
+    LAST_EXTERNAL_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const MAX_SETTINGS_URI_BYTES: usize = 512;
+
+/// Opens an operating-system settings page.
+///
+/// Windows accepts `ms-settings:` URIs through `ShellExecuteW`; macOS accepts
+/// `x-apple.systempreferences:` URIs through the system `open` tool and falls
+/// back to the System Settings app when a pane identifier is unknown.
+pub fn open_settings_uri(uri: &str) -> Result<(), String> {
+    if uri.is_empty() || uri.len() > MAX_SETTINGS_URI_BYTES {
+        return Err("settings URI is empty or too long".to_owned());
+    }
+    if uri
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("settings URI contains a control character or whitespace".to_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        shell_open(uri)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const SCHEME: &str = "x-apple.systempreferences:";
+        if !uri
+            .get(..SCHEME.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(SCHEME))
+        {
+            return Err("settings URI must use the x-apple.systempreferences: scheme".to_owned());
+        }
+        let status = std::process::Command::new("open")
+            .arg(uri)
+            .status()
+            .map_err(|error| format!("failed to launch open: {error}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        let fallback = std::process::Command::new("open")
+            .args(["-b", "com.apple.systempreferences"])
+            .status()
+            .map_err(|error| format!("failed to open System Settings: {error}"))?;
+        if fallback.success() {
+            Ok(())
+        } else {
+            Err(format!("open exited with {fallback}"))
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = uri;
+        Err("opening system settings is only supported on Windows and macOS".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod settings_uri_tests {
+    use super::open_settings_uri;
+
+    #[test]
+    fn rejects_malformed_settings_uris() {
+        assert!(open_settings_uri("").is_err());
+        assert!(open_settings_uri("ms-settings:display\n").is_err());
+        assert!(open_settings_uri("https://example.com").is_err());
+        assert!(open_settings_uri(&format!("ms-settings:{}", "a".repeat(600))).is_err());
+    }
+}

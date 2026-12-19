@@ -1,0 +1,662 @@
+use std::{collections::HashMap, fs, path::PathBuf};
+
+use pipit_platform_windows::HotkeySpec;
+
+use crate::plugins::BuiltinPluginId;
+use crate::theme::ColorMode;
+
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+pub const MIN_SUGGESTION_LIMIT: usize = 3;
+pub const MAX_SUGGESTION_LIMIT: usize = 20;
+pub const MAX_PINNED_SCOPE_OVERRIDES: usize = 64;
+pub const MAX_SCOPE_HOTKEYS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayMode {
+    Expanded,
+    Compact,
+}
+
+impl DisplayMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "expanded" | "list" | "full" => Some(Self::Expanded),
+            "compact" | "bar" | "single" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchBehavior {
+    FocusExisting,
+    OpenNew,
+}
+
+impl LaunchBehavior {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FocusExisting => "focus",
+            Self::OpenNew => "new",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "focus" | "existing" | "window" => Some(Self::FocusExisting),
+            "new" | "relaunch" | "open" => Some(Self::OpenNew),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionSettings {
+    pub installed_apps: bool,
+    pub builtin_tools: bool,
+    pub system_commands: bool,
+    pub folders: bool,
+    pub pipit_commands: bool,
+    pub recent_files: bool,
+    pub clipboard: bool,
+    pub limit: usize,
+}
+
+impl Default for SuggestionSettings {
+    fn default() -> Self {
+        Self {
+            installed_apps: true,
+            builtin_tools: true,
+            system_commands: true,
+            folders: true,
+            pipit_commands: true,
+            recent_files: false,
+            clipboard: false,
+            limit: 10,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSettings {
+    pub apps: bool,
+    pub files: bool,
+    pub calculator: bool,
+    pub units: bool,
+    pub transforms: bool,
+    pub web_search: bool,
+    pub clipboard: bool,
+    pub clipboard_persist: bool,
+    pub windows: bool,
+    pub processes: bool,
+    pub system: bool,
+    pub system_settings: bool,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            apps: true,
+            files: true,
+            calculator: true,
+            units: true,
+            transforms: true,
+            web_search: true,
+            clipboard: false,
+            clipboard_persist: false,
+            windows: true,
+            processes: true,
+            system: true,
+            system_settings: true,
+        }
+    }
+}
+
+impl PluginSettings {
+    pub fn is_enabled(&self, id: BuiltinPluginId) -> bool {
+        match id {
+            BuiltinPluginId::Apps => self.apps,
+            BuiltinPluginId::Files => self.files,
+            BuiltinPluginId::Calculator => self.calculator,
+            BuiltinPluginId::Units => self.units,
+            BuiltinPluginId::Transforms => self.transforms,
+            BuiltinPluginId::WebSearch => self.web_search,
+            BuiltinPluginId::Clipboard => self.clipboard,
+            BuiltinPluginId::Windows => self.windows,
+            BuiltinPluginId::Processes => self.processes,
+            BuiltinPluginId::System => self.system,
+            BuiltinPluginId::SystemSettingsWindows | BuiltinPluginId::SystemSettingsMacos => {
+                self.system_settings
+            }
+        }
+    }
+
+    pub fn set_enabled(&mut self, id: BuiltinPluginId, enabled: bool) {
+        match id {
+            BuiltinPluginId::Apps => self.apps = enabled,
+            BuiltinPluginId::Files => self.files = enabled,
+            BuiltinPluginId::Calculator => self.calculator = enabled,
+            BuiltinPluginId::Units => self.units = enabled,
+            BuiltinPluginId::Transforms => self.transforms = enabled,
+            BuiltinPluginId::WebSearch => self.web_search = enabled,
+            BuiltinPluginId::Clipboard => self.clipboard = enabled,
+            BuiltinPluginId::Windows => self.windows = enabled,
+            BuiltinPluginId::Processes => self.processes = enabled,
+            BuiltinPluginId::System => self.system = enabled,
+            BuiltinPluginId::SystemSettingsWindows | BuiltinPluginId::SystemSettingsMacos => {
+                self.system_settings = enabled;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSearchSettings {
+    pub show_in_results: bool,
+    pub edge_bing: bool,
+    pub google: bool,
+    pub baidu: bool,
+    pub github: bool,
+    pub wiki: bool,
+}
+
+impl Default for WebSearchSettings {
+    fn default() -> Self {
+        Self {
+            show_in_results: true,
+            edge_bing: true,
+            google: true,
+            baidu: false,
+            github: false,
+            wiki: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSettings {
+    pub hotkey: HotkeySpec,
+    pub display_mode: DisplayMode,
+    pub color_mode: ColorMode,
+    pub liquid_glass: bool,
+    pub active_theme: String,
+    pub single_click_open: bool,
+    pub hide_on_focus_lost: bool,
+    pub default_launch_behavior: LaunchBehavior,
+    pub wechat_launch_behavior: LaunchBehavior,
+    pub qq_launch_behavior: LaunchBehavior,
+    pub suggestions: SuggestionSettings,
+    pub web_search: WebSearchSettings,
+    pub plugins: PluginSettings,
+    pub pinned_scopes: HashMap<String, bool>,
+    pub scope_hotkeys: HashMap<String, HotkeySpec>,
+    path: Option<PathBuf>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: HotkeySpec::default_alt_space(),
+            display_mode: DisplayMode::Expanded,
+            color_mode: ColorMode::Dark,
+            liquid_glass: true,
+            active_theme: "builtin.default".to_owned(),
+            single_click_open: true,
+            hide_on_focus_lost: true,
+            default_launch_behavior: LaunchBehavior::FocusExisting,
+            wechat_launch_behavior: LaunchBehavior::FocusExisting,
+            qq_launch_behavior: LaunchBehavior::FocusExisting,
+            suggestions: SuggestionSettings::default(),
+            web_search: WebSearchSettings::default(),
+            plugins: PluginSettings::default(),
+            pinned_scopes: HashMap::new(),
+            scope_hotkeys: HashMap::new(),
+            path: None,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        let path = state_path();
+        let mut settings = path
+            .as_deref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map(|text| parse(&text))
+            .unwrap_or_default();
+        settings.path = path;
+        settings
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("无法创建设置目录：{error}"))?;
+        }
+        let temp = path.with_extension("tmp");
+        let text = serialize(self);
+        fs::write(&temp, text).map_err(|error| format!("无法写入设置文件：{error}"))?;
+        if fs::rename(&temp, path).is_err() {
+            let _ = fs::remove_file(path);
+            fs::rename(&temp, path).map_err(|error| format!("无法保存设置文件：{error}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn parse(text: &str) -> AppSettings {
+    if text.len() > MAX_SETTINGS_BYTES {
+        return AppSettings::default();
+    }
+    let mut settings = AppSettings::default();
+    for line in text.lines().take(256) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "hotkey" => {
+                if let Ok(spec) = HotkeySpec::parse(value) {
+                    settings.hotkey = spec;
+                }
+            }
+            "ui.display_mode" => {
+                if let Some(mode) = DisplayMode::parse(value) {
+                    settings.display_mode = mode;
+                }
+            }
+            "appearance.color_mode" => {
+                if let Some(mode) = ColorMode::parse(value) {
+                    settings.color_mode = mode;
+                }
+            }
+            "appearance.liquid_glass" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.liquid_glass = flag;
+                }
+            }
+            "appearance.theme" => {
+                if !value.is_empty() && value.len() <= 64 {
+                    settings.active_theme = value.to_owned();
+                }
+            }
+            "apps.default_launch" => {
+                if let Some(behavior) = LaunchBehavior::parse(value) {
+                    settings.default_launch_behavior = behavior;
+                }
+            }
+            "apps.wechat_launch" => {
+                if let Some(behavior) = LaunchBehavior::parse(value) {
+                    settings.wechat_launch_behavior = behavior;
+                }
+            }
+            "apps.qq_launch" => {
+                if let Some(behavior) = LaunchBehavior::parse(value) {
+                    settings.qq_launch_behavior = behavior;
+                }
+            }
+            "behavior.single_click_open" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.single_click_open = flag;
+                }
+            }
+            "behavior.hide_on_focus_lost" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.hide_on_focus_lost = flag;
+                }
+            }
+            "suggestions.installed_apps" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.installed_apps = flag;
+                }
+            }
+            "suggestions.builtin_tools" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.builtin_tools = flag;
+                }
+            }
+            "suggestions.system_commands" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.system_commands = flag;
+                }
+            }
+            "suggestions.folders" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.folders = flag;
+                }
+            }
+            "suggestions.pipit_commands" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.pipit_commands = flag;
+                }
+            }
+            "suggestions.recent_files" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.recent_files = flag;
+                }
+            }
+            "suggestions.clipboard" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.suggestions.clipboard = flag;
+                }
+            }
+            "suggestions.limit" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    settings.suggestions.limit =
+                        limit.clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT);
+                }
+            }
+            "web.show_in_results" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.show_in_results = flag;
+                }
+            }
+            "web.edge_bing" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.edge_bing = flag;
+                }
+            }
+            "web.google" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.google = flag;
+                }
+            }
+            "web.baidu" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.baidu = flag;
+                }
+            }
+            "web.github" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.github = flag;
+                }
+            }
+            "web.wiki" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.web_search.wiki = flag;
+                }
+            }
+            "plugin.clipboard_persist" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.plugins.clipboard_persist = flag;
+                }
+            }
+            _ => {
+                if let Some(plugin_id) = key.strip_prefix("plugin.")
+                    && let Some(id) = BuiltinPluginId::parse(plugin_id)
+                    && let Some(flag) = parse_bool(value)
+                {
+                    settings.plugins.set_enabled(id, flag);
+                } else if let Some(scope_id) = key.strip_prefix("scope.pinned.")
+                    && is_valid_scope_key(scope_id)
+                    && settings.pinned_scopes.len() < MAX_PINNED_SCOPE_OVERRIDES
+                    && let Some(flag) = parse_bool(value)
+                {
+                    settings.pinned_scopes.insert(scope_id.to_owned(), flag);
+                } else if let Some(scope_id) = key.strip_prefix("scope_hotkey.")
+                    && is_valid_scope_key(scope_id)
+                    && settings.scope_hotkeys.len() < MAX_SCOPE_HOTKEYS
+                    && let Ok(spec) = HotkeySpec::parse(value)
+                    && spec.is_valid()
+                {
+                    settings.scope_hotkeys.insert(scope_id.to_owned(), spec);
+                }
+            }
+        }
+    }
+    settings
+}
+
+pub fn serialize(settings: &AppSettings) -> String {
+    let mut lines = vec![
+        "# Pipit settings (key=value)".to_owned(),
+        format!("hotkey={}", settings.hotkey.label()),
+        format!("ui.display_mode={}", settings.display_mode.as_str()),
+        format!("appearance.color_mode={}", settings.color_mode.as_str()),
+        format!("appearance.liquid_glass={}", settings.liquid_glass),
+        format!("appearance.theme={}", settings.active_theme),
+        format!(
+            "apps.default_launch={}",
+            settings.default_launch_behavior.as_str()
+        ),
+        format!(
+            "apps.wechat_launch={}",
+            settings.wechat_launch_behavior.as_str()
+        ),
+        format!("apps.qq_launch={}", settings.qq_launch_behavior.as_str()),
+        format!("behavior.single_click_open={}", settings.single_click_open),
+        format!(
+            "behavior.hide_on_focus_lost={}",
+            settings.hide_on_focus_lost
+        ),
+        format!(
+            "suggestions.installed_apps={}",
+            settings.suggestions.installed_apps
+        ),
+        format!(
+            "suggestions.builtin_tools={}",
+            settings.suggestions.builtin_tools
+        ),
+        format!(
+            "suggestions.system_commands={}",
+            settings.suggestions.system_commands
+        ),
+        format!("suggestions.folders={}", settings.suggestions.folders),
+        format!(
+            "suggestions.pipit_commands={}",
+            settings.suggestions.pipit_commands
+        ),
+        format!(
+            "suggestions.recent_files={}",
+            settings.suggestions.recent_files
+        ),
+        format!("suggestions.clipboard={}", settings.suggestions.clipboard),
+        format!(
+            "suggestions.limit={}",
+            settings
+                .suggestions
+                .limit
+                .clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT)
+        ),
+        format!(
+            "web.show_in_results={}",
+            settings.web_search.show_in_results
+        ),
+        format!("web.edge_bing={}", settings.web_search.edge_bing),
+        format!("web.google={}", settings.web_search.google),
+        format!("web.baidu={}", settings.web_search.baidu),
+        format!("web.github={}", settings.web_search.github),
+        format!("web.wiki={}", settings.web_search.wiki),
+        format!(
+            "plugin.builtin.apps={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Apps)
+        ),
+        format!(
+            "plugin.builtin.files={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Files)
+        ),
+        format!(
+            "plugin.builtin.calculator={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Calculator)
+        ),
+        format!(
+            "plugin.builtin.units={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Units)
+        ),
+        format!(
+            "plugin.builtin.transforms={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Transforms)
+        ),
+        format!(
+            "plugin.builtin.web={}",
+            settings.plugins.is_enabled(BuiltinPluginId::WebSearch)
+        ),
+        format!(
+            "plugin.builtin.clipboard={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Clipboard)
+        ),
+        format!(
+            "plugin.clipboard_persist={}",
+            settings.plugins.clipboard_persist
+        ),
+        format!(
+            "plugin.builtin.windows={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Windows)
+        ),
+        format!(
+            "plugin.builtin.processes={}",
+            settings.plugins.is_enabled(BuiltinPluginId::Processes)
+        ),
+        format!(
+            "plugin.builtin.system={}",
+            settings.plugins.is_enabled(BuiltinPluginId::System)
+        ),
+    ];
+    if let Some(spec) = pipit_system_settings::active() {
+        lines.push(format!(
+            "plugin.{}={}",
+            spec.id, settings.plugins.system_settings
+        ));
+    }
+    let mut pinned_keys: Vec<&String> = settings.pinned_scopes.keys().collect();
+    pinned_keys.sort();
+    for key in pinned_keys.into_iter().take(MAX_PINNED_SCOPE_OVERRIDES) {
+        lines.push(format!(
+            "scope.pinned.{key}={}",
+            settings.pinned_scopes[key]
+        ));
+    }
+    let mut hotkey_keys: Vec<&String> = settings.scope_hotkeys.keys().collect();
+    hotkey_keys.sort();
+    for key in hotkey_keys.into_iter().take(MAX_SCOPE_HOTKEYS) {
+        lines.push(format!(
+            "scope_hotkey.{key}={}",
+            settings.scope_hotkeys[key].label()
+        ));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn is_valid_scope_key(key: &str) -> bool {
+    let len = key.len();
+    (1..=96).contains(&len)
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'.' | b'-' | b'_')
+        })
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn state_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("Pipit").join("settings.conf"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_settings_and_preserves_defaults_for_missing_keys() {
+        let settings = AppSettings {
+            hotkey: HotkeySpec::parse("Ctrl+Shift+K").unwrap(),
+            display_mode: DisplayMode::Compact,
+            color_mode: ColorMode::System,
+            liquid_glass: false,
+            active_theme: "builtin.liquid-ice".to_owned(),
+            single_click_open: false,
+            hide_on_focus_lost: false,
+            default_launch_behavior: LaunchBehavior::OpenNew,
+            wechat_launch_behavior: LaunchBehavior::FocusExisting,
+            qq_launch_behavior: LaunchBehavior::OpenNew,
+            suggestions: SuggestionSettings {
+                recent_files: true,
+                system_commands: false,
+                limit: 15,
+                ..Default::default()
+            },
+            web_search: WebSearchSettings {
+                show_in_results: false,
+                edge_bing: true,
+                google: false,
+                baidu: true,
+                github: true,
+                wiki: false,
+            },
+            plugins: PluginSettings {
+                calculator: false,
+                clipboard: true,
+                clipboard_persist: true,
+                ..Default::default()
+            },
+            pinned_scopes: HashMap::from([
+                ("processes".to_owned(), true),
+                ("com.example.agent:opencode".to_owned(), true),
+            ]),
+            scope_hotkeys: HashMap::from([
+                ("files".to_owned(), HotkeySpec::parse("Alt+F").unwrap()),
+                (
+                    "content".to_owned(),
+                    HotkeySpec::parse("Ctrl+Shift+F").unwrap(),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let encoded = serialize(&settings);
+        let decoded = parse(&encoded);
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn ignores_malformed_lines_and_clamps_suggestion_limit() {
+        let parsed = parse(
+            "# comment\ninvalid line\nhotkey=Space\nsuggestions.limit=999\nplugin.unknown=false\nplugin.builtin.units=false\nsuggestions.folders=off\n",
+        );
+        assert_eq!(parsed.hotkey, HotkeySpec::default_alt_space());
+        assert_eq!(parsed.suggestions.limit, MAX_SUGGESTION_LIMIT);
+        assert!(!parsed.plugins.units);
+        assert!(!parsed.suggestions.folders);
+        assert!(parsed.single_click_open);
+    }
+
+    #[test]
+    fn persists_the_injected_system_settings_plugin_switch() {
+        let Some(spec) = pipit_system_settings::active() else {
+            return;
+        };
+        let mut settings = AppSettings::default();
+        settings.plugins.system_settings = false;
+        let encoded = serialize(&settings);
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == format!("plugin.{}=false", spec.id)),
+            "serialized settings must contain the injected plugin key: {encoded}"
+        );
+        let decoded = parse(&encoded);
+        assert!(!decoded.plugins.system_settings);
+    }
+}

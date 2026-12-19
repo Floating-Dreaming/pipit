@@ -1,0 +1,34 @@
+PIPIT-PLUGIN-V1
+# Pipit 示例声明式插件包 (.pipitpkg v1)
+# 安装命令: pipit plugin install plugins/examples/hello-tools.pipitpkg
+
+[plugin]
+id = com.pipit.example.devtools
+name = Rust 开发速查
+version = 1.0.0
+author = Pipit Example
+description = Rust 标准库文档、Crates.io 搜索与常用 Cargo 校验命令
+runtime = declarative
+
+[command.rust-std]
+title = Rust 标准库文档
+subtitle = 搜索 doc.rust-lang.org/std
+keywords = rust, std, docs, kfwd
+prefix = rs
+action = open_url
+value = https://doc.rust-lang.org/std/?search={query}
+
+[command.crates-io]
+title = Crates.io 搜索
+subtitle = 搜索 Rust 包生态
+keywords = crate, crates, rust, pkg
+prefix = cr
+action = open_url
+value = https://crates.io/search?q={query}
+
+[command.cargo-verify]
+title = 复制 Cargo 校验命令
+subtitle = cargo fmt && clippy && test
+keywords = cargo, clippy, test, verify
+action = copy_text
+value = cargo fmt --all; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace

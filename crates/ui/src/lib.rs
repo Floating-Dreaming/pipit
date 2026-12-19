@@ -1,0 +1,2779 @@
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel,
+    winit_030::{EventResult, WinitWindowAccessor, winit},
+};
+
+slint::include_modules!();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherItem {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub group: String,
+    pub icon_text: String,
+    pub icon_kind: String,
+    pub accent: u8,
+    pub shortcut: String,
+    pub icon: Option<IconImage>,
+    pub is_header: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiAction {
+    pub title: String,
+    pub subtitle: String,
+    pub icon_text: String,
+    pub icon_kind: String,
+    pub accent: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentHit {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub line_number: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHit {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub group: String,
+    pub is_directory: bool,
+    pub is_app: bool,
+    pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowHit {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessHit {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSuggestionsState {
+    pub installed_apps: bool,
+    pub builtin_tools: bool,
+    pub system_commands: bool,
+    pub folders: bool,
+    pub pipit_commands: bool,
+    pub recent_files: bool,
+    pub clipboard: bool,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsPluginItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub runtime: String,
+    pub keywords: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsScopeItem {
+    pub id: String,
+    pub label: String,
+    pub source_label: String,
+    pub keywords: String,
+    pub pinned: bool,
+    pub hotkey: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsQuickLinkItem {
+    pub keyword: String,
+    pub title: String,
+    pub url_template: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiThemePalette {
+    pub is_light: bool,
+    pub liquid_glass: bool,
+    pub panel_bg: u32,
+    pub panel_bg_bottom: u32,
+    pub sidebar_bg: u32,
+    pub header_bg: u32,
+    pub footer_bg: u32,
+    pub card_bg: u32,
+    pub card_hover: u32,
+    pub card_border: u32,
+    pub input_bg: u32,
+    pub input_border: u32,
+    pub row_selected: u32,
+    pub row_hover: u32,
+    pub pill_bg: u32,
+    pub pill_active_bg: u32,
+    pub pill_active_border: u32,
+    pub popup_bg: u32,
+    pub panel_border: u32,
+    pub divider: u32,
+    pub glass_rim_top: u32,
+    pub glass_rim_bottom: u32,
+    pub glass_sheen: u32,
+    pub shadow_color: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_text: u32,
+    pub accent_soft: u32,
+    pub danger_bg: u32,
+    pub danger_hover: u32,
+    pub danger_border: u32,
+    pub danger_text: u32,
+    pub success_text: u32,
+    pub warning_text: u32,
+    pub scrollbar_thumb: u32,
+    pub scrollbar_thumb_hover: u32,
+    pub panel_radius: f32,
+    pub row_radius: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchScopeChipItem {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsThemeItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub accent: u32,
+    pub preview_bg: u32,
+    pub is_light: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsPluginSettingItem {
+    pub plugin_id: String,
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    pub secret: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfPluginRowItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub calls: u64,
+    pub failures: u64,
+    pub avg_ms: f32,
+    pub total_ms: f32,
+    pub last_ms: f32,
+    pub status: String,
+    pub tripped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfMonitorSnapshot {
+    pub private_ws_mb: f32,
+    pub working_set_mb: f32,
+    pub private_commit_mb: f32,
+    pub tree_ws_mb: f32,
+    pub cpu_percent: f32,
+    pub handles: u32,
+    pub uptime_text: String,
+    pub query_last_ms: f32,
+    pub query_avg_ms: f32,
+    pub query_p95_ms: f32,
+    pub total_queries: u64,
+    pub apps_count: usize,
+    pub files_count: usize,
+    pub folders_count: usize,
+    pub commands_count: usize,
+    pub plugin_commands_count: usize,
+    pub clipboard_count: usize,
+    pub plugins: Vec<PerfPluginRowItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsInstalledPluginItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub kind: String,
+    pub kind_label: String,
+    pub runtime: String,
+    pub commands_summary: String,
+    pub has_theme: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsWebSearchState {
+    pub enabled: bool,
+    pub show_in_results: bool,
+    pub edge_bing: bool,
+    pub google: bool,
+    pub baidu: bool,
+    pub github: bool,
+    pub wiki: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub compact_mode: bool,
+    pub color_mode: String,
+    pub liquid_glass: bool,
+    pub active_theme: String,
+    pub themes: Vec<SettingsThemeItem>,
+    pub suggestions: SettingsSuggestionsState,
+    pub single_click_open: bool,
+    pub hide_on_focus_lost: bool,
+    pub wechat_focus_existing: bool,
+    pub qq_focus_existing: bool,
+    pub default_focus_existing: bool,
+    pub apps_enabled: bool,
+    pub files_enabled: bool,
+    pub web_search: SettingsWebSearchState,
+    pub current_hotkey: String,
+    pub mod_ctrl: bool,
+    pub mod_alt: bool,
+    pub mod_shift: bool,
+    pub mod_win: bool,
+    pub hotkey_key: String,
+    pub plugins: Vec<SettingsPluginItem>,
+    pub installed_plugins: Vec<SettingsInstalledPluginItem>,
+    pub plugin_settings: Vec<SettingsPluginSettingItem>,
+    pub clipboard_enabled: bool,
+    pub clipboard_persist: bool,
+    pub transforms_enabled: bool,
+    pub calculator_enabled: bool,
+    pub units_enabled: bool,
+    pub windows_enabled: bool,
+    pub processes_enabled: bool,
+    pub system_enabled: bool,
+    pub system_settings_enabled: bool,
+    pub system_settings_plugin_id: String,
+    pub folders: Vec<String>,
+    pub scopes: Vec<SettingsScopeItem>,
+    pub quicklinks: Vec<SettingsQuickLinkItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    QueryEdited {
+        text: String,
+        at: Instant,
+    },
+    RowSelected(u64),
+    RowActivated(u64),
+    RowSecondaryActivated(u64),
+    ScopeSelected(String),
+    CycleScope(i32),
+    ToolTokenDismissed,
+    EscapePressed,
+    ActionsRequested,
+    ActionsDismissed,
+    ActionSelected(usize),
+    ActionActivated(usize),
+    ClipboardCaptured(String),
+    FilesReady {
+        files: Vec<FileHit>,
+        finished: bool,
+    },
+    FilesAppended(Vec<FileHit>),
+    WindowsReady(Vec<WindowHit>),
+    ProcessesReady(Vec<ProcessHit>),
+    ContentHitsReady {
+        generation: u64,
+        hits: Vec<ContentHit>,
+    },
+    LauncherShown,
+    LauncherShownWithScope(String),
+    SettingsRequested,
+    SettingsToggleSuggestion {
+        key: String,
+        enabled: bool,
+    },
+    SettingsSetSuggestionLimit(usize),
+    SettingsToggleBehavior {
+        key: String,
+        enabled: bool,
+    },
+    SettingsSetDisplayMode(String),
+    SettingsSetColorMode(String),
+    SettingsToggleLiquidGlass(bool),
+    SettingsSelectTheme(String),
+    SettingsSetLaunchBehavior {
+        target: String,
+        behavior: String,
+    },
+    SettingsApplyHotkey(String),
+    SettingsTogglePlugin {
+        id: String,
+        enabled: bool,
+    },
+    SettingsToggleClipboardPersist(bool),
+    SettingsClearClipboard,
+    SettingsToggleWebEngine {
+        key: String,
+        enabled: bool,
+    },
+    SettingsPickPluginPackage,
+    SettingsInstallPluginPackage(String),
+    SettingsToggleThirdPartyPlugin {
+        id: String,
+        enabled: bool,
+    },
+    SettingsUninstallThirdPartyPlugin(String),
+    SettingsSavePluginSetting {
+        plugin_id: String,
+        key: String,
+        value: String,
+    },
+    SettingsPerfRefresh,
+    SettingsPerfReset,
+    SettingsResetPluginBreaker(String),
+    PerfMonitorTick,
+    SettingsAddFolder(String),
+    SettingsRemoveFolder(String),
+    SettingsRefreshFileIndex,
+    SettingsToggleScopePinned {
+        id: String,
+        pinned: bool,
+    },
+    SettingsSetScopeHotkey {
+        id: String,
+        spec: String,
+    },
+    SettingsAddQuickLink {
+        keyword: String,
+        title: String,
+        url_template: String,
+    },
+    SettingsRemoveQuickLink(String),
+    SettingsResetFrecency,
+    SettingsOpenAbout,
+}
+
+type EventCallback = Rc<dyn Fn(UiEvent)>;
+type PendingContentHits = Arc<Mutex<Option<(u64, Vec<ContentHit>)>>>;
+
+struct LauncherState {
+    rows: RefCell<RowStore>,
+    actions: RefCell<Vec<UiAction>>,
+    selected_action: RefCell<Option<usize>>,
+    event_handler: RefCell<Option<EventCallback>>,
+    pending_files: Arc<Mutex<Vec<FileHit>>>,
+    pending_appended_files: Arc<Mutex<Vec<FileHit>>>,
+    files_finished: Arc<Mutex<bool>>,
+    pending_windows: Arc<Mutex<Vec<WindowHit>>>,
+    pending_processes: Arc<Mutex<Vec<ProcessHit>>>,
+    pending_content_hits: PendingContentHits,
+    perf_timer: slint::Timer,
+}
+
+impl LauncherState {
+    fn new() -> Self {
+        Self {
+            rows: RefCell::new(RowStore::new()),
+            actions: RefCell::new(Vec::new()),
+            selected_action: RefCell::new(None),
+            event_handler: RefCell::new(None),
+            pending_files: Arc::new(Mutex::new(Vec::new())),
+            pending_appended_files: Arc::new(Mutex::new(Vec::new())),
+            files_finished: Arc::new(Mutex::new(false)),
+            pending_windows: Arc::new(Mutex::new(Vec::new())),
+            pending_processes: Arc::new(Mutex::new(Vec::new())),
+            pending_content_hits: Arc::new(Mutex::new(None)),
+            perf_timer: slint::Timer::default(),
+        }
+    }
+
+    fn set_event_handler(&self, handler: impl Fn(UiEvent) + 'static) {
+        *self.event_handler.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    fn emit(&self, event: UiEvent) {
+        let handler = self.event_handler.borrow().clone();
+        if let Some(handler) = handler {
+            handler(event);
+        }
+    }
+}
+
+struct RowStore {
+    items: Vec<LauncherItem>,
+    icons: Vec<Option<slint::Image>>,
+    selected_index: Option<usize>,
+    model: Rc<VecModel<LauncherRow>>,
+}
+
+impl RowStore {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            icons: Vec::new(),
+            selected_index: None,
+            model: Rc::new(VecModel::from(Vec::new())),
+        }
+    }
+
+    fn replace(&mut self, items: Vec<LauncherItem>, selected_id: Option<u64>) {
+        let new_selected_index = selected_id
+            .and_then(|selected_id| {
+                items
+                    .iter()
+                    .position(|item| !item.is_header && item.id == selected_id)
+            })
+            .or_else(|| items.iter().position(|item| !item.is_header));
+        let old_selected_id = self
+            .selected_index
+            .and_then(|index| self.items.get(index))
+            .map(|item| item.id);
+        let old_icons = self
+            .items
+            .iter()
+            .zip(self.icons.iter())
+            .filter_map(|(item, icon)| icon.clone().map(|icon| (item.id, icon)))
+            .collect::<HashMap<_, _>>();
+        let new_icons = items
+            .iter()
+            .map(|item| {
+                old_icons
+                    .get(&item.id)
+                    .cloned()
+                    .or_else(|| item.icon.as_ref().map(icon_to_slint_image))
+            })
+            .collect::<Vec<_>>();
+
+        let shrank = ordered_subsequence_indices(&items, &self.items).filter(|mapping| {
+            mapping
+                .iter()
+                .enumerate()
+                .all(|(new_index, old_index)| items[new_index] == self.items[*old_index])
+        });
+        let grew = ordered_subsequence_indices(&self.items, &items).filter(|mapping| {
+            mapping
+                .iter()
+                .enumerate()
+                .all(|(old_index, new_index)| self.items[old_index] == items[*new_index])
+        });
+
+        if let Some(new_to_old) = shrank {
+            let mut retained = vec![false; self.items.len()];
+            for old_index in new_to_old {
+                retained[old_index] = true;
+            }
+            for index in (0..retained.len()).rev() {
+                if !retained[index] {
+                    self.model.remove(index);
+                    self.items.remove(index);
+                }
+            }
+            self.items = items;
+        } else if let Some(old_to_new) = grew {
+            let mut old_cursor = 0;
+            let old_items = std::mem::take(&mut self.items);
+            for (new_index, item) in items.iter().enumerate() {
+                if old_to_new.get(old_cursor) == Some(&new_index) {
+                    debug_assert_eq!(old_items[old_cursor].id, item.id);
+                    old_cursor += 1;
+                } else {
+                    self.model.insert(
+                        new_index,
+                        row_for(item, false, new_icons[new_index].as_ref()),
+                    );
+                }
+            }
+            self.items = items;
+        } else {
+            self.model.clear();
+            self.items = items;
+            self.selected_index = new_selected_index;
+            for (index, item) in self.items.iter().enumerate() {
+                self.model.push(row_for(
+                    item,
+                    new_selected_index == Some(index),
+                    new_icons[index].as_ref(),
+                ));
+            }
+        }
+        self.icons = new_icons;
+
+        let old_selected_index_now =
+            old_selected_id.and_then(|id| self.items.iter().position(|item| item.id == id));
+        self.selected_index = new_selected_index;
+
+        if let Some(index) = old_selected_index_now
+            && Some(index) != new_selected_index
+        {
+            self.model.set_row_data(
+                index,
+                row_for(&self.items[index], false, self.icons[index].as_ref()),
+            );
+        }
+        if let Some(index) = new_selected_index
+            && Some(index) != old_selected_index_now
+        {
+            self.model.set_row_data(
+                index,
+                row_for(&self.items[index], true, self.icons[index].as_ref()),
+            );
+        }
+    }
+
+    fn presentation_model(&self) -> ModelRc<LauncherRow> {
+        ModelRc::new(self.model.clone())
+    }
+
+    fn select_index(&mut self, index: usize) -> Option<LauncherItem> {
+        if index >= self.items.len() || self.items[index].is_header {
+            return None;
+        }
+
+        if self.selected_index != Some(index) {
+            if let Some(previous_index) = self.selected_index {
+                self.model.set_row_data(
+                    previous_index,
+                    row_for(
+                        &self.items[previous_index],
+                        false,
+                        self.icons[previous_index].as_ref(),
+                    ),
+                );
+            }
+
+            self.selected_index = Some(index);
+            self.model.set_row_data(
+                index,
+                row_for(&self.items[index], true, self.icons[index].as_ref()),
+            );
+        }
+
+        self.items.get(index).cloned()
+    }
+
+    fn select_delta(&mut self, delta: i32) -> Option<LauncherItem> {
+        let selectable = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| (!item.is_header).then_some(idx))
+            .collect::<Vec<_>>();
+        if selectable.is_empty() {
+            return None;
+        }
+        let current_pos = self
+            .selected_index
+            .and_then(|idx| selectable.iter().position(|&s| s == idx))
+            .unwrap_or(0) as isize;
+        let next_pos =
+            (current_pos + delta as isize).rem_euclid(selectable.len() as isize) as usize;
+        self.select_index(selectable[next_pos])
+    }
+
+    fn selected_item(&self) -> Option<&LauncherItem> {
+        self.selected_index
+            .and_then(|index| self.items.get(index))
+            .filter(|item| !item.is_header)
+    }
+
+    fn selected_offset_y(&self) -> f32 {
+        let Some(selected) = self.selected_index else {
+            return 0.0;
+        };
+        self.items
+            .iter()
+            .take(selected)
+            .map(|item| if item.is_header { 24.0 } else { 44.0 })
+            .sum()
+    }
+}
+
+fn row_for(item: &LauncherItem, selected: bool, icon: Option<&slint::Image>) -> LauncherRow {
+    let has_icon = !item.is_header && icon.is_some();
+    LauncherRow {
+        title: SharedString::from(item.title.as_str()),
+        subtitle: SharedString::from(item.subtitle.as_str()),
+        description: SharedString::from(item.description.as_str()),
+        group: SharedString::from(item.group.as_str()),
+        icon_text: SharedString::from(item.icon_text.as_str()),
+        icon_kind: SharedString::from(item.icon_kind.as_str()),
+        icon: icon.cloned().unwrap_or_default(),
+        has_icon,
+        accent: i32::from(item.accent),
+        shortcut: SharedString::from(item.shortcut.as_str()),
+        selected: selected && !item.is_header,
+        is_header: item.is_header,
+    }
+}
+
+fn icon_to_slint_image(icon: &IconImage) -> slint::Image {
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(icon.width, icon.height);
+    let destination = buffer.make_mut_bytes();
+    let copy_len = destination.len().min(icon.rgba.len());
+    destination[..copy_len].copy_from_slice(&icon.rgba[..copy_len]);
+    slint::Image::from_rgba8(buffer)
+}
+
+fn ordered_subsequence_indices<T>(needle: &[T], haystack: &[T]) -> Option<Vec<usize>>
+where
+    T: PartialEq,
+{
+    let mut positions = Vec::with_capacity(needle.len());
+    let mut cursor = 0;
+    for item in needle {
+        let relative = haystack[cursor..]
+            .iter()
+            .position(|candidate| candidate == item)?;
+        let position = cursor + relative;
+        positions.push(position);
+        cursor = position + 1;
+    }
+    Some(positions)
+}
+
+fn selected_row_event(store: &mut RowStore, index: usize) -> Option<UiEvent> {
+    store
+        .select_index(index)
+        .map(|item| UiEvent::RowSelected(item.id))
+}
+
+fn moved_row_event(store: &mut RowStore, delta: i32) -> Option<UiEvent> {
+    store
+        .select_delta(delta)
+        .map(|item| UiEvent::RowSelected(item.id))
+}
+
+fn activated_row_event(store: &RowStore) -> Option<UiEvent> {
+    store
+        .selected_item()
+        .or_else(|| store.items.iter().find(|item| !item.is_header))
+        .map(|item| UiEvent::RowActivated(item.id))
+}
+
+fn secondary_row_event(store: &RowStore) -> Option<UiEvent> {
+    store
+        .selected_item()
+        .or_else(|| store.items.iter().find(|item| !item.is_header))
+        .map(|item| UiEvent::RowSecondaryActivated(item.id))
+}
+
+fn query_edited_event(text: SharedString) -> UiEvent {
+    UiEvent::QueryEdited {
+        text: text.to_string(),
+        at: Instant::now(),
+    }
+}
+
+#[derive(Clone)]
+pub struct LauncherHandle {
+    ui: slint::Weak<LauncherUi>,
+    state: std::rc::Weak<LauncherState>,
+    settings: std::rc::Weak<PipitSettings>,
+    about: std::rc::Weak<PipitAbout>,
+}
+
+impl LauncherHandle {
+    pub fn upgrade(&self) -> Option<LauncherWindow> {
+        Some(LauncherWindow {
+            ui: self.ui.upgrade()?,
+            state: self.state.upgrade()?,
+            _tray: None,
+            settings: self.settings.upgrade()?,
+            about: self.about.upgrade()?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct LauncherActivationHandle {
+    ui: slint::Weak<LauncherUi>,
+}
+
+impl LauncherActivationHandle {
+    pub fn toggle(&self) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                toggle_launcher(&ui);
+            }
+        });
+    }
+
+    pub fn show(&self) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                if ui.window().is_visible() {
+                    center_and_activate(&ui);
+                    ui.invoke_focus_search();
+                    ui.window().request_redraw();
+                } else {
+                    toggle_launcher(&ui);
+                }
+            }
+        });
+    }
+
+    pub fn show_with_scope(&self, scope_id: String) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui.upgrade() else {
+                return;
+            };
+            if !ui.window().is_visible() {
+                remember_external_foreground();
+            }
+            reset_query_ui(&ui);
+            ui.set_actions_open(false);
+            ui.set_focus_hide_armed(false);
+            ui.invoke_launcher_shown_with_scope(scope_id.into());
+            sync_launcher_window_height(&ui);
+            if !ui.window().is_visible() {
+                let _ = ui.show();
+            }
+            center_and_activate(&ui);
+            ui.invoke_focus_search();
+            ui.window().request_redraw();
+            schedule_center_and_activate(ui.as_weak());
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct LauncherClipboardHandle {
+    ui: slint::Weak<LauncherUi>,
+}
+
+impl LauncherClipboardHandle {
+    pub fn report(&self, text: String) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_clipboard_captured(text.into());
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct SettingsPickerHandle {
+    settings: slint::Weak<PipitSettings>,
+}
+
+impl SettingsPickerHandle {
+    pub fn set_install_pkg_path(&self, path: String) {
+        let settings = self.settings.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(settings) = settings.upgrade() {
+                settings.set_install_pkg_path(path.into());
+                settings.window().request_redraw();
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct LauncherFilesHandle {
+    ui: slint::Weak<LauncherUi>,
+    pending: Arc<Mutex<Vec<FileHit>>>,
+    pending_appended: Arc<Mutex<Vec<FileHit>>>,
+    finished: Arc<Mutex<bool>>,
+    pending_windows: Arc<Mutex<Vec<WindowHit>>>,
+    pending_processes: Arc<Mutex<Vec<ProcessHit>>>,
+    pending_content_hits: PendingContentHits,
+}
+
+impl LauncherFilesHandle {
+    pub fn report(&self, files: Vec<FileHit>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.extend(files);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+
+    pub fn report_appended(&self, files: Vec<FileHit>) {
+        if files.is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_appended.lock() {
+            pending.extend(files);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+
+    pub fn report_finished(&self) {
+        if let Ok(mut finished) = self.finished.lock() {
+            *finished = true;
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+
+    pub fn report_windows(&self, windows: Vec<WindowHit>) {
+        if let Ok(mut pending) = self.pending_windows.lock() {
+            pending.extend(windows);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+
+    pub fn report_processes(&self, processes: Vec<ProcessHit>) {
+        if let Ok(mut pending) = self.pending_processes.lock() {
+            pending.extend(processes);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+
+    pub fn report_content_hits(&self, generation: u64, hits: Vec<ContentHit>) {
+        if let Ok(mut pending) = self.pending_content_hits.lock() {
+            *pending = Some((generation, hits));
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UiOptions {
+    hide_on_focus_lost: bool,
+}
+
+pub struct LauncherWindow {
+    ui: LauncherUi,
+    state: Rc<LauncherState>,
+    _tray: Option<Rc<PipitTray>>,
+    settings: Rc<PipitSettings>,
+    about: Rc<PipitAbout>,
+}
+
+impl LauncherWindow {
+    pub fn new() -> Result<Self, slint::PlatformError> {
+        Self::new_with_options(UiOptions::default())
+    }
+
+    pub fn new_product() -> Result<Self, slint::PlatformError> {
+        Self::new_with_options(UiOptions {
+            hide_on_focus_lost: true,
+        })
+    }
+
+    fn new_with_options(options: UiOptions) -> Result<Self, slint::PlatformError> {
+        select_backend()?;
+
+        let ui = LauncherUi::new()?;
+        let state = Rc::new(LauncherState::new());
+
+        ui.window()
+            .on_close_requested(|| CloseRequestResponse::HideWindow);
+        if options.hide_on_focus_lost {
+            install_focus_loss_hiding(&ui);
+        }
+
+        let query_state = Rc::downgrade(&state);
+        ui.on_query_edited(move |text| {
+            if let Some(state) = query_state.upgrade() {
+                state.emit(query_edited_event(text));
+            }
+        });
+
+        let clipboard_state = Rc::downgrade(&state);
+        ui.on_clipboard_captured(move |text| {
+            if let Some(state) = clipboard_state.upgrade() {
+                state.emit(UiEvent::ClipboardCaptured(text.to_string()));
+            }
+        });
+
+        let files_state = Rc::downgrade(&state);
+        let pending_files = Arc::clone(&state.pending_files);
+        let pending_appended_files = Arc::clone(&state.pending_appended_files);
+        let files_finished = Arc::clone(&state.files_finished);
+        let pending_windows = Arc::clone(&state.pending_windows);
+        let pending_processes = Arc::clone(&state.pending_processes);
+        let pending_content_hits = Arc::clone(&state.pending_content_hits);
+        ui.on_files_ready(move || {
+            let files = pending_files
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
+            let finished = files_finished
+                .lock()
+                .map(|finished| *finished)
+                .unwrap_or(false);
+            let appended_files = pending_appended_files
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
+            let windows = pending_windows
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
+            let processes = pending_processes
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
+            let content_hits = pending_content_hits
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.take());
+            if let Some(state) = files_state.upgrade() {
+                state.emit(UiEvent::FilesReady { files, finished });
+                if !appended_files.is_empty() {
+                    state.emit(UiEvent::FilesAppended(appended_files));
+                }
+                if !windows.is_empty() {
+                    state.emit(UiEvent::WindowsReady(windows));
+                }
+                if !processes.is_empty() {
+                    state.emit(UiEvent::ProcessesReady(processes));
+                }
+                if let Some((generation, hits)) = content_hits {
+                    state.emit(UiEvent::ContentHitsReady { generation, hits });
+                }
+            }
+        });
+
+        let shown_state = Rc::downgrade(&state);
+        ui.on_launcher_shown(move || {
+            if let Some(state) = shown_state.upgrade() {
+                state.emit(UiEvent::LauncherShown);
+            }
+        });
+
+        let shown_scope_state = Rc::downgrade(&state);
+        ui.on_launcher_shown_with_scope(move |scope_id| {
+            if let Some(state) = shown_scope_state.upgrade() {
+                state.emit(UiEvent::LauncherShownWithScope(scope_id.to_string()));
+            }
+        });
+
+        let selected_state = Rc::downgrade(&state);
+        let selected_ui = ui.as_weak();
+        ui.on_row_selected(move |index| {
+            let Some(state) = selected_state.upgrade() else {
+                return;
+            };
+            let event = {
+                let mut rows = state.rows.borrow_mut();
+                selected_row_event(&mut rows, index.max(0) as usize)
+            };
+            if let Some(ui) = selected_ui.upgrade() {
+                close_actions_ui(&ui, &state);
+                update_selected_preview(&ui, &state);
+            }
+            if let Some(event) = event {
+                state.emit(event);
+            }
+        });
+
+        let moved_state = Rc::downgrade(&state);
+        let moved_ui = ui.as_weak();
+        ui.on_move_selection(move |delta| {
+            let Some(state) = moved_state.upgrade() else {
+                return;
+            };
+            let event = {
+                let mut rows = state.rows.borrow_mut();
+                moved_row_event(&mut rows, delta)
+            };
+            if let Some(ui) = moved_ui.upgrade() {
+                update_selected_preview(&ui, &state);
+            }
+            if let Some(event) = event {
+                state.emit(event);
+            }
+        });
+
+        let activated_state = Rc::downgrade(&state);
+        ui.on_row_activated(move || {
+            let Some(state) = activated_state.upgrade() else {
+                return;
+            };
+            let event = activated_row_event(&state.rows.borrow());
+            if let Some(event) = event {
+                state.emit(event);
+            }
+        });
+
+        let secondary_state = Rc::downgrade(&state);
+        ui.on_row_secondary_activated(move || {
+            let Some(state) = secondary_state.upgrade() else {
+                return;
+            };
+            let event = secondary_row_event(&state.rows.borrow());
+            if let Some(event) = event {
+                state.emit(event);
+            }
+        });
+
+        let scope_state = Rc::downgrade(&state);
+        ui.on_scope_selected(move |key| {
+            if let Some(state) = scope_state.upgrade() {
+                state.emit(UiEvent::ScopeSelected(key.to_string()));
+            }
+        });
+
+        let cycle_scope_state = Rc::downgrade(&state);
+        ui.on_cycle_scope(move |delta| {
+            if let Some(state) = cycle_scope_state.upgrade() {
+                state.emit(UiEvent::CycleScope(delta));
+            }
+        });
+
+        let tool_token_state = Rc::downgrade(&state);
+        ui.on_tool_token_dismissed(move || {
+            if let Some(state) = tool_token_state.upgrade() {
+                state.emit(UiEvent::ToolTokenDismissed);
+            }
+        });
+
+        let escape_state = Rc::downgrade(&state);
+        ui.on_escape_pressed(move || {
+            if let Some(state) = escape_state.upgrade() {
+                state.emit(UiEvent::EscapePressed);
+            }
+        });
+
+        let requested_state = Rc::downgrade(&state);
+        ui.on_actions_requested(move || {
+            if let Some(state) = requested_state.upgrade() {
+                state.emit(UiEvent::ActionsRequested);
+            }
+        });
+
+        let dismissed_state = Rc::downgrade(&state);
+        let dismissed_ui = ui.as_weak();
+        ui.on_actions_dismissed(move || {
+            let Some(state) = dismissed_state.upgrade() else {
+                return;
+            };
+            if let Some(ui) = dismissed_ui.upgrade() {
+                close_actions_ui(&ui, &state);
+                ui.invoke_focus_search();
+            }
+            state.emit(UiEvent::ActionsDismissed);
+        });
+
+        let action_selected_state = Rc::downgrade(&state);
+        let action_selected_ui = ui.as_weak();
+        ui.on_action_selected(move |index| {
+            let Some(state) = action_selected_state.upgrade() else {
+                return;
+            };
+            let Some(ui) = action_selected_ui.upgrade() else {
+                return;
+            };
+            select_action(&ui, &state, index.max(0) as usize);
+        });
+
+        let action_moved_state = Rc::downgrade(&state);
+        let action_moved_ui = ui.as_weak();
+        ui.on_move_action(move |delta| {
+            let Some(state) = action_moved_state.upgrade() else {
+                return;
+            };
+            let Some(ui) = action_moved_ui.upgrade() else {
+                return;
+            };
+            move_action_selection(&ui, &state, delta);
+        });
+
+        let action_activated_state = Rc::downgrade(&state);
+        ui.on_action_activated(move || {
+            let Some(state) = action_activated_state.upgrade() else {
+                return;
+            };
+            let index = *state.selected_action.borrow();
+            if let Some(index) = index {
+                state.emit(UiEvent::ActionActivated(index));
+            }
+        });
+
+        let dismiss_ui = ui.as_weak();
+        ui.on_dismiss_requested(move || {
+            if let Some(ui) = dismiss_ui.upgrade() {
+                if foreground_is_lock_screen() {
+                    ui.set_suppress_foreground_restore(true);
+                }
+                ui.set_focus_hide_armed(false);
+                ui.set_actions_open(false);
+                let _ = ui.hide();
+                restore_external_foreground();
+            }
+        });
+
+        let settings_requested_state = Rc::downgrade(&state);
+        ui.on_settings_requested(move || {
+            if let Some(state) = settings_requested_state.upgrade() {
+                state.emit(UiEvent::SettingsRequested);
+            }
+        });
+
+        let about = Rc::new(PipitAbout::new()?);
+        let settings = Rc::new(PipitSettings::new()?);
+        wire_settings_callbacks(&settings, &state);
+        let tray = if options.hide_on_focus_lost {
+            let tray = Rc::new(PipitTray::new()?);
+            let show_weak = ui.as_weak();
+            tray.on_show_requested(move || show_launcher_if_hidden(&show_weak));
+            let tray_settings_state = Rc::downgrade(&state);
+            tray.on_settings_requested(move || {
+                if let Some(state) = tray_settings_state.upgrade() {
+                    state.emit(UiEvent::SettingsRequested);
+                }
+            });
+            let about_handle = Rc::clone(&about);
+            tray.on_about_requested(move || {
+                let _ = about_handle.show();
+                about_handle.window().request_redraw();
+            });
+            tray.on_quit_requested(|| {
+                let _ = slint::quit_event_loop();
+            });
+            tray.show()?;
+            Some(tray)
+        } else {
+            None
+        };
+
+        let window = Self {
+            ui,
+            state,
+            _tray: tray,
+            settings,
+            about,
+        };
+        window.refresh_rows();
+        window.refresh_selected_preview();
+        Ok(window)
+    }
+
+    pub fn set_rows(&self, rows: Vec<LauncherItem>, selected: Option<u64>) {
+        let previous_selected = self.state.rows.borrow().selected_item().map(|item| item.id);
+        let next_selected = selected
+            .filter(|id| rows.iter().any(|item| !item.is_header && item.id == *id))
+            .or_else(|| rows.iter().find(|item| !item.is_header).map(|item| item.id));
+        let keep_actions = self.ui.get_actions_open()
+            && previous_selected == next_selected
+            && !self.state.actions.borrow().is_empty();
+        if !keep_actions {
+            self.close_actions();
+        }
+        {
+            let mut store = self.state.rows.borrow_mut();
+            store.replace(rows, selected);
+        }
+        self.refresh_rows();
+        self.refresh_selected_preview();
+        sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn set_status(&self, status: &str) {
+        self.ui.set_status_text(status.into());
+    }
+
+    pub fn set_query(&self, query: &str) {
+        self.set_query_with_cursor(query, query.len());
+    }
+
+    pub fn set_query_with_cursor(&self, query: &str, byte_offset: usize) {
+        let byte_offset = query
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(query.len()))
+            .take_while(|index| *index <= byte_offset)
+            .last()
+            .unwrap_or(0);
+        self.ui
+            .invoke_set_query_with_cursor(query.into(), byte_offset as i32);
+        sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn set_active_tool(&self, prefix: &str, label: &str) {
+        self.ui.set_active_tool_prefix(prefix.into());
+        self.ui.set_active_tool_label(label.into());
+        sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn set_scope_chips(&self, chips: Vec<SearchScopeChipItem>) {
+        let rows: Vec<SearchScopeChip> = chips
+            .into_iter()
+            .map(|c| SearchScopeChip {
+                key: c.key.into(),
+                label: c.label.into(),
+                count: c.count as i32,
+                active: c.active,
+            })
+            .collect();
+        self.ui.set_scope_chips(ModelRc::new(VecModel::from(rows)));
+    }
+
+    pub fn set_scope_state(
+        &self,
+        active_label: &str,
+        placeholder: &str,
+        primary_chips: Vec<SearchScopeChipItem>,
+        sub_chips: Vec<SearchScopeChipItem>,
+    ) {
+        self.ui.set_active_scope_label(active_label.into());
+        self.ui.set_search_placeholder(placeholder.into());
+        self.set_scope_chips(primary_chips);
+        let sub_rows: Vec<SearchScopeChip> = sub_chips
+            .into_iter()
+            .map(|c| SearchScopeChip {
+                key: c.key.into(),
+                label: c.label.into(),
+                count: c.count as i32,
+                active: c.active,
+            })
+            .collect();
+        self.ui
+            .set_sub_scope_chips(ModelRc::new(VecModel::from(sub_rows)));
+        sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn apply_theme(&self, palette: &UiThemePalette) {
+        apply_palette_to_global(self.ui.global::<Theme>(), palette);
+        apply_palette_to_global(self.settings.global::<Theme>(), palette);
+        self.ui.window().request_redraw();
+        self.settings.window().request_redraw();
+    }
+
+    pub fn update_perf_monitor(&self, snapshot: PerfMonitorSnapshot) {
+        let s = &self.settings;
+        s.set_perf_private_ws(format!("{:.1} MB", snapshot.private_ws_mb).into());
+        s.set_perf_private_ok(snapshot.private_ws_mb <= 35.0);
+        s.set_perf_tree_ws(format!("{:.1} MB", snapshot.tree_ws_mb).into());
+        s.set_perf_tree_ok(snapshot.tree_ws_mb <= 65.0);
+        s.set_perf_cpu(format!("{:.1}%", snapshot.cpu_percent).into());
+        s.set_perf_handles(snapshot.handles.to_string().into());
+        s.set_perf_uptime(snapshot.uptime_text.into());
+        s.set_perf_query_p95(format!("{:.2} ms", snapshot.query_p95_ms).into());
+        s.set_perf_query_ok(snapshot.query_p95_ms <= 16.0);
+        s.set_perf_query_detail(
+            format!(
+                "最近 {:.2} ms · 平均 {:.2} ms · 共 {} 次 · 工作集 {:.1} MB / 提交 {:.1} MB",
+                snapshot.query_last_ms,
+                snapshot.query_avg_ms,
+                snapshot.total_queries,
+                snapshot.working_set_mb,
+                snapshot.private_commit_mb
+            )
+            .into(),
+        );
+        s.set_perf_inventory(
+            format!(
+                "应用 {} · 文件 {} · 文件夹 {} · 命令 {} · 插件命令 {} · 剪贴板 {}",
+                snapshot.apps_count,
+                snapshot.files_count,
+                snapshot.folders_count,
+                snapshot.commands_count,
+                snapshot.plugin_commands_count,
+                snapshot.clipboard_count
+            )
+            .into(),
+        );
+        let rows: Vec<PerfPluginRow> = snapshot
+            .plugins
+            .into_iter()
+            .map(|p| PerfPluginRow {
+                id: p.id.into(),
+                name: p.name.into(),
+                kind: p.kind.into(),
+                calls: p.calls as i32,
+                failures: p.failures as i32,
+                avg_ms_text: format!("{:.2} ms", p.avg_ms).into(),
+                total_ms_text: format!("{:.1} ms", p.total_ms).into(),
+                last_ms_text: format!("{:.2} ms", p.last_ms).into(),
+                status: p.status.into(),
+                tripped: p.tripped,
+            })
+            .collect();
+        s.set_perf_plugins(ModelRc::new(VecModel::from(rows)));
+        s.window().request_redraw();
+    }
+
+    pub fn set_compact_mode(&self, compact: bool) {
+        self.ui.set_compact_mode(compact);
+        sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn show(&self) -> Result<(), slint::PlatformError> {
+        remember_external_foreground();
+        self.ui.set_focus_hide_armed(false);
+        self.ui.show()?;
+        self.ui.invoke_focus_search();
+        self.ui.invoke_launcher_shown();
+        self.ui.window().request_redraw();
+        schedule_center_and_activate(self.ui.as_weak());
+        Ok(())
+    }
+
+    pub fn hide(&self) -> Result<(), slint::PlatformError> {
+        self.ui.set_focus_hide_armed(false);
+        self.ui.hide()
+    }
+
+    pub fn hide_without_restore(&self) -> Result<(), slint::PlatformError> {
+        self.ui.set_focus_hide_armed(false);
+        self.ui.set_actions_open(false);
+        self.ui.hide()
+    }
+
+    pub fn set_single_click_open(&self, enabled: bool) {
+        self.ui.set_single_click_open(enabled);
+    }
+
+    pub fn set_hide_on_focus_lost(&self, enabled: bool) {
+        self.ui.set_hide_on_focus_lost(enabled);
+    }
+
+    pub fn show_settings(&self, snapshot: SettingsSnapshot) -> Result<(), slint::PlatformError> {
+        let current_tab = self.settings.get_active_tab();
+        self.show_settings_tab(snapshot, current_tab)
+    }
+
+    pub fn show_settings_tab(
+        &self,
+        snapshot: SettingsSnapshot,
+        tab: i32,
+    ) -> Result<(), slint::PlatformError> {
+        apply_settings_snapshot(&self.settings, snapshot);
+        self.settings.set_active_tab(tab);
+        self.settings.set_feedback_text(SharedString::default());
+        self.settings.set_feedback_error(false);
+        set_perf_timer_active(&self.state, tab == 5);
+        self.settings.show()?;
+        let settings_weak = self.settings.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            if let Some(settings) = settings_weak.upgrade() {
+                center_settings_window(&settings);
+                settings.window().request_redraw();
+            }
+        });
+        self.settings.window().request_redraw();
+        Ok(())
+    }
+
+    pub fn update_settings(&self, snapshot: SettingsSnapshot) {
+        apply_settings_snapshot(&self.settings, snapshot);
+        self.settings.window().request_redraw();
+    }
+
+    pub fn clear_settings_inputs(&self, folder: bool, quicklink: bool, plugin_pkg: bool) {
+        if folder {
+            self.settings.set_new_folder_path(SharedString::default());
+        }
+        if quicklink {
+            self.settings.set_new_link_keyword(SharedString::default());
+            self.settings.set_new_link_title(SharedString::default());
+            self.settings.set_new_link_url(SharedString::default());
+        }
+        if plugin_pkg {
+            self.settings.set_install_pkg_path(SharedString::default());
+        }
+    }
+
+    pub fn set_settings_feedback(&self, message: &str, is_error: bool) {
+        self.settings.set_feedback_text(message.into());
+        self.settings.set_feedback_error(is_error);
+        self.settings.window().request_redraw();
+    }
+
+    pub fn request_redraw(&self) {
+        self.ui.window().request_redraw();
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.ui.window().is_visible()
+    }
+
+    pub fn set_event_handler(&self, handler: impl Fn(UiEvent) + 'static) {
+        self.state.set_event_handler(handler);
+    }
+
+    pub fn set_actions(&self, actions: Vec<UiAction>) -> bool {
+        if actions.is_empty() {
+            self.close_actions();
+            return false;
+        }
+        *self.state.actions.borrow_mut() = actions;
+        *self.state.selected_action.borrow_mut() = Some(0);
+        self.ui.set_actions_open(true);
+        refresh_action_rows(&self.ui, &self.state);
+        true
+    }
+
+    pub fn close_actions(&self) {
+        close_actions_ui(&self.ui, &self.state);
+    }
+
+    pub fn open_actions_for_selection(&self) {
+        self.ui.invoke_actions_requested();
+    }
+
+    pub fn move_action_selection(&self, delta: i32) {
+        move_action_selection(&self.ui, &self.state, delta);
+    }
+
+    pub fn activate_action(&self) {
+        self.ui.invoke_action_activated();
+    }
+
+    pub fn is_actions_open(&self) -> bool {
+        self.ui.get_actions_open()
+    }
+
+    pub fn show_about(&self) -> Result<(), slint::PlatformError> {
+        self.about.show()?;
+        self.about.window().request_redraw();
+        Ok(())
+    }
+
+    pub fn run(&self) -> Result<(), slint::PlatformError> {
+        slint::run_event_loop_until_quit()
+    }
+
+    pub fn commit_query_for_benchmark(&self, text: &str) {
+        self.ui.invoke_commit_query_for_benchmark(text.into());
+    }
+
+    pub fn downgrade(&self) -> LauncherHandle {
+        LauncherHandle {
+            ui: self.ui.as_weak(),
+            state: Rc::downgrade(&self.state),
+            settings: Rc::downgrade(&self.settings),
+            about: Rc::downgrade(&self.about),
+        }
+    }
+
+    pub fn activation_handle(&self) -> LauncherActivationHandle {
+        LauncherActivationHandle {
+            ui: self.ui.as_weak(),
+        }
+    }
+
+    pub fn clipboard_handle(&self) -> LauncherClipboardHandle {
+        LauncherClipboardHandle {
+            ui: self.ui.as_weak(),
+        }
+    }
+
+    pub fn settings_picker_handle(&self) -> SettingsPickerHandle {
+        SettingsPickerHandle {
+            settings: self.settings.as_weak(),
+        }
+    }
+
+    pub fn files_handle(&self) -> LauncherFilesHandle {
+        LauncherFilesHandle {
+            ui: self.ui.as_weak(),
+            pending: Arc::clone(&self.state.pending_files),
+            pending_appended: Arc::clone(&self.state.pending_appended_files),
+            finished: Arc::clone(&self.state.files_finished),
+            pending_windows: Arc::clone(&self.state.pending_windows),
+            pending_processes: Arc::clone(&self.state.pending_processes),
+            pending_content_hits: Arc::clone(&self.state.pending_content_hits),
+        }
+    }
+
+    fn refresh_rows(&self) {
+        let model = self.state.rows.borrow().presentation_model();
+        self.ui.set_rows(model);
+    }
+
+    fn refresh_selected_preview(&self) {
+        update_selected_preview(&self.ui, &self.state);
+    }
+}
+
+fn close_actions_ui(ui: &LauncherUi, state: &LauncherState) {
+    ui.set_actions_open(false);
+    ui.set_actions(ModelRc::new(VecModel::from(Vec::<LauncherAction>::new())));
+    ui.set_selected_action(-1);
+    state.actions.borrow_mut().clear();
+    *state.selected_action.borrow_mut() = None;
+}
+
+fn select_action(ui: &LauncherUi, state: &LauncherState, index: usize) {
+    let count = state.actions.borrow().len();
+    if index >= count {
+        return;
+    }
+    *state.selected_action.borrow_mut() = Some(index);
+    refresh_action_rows(ui, state);
+}
+
+fn move_action_selection(ui: &LauncherUi, state: &LauncherState, delta: i32) {
+    let count = state.actions.borrow().len();
+    if count == 0 {
+        return;
+    }
+    let current = state.selected_action.borrow().unwrap_or(0) as isize;
+    let next = (current + delta as isize).rem_euclid(count as isize) as usize;
+    *state.selected_action.borrow_mut() = Some(next);
+    refresh_action_rows(ui, state);
+}
+
+fn refresh_action_rows(ui: &LauncherUi, state: &LauncherState) {
+    let selected = *state.selected_action.borrow();
+    let actions = state.actions.borrow();
+    let rows = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| LauncherAction {
+            title: action.title.as_str().into(),
+            subtitle: action.subtitle.as_str().into(),
+            icon_text: action.icon_text.as_str().into(),
+            icon_kind: action.icon_kind.as_str().into(),
+            accent: i32::from(action.accent),
+            selected: selected == Some(index),
+        })
+        .collect::<Vec<_>>();
+    ui.set_actions(ModelRc::new(VecModel::from(rows)));
+    ui.set_selected_action(
+        selected
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(-1),
+    );
+}
+
+fn select_backend() -> Result<(), slint::PlatformError> {
+    let selector = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into());
+
+    #[cfg(windows)]
+    let selector = {
+        use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+        selector.with_winit_window_attributes_hook(|attributes| {
+            attributes
+                .with_transparent(true)
+                .with_decorations(false)
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(false)
+        })
+    };
+
+    selector.select()
+}
+
+fn install_focus_loss_hiding(ui: &LauncherUi) {
+    let ui_weak = ui.as_weak();
+    ui.window().on_winit_window_event(move |window, event| {
+        let Some(ui) = ui_weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        match event {
+            winit::event::WindowEvent::Focused(true) => {
+                if ui.get_suppress_foreground_restore() {
+                    ui.set_suppress_foreground_restore(false);
+                    return EventResult::Propagate;
+                }
+                ui.set_focus_hide_armed(true);
+            }
+            winit::event::WindowEvent::Focused(false)
+                if ui.get_focus_hide_armed() && ui.get_hide_on_focus_lost() =>
+            {
+                ui.set_focus_hide_armed(false);
+                ui.set_actions_open(false);
+                let _ = window.hide();
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+fn toggle_launcher(ui: &LauncherUi) {
+    if ui.window().is_visible() {
+        ui.set_focus_hide_armed(false);
+        ui.set_actions_open(false);
+        let _ = ui.hide();
+        restore_external_foreground();
+        return;
+    }
+
+    remember_external_foreground();
+    reset_query_ui(ui);
+    ui.set_actions_open(false);
+    ui.invoke_query_edited(SharedString::default());
+    ui.set_focus_hide_armed(false);
+    if ui.show().is_ok() {
+        ui.invoke_focus_search();
+        ui.invoke_launcher_shown();
+        ui.window().request_redraw();
+        schedule_center_and_activate(ui.as_weak());
+    }
+}
+
+fn reset_query_ui(ui: &LauncherUi) {
+    ui.set_active_tool_prefix(SharedString::default());
+    ui.set_active_tool_label(SharedString::default());
+    ui.invoke_set_query_with_cursor(SharedString::default(), 0);
+}
+
+fn remember_external_foreground() {
+    #[cfg(windows)]
+    pipit_platform_windows::remember_foreground_window();
+}
+
+fn foreground_is_lock_screen() -> bool {
+    #[cfg(windows)]
+    {
+        pipit_platform_windows::foreground_is_lock_screen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn restore_external_foreground() {
+    #[cfg(windows)]
+    {
+        if pipit_platform_windows::foreground_is_lock_screen() {
+            return;
+        }
+        let hwnd = pipit_platform_windows::last_foreground_window();
+        if hwnd != 0 {
+            pipit_platform_windows::activate_window(hwnd);
+        }
+    }
+}
+
+fn show_launcher_if_hidden(ui: &slint::Weak<LauncherUi>) {
+    if let Some(ui) = ui.upgrade()
+        && !ui.window().is_visible()
+    {
+        toggle_launcher(&ui);
+    }
+}
+
+fn schedule_center_and_activate(ui: slint::Weak<LauncherUi>) {
+    slint::Timer::single_shot(Duration::from_millis(1), move || {
+        let Some(ui) = ui.upgrade() else {
+            return;
+        };
+        center_and_activate(&ui);
+        ui.set_focus_hide_armed(true);
+        ui.invoke_focus_search();
+        ui.window().request_redraw();
+    });
+}
+
+fn desired_launcher_logical_height(ui: &LauncherUi) -> f64 {
+    let show_results = !ui.get_compact_mode()
+        || !ui.get_query_text().is_empty()
+        || !ui.get_active_scope_label().is_empty()
+        || !ui.get_active_tool_prefix().is_empty()
+        || ui.get_actions_open();
+    if show_results { 490.0 } else { 78.0 }
+}
+
+fn sync_launcher_window_height(ui: &LauncherUi) {
+    let logical_height = desired_launcher_logical_height(ui);
+    ui.window().with_winit_window(|window| {
+        let scale = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .map_or(1.0, |m| m.scale_factor());
+        let width = (720.0 * scale).round() as u32;
+        let height = (logical_height * scale).round() as u32;
+        let desired = winit::dpi::PhysicalSize::new(width, height);
+        if window.outer_size() != desired {
+            let _ = window.request_inner_size(desired);
+        }
+    });
+}
+
+fn center_and_activate(ui: &LauncherUi) {
+    let logical_height = desired_launcher_logical_height(ui);
+    #[cfg(windows)]
+    let cursor_bounds = pipit_platform_windows::cursor_monitor_bounds();
+    ui.window().with_winit_window(|window| {
+        window.set_decorations(false);
+        #[cfg(windows)]
+        {
+            use slint::winit_030::winit::platform::windows::WindowExtWindows;
+            window.set_skip_taskbar(true);
+            window.set_undecorated_shadow(false);
+        }
+
+        let monitor = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .or_else(|| window.available_monitors().next());
+
+        if let Some(monitor) = monitor {
+            let area_position = monitor.position();
+            let area_size = monitor.size();
+            let scale = monitor.scale_factor();
+            let window_width = (720.0 * scale).round() as u32;
+            let expanded_height = (490.0 * scale).round() as u32;
+            let window_height = (logical_height * scale).round() as u32;
+            let desired = winit::dpi::PhysicalSize::new(window_width, window_height);
+            if window.outer_size() != desired {
+                let _ = window.request_inner_size(desired);
+            }
+            let (area_x, area_y, area_width, area_height) = {
+                #[cfg(windows)]
+                {
+                    cursor_bounds.map_or(
+                        (
+                            area_position.x,
+                            area_position.y,
+                            area_size.width,
+                            area_size.height,
+                        ),
+                        |(left, top, right, bottom)| {
+                            (left, top, (right - left) as u32, (bottom - top) as u32)
+                        },
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    (
+                        area_position.x,
+                        area_position.y,
+                        area_size.width,
+                        area_size.height,
+                    )
+                }
+            };
+            let horizontal_margin = (i64::from(area_width) - i64::from(window_width)).max(0) / 2;
+            // Anchor top edge using expanded height so compact bar expands smoothly downward.
+            let vertical_margin =
+                ((i64::from(area_height) - i64::from(expanded_height)).max(0) * 22 / 100).max(24);
+            let position = winit::dpi::PhysicalPosition::new(
+                area_x + horizontal_margin as i32,
+                area_y + vertical_margin as i32,
+            );
+            window.set_outer_position(position);
+        }
+
+        window.focus_window();
+        activate_native_window(window);
+    });
+}
+
+fn activate_native_window(window: &winit::window::Window) {
+    #[cfg(windows)]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        pipit_platform_windows::configure_frameless_window(win32.hwnd.get());
+        pipit_platform_windows::activate_window(win32.hwnd.get());
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+fn center_settings_window(settings: &PipitSettings) {
+    #[cfg(windows)]
+    let cursor_bounds = pipit_platform_windows::cursor_monitor_bounds();
+    settings.window().with_winit_window(|window| {
+        window.set_decorations(false);
+        #[cfg(windows)]
+        {
+            use slint::winit_030::winit::platform::windows::WindowExtWindows;
+            window.set_undecorated_shadow(false);
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                pipit_platform_windows::configure_frameless_window(win32.hwnd.get());
+            }
+        }
+        let monitor = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .or_else(|| window.available_monitors().next());
+        if let Some(monitor) = monitor {
+            let scale = monitor.scale_factor();
+            let width = (780.0 * scale).round() as u32;
+            let height = (576.0 * scale).round() as u32;
+            let desired = winit::dpi::PhysicalSize::new(width, height);
+            if window.outer_size() != desired {
+                let _ = window.request_inner_size(desired);
+            }
+            let (area_x, area_y, area_w, area_h) = {
+                #[cfg(windows)]
+                {
+                    cursor_bounds.map_or(
+                        (
+                            monitor.position().x,
+                            monitor.position().y,
+                            monitor.size().width,
+                            monitor.size().height,
+                        ),
+                        |(l, t, r, b)| (l, t, (r - l) as u32, (b - t) as u32),
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    (
+                        monitor.position().x,
+                        monitor.position().y,
+                        monitor.size().width,
+                        monitor.size().height,
+                    )
+                }
+            };
+            let x = area_x + ((i64::from(area_w) - i64::from(width)).max(0) / 2) as i32;
+            let y = area_y + ((i64::from(area_h) - i64::from(height)).max(0) / 2) as i32;
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        window.focus_window();
+    });
+}
+
+fn set_perf_timer_active(state: &Rc<LauncherState>, active: bool) {
+    if active {
+        let weak = Rc::downgrade(state);
+        state.perf_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                if let Some(state) = weak.upgrade() {
+                    state.emit(UiEvent::PerfMonitorTick);
+                }
+            },
+        );
+        state.emit(UiEvent::PerfMonitorTick);
+    } else {
+        state.perf_timer.stop();
+    }
+}
+
+fn color_from_argb(argb: u32) -> slint::Color {
+    slint::Color::from_argb_u8(
+        ((argb >> 24) & 0xFF) as u8,
+        ((argb >> 16) & 0xFF) as u8,
+        ((argb >> 8) & 0xFF) as u8,
+        (argb & 0xFF) as u8,
+    )
+}
+
+fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
+    theme.set_is_light(p.is_light);
+    theme.set_liquid_glass(p.liquid_glass);
+    theme.set_panel_bg(color_from_argb(p.panel_bg));
+    theme.set_panel_bg_bottom(color_from_argb(p.panel_bg_bottom));
+    theme.set_sidebar_bg(color_from_argb(p.sidebar_bg));
+    theme.set_header_bg(color_from_argb(p.header_bg));
+    theme.set_footer_bg(color_from_argb(p.footer_bg));
+    theme.set_card_bg(color_from_argb(p.card_bg));
+    theme.set_card_hover(color_from_argb(p.card_hover));
+    theme.set_card_border(color_from_argb(p.card_border));
+    theme.set_input_bg(color_from_argb(p.input_bg));
+    theme.set_input_border(color_from_argb(p.input_border));
+    theme.set_row_selected(color_from_argb(p.row_selected));
+    theme.set_row_hover(color_from_argb(p.row_hover));
+    theme.set_pill_bg(color_from_argb(p.pill_bg));
+    theme.set_pill_active_bg(color_from_argb(p.pill_active_bg));
+    theme.set_pill_active_border(color_from_argb(p.pill_active_border));
+    theme.set_popup_bg(color_from_argb(p.popup_bg));
+    theme.set_panel_border(color_from_argb(p.panel_border));
+    theme.set_divider(color_from_argb(p.divider));
+    theme.set_glass_rim_top(color_from_argb(p.glass_rim_top));
+    theme.set_glass_rim_bottom(color_from_argb(p.glass_rim_bottom));
+    theme.set_glass_sheen(color_from_argb(p.glass_sheen));
+    theme.set_shadow_color(color_from_argb(p.shadow_color));
+    theme.set_text_primary(color_from_argb(p.text_primary));
+    theme.set_text_secondary(color_from_argb(p.text_secondary));
+    theme.set_text_muted(color_from_argb(p.text_muted));
+    theme.set_accent(color_from_argb(p.accent));
+    theme.set_accent_hover(color_from_argb(p.accent_hover));
+    theme.set_accent_text(color_from_argb(p.accent_text));
+    theme.set_accent_soft(color_from_argb(p.accent_soft));
+    theme.set_danger_bg(color_from_argb(p.danger_bg));
+    theme.set_danger_hover(color_from_argb(p.danger_hover));
+    theme.set_danger_border(color_from_argb(p.danger_border));
+    theme.set_danger_text(color_from_argb(p.danger_text));
+    theme.set_success_text(color_from_argb(p.success_text));
+    theme.set_warning_text(color_from_argb(p.warning_text));
+    theme.set_scrollbar_thumb(color_from_argb(p.scrollbar_thumb));
+    theme.set_scrollbar_thumb_hover(color_from_argb(p.scrollbar_thumb_hover));
+    theme.set_panel_radius(p.panel_radius);
+    theme.set_row_radius(p.row_radius);
+}
+
+fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherState>) {
+    let close_state = Rc::downgrade(state);
+    settings.window().on_close_requested(move || {
+        if let Some(state) = close_state.upgrade() {
+            state.perf_timer.stop();
+        }
+        CloseRequestResponse::HideWindow
+    });
+
+    let close_weak = settings.as_weak();
+    let close_state_cb = Rc::downgrade(state);
+    settings.on_close_requested(move || {
+        if let Some(state) = close_state_cb.upgrade() {
+            state.perf_timer.stop();
+        }
+        if let Some(settings) = close_weak.upgrade() {
+            let _ = settings.hide();
+        }
+    });
+
+    let tab_state = Rc::downgrade(state);
+    settings.on_tab_changed(move |tab| {
+        if let Some(state) = tab_state.upgrade() {
+            set_perf_timer_active(&state, tab == 5);
+        }
+    });
+
+    macro_rules! emit_event {
+        ($state:expr, || $body:expr) => {{
+            let weak = Rc::downgrade($state);
+            move || {
+                if let Some(state) = weak.upgrade() {
+                    state.emit($body);
+                }
+            }
+        }};
+        ($state:expr, |$($arg:ident),*| $body:expr) => {{
+            let weak = Rc::downgrade($state);
+            move |$($arg),*| {
+                if let Some(state) = weak.upgrade() {
+                    state.emit($body);
+                }
+            }
+        }};
+    }
+
+    settings.on_toggle_suggestion(emit_event!(state, |key, enabled| {
+        UiEvent::SettingsToggleSuggestion {
+            key: key.to_string(),
+            enabled,
+        }
+    }));
+    settings.on_set_suggestion_limit(emit_event!(state, |limit| {
+        UiEvent::SettingsSetSuggestionLimit(limit.max(1) as usize)
+    }));
+    settings.on_toggle_behavior(emit_event!(state, |key, enabled| {
+        UiEvent::SettingsToggleBehavior {
+            key: key.to_string(),
+            enabled,
+        }
+    }));
+    settings.on_set_display_mode(emit_event!(state, |mode| {
+        UiEvent::SettingsSetDisplayMode(mode.to_string())
+    }));
+    settings.on_set_color_mode(emit_event!(state, |mode| {
+        UiEvent::SettingsSetColorMode(mode.to_string())
+    }));
+    settings.on_toggle_liquid_glass(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleLiquidGlass(enabled)
+    }));
+    settings.on_select_theme(emit_event!(state, |id| {
+        UiEvent::SettingsSelectTheme(id.to_string())
+    }));
+    settings.on_set_launch_behavior(emit_event!(state, |target, behavior| {
+        UiEvent::SettingsSetLaunchBehavior {
+            target: target.to_string(),
+            behavior: behavior.to_string(),
+        }
+    }));
+    settings.on_apply_hotkey(emit_event!(state, |spec| {
+        UiEvent::SettingsApplyHotkey(spec.to_string())
+    }));
+    settings.on_toggle_plugin(emit_event!(state, |id, enabled| {
+        UiEvent::SettingsTogglePlugin {
+            id: id.to_string(),
+            enabled,
+        }
+    }));
+    settings.on_toggle_clipboard_persist(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleClipboardPersist(enabled)
+    }));
+    settings.on_clear_clipboard(emit_event!(state, || UiEvent::SettingsClearClipboard));
+    settings.on_toggle_web_engine(emit_event!(state, |key, enabled| {
+        UiEvent::SettingsToggleWebEngine {
+            key: key.to_string(),
+            enabled,
+        }
+    }));
+    let filter_weak = settings.as_weak();
+    settings.on_ext_search_edited(move |text| {
+        if let Some(settings) = filter_weak.upgrade() {
+            let needle = text.trim().to_lowercase();
+            let hit = |hay: &str| needle.is_empty() || hay.contains(&needle);
+            settings.set_show_ext_clipboard(hit(
+                "剪贴板历史 clipboard clip jqb jtb 剪切板 dpapi 加密",
+            ));
+            settings.set_show_ext_transforms(hit(
+                "开发转换工具 transforms kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc",
+            ));
+            settings.set_show_ext_calc(hit(
+                "计算与单位换算 calculator units calc km mi gb mb 温度 华氏 摄氏 算式",
+            ));
+            settings.set_show_ext_windows(hit(
+                "窗口与进程管理 windows processes win maximize left right center kill process 窗口 进程 分屏",
+            ));
+            settings.set_show_ext_system(hit(
+                "系统与电源动作 system power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 设置",
+            ));
+            settings.set_show_ext_system_settings(hit(
+                "系统设置搜索 system settings sz 显示 声音 网络 蓝牙 隐私 更新 键盘 鼠标 设置",
+            ));
+        }
+    });
+    settings.on_pick_plugin_package(emit_event!(state, || UiEvent::SettingsPickPluginPackage));
+    settings.on_install_plugin_package(emit_event!(state, |path| {
+        UiEvent::SettingsInstallPluginPackage(path.to_string())
+    }));
+    settings.on_toggle_third_party_plugin(emit_event!(state, |id, enabled| {
+        UiEvent::SettingsToggleThirdPartyPlugin {
+            id: id.to_string(),
+            enabled,
+        }
+    }));
+    settings.on_uninstall_third_party_plugin(emit_event!(state, |id| {
+        UiEvent::SettingsUninstallThirdPartyPlugin(id.to_string())
+    }));
+    settings.on_save_plugin_setting(emit_event!(state, |plugin_id, key, value| {
+        UiEvent::SettingsSavePluginSetting {
+            plugin_id: plugin_id.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }));
+    settings.on_perf_refresh(emit_event!(state, || UiEvent::SettingsPerfRefresh));
+    settings.on_perf_reset(emit_event!(state, || UiEvent::SettingsPerfReset));
+    settings.on_reset_plugin_breaker(emit_event!(state, |id| {
+        UiEvent::SettingsResetPluginBreaker(id.to_string())
+    }));
+    settings.on_add_folder(emit_event!(state, |path| {
+        UiEvent::SettingsAddFolder(path.to_string())
+    }));
+    settings.on_remove_folder(emit_event!(state, |path| {
+        UiEvent::SettingsRemoveFolder(path.to_string())
+    }));
+    settings.on_refresh_file_index(emit_event!(state, || UiEvent::SettingsRefreshFileIndex));
+    settings.on_toggle_scope_pinned(emit_event!(state, |id, pinned| {
+        UiEvent::SettingsToggleScopePinned {
+            id: id.to_string(),
+            pinned,
+        }
+    }));
+    settings.on_set_scope_hotkey(emit_event!(state, |id, spec| {
+        UiEvent::SettingsSetScopeHotkey {
+            id: id.to_string(),
+            spec: spec.to_string(),
+        }
+    }));
+    settings.on_add_quicklink(emit_event!(state, |keyword, title, url| {
+        UiEvent::SettingsAddQuickLink {
+            keyword: keyword.to_string(),
+            title: title.to_string(),
+            url_template: url.to_string(),
+        }
+    }));
+    settings.on_remove_quicklink(emit_event!(state, |keyword| {
+        UiEvent::SettingsRemoveQuickLink(keyword.to_string())
+    }));
+    settings.on_reset_frecency(emit_event!(state, || UiEvent::SettingsResetFrecency));
+    settings.on_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
+}
+
+fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot) {
+    settings.set_compact_mode(snapshot.compact_mode);
+    settings.set_color_mode(snapshot.color_mode.into());
+    settings.set_liquid_glass(snapshot.liquid_glass);
+    settings.set_active_theme(snapshot.active_theme.into());
+    let theme_rows: Vec<SettingsThemeRow> = snapshot
+        .themes
+        .into_iter()
+        .map(|t| SettingsThemeRow {
+            id: t.id.into(),
+            name: t.name.into(),
+            description: t.description.into(),
+            source: t.source.into(),
+            accent: color_from_argb(t.accent),
+            preview_bg: color_from_argb(t.preview_bg),
+            is_light: t.is_light,
+            active: t.active,
+        })
+        .collect();
+    settings.set_themes(ModelRc::new(VecModel::from(theme_rows)));
+    settings.set_suggest_apps(snapshot.suggestions.installed_apps);
+    settings.set_suggest_builtin_tools(snapshot.suggestions.builtin_tools);
+    settings.set_suggest_system(snapshot.suggestions.system_commands);
+    settings.set_suggest_folders(snapshot.suggestions.folders);
+    settings.set_suggest_pipit(snapshot.suggestions.pipit_commands);
+    settings.set_suggest_files(snapshot.suggestions.recent_files);
+    settings.set_suggest_clipboard(snapshot.suggestions.clipboard);
+    settings.set_suggestion_limit(snapshot.suggestions.limit as i32);
+    settings.set_single_click_open(snapshot.single_click_open);
+    settings.set_hide_on_focus_lost(snapshot.hide_on_focus_lost);
+    settings.set_apps_enabled(snapshot.apps_enabled);
+    settings.set_files_enabled(snapshot.files_enabled);
+    settings.set_wechat_focus_existing(snapshot.wechat_focus_existing);
+    settings.set_qq_focus_existing(snapshot.qq_focus_existing);
+    settings.set_default_focus_existing(snapshot.default_focus_existing);
+    settings.set_web_enabled(snapshot.web_search.enabled);
+    settings.set_web_show_in_results(snapshot.web_search.show_in_results);
+    settings.set_web_edge_bing(snapshot.web_search.edge_bing);
+    settings.set_web_google(snapshot.web_search.google);
+    settings.set_web_baidu(snapshot.web_search.baidu);
+    settings.set_web_github(snapshot.web_search.github);
+    settings.set_web_wiki(snapshot.web_search.wiki);
+
+    settings.set_current_hotkey(snapshot.current_hotkey.into());
+    settings.set_mod_ctrl(snapshot.mod_ctrl);
+    settings.set_mod_alt(snapshot.mod_alt);
+    settings.set_mod_shift(snapshot.mod_shift);
+    settings.set_mod_win(snapshot.mod_win);
+    settings.set_hotkey_key(snapshot.hotkey_key.into());
+
+    let plugin_rows = snapshot
+        .plugins
+        .into_iter()
+        .map(|plugin| SettingsPluginRow {
+            id: plugin.id.into(),
+            name: plugin.name.into(),
+            description: plugin.description.into(),
+            runtime: plugin.runtime.into(),
+            keywords: plugin.keywords.into(),
+            enabled: plugin.enabled,
+        })
+        .collect::<Vec<_>>();
+    settings.set_plugins(ModelRc::new(VecModel::from(plugin_rows)));
+
+    let installed_rows = snapshot
+        .installed_plugins
+        .into_iter()
+        .map(|plugin| SettingsInstalledPluginRow {
+            id: plugin.id.into(),
+            name: plugin.name.into(),
+            version: plugin.version.into(),
+            author: plugin.author.into(),
+            description: plugin.description.into(),
+            kind: plugin.kind.into(),
+            kind_label: plugin.kind_label.into(),
+            runtime: plugin.runtime.into(),
+            commands_summary: plugin.commands_summary.into(),
+            has_theme: plugin.has_theme,
+            enabled: plugin.enabled,
+        })
+        .collect::<Vec<_>>();
+    settings.set_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
+
+    let plugin_setting_rows = snapshot
+        .plugin_settings
+        .into_iter()
+        .map(|s| SettingsPluginSettingRow {
+            plugin_id: s.plugin_id.into(),
+            key: s.key.into(),
+            label: s.label.into(),
+            value: s.value.into(),
+            secret: s.secret,
+        })
+        .collect::<Vec<_>>();
+    settings.set_plugin_settings(ModelRc::new(VecModel::from(plugin_setting_rows)));
+
+    settings.set_clipboard_enabled(snapshot.clipboard_enabled);
+    settings.set_clipboard_persist(snapshot.clipboard_persist);
+    settings.set_transforms_enabled(snapshot.transforms_enabled);
+    settings.set_calculator_enabled(snapshot.calculator_enabled);
+    settings.set_units_enabled(snapshot.units_enabled);
+    settings.set_windows_enabled(snapshot.windows_enabled);
+    settings.set_processes_enabled(snapshot.processes_enabled);
+    settings.set_system_enabled(snapshot.system_enabled);
+    settings.set_system_settings_enabled(snapshot.system_settings_enabled);
+    settings.set_system_settings_plugin_id(snapshot.system_settings_plugin_id.into());
+
+    let folder_rows = snapshot
+        .folders
+        .into_iter()
+        .map(|path| SettingsFolderRow { path: path.into() })
+        .collect::<Vec<_>>();
+    settings.set_folders(ModelRc::new(VecModel::from(folder_rows)));
+
+    let scope_rows = snapshot
+        .scopes
+        .into_iter()
+        .map(|sc| SettingsScopeRow {
+            id: sc.id.into(),
+            label: sc.label.into(),
+            source_label: sc.source_label.into(),
+            keywords: sc.keywords.into(),
+            pinned: sc.pinned,
+            hotkey: sc.hotkey.into(),
+        })
+        .collect::<Vec<_>>();
+    settings.set_scopes(ModelRc::new(VecModel::from(scope_rows)));
+
+    let quicklink_rows = snapshot
+        .quicklinks
+        .into_iter()
+        .map(|link| SettingsQuickLinkRow {
+            keyword: link.keyword.into(),
+            title: link.title.into(),
+            url_template: link.url_template.into(),
+        })
+        .collect::<Vec<_>>();
+    settings.set_quicklinks(ModelRc::new(VecModel::from(quicklink_rows)));
+}
+
+fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
+    let (selected, selected_index, offset_y) = {
+        let rows = state.rows.borrow();
+        (
+            rows.selected_item().cloned(),
+            rows.selected_index.map_or(-1, |index| index as i32),
+            rows.selected_offset_y(),
+        )
+    };
+    ui.set_selected_index(selected_index);
+    ui.set_selected_offset_y(offset_y);
+    if let Some(selected) = selected {
+        ui.set_has_selection(true);
+        ui.set_selected_title(selected.title.into());
+        ui.set_selected_subtitle(selected.subtitle.into());
+        ui.set_selected_description(selected.description.into());
+        ui.set_selected_group(selected.group.into());
+        ui.set_selected_icon_text(selected.icon_text.into());
+        let (icon, has_icon) = selected
+            .icon
+            .as_ref()
+            .map(|icon| (icon_to_slint_image(icon), true))
+            .unwrap_or_default();
+        ui.set_selected_icon(icon);
+        ui.set_selected_has_icon(has_icon);
+        ui.set_selected_accent(i32::from(selected.accent));
+        ui.set_selected_shortcut(selected.shortcut.into());
+    } else {
+        ui.set_has_selection(false);
+        ui.set_selected_title(SharedString::default());
+        ui.set_selected_subtitle(SharedString::default());
+        ui.set_selected_description(SharedString::default());
+        ui.set_selected_group(SharedString::default());
+        ui.set_selected_icon_text(SharedString::default());
+        ui.set_selected_icon(slint::Image::default());
+        ui.set_selected_has_icon(false);
+        ui.set_selected_accent(0);
+        ui.set_selected_shortcut(SharedString::default());
+    }
+    if selected_index >= 0 {
+        ui.invoke_scroll_selection_into_view();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, title: &str) -> LauncherItem {
+        LauncherItem {
+            id,
+            title: title.into(),
+            subtitle: format!("{title} subtitle"),
+            description: format!("{title} description"),
+            group: "演示".into(),
+            icon_text: "P".into(),
+            icon_kind: String::new(),
+            accent: 0,
+            shortcut: String::new(),
+            icon: None,
+            is_header: false,
+        }
+    }
+
+    fn row_is_selected(store: &RowStore, index: usize) -> bool {
+        store.model.row_data(index).unwrap().selected
+    }
+
+    #[test]
+    fn replacing_rows_updates_the_model_and_keeps_u64_ids_exact() {
+        let mut store = RowStore::new();
+        let rows = vec![item(42, "Terminal"), item(u64::MAX, "Settings")];
+
+        store.replace(rows, Some(u64::MAX));
+
+        assert_eq!(store.model.row_count(), 2);
+        assert_eq!(store.model.row_data(0).unwrap().title, "Terminal");
+        assert_eq!(store.model.row_data(1).unwrap().title, "Settings");
+        assert!(!row_is_selected(&store, 0));
+        assert!(row_is_selected(&store, 1));
+        assert_eq!(store.selected_item().unwrap().id, u64::MAX);
+    }
+
+    #[test]
+    fn selecting_a_row_updates_only_the_old_and_new_model_rows() {
+        let mut store = RowStore::new();
+        store.replace(
+            vec![item(1, "Alpha"), item(2, "Beta"), item(3, "Gamma")],
+            Some(1),
+        );
+
+        let event = selected_row_event(&mut store, 2);
+
+        assert_eq!(event, Some(UiEvent::RowSelected(3)));
+        assert!(!row_is_selected(&store, 0));
+        assert!(!row_is_selected(&store, 1));
+        assert!(row_is_selected(&store, 2));
+        assert_eq!(store.selected_item().unwrap().id, 3);
+    }
+
+    #[test]
+    fn keyboard_movement_wraps_and_emits_the_new_selection() {
+        let mut store = RowStore::new();
+        store.replace(
+            vec![item(10, "One"), item(20, "Two"), item(30, "Three")],
+            Some(10),
+        );
+
+        assert_eq!(
+            moved_row_event(&mut store, 1),
+            Some(UiEvent::RowSelected(20))
+        );
+        assert_eq!(
+            moved_row_event(&mut store, -1),
+            Some(UiEvent::RowSelected(10))
+        );
+        assert_eq!(
+            moved_row_event(&mut store, -1),
+            Some(UiEvent::RowSelected(30))
+        );
+    }
+
+    #[test]
+    fn row_events_follow_model_order_and_reject_invalid_indexes() {
+        let mut store = RowStore::new();
+        store.replace(vec![item(100, "One"), item(200, "Two")], None);
+
+        assert_eq!(
+            selected_row_event(&mut store, 1),
+            Some(UiEvent::RowSelected(200))
+        );
+        assert_eq!(
+            activated_row_event(&store),
+            Some(UiEvent::RowActivated(200))
+        );
+        assert_eq!(selected_row_event(&mut store, 2), None);
+        assert_eq!(store.selected_item().unwrap().id, 200);
+    }
+
+    #[test]
+    fn replacing_rows_with_no_selection_selects_the_first_row() {
+        let mut store = RowStore::new();
+        store.replace(vec![item(8, "New")], None);
+
+        assert!(row_is_selected(&store, 0));
+        assert_eq!(store.selected_item().unwrap().id, 8);
+    }
+
+    #[test]
+    fn filtering_shrinks_and_restores_the_same_model_in_place() {
+        let mut store = RowStore::new();
+        let all = vec![
+            item(1, "Alpha"),
+            item(2, "Beta"),
+            item(3, "Gamma"),
+            item(4, "Delta"),
+        ];
+        store.replace(all.clone(), Some(2));
+        let model_pointer = Rc::as_ptr(&store.model);
+
+        store.replace(vec![all[1].clone(), all[3].clone()], Some(4));
+
+        assert_eq!(Rc::as_ptr(&store.model), model_pointer);
+        assert_eq!(store.model.row_count(), 2);
+        assert_eq!(store.model.row_data(0).unwrap().title, "Beta");
+        assert_eq!(store.model.row_data(1).unwrap().title, "Delta");
+        assert!(!row_is_selected(&store, 0));
+        assert!(row_is_selected(&store, 1));
+
+        store.replace(all.clone(), Some(4));
+
+        assert_eq!(Rc::as_ptr(&store.model), model_pointer);
+        assert_eq!(store.model.row_count(), 4);
+        assert_eq!(store.model.row_data(1).unwrap().title, "Beta");
+        assert_eq!(store.model.row_data(3).unwrap().title, "Delta");
+        assert!(!row_is_selected(&store, 1));
+        assert!(row_is_selected(&store, 3));
+    }
+
+    #[test]
+    fn thousand_item_filtering_reuses_the_model_and_keeps_selection() {
+        let mut store = RowStore::new();
+        let all = (0..1_000)
+            .map(|index| item(index + 1, &format!("Item {index:04}")))
+            .collect::<Vec<_>>();
+        store.replace(all.clone(), Some(1));
+        let model_pointer = Rc::as_ptr(&store.model);
+
+        let even = all.iter().step_by(2).cloned().collect::<Vec<_>>();
+        store.replace(even, Some(777));
+
+        assert_eq!(Rc::as_ptr(&store.model), model_pointer);
+        assert_eq!(store.model.row_count(), 500);
+        assert!(row_is_selected(&store, 388));
+
+        store.replace(all, Some(777));
+
+        assert_eq!(Rc::as_ptr(&store.model), model_pointer);
+        assert_eq!(store.model.row_count(), 1_000);
+        assert!(row_is_selected(&store, 776));
+    }
+
+    #[test]
+    fn query_events_preserve_unicode_text() {
+        let event = query_edited_event("你好世界".into());
+        match event {
+            UiEvent::QueryEdited { text, .. } => assert_eq!(text, "你好世界"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn programmatic_query_is_silent_and_benchmark_commit_emits_once() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&emitted);
+        ui.on_query_edited(move |text| captured.borrow_mut().push(text.to_string()));
+
+        ui.set_query_text("engineered".into());
+        assert!(emitted.borrow().is_empty());
+
+        ui.invoke_commit_query_for_benchmark("标准提交".into());
+        assert_eq!(ui.get_query_text().as_str(), "标准提交");
+        assert_eq!(emitted.borrow().as_slice(), ["标准提交"]);
+    }
+
+    #[test]
+    fn tool_token_keeps_cursor_in_argument_and_composes_full_query() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_active_tool_prefix("base64 ".into());
+        ui.set_active_tool_label("base64".into());
+
+        ui.invoke_set_query_with_cursor("hello world".into(), 5);
+
+        assert_eq!(ui.get_query_text().as_str(), "hello world");
+        assert_eq!(ui.get_query_cursor_byte_offset(), 5);
+        assert_eq!(
+            ui.invoke_compose_query("hello world".into()).as_str(),
+            "base64 hello world"
+        );
+    }
+
+    #[test]
+    fn backspace_on_empty_tool_argument_requests_token_dismissal() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let dismissed = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&dismissed);
+        ui.on_tool_token_dismissed(move || *counter.borrow_mut() += 1);
+        ui.set_active_tool_prefix("base64 ".into());
+        ui.set_active_tool_label("base64".into());
+        ui.show().unwrap();
+
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Backspace.into(),
+            });
+
+        assert_eq!(*dismissed.borrow(), 1);
+    }
+
+    #[test]
+    fn action_model_moves_wraps_and_reports_selection() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let state = LauncherState::new();
+        *state.actions.borrow_mut() = vec![
+            UiAction {
+                title: "打开".into(),
+                subtitle: "app".into(),
+                icon_text: "开".into(),
+                icon_kind: "app".into(),
+                accent: 0,
+            },
+            UiAction {
+                title: "复制路径".into(),
+                subtitle: "path".into(),
+                icon_text: "复".into(),
+                icon_kind: "clipboard".into(),
+                accent: 1,
+            },
+        ];
+        *state.selected_action.borrow_mut() = Some(0);
+        refresh_action_rows(&ui, &state);
+
+        move_action_selection(&ui, &state, -1);
+        assert_eq!(*state.selected_action.borrow(), Some(1));
+        assert_eq!(ui.get_selected_action(), 1);
+
+        move_action_selection(&ui, &state, 1);
+        assert_eq!(*state.selected_action.borrow(), Some(0));
+        assert_eq!(ui.get_selected_action(), 0);
+    }
+
+    #[test]
+    fn ctrl_k_opens_actions_and_keyboard_navigates_them() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let requested = Rc::new(RefCell::new(0));
+        let moved = Rc::new(RefCell::new(Vec::new()));
+        let activated = Rc::new(RefCell::new(0));
+        let dismissed = Rc::new(RefCell::new(0));
+
+        let requested_counter = Rc::clone(&requested);
+        ui.on_actions_requested(move || *requested_counter.borrow_mut() += 1);
+        let moved_log = Rc::clone(&moved);
+        ui.on_move_action(move |delta| moved_log.borrow_mut().push(delta));
+        let activated_counter = Rc::clone(&activated);
+        ui.on_action_activated(move || *activated_counter.borrow_mut() += 1);
+        let dismissed_counter = Rc::clone(&dismissed);
+        ui.on_actions_dismissed(move || *dismissed_counter.borrow_mut() += 1);
+
+        ui.show().unwrap();
+        let window = ui.window();
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Control.into(),
+        });
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::K.into(),
+        });
+        assert_eq!(*requested.borrow(), 1);
+
+        ui.set_actions_open(true);
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::DownArrow.into(),
+        });
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Return.into(),
+        });
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert_eq!(moved.borrow().as_slice(), [1]);
+        assert_eq!(*activated.borrow(), 1);
+        assert_eq!(*dismissed.borrow(), 1);
+    }
+
+    #[test]
+    fn activated_row_event_falls_back_to_first_row() {
+        let mut store = RowStore::new();
+        store.replace(vec![item(7, "First"), item(8, "Second")], None);
+        store.selected_index = None;
+        assert_eq!(activated_row_event(&store), Some(UiEvent::RowActivated(7)));
+    }
+
+    #[test]
+    fn pressing_return_on_launcher_activates_once() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let activated = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&activated);
+        ui.on_row_activated(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Return.into(),
+            });
+        assert_eq!(*activated.borrow(), 1);
+    }
+
+    #[test]
+    fn settings_window_instantiates_and_applies_snapshot() {
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = PipitSettings::new().unwrap();
+        apply_settings_snapshot(
+            &settings,
+            SettingsSnapshot {
+                compact_mode: true,
+                color_mode: "dark".into(),
+                liquid_glass: true,
+                active_theme: "builtin.default".into(),
+                themes: vec![SettingsThemeItem {
+                    id: "builtin.default".into(),
+                    name: "Pipit 默认".into(),
+                    description: "默认".into(),
+                    source: "内置".into(),
+                    accent: 0xFF4C8DFF,
+                    preview_bg: 0xFF1B1B1F,
+                    is_light: false,
+                    active: true,
+                }],
+                suggestions: SettingsSuggestionsState {
+                    installed_apps: true,
+                    builtin_tools: false,
+                    system_commands: true,
+                    folders: false,
+                    pipit_commands: true,
+                    recent_files: true,
+                    clipboard: false,
+                    limit: 8,
+                },
+                single_click_open: true,
+                hide_on_focus_lost: false,
+                wechat_focus_existing: true,
+                qq_focus_existing: false,
+                default_focus_existing: true,
+                apps_enabled: true,
+                files_enabled: true,
+                web_search: SettingsWebSearchState {
+                    enabled: true,
+                    show_in_results: true,
+                    edge_bing: true,
+                    google: true,
+                    baidu: false,
+                    github: false,
+                    wiki: false,
+                },
+                current_hotkey: "Ctrl+Shift+Space".into(),
+                mod_ctrl: true,
+                mod_alt: false,
+                mod_shift: true,
+                mod_win: false,
+                hotkey_key: "Space".into(),
+                plugins: vec![SettingsPluginItem {
+                    id: "builtin.apps".into(),
+                    name: "应用搜索".into(),
+                    description: "搜索并启动应用".into(),
+                    runtime: "内置原生".into(),
+                    keywords: "应用".into(),
+                    enabled: true,
+                }],
+                installed_plugins: vec![SettingsInstalledPluginItem {
+                    id: "com.example.demo".into(),
+                    name: "Demo Plugin".into(),
+                    version: "1.0.0".into(),
+                    author: "Tester".into(),
+                    description: "Example package".into(),
+                    kind: "command".into(),
+                    kind_label: "命令插件".into(),
+                    runtime: "declarative".into(),
+                    commands_summary: "Open Docs (rs)".into(),
+                    has_theme: false,
+                    enabled: true,
+                }],
+                plugin_settings: vec![],
+                clipboard_enabled: false,
+                clipboard_persist: false,
+                transforms_enabled: true,
+                calculator_enabled: true,
+                units_enabled: true,
+                windows_enabled: true,
+                processes_enabled: true,
+                system_enabled: true,
+                system_settings_enabled: true,
+                system_settings_plugin_id: "builtin.system_settings.windows".into(),
+                folders: vec!["D:\\code".into()],
+                scopes: vec![SettingsScopeItem {
+                    id: "files".into(),
+                    label: "文件".into(),
+                    source_label: "核心".into(),
+                    keywords: "file / wj / 文件".into(),
+                    pinned: true,
+                    hotkey: "Alt+F".into(),
+                }],
+                quicklinks: vec![SettingsQuickLinkItem {
+                    keyword: "gh".into(),
+                    title: "GitHub".into(),
+                    url_template: "https://github.com/search?q={query}".into(),
+                }],
+            },
+        );
+        assert_eq!(settings.get_suggestion_limit(), 8);
+        assert_eq!(settings.get_current_hotkey().as_str(), "Ctrl+Shift+Space");
+        assert_eq!(settings.get_plugins().row_count(), 1);
+        assert_eq!(settings.get_installed_plugins().row_count(), 1);
+        assert_eq!(settings.get_folders().row_count(), 1);
+        assert_eq!(settings.get_quicklinks().row_count(), 1);
+    }
+
+    #[test]
+    fn row_store_skips_section_headers_for_selection_and_movement() {
+        let mut store = RowStore::new();
+        let mut header = item(0, "应用");
+        header.is_header = true;
+        store.replace(vec![header, item(10, "One"), item(20, "Two")], None);
+
+        assert_eq!(store.selected_item().unwrap().id, 10);
+        assert_eq!(selected_row_event(&mut store, 0), None);
+        assert_eq!(
+            moved_row_event(&mut store, 1),
+            Some(UiEvent::RowSelected(20))
+        );
+        assert_eq!(
+            moved_row_event(&mut store, 1),
+            Some(UiEvent::RowSelected(10))
+        );
+    }
+}

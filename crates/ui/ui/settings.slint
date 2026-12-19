@@ -1,0 +1,2096 @@
+import { SemanticIcon } from "icons.slint";
+import { PipitScrollView } from "scrollbar.slint";
+import { Theme } from "theme.slint";
+
+export struct SettingsPluginRow {
+    id: string,
+    name: string,
+    description: string,
+    runtime: string,
+    keywords: string,
+    enabled: bool,
+}
+
+export struct SettingsPluginSettingRow {
+    plugin-id: string,
+    key: string,
+    label: string,
+    value: string,
+    secret: bool,
+}
+
+export struct SettingsInstalledPluginRow {
+    id: string,
+    name: string,
+    version: string,
+    author: string,
+    description: string,
+    kind: string,
+    kind-label: string,
+    runtime: string,
+    commands-summary: string,
+    has-theme: bool,
+    enabled: bool,
+}
+
+export struct SettingsThemeRow {
+    id: string,
+    name: string,
+    description: string,
+    source: string,
+    accent: color,
+    preview-bg: color,
+    is-light: bool,
+    active: bool,
+}
+
+export struct PerfPluginRow {
+    id: string,
+    name: string,
+    kind: string,
+    calls: int,
+    failures: int,
+    avg-ms-text: string,
+    total-ms-text: string,
+    last-ms-text: string,
+    status: string,
+    tripped: bool,
+}
+
+export struct SettingsFolderRow {
+    path: string,
+}
+
+export struct SettingsScopeRow {
+    id: string,
+    label: string,
+    source-label: string,
+    keywords: string,
+    pinned: bool,
+    hotkey: string,
+}
+
+export struct SettingsQuickLinkRow {
+    keyword: string,
+    title: string,
+    url-template: string,
+}
+
+component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled(checked: bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.accent : Theme.pill-bg;
+    border-width: 1px;
+    border-color: root.checked ? Theme.pill-active-border : Theme.card-border;
+
+    animate background { duration: 110ms; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 2px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+
+        animate x { duration: 110ms; }
+    }
+
+    TouchArea {
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+component NavTab inherits Rectangle {
+    in property <string> label;
+    in property <string> badge;
+    in property <bool> active;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 9px;
+    background: root.active
+        ? Theme.row-selected
+        : nav-touch.has-hover
+            ? Theme.row-hover
+            : transparent;
+
+    if root.active : Rectangle {
+        x: 2px;
+        y: 9px;
+        width: 3px;
+        height: 18px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    Text {
+        x: 13px;
+        y: 0;
+        width: parent.width - 52px;
+        height: parent.height;
+        text: root.label;
+        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 12.5px;
+        font-weight: root.active ? 600 : 400;
+        vertical-alignment: center;
+    }
+
+    if !root.badge.is-empty : Text {
+        x: parent.width - 42px;
+        y: 0;
+        width: 30px;
+        height: parent.height;
+        text: root.badge;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    nav-touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SettingToggleRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon-kind: "";
+    in property <int> icon-accent: 0;
+    in property <bool> checked;
+    callback toggled(checked: bool);
+
+    height: 50px;
+    border-radius: 10px;
+    background: row-hover.has-hover ? Theme.card-hover : Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    row-hover := TouchArea {
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+
+    if !root.icon-kind.is-empty : SemanticIcon {
+        x: 12px;
+        y: 11px;
+        size: 28px;
+        kind: root.icon-kind;
+        accent: root.icon-accent;
+    }
+
+    Text {
+        x: root.icon-kind.is-empty ? 14px : 50px;
+        y: 7px;
+        width: parent.width - (root.icon-kind.is-empty ? 78px : 114px);
+        height: 18px;
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 12.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: root.icon-kind.is-empty ? 14px : 50px;
+        y: 26px;
+        width: parent.width - (root.icon-kind.is-empty ? 78px : 114px);
+        height: 16px;
+        text: root.subtitle;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ToggleSwitch {
+        x: parent.width - 52px;
+        y: 14px;
+        checked: root.checked;
+        toggled(value) => {
+            root.toggled(value);
+        }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: max(62px, btn-text.preferred-width + 20px);
+    height: 28px;
+    border-radius: 7px;
+    background: root.primary
+        ? (btn-touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.danger
+            ? (btn-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
+            : (btn-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+    border-width: 1px;
+    border-color: root.primary
+        ? Theme.pill-active-border
+        : root.danger
+            ? Theme.danger-border
+            : Theme.card-border;
+
+    btn-text := Text {
+        text: root.label;
+        color: root.primary
+            ? #ffffff
+            : root.danger
+                ? Theme.danger-text
+                : Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11.5px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    btn-touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component PillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: max(42px, pill-text.preferred-width + 18px);
+    height: 26px;
+    border-radius: 13px;
+    background: root.active
+        ? Theme.pill-active-bg
+        : (pill-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+    border-width: 1px;
+    border-color: root.active ? Theme.pill-active-border : Theme.card-border;
+
+    pill-text := Text {
+        text: root.label;
+        color: root.active ? Theme.accent-text : Theme.text-secondary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11px;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    pill-touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component LaunchRuleCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon-kind: "app";
+    in property <bool> focus-existing: true;
+    callback selected(behavior: string);
+
+    height: 54px;
+    border-radius: 10px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    SemanticIcon {
+        x: 12px;
+        y: 13px;
+        size: 28px;
+        kind: root.icon-kind;
+    }
+
+    Text {
+        x: 50px;
+        y: 8px;
+        width: parent.width - 266px;
+        height: 18px;
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 12.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 50px;
+        y: 27px;
+        width: parent.width - 266px;
+        height: 16px;
+        text: root.subtitle;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        x: parent.width - 212px;
+        y: 14px;
+        width: 200px;
+        height: 26px;
+        spacing: 6px;
+        alignment: end;
+
+        PillButton {
+            label: "切换已有窗口";
+            active: root.focus-existing;
+            clicked => { root.selected("focus"); }
+        }
+        PillButton {
+            label: "重开应用";
+            active: !root.focus-existing;
+            clicked => { root.selected("new"); }
+        }
+    }
+}
+
+component ExtensionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> keywords;
+    in property <string> icon-kind;
+    in property <int> icon-accent: 0;
+    in property <bool> checked: true;
+    callback configure();
+    callback toggled(checked: bool);
+
+    height: 68px;
+    border-radius: 10px;
+    background: card-touch.has-hover ? Theme.card-hover : Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    card-touch := TouchArea {
+        clicked => {
+            root.configure();
+        }
+    }
+
+    SemanticIcon {
+        x: 12px;
+        y: 20px;
+        size: 28px;
+        kind: root.icon-kind;
+        accent: root.icon-accent;
+    }
+
+    Text {
+        x: 50px;
+        y: 9px;
+        width: parent.width - 190px;
+        height: 18px;
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 12.5px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 50px;
+        y: 28px;
+        width: parent.width - 190px;
+        height: 16px;
+        text: root.subtitle;
+        color: Theme.text-secondary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 50px;
+        y: 45px;
+        width: parent.width - 190px;
+        height: 15px;
+        text: "触发词：" + root.keywords;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ActionButton {
+        x: parent.width - 124px;
+        y: 20px;
+        label: "配置 ›";
+        clicked => { root.configure(); }
+    }
+
+    ToggleSwitch {
+        x: parent.width - 50px;
+        y: 23px;
+        checked: root.checked;
+        toggled(value) => { root.toggled(value); }
+    }
+}
+
+component ToolDocCard inherits Rectangle {
+    in property <string> title;
+    in property <string> trigger;
+    in property <string> desc;
+
+    height: 44px;
+    border-radius: 9px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    Text {
+        x: 12px;
+        y: 5px;
+        width: 180px;
+        height: 16px;
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 12px;
+        y: 23px;
+        width: parent.width - 160px;
+        height: 15px;
+        text: root.desc;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 134px;
+        y: 11px;
+        width: 122px;
+        height: 22px;
+        border-radius: 6px;
+        background: Theme.pill-bg;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        Text {
+            text: root.trigger;
+            color: Theme.accent-text;
+            font-family: "Consolas";
+            font-size: 10px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MetricCard inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> target;
+    in property <bool> healthy: true;
+
+    height: 76px;
+    border-radius: 11px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    Text {
+        x: 14px;
+        y: 10px;
+        width: parent.width - 28px;
+        height: 15px;
+        text: root.label;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 14px;
+        y: 27px;
+        width: parent.width - 28px;
+        height: 26px;
+        text: root.value;
+        color: root.healthy ? Theme.text-primary : Theme.warning-text;
+        font-family: "Microsoft YaHei UI";
+        font-size: 19px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 14px;
+        y: 54px;
+        width: parent.width - 28px;
+        height: 14px;
+        text: root.target;
+        color: root.healthy ? Theme.success-text : Theme.warning-text;
+        font-family: "Microsoft YaHei UI";
+        font-size: 9.5px;
+        vertical-alignment: center;
+    }
+}
+
+component DarkTextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    callback accepted();
+    callback edited(text: string);
+
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.pill-active-border : Theme.input-border;
+    clip: true;
+
+    Text {
+        visible: root.text.is-empty && input.preedit-text.is-empty;
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11.5px;
+        vertical-alignment: center;
+    }
+
+    input := TextInput {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11.5px;
+        vertical-alignment: center;
+        text <=> root.text;
+
+        edited => {
+            root.edited(input.text);
+        }
+
+        accepted => {
+            root.accepted();
+        }
+    }
+}
+
+export component PipitSettings inherits Window {
+    title: "Pipit 设置";
+    preferred-width: 780px;
+    preferred-height: 576px;
+    min-width: 720px;
+    min-height: 520px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    forward-focus: key-scope;
+
+    in-out property <int> active-tab: 0;
+    in-out property <string> selected-extension: "";
+    in-out property <string> selected-plugin-id: "";
+    in-out property <string> ext-search-text: "";
+    in property <bool> show-ext-clipboard: true;
+    in property <bool> show-ext-transforms: true;
+    in property <bool> show-ext-calc: true;
+    in property <bool> show-ext-windows: true;
+    in property <bool> show-ext-system: true;
+    in property <bool> show-ext-system-settings: true;
+
+    in property <string> feedback-text: "";
+    in property <bool> feedback-error: false;
+    in-out property <bool> recording-hotkey: false;
+
+    // General & appearance
+    in property <bool> compact-mode: false;
+    in property <bool> single-click-open: true;
+    in property <bool> hide-on-focus-lost: true;
+    in property <string> color-mode: "dark";
+    in property <bool> liquid-glass: true;
+    in property <string> active-theme: "builtin.default";
+    in property <[SettingsThemeRow]> themes;
+
+    // Hotkey
+    in property <string> current-hotkey: "Alt+Space";
+    in-out property <bool> mod-ctrl: false;
+    in-out property <bool> mod-alt: true;
+    in-out property <bool> mod-shift: false;
+    in-out property <bool> mod-win: false;
+    in-out property <string> hotkey-key: "Space";
+
+    // Home recent fallback
+    in property <bool> suggest-apps: true;
+    in property <bool> suggest-builtin-tools: true;
+    in property <bool> suggest-system: true;
+    in property <bool> suggest-folders: true;
+    in property <bool> suggest-pipit: true;
+    in property <bool> suggest-files: false;
+    in property <bool> suggest-clipboard: false;
+    in property <int> suggestion-limit: 10;
+
+    // Native search: apps, files, web
+    in property <bool> apps-enabled: true;
+    in property <bool> files-enabled: true;
+    in property <bool> wechat-focus-existing: true;
+    in property <bool> qq-focus-existing: true;
+    in property <bool> default-focus-existing: true;
+    in property <bool> web-enabled: true;
+    in property <bool> web-show-in-results: true;
+    in property <bool> web-edge-bing: true;
+    in property <bool> web-google: true;
+    in property <bool> web-baidu: false;
+    in property <bool> web-github: false;
+    in property <bool> web-wiki: false;
+
+    // Built-in extensions
+    in property <bool> clipboard-enabled: false;
+    in property <bool> clipboard-persist: false;
+    in property <bool> transforms-enabled: true;
+    in property <bool> calculator-enabled: true;
+    in property <bool> units-enabled: true;
+    in property <bool> windows-enabled: true;
+    in property <bool> processes-enabled: true;
+    in property <bool> system-enabled: true;
+    in property <bool> system-settings-enabled: true;
+    in property <string> system-settings-plugin-id: "builtin.system_settings.windows";
+    in property <[SettingsPluginRow]> plugins;
+
+    // Folders, Scopes & QuickLinks
+    in property <[SettingsFolderRow]> folders;
+    in property <[SettingsScopeRow]> scopes;
+    in property <[SettingsQuickLinkRow]> quicklinks;
+    in-out property <string> new-folder-path: "";
+    in-out property <string> new-link-keyword: "";
+    in-out property <string> new-link-title: "";
+    in-out property <string> new-link-url: "";
+
+    // Third-party .pipitpkg plugins
+    in property <[SettingsInstalledPluginRow]> installed-plugins;
+    in property <[SettingsPluginSettingRow]> plugin-settings;
+    in-out property <string> install-pkg-path: "";
+
+    // Performance Monitor
+    in property <string> perf-private-ws: "0.0 MB";
+    in property <bool> perf-private-ok: true;
+    in property <string> perf-tree-ws: "0.0 MB";
+    in property <bool> perf-tree-ok: true;
+    in property <string> perf-cpu: "0.0%";
+    in property <string> perf-handles: "0";
+    in property <string> perf-uptime: "0s";
+    in property <string> perf-query-p95: "0.0 ms";
+    in property <bool> perf-query-ok: true;
+    in property <string> perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
+    in property <string> perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
+    in property <[PerfPluginRow]> perf-plugins;
+
+    callback close-requested();
+    callback tab-changed(tab: int);
+    callback set-color-mode(mode: string);
+    callback toggle-liquid-glass(enabled: bool);
+    callback select-theme(id: string);
+    callback toggle-suggestion(key: string, enabled: bool);
+    callback set-suggestion-limit(limit: int);
+    callback toggle-behavior(key: string, enabled: bool);
+    callback set-display-mode(mode: string);
+    callback set-launch-behavior(target: string, behavior: string);
+    callback apply-hotkey(spec: string);
+    callback toggle-plugin(id: string, enabled: bool);
+    callback toggle-clipboard-persist(enabled: bool);
+    callback clear-clipboard();
+    callback toggle-web-engine(key: string, enabled: bool);
+    callback ext-search-edited(text: string);
+    callback add-folder(path: string);
+    callback remove-folder(path: string);
+    callback refresh-file-index();
+    callback toggle-scope-pinned(id: string, pinned: bool);
+    callback set-scope-hotkey(id: string, spec: string);
+    callback add-quicklink(keyword: string, title: string, url: string);
+    callback remove-quicklink(keyword: string);
+    callback pick-plugin-package();
+    callback install-plugin-package(path: string);
+    callback toggle-third-party-plugin(id: string, enabled: bool);
+    callback uninstall-third-party-plugin(id: string);
+    callback save-plugin-setting(plugin-id: string, key: string, value: string);
+    callback perf-refresh();
+    callback perf-reset();
+    callback reset-plugin-breaker(id: string);
+    callback reset-frecency();
+    callback open-about();
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (root.recording-hotkey) {
+                if (event.text == Key.Escape) {
+                    root.recording-hotkey = false;
+                    return accept;
+                }
+                if (event.text == Key.Control || event.text == Key.Alt || event.text == Key.Shift || event.text == Key.Meta) {
+                    return accept;
+                }
+                if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) {
+                    root.recording-hotkey = false;
+                    root.apply-hotkey(
+                        (event.modifiers.control ? "Ctrl+" : "")
+                        + (event.modifiers.alt ? "Alt+" : "")
+                        + (event.modifiers.shift ? "Shift+" : "")
+                        + (event.modifiers.meta ? "Win+" : "")
+                        + (event.text == " " ? "Space" : event.text)
+                    );
+                    return accept;
+                }
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (root.active-tab == 3 && !root.selected-extension.is-empty) {
+                    root.selected-extension = "";
+                    return accept;
+                }
+                if (root.active-tab == 4 && !root.selected-plugin-id.is-empty) {
+                    root.selected-plugin-id = "";
+                    return accept;
+                }
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Outer soft shadow
+        Rectangle {
+            x: 12px;
+            y: 10px;
+            width: root.width - 24px;
+            height: root.height - 24px;
+            border-radius: Theme.panel-radius;
+            background: Theme.shadow-color;
+            drop-shadow-blur: Theme.liquid-glass ? 18px : 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: Theme.shadow-color;
+        }
+
+        panel := Rectangle {
+            x: 12px;
+            y: 10px;
+            width: root.width - 24px;
+            height: root.height - 24px;
+            border-radius: Theme.panel-radius;
+            background: @linear-gradient(180deg, Theme.panel-bg 0%, Theme.panel-bg-bottom 100%);
+            border-width: 1px;
+            border-color: Theme.panel-border;
+            clip: true;
+
+            if Theme.liquid-glass : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 76px;
+                background: @linear-gradient(180deg, Theme.glass-sheen 0%, transparent 100%);
+            }
+
+            if Theme.liquid-glass : Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: max(1px, Theme.panel-radius - 1px);
+                background: transparent;
+                border-width: 1px;
+                border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
+            }
+
+            // Header bar
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 48px;
+                background: Theme.header-bg;
+
+                WindowMoveArea {}
+
+                Text {
+                    x: 20px;
+                    y: 0;
+                    width: 160px;
+                    height: parent.height;
+                    text: "Pipit 设置";
+                    color: Theme.text-primary;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 14px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                if !root.feedback-text.is-empty : Text {
+                    x: 184px;
+                    y: 0;
+                    width: parent.width - 240px;
+                    height: parent.height;
+                    text: root.feedback-text;
+                    color: root.feedback-error ? Theme.danger-text : Theme.success-text;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 40px;
+                    y: 11px;
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 7px;
+                    background: close-touch.has-hover ? Theme.card-hover : transparent;
+
+                    close-touch := TouchArea {
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.close-requested();
+                        }
+                    }
+
+                    Text {
+                        text: "×";
+                        color: Theme.text-secondary;
+                        font-family: "Segoe UI";
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 0;
+                y: 48px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            // Sidebar (6 categories)
+            Rectangle {
+                x: 0;
+                y: 49px;
+                width: 168px;
+                height: parent.height - 49px;
+                background: Theme.sidebar-bg;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    NavTab {
+                        label: "常规";
+                        active: root.active-tab == 0;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.active-tab = 0;
+                            root.tab-changed(0);
+                        }
+                    }
+
+                    NavTab {
+                        label: "外观与主题";
+                        active: root.active-tab == 1;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.active-tab = 1;
+                            root.tab-changed(1);
+                        }
+                    }
+
+                    NavTab {
+                        label: "搜索";
+                        active: root.active-tab == 2;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.active-tab = 2;
+                            root.tab-changed(2);
+                        }
+                    }
+
+                    NavTab {
+                        label: "内置扩展";
+                        badge: "5";
+                        active: root.active-tab == 3;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.selected-extension = "";
+                            root.active-tab = 3;
+                            root.tab-changed(3);
+                        }
+                    }
+
+                    NavTab {
+                        label: "插件";
+                        badge: "\{root.installed-plugins.length}";
+                        active: root.active-tab == 4;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.selected-plugin-id = "";
+                            root.active-tab = 4;
+                            root.tab-changed(4);
+                        }
+                    }
+
+                    NavTab {
+                        label: "性能监控";
+                        active: root.active-tab == 5;
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.active-tab = 5;
+                            root.tab-changed(5);
+                        }
+                    }
+                }
+
+                Text {
+                    x: 16px;
+                    y: parent.height - 34px;
+                    width: parent.width - 32px;
+                    height: 20px;
+                    text: "Esc 关闭 · v0.1.0";
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                x: 168px;
+                y: 49px;
+                width: 1px;
+                height: parent.height - 49px;
+                background: Theme.divider;
+            }
+
+            // Content area
+            content := Rectangle {
+                x: 169px;
+                y: 49px;
+                width: parent.width - 169px;
+                height: parent.height - 49px;
+                background: transparent;
+                clip: true;
+
+                // Tab 0: 常规
+                if root.active-tab == 0 : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text {
+                            text: "显示模式与交互";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        Rectangle {
+                            height: 50px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            Text {
+                                x: 14px;
+                                y: 7px;
+                                width: 220px;
+                                height: 18px;
+                                text: "启动器显示模式";
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                x: 14px;
+                                y: 26px;
+                                width: 260px;
+                                height: 16px;
+                                text: "单搜索框模式仅显示输入框，输入后自动展开列表";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                x: parent.width - 178px;
+                                y: 12px;
+                                width: 164px;
+                                height: 26px;
+                                spacing: 6px;
+                                alignment: end;
+
+                                PillButton {
+                                    label: "搜索框+列表";
+                                    active: !root.compact-mode;
+                                    clicked => { root.set-display-mode("expanded"); }
+                                }
+                                PillButton {
+                                    label: "单搜索框";
+                                    active: root.compact-mode;
+                                    clicked => { root.set-display-mode("compact"); }
+                                }
+                            }
+                        }
+
+                        SettingToggleRow {
+                            title: "单击结果直接打开";
+                            subtitle: "关闭后单击仅选中，双击或回车打开；右键可打开操作菜单";
+                            checked: root.single-click-open;
+                            toggled(value) => { root.toggle-behavior("single_click_open", value); }
+                        }
+
+                        SettingToggleRow {
+                            title: "窗口失焦时自动隐藏";
+                            subtitle: "点击其他窗口后自动收起启动面板";
+                            checked: root.hide-on-focus-lost;
+                            toggled(value) => { root.toggle-behavior("hide_on_focus_lost", value); }
+                        }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text {
+                            text: "全局唤起快捷键";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        Rectangle {
+                            height: 52px;
+                            border-radius: 10px;
+                            background: root.recording-hotkey ? Theme.accent-soft : Theme.card-bg;
+                            border-width: 1px;
+                            border-color: root.recording-hotkey ? Theme.pill-active-border : Theme.card-border;
+
+                            Text {
+                                x: 14px;
+                                y: 0;
+                                width: 280px;
+                                height: parent.height;
+                                text: root.recording-hotkey ? "请按下组合键（Esc 取消）…" : "当前热键：" + root.current-hotkey;
+                                color: root.recording-hotkey ? Theme.accent-text : Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            ActionButton {
+                                x: parent.width - 110px;
+                                y: 12px;
+                                label: root.recording-hotkey ? "取消录制" : "点击录制";
+                                primary: !root.recording-hotkey;
+                                clicked => {
+                                    root.recording-hotkey = !root.recording-hotkey;
+                                    if (root.recording-hotkey) {
+                                        key-scope.focus();
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            PillButton { label: "Alt+Space"; active: root.current-hotkey == "Alt+Space"; clicked => { root.apply-hotkey("Alt+Space"); } }
+                            PillButton { label: "Ctrl+Space"; active: root.current-hotkey == "Ctrl+Space"; clicked => { root.apply-hotkey("Ctrl+Space"); } }
+                            PillButton { label: "Ctrl+Alt+Space"; active: root.current-hotkey == "Ctrl+Alt+Space"; clicked => { root.apply-hotkey("Ctrl+Alt+Space"); } }
+                            PillButton { label: "Alt+Q"; active: root.current-hotkey == "Alt+Q"; clicked => { root.apply-hotkey("Alt+Q"); } }
+                        }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text {
+                            text: "首页「最近使用」配置";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: "空查询优先展示你实际使用过的项目；下面决定未满时的兜底补位内容。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                        }
+
+                        SettingToggleRow { title: "常用已安装应用"; subtitle: "微信、VS Code、浏览器等常用桌面应用"; icon-kind: "app"; icon-accent: 0; checked: root.suggest-apps; toggled(v) => { root.toggle-suggestion("installed_apps", v); } }
+                        SettingToggleRow { title: "常用系统工具"; subtitle: "记事本、资源管理器、计算器、终端、任务管理器"; icon-kind: "command"; icon-accent: 3; checked: root.suggest-builtin-tools; toggled(v) => { root.toggle-suggestion("builtin_tools", v); } }
+                        SettingToggleRow { title: "常用文件夹"; subtitle: "下载、文档、桌面等高频目录"; icon-kind: "folder"; icon-accent: 2; checked: root.suggest-folders; toggled(v) => { root.toggle-suggestion("folders", v); } }
+                        SettingToggleRow { title: "系统与电源动作"; subtitle: "锁屏、回收站与电源命令"; icon-kind: "system"; icon-accent: 1; checked: root.suggest-system; toggled(v) => { root.toggle-suggestion("system_commands", v); } }
+                        SettingToggleRow { title: "Pipit 命令与快捷链接"; subtitle: "设置入口、性能监控、个人快捷链接"; icon-kind: "settings"; icon-accent: 4; checked: root.suggest-pipit; toggled(v) => { root.toggle-suggestion("pipit_commands", v); } }
+                        SettingToggleRow { title: "最近索引文件"; subtitle: "在首页补位展示文件索引中的文档"; icon-kind: "file"; icon-accent: 5; checked: root.suggest-files; toggled(v) => { root.toggle-suggestion("recent_files", v); } }
+                        SettingToggleRow { title: "剪贴板记录"; subtitle: "需在「内置扩展 → 剪贴板历史」中启用监听"; icon-kind: "clipboard"; icon-accent: 4; checked: root.suggest-clipboard; toggled(v) => { root.toggle-suggestion("clipboard", v); } }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: "展示数量上限："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
+                            PillButton { label: "5"; active: root.suggestion-limit == 5; clicked => { root.set-suggestion-limit(5); } }
+                            PillButton { label: "8"; active: root.suggestion-limit == 8; clicked => { root.set-suggestion-limit(8); } }
+                            PillButton { label: "10"; active: root.suggestion-limit == 10; clicked => { root.set-suggestion-limit(10); } }
+                            PillButton { label: "15"; active: root.suggestion-limit == 15; clicked => { root.set-suggestion-limit(15); } }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionButton { label: "重置最近使用记录"; danger: true; clicked => { root.reset-frecency(); } }
+                            ActionButton { label: "关于 Pipit"; clicked => { root.open-about(); } }
+                        }
+                    }
+                }
+
+                // Tab 1: 外观与主题（暗色 / 亮色 / 系统 + iOS 26 液态玻璃 + 主题插件）
+                if root.active-tab == 1 : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text {
+                            text: "配色模式";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        Rectangle {
+                            height: 54px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            SemanticIcon { x: 12px; y: 13px; size: 28px; kind: "theme"; }
+
+                            Text {
+                                x: 50px;
+                                y: 8px;
+                                width: 220px;
+                                height: 18px;
+                                text: "明暗外观";
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                x: 50px;
+                                y: 27px;
+                                width: 220px;
+                                height: 16px;
+                                text: "支持暗色、亮色或自动跟随 Windows";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                x: parent.width - 216px;
+                                y: 14px;
+                                width: 202px;
+                                height: 26px;
+                                spacing: 6px;
+                                alignment: end;
+
+                                PillButton { label: "暗色"; active: root.color-mode == "dark"; clicked => { root.set-color-mode("dark"); } }
+                                PillButton { label: "亮色"; active: root.color-mode == "light"; clicked => { root.set-color-mode("light"); } }
+                                PillButton { label: "跟随系统"; active: root.color-mode == "system"; clicked => { root.set-color-mode("system"); } }
+                            }
+                        }
+
+                        SettingToggleRow {
+                            title: "iOS 26 液态玻璃效果";
+                            subtitle: "启用半透明折射层、对角镜面高光描边、顶部柔光与大圆角";
+                            icon-kind: "theme";
+                            checked: root.liquid-glass;
+                            toggled(value) => { root.toggle-liquid-glass(value); }
+                        }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text {
+                            text: "主题与主题插件";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: "内置 4 套主题，也可在「插件」中安装第三方 .pipitpkg 主题包（如 nord-frost / rose-glass）。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                        }
+
+                        for t in root.themes : Rectangle {
+                            height: 62px;
+                            border-radius: 11px;
+                            background: t.active ? Theme.accent-soft : (t-touch.has-hover ? Theme.card-hover : Theme.card-bg);
+                            border-width: 1px;
+                            border-color: t.active ? Theme.pill-active-border : Theme.card-border;
+
+                            t-touch := TouchArea {
+                                clicked => { root.select-theme(t.id); }
+                            }
+
+                            // Swatch preview
+                            Rectangle {
+                                x: 12px;
+                                y: 13px;
+                                width: 42px;
+                                height: 36px;
+                                border-radius: 9px;
+                                background: t.preview-bg;
+                                border-width: 1px;
+                                border-color: t.is-light ? #00000018 : #ffffff28;
+
+                                Rectangle {
+                                    x: 10px;
+                                    y: 12px;
+                                    width: 22px;
+                                    height: 12px;
+                                    border-radius: 6px;
+                                    background: t.accent;
+                                }
+                            }
+
+                            Text {
+                                x: 66px;
+                                y: 10px;
+                                width: parent.width - 190px;
+                                height: 19px;
+                                text: t.name + "  ·  " + t.source;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: 66px;
+                                y: 31px;
+                                width: parent.width - 190px;
+                                height: 17px;
+                                text: t.description;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            PillButton {
+                                x: parent.width - 90px;
+                                y: 18px;
+                                label: t.active ? "使用中" : "应用";
+                                active: t.active;
+                                clicked => { root.select-theme(t.id); }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 2: 搜索
+                if root.active-tab == 2 : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text { text: "应用搜索（原生核心）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+
+                        SettingToggleRow {
+                            title: "启用应用搜索";
+                            subtitle: "支持英文名、中文名、全拼与简写（如 wx → 微信）";
+                            icon-kind: "app";
+                            icon-accent: 0;
+                            checked: root.apps-enabled;
+                            toggled(v) => { root.toggle-plugin("builtin.apps", v); }
+                        }
+
+                        LaunchRuleCard { title: "微信 (WeChat)"; subtitle: "已运行微信时，回车是切换已有窗口还是重开应用"; focus-existing: root.wechat-focus-existing; selected(b) => { root.set-launch-behavior("wechat", b); } }
+                        LaunchRuleCard { title: "QQ"; subtitle: "已运行 QQ 时，回车是切换已有窗口还是重开应用"; focus-existing: root.qq-focus-existing; selected(b) => { root.set-launch-behavior("qq", b); } }
+                        LaunchRuleCard { title: "其他应用默认策略"; subtitle: "未单独配置的应用均遵循此启动规则"; focus-existing: root.default-focus-existing; selected(b) => { root.set-launch-behavior("default", b); } }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text { text: "文件与文件夹搜索（原生核心）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+
+                        SettingToggleRow {
+                            title: "启用文件名与文件夹搜索";
+                            subtitle: "搜索时可用顶部「文件 / 文件夹 / 内容」胶囊或 Tab 快速筛选";
+                            icon-kind: "file";
+                            icon-accent: 2;
+                            checked: root.files-enabled;
+                            toggled(v) => { root.toggle-plugin("builtin.files", v); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            DarkTextField {
+                                horizontal-stretch: 1;
+                                text <=> root.new-folder-path;
+                                placeholder: "输入要索引的绝对目录路径，例如 D:\\code\\my-app";
+                                accepted => { root.add-folder(root.new-folder-path); }
+                            }
+                            ActionButton { label: "添加目录"; primary: true; clicked => { root.add-folder(root.new-folder-path); } }
+                            ActionButton { label: "刷新索引"; clicked => { root.refresh-file-index(); } }
+                        }
+
+                        for folder in root.folders : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            SemanticIcon { x: 10px; y: 8px; size: 20px; kind: "folder"; accent: 2; }
+                            Text {
+                                x: 38px; y: 0; width: parent.width - 118px; height: parent.height;
+                                text: folder.path; color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI"; font-size: 11px; vertical-alignment: center; overflow: elide;
+                            }
+                            ActionButton { x: parent.width - 72px; y: 4px; label: "移除"; danger: true; clicked => { root.remove-folder(folder.path); } }
+                        }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text { text: "快捷搜索栏与作用域热键"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+
+                        Text {
+                            text: "配置哪些分类固定显示在搜索栏下方，或绑定全局热键一键直达（如 Alt+F 直达文件、Ctrl+Shift+F 直达文件内容）。也支持双向关键词路由，如「喂养 wjj」或「wjj 喂养」。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            wrap: word-wrap;
+                        }
+
+                        for sc in root.scopes : Rectangle {
+                            property <string> draft-hotkey: sc.hotkey;
+                            height: 54px;
+                            border-radius: 9px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            Text {
+                                x: 12px;
+                                y: 8px;
+                                width: 128px;
+                                height: 18px;
+                                text: sc.label;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                x: 142px;
+                                y: 9px;
+                                width: 34px;
+                                height: 16px;
+                                border-radius: 4px;
+                                background: sc.source-label == "核心"
+                                    ? Theme.pill-active-bg
+                                    : Theme.pill-bg;
+                                border-width: 1px;
+                                border-color: sc.source-label == "核心"
+                                    ? Theme.pill-active-border
+                                    : Theme.card-border;
+
+                                Text {
+                                    text: sc.source-label;
+                                    color: sc.source-label == "核心" ? Theme.accent-text : Theme.text-secondary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 9px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                x: 12px;
+                                y: 29px;
+                                width: parent.width - 332px;
+                                height: 16px;
+                                text: sc.keywords.is-empty ? "默认全局作用域" : "关键词: " + sc.keywords;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if sc.id != "all" : Text {
+                                x: parent.width - 314px;
+                                y: 17px;
+                                width: 42px;
+                                height: 20px;
+                                text: "快捷栏";
+                                color: Theme.text-secondary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            if sc.id != "all" : ToggleSwitch {
+                                x: parent.width - 266px;
+                                y: 16px;
+                                checked: sc.pinned;
+                                toggled(v) => { root.toggle-scope-pinned(sc.id, v); }
+                            }
+
+                            if sc.id != "all" : DarkTextField {
+                                x: parent.width - 218px;
+                                y: 11px;
+                                width: 106px;
+                                height: 32px;
+                                text <=> parent.draft-hotkey;
+                                placeholder: "如 Alt+F";
+                                accepted => { root.set-scope-hotkey(sc.id, parent.draft-hotkey); }
+                            }
+
+                            if sc.id != "all" : ActionButton {
+                                x: parent.width - 106px;
+                                y: 13px;
+                                width: 48px;
+                                height: 28px;
+                                label: "绑定";
+                                primary: true;
+                                clicked => { root.set-scope-hotkey(sc.id, parent.draft-hotkey); }
+                            }
+
+                            if sc.id != "all" : ActionButton {
+                                x: parent.width - 54px;
+                                y: 13px;
+                                width: 44px;
+                                height: 28px;
+                                label: "清除";
+                                clicked => {
+                                    parent.draft-hotkey = "";
+                                    root.set-scope-hotkey(sc.id, "");
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 4px; background: transparent; }
+
+                        Text { text: "网页搜索（独立模块）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+
+                        SettingToggleRow { title: "启用网页搜索"; subtitle: "支持前缀 g / b / bd / gh / yt / w，或附加在结果底部"; icon-kind: "web"; icon-accent: 5; checked: root.web-enabled; toggled(v) => { root.toggle-plugin("builtin.web", v); } }
+                        SettingToggleRow { title: "在搜索结果底部展示网页搜索"; subtitle: "输入关键词时，在本地结果下方展示「用 Edge / Google 搜索…」"; icon-kind: "web"; icon-accent: 0; checked: root.web-show-in-results; toggled(v) => { root.toggle-web-engine("show_in_results", v); } }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            PillButton { label: "Edge (Bing)"; active: root.web-edge-bing; clicked => { root.toggle-web-engine("edge_bing", !root.web-edge-bing); } }
+                            PillButton { label: "Google"; active: root.web-google; clicked => { root.toggle-web-engine("google", !root.web-google); } }
+                            PillButton { label: "百度"; active: root.web-baidu; clicked => { root.toggle-web-engine("baidu", !root.web-baidu); } }
+                            PillButton { label: "GitHub"; active: root.web-github; clicked => { root.toggle-web-engine("github", !root.web-github); } }
+                            PillButton { label: "维基百科"; active: root.web-wiki; clicked => { root.toggle-web-engine("wiki", !root.web-wiki); } }
+                        }
+
+                        Text { text: "个人快捷链接"; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 500; }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DarkTextField { width: 84px; text <=> root.new-link-keyword; placeholder: "关键词"; }
+                            DarkTextField { width: 110px; text <=> root.new-link-title; placeholder: "显示名称"; }
+                            DarkTextField {
+                                horizontal-stretch: 1;
+                                text <=> root.new-link-url;
+                                placeholder: "https://example.com/?q={query}";
+                                accepted => { root.add-quicklink(root.new-link-keyword, root.new-link-title, root.new-link-url); }
+                            }
+                            ActionButton { label: "添加"; primary: true; clicked => { root.add-quicklink(root.new-link-keyword, root.new-link-title, root.new-link-url); } }
+                        }
+
+                        for link in root.quicklinks : Rectangle {
+                            height: 40px;
+                            border-radius: 8px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            SemanticIcon { x: 10px; y: 10px; size: 20px; kind: "link"; accent: 4; }
+                            Text { x: 38px; y: 3px; width: parent.width - 118px; height: 17px; text: link.keyword + "  ·  " + link.title; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 500; vertical-alignment: center; overflow: elide; }
+                            Text { x: 38px; y: 20px; width: parent.width - 118px; height: 15px; text: link.url-template; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            ActionButton { x: parent.width - 72px; y: 6px; label: "删除"; danger: true; clicked => { root.remove-quicklink(link.keyword); } }
+                        }
+                    }
+                }
+
+                // Tab 3: 内置扩展
+                if root.active-tab == 3 && root.selected-extension.is-empty : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text { text: "内置扩展"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "与原生搜索分离，点击「配置 ›」进入二级页面查看子工具与详细开关。"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+
+                        DarkTextField {
+                            text <=> root.ext-search-text;
+                            placeholder: "搜索内置扩展、子工具或触发词（如 base64、jqb、uuid、win）…";
+                            edited(text) => { root.ext-search-edited(text); }
+                        }
+
+                        if root.show-ext-clipboard : ExtensionCard {
+                            title: "剪贴板历史";
+                            subtitle: "事件驱动记录文本并忽略敏感格式；内置 DPAPI 加密持久化选项";
+                            keywords: "clip · jqb · jtb · 剪切板 · 剪贴板";
+                            icon-kind: "clipboard"; icon-accent: 4;
+                            checked: root.clipboard-enabled;
+                            configure => { root.selected-extension = "clipboard"; }
+                            toggled(v) => { root.toggle-plugin("builtin.clipboard", v); }
+                        }
+                        if root.show-ext-transforms : ExtensionCard {
+                            title: "开发转换工具";
+                            subtitle: "Base64、URL、Hex、颜色转换、UUID 生成、时间戳转换";
+                            keywords: "kfgj · base64 · url · hex · uuid · ts · color";
+                            icon-kind: "convert"; icon-accent: 5;
+                            checked: root.transforms-enabled;
+                            configure => { root.selected-extension = "transforms"; }
+                            toggled(v) => { root.toggle-plugin("builtin.transforms", v); }
+                        }
+                        if root.show-ext-calc : ExtensionCard {
+                            title: "计算与单位换算";
+                            subtitle: "本地四则运算、科学函数、长度/温度/数据/速度/时间换算";
+                            keywords: "= · 1+2*3 · 10km to mi · 20C 转 华氏";
+                            icon-kind: "calc"; icon-accent: 0;
+                            checked: root.calculator-enabled || root.units-enabled;
+                            configure => { root.selected-extension = "calc_units"; }
+                            toggled(v) => { root.toggle-plugin("builtin.calculator", v); root.toggle-plugin("builtin.units", v); }
+                        }
+                        if root.show-ext-windows : ExtensionCard {
+                            title: "窗口与进程管理";
+                            subtitle: "切换已打开窗口、分屏布局与安全结束进程";
+                            keywords: "win · maximize · left · kill · process";
+                            icon-kind: "window"; icon-accent: 3;
+                            checked: root.windows-enabled || root.processes-enabled;
+                            configure => { root.selected-extension = "windows_proc"; }
+                            toggled(v) => { root.toggle-plugin("builtin.windows", v); root.toggle-plugin("builtin.processes", v); }
+                        }
+                        if root.show-ext-system : ExtensionCard {
+                            title: "系统与电源动作";
+                            subtitle: "锁屏、回收站、睡眠、重启、关机与注销";
+                            keywords: "sz · zd · hsz · sp · gj · cq · 锁屏";
+                            icon-kind: "system"; icon-accent: 1;
+                            checked: root.system-enabled;
+                            configure => { root.selected-extension = "system"; }
+                            toggled(v) => { root.toggle-plugin("builtin.system", v); }
+                        }
+                        if root.show-ext-system-settings : ExtensionCard {
+                            title: "系统设置搜索";
+                            subtitle: "按当前系统注入对应设置目录，搜索并直达系统设置页";
+                            keywords: "settings · sz · 显示 · 声音 · 网络 · 隐私";
+                            icon-kind: "settings"; icon-accent: 1;
+                            checked: root.system-settings-enabled;
+                            configure => { root.selected-extension = "system_settings"; }
+                            toggled(v) => { root.toggle-plugin(root.system-settings-plugin-id, v); }
+                        }
+                    }
+                }
+
+                // Tab 3 sub-pages
+                if root.active-tab == 3 && root.selected-extension == "clipboard" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用剪贴板监听"; subtitle: "仅事件驱动记录纯文本，自动忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
+                        SettingToggleRow { title: "DPAPI 加密持久化保存"; subtitle: "重启后保留最多 100 条历史，使用当前 Windows 用户凭据加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
+                        ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪切板、剪贴板，或加关键词过滤。"; }
+                        HorizontalLayout { alignment: start; ActionButton { label: "清空当前剪贴板历史"; danger: true; clicked => { root.clear-clipboard(); } } }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "transforms" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 8px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "开发转换工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用开发转换工具"; subtitle: "全部在本地完成，不发送网络请求；可直接搜索 kfgj 或工具名唤起"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-plugin("builtin.transforms", v); } }
+                        ToolDocCard { title: "Base64 编码"; trigger: "base64 <文本>"; desc: "也可输入 b64 或搜索 bm 唤起前缀填充"; }
+                        ToolDocCard { title: "Base64 解码"; trigger: "b64d <密文>"; desc: "也可输入 base64 decode 或 unbase64"; }
+                        ToolDocCard { title: "URL 编码"; trigger: "urlencode <文本>"; desc: "百分号编码，保留标准安全字符"; }
+                        ToolDocCard { title: "URL 解码"; trigger: "urldecode <文本>"; desc: "还原 UTF-8 百分号编码字符串"; }
+                        ToolDocCard { title: "Hex 编码 / 解码"; trigger: "hex / unhex"; desc: "UTF-8 文本与十六进制字节互转"; }
+                        ToolDocCard { title: "颜色格式转换"; trigger: "color #ff8800"; desc: "支持 #RGB、#RRGGBB、rgb(r,g,b) 互转 HEX / RGB / HSL"; }
+                        ToolDocCard { title: "生成 UUID v4"; trigger: "uuid"; desc: "回车直接复制随机生成的 UUID v4"; }
+                        ToolDocCard { title: "时间戳转换"; trigger: "ts [秒或毫秒]"; desc: "输入 ts 查看当前 Unix 秒数，或输入 ts 1700000000 转 UTC"; }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "calc_units" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "计算与单位换算"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用即时计算器"; subtitle: "本地安全求值，按回车直接复制结果"; icon-kind: "calc"; icon-accent: 0; checked: root.calculator-enabled; toggled(v) => { root.toggle-plugin("builtin.calculator", v); } }
+                        SettingToggleRow { title: "启用单位换算"; subtitle: "支持长度、质量、温度、数据、速度、时间与体积"; icon-kind: "unit"; icon-accent: 2; checked: root.units-enabled; toggled(v) => { root.toggle-plugin("builtin.units", v); } }
+                        ToolDocCard { title: "四则与括号运算"; trigger: "(12+8)*3"; desc: "支持 + - * / ^ %、sqrt()、abs()、round()"; }
+                        ToolDocCard { title: "单位换算示例"; trigger: "10 km to mi"; desc: "也支持中文：20C 转 华氏、1024 MB to GB"; }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "windows_proc" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "窗口与进程管理"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用窗口切换与分屏布局"; subtitle: "快速切换到已打开窗口，或最大化/贴靠左半屏/居中"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
+                        SettingToggleRow { title: "启用进程管理"; subtitle: "结束进程前强制弹出原生确认框，拒绝结束系统关键进程"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
+                        ToolDocCard { title: "切换窗口"; trigger: "win <标题>"; desc: "也可输入中文「窗口 <标题>」"; }
+                        ToolDocCard { title: "结束进程"; trigger: "kill <进程名>"; desc: "也可使用 process <进程名> 搜索"; }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "system" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "系统与电源动作"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用系统与电源命令"; subtitle: "包含锁屏、回收站、睡眠、重启、关机与注销"; icon-kind: "system"; icon-accent: 1; checked: root.system-enabled; toggled(v) => { root.toggle-plugin("builtin.system", v); } }
+                        ToolDocCard { title: "常用拼音简写"; trigger: "sz / hsz / sp"; desc: "sz 设置 · hsz 回收站 · sp 睡眠 · gj 关机 · cq 重启"; }
+                        ToolDocCard { title: "危险动作保护"; trigger: "原生二次确认"; desc: "清空回收站、睡眠、重启、关机、注销均会先弹出确认框"; }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "system_settings" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "系统设置搜索"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用系统设置搜索"; subtitle: "按当前操作系统注入对应设置目录，不加载其它平台条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-plugin(root.system-settings-plugin-id, v); } }
+                        ToolDocCard { title: "搜索设置页"; trigger: "显示设置 / 网络 / 隐私"; desc: "支持中文名称、英文关键词与拼音首字母，也可用 settings 或 sz 进入系统设置作用域。"; }
+                        ToolDocCard { title: "按系统注入"; trigger: "Windows / macOS"; desc: "Windows 使用 ms-settings:，macOS 使用 x-apple.systempreferences:，由系统自动选择对应插件。"; }
+                    }
+                }
+
+                // Tab 4: 插件（v2 支持命令/主题/复合插件 + 文件选择器 + 专属配置）
+                if root.active-tab == 4 && root.selected-plugin-id.is-empty : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text { text: "第三方插件（.pipitpkg v2）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "支持命令插件、主题插件与专属配置项；插件完全独立，无需接触内部目录。"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DarkTextField {
+                                horizontal-stretch: 1;
+                                text <=> root.install-pkg-path;
+                                placeholder: "选择或输入 .pipitpkg 插件包路径…";
+                                accepted => { root.install-plugin-package(root.install-pkg-path); }
+                            }
+                            ActionButton { label: "浏览…"; clicked => { root.pick-plugin-package(); } }
+                            ActionButton { label: "安装插件包"; primary: true; clicked => { root.install-plugin-package(root.install-pkg-path); } }
+                        }
+
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 8px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            Text {
+                                x: 12px; width: parent.width - 24px; height: parent.height;
+                                text: "CLI: pipit plugin install <pkg>  |  validate / list / uninstall";
+                                color: Theme.accent-text;
+                                font-family: "Consolas";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        if root.installed-plugins.length == 0 : Rectangle {
+                            height: 150px;
+                            border-radius: 11px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 8px;
+                                alignment: center;
+                                Text { text: "暂未安装第三方插件"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+                                Text { text: "可按 docs/plugin-package-spec.md 制作命令或主题插件包，\n支持点击「浏览…」或使用 pipit plugin install 安装。"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; horizontal-alignment: center; }
+                                Text { text: "示例：hello-tools / nord-frost / rose-glass (.pipitpkg)"; color: Theme.text-muted; font-family: "Consolas"; font-size: 10px; horizontal-alignment: center; }
+                            }
+                        }
+
+                        for plugin in root.installed-plugins : Rectangle {
+                            height: 68px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            SemanticIcon {
+                                x: 12px;
+                                y: 20px;
+                                size: 28px;
+                                kind: plugin.has-theme ? "theme" : "command";
+                                accent: 3;
+                            }
+
+                            Text {
+                                x: 50px; y: 10px; width: parent.width - 260px; height: 18px;
+                                text: plugin.name + "  v" + plugin.version + "  ·  " + plugin.kind-label;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: 50px; y: 29px; width: parent.width - 260px; height: 16px;
+                                text: plugin.description.is-empty ? plugin.id : plugin.description;
+                                color: Theme.text-secondary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: 50px; y: 46px; width: parent.width - 260px; height: 14px;
+                                text: plugin.id + " · " + plugin.runtime;
+                                color: Theme.text-muted;
+                                font-family: "Consolas";
+                                font-size: 10px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            ActionButton { x: parent.width - 196px; y: 20px; label: "详情 ›"; clicked => { root.selected-plugin-id = plugin.id; } }
+                            ActionButton { x: parent.width - 122px; y: 20px; label: "卸载"; danger: true; clicked => { root.uninstall-third-party-plugin(plugin.id); } }
+                            ToggleSwitch { x: parent.width - 48px; y: 23px; checked: plugin.enabled; toggled(v) => { root.toggle-third-party-plugin(plugin.id, v); } }
+                        }
+                    }
+                }
+
+                // Tab 4 Sub-page: 已安装插件详情 + 主题启用 + 专属配置表单
+                if root.active-tab == 4 && !root.selected-plugin-id.is-empty : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        ActionButton { label: "‹ 返回插件列表"; clicked => { root.selected-plugin-id = ""; } }
+
+                        for plugin in root.installed-plugins : VerticalLayout {
+                            spacing: 10px;
+
+                            if plugin.id == root.selected-plugin-id : Rectangle {
+                                min-height: 160px;
+                                border-radius: 11px;
+                                background: Theme.card-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text { text: plugin.name + "  v" + plugin.version + "  ·  " + plugin.kind-label; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 15px; font-weight: 600; }
+                                    Text { text: "ID：" + plugin.id + "    作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    模式：" + plugin.runtime; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+                                    Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; wrap: word-wrap; }
+
+                                    if !plugin.commands-summary.is-empty : Rectangle { height: 1px; background: Theme.divider; }
+                                    if !plugin.commands-summary.is-empty : Text { text: "提供命令："; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 600; }
+                                    if !plugin.commands-summary.is-empty : Text { text: plugin.commands-summary; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        if plugin.has-theme : ActionButton {
+                                            label: root.active-theme == plugin.id ? "当前主题" : "应用此主题";
+                                            primary: true;
+                                            clicked => { root.select-theme(plugin.id); }
+                                        }
+                                        ActionButton { label: plugin.enabled ? "停用插件" : "启用插件"; clicked => { root.toggle-third-party-plugin(plugin.id, !plugin.enabled); } }
+                                        ActionButton {
+                                            label: "卸载插件";
+                                            danger: true;
+                                            clicked => {
+                                                root.selected-plugin-id = "";
+                                                root.uninstall-third-party-plugin(plugin.id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Per-plugin settings form
+                        for setting in root.plugin-settings : VerticalLayout {
+                            spacing: 6px;
+                            if setting.plugin-id == root.selected-plugin-id : Rectangle {
+                                height: 64px;
+                                border-radius: 10px;
+                                background: Theme.card-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+
+                                Text {
+                                    x: 14px; y: 6px; width: parent.width - 28px; height: 16px;
+                                    text: setting.label + (setting.secret ? "（敏感）" : "") + "  [" + setting.key + "]";
+                                    color: Theme.text-secondary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    x: 14px; y: 26px; width: parent.width - 28px; height: 30px; spacing: 8px;
+                                    field := DarkTextField {
+                                        horizontal-stretch: 1;
+                                        text: setting.value;
+                                        placeholder: "输入配置值…";
+                                        accepted => { root.save-plugin-setting(setting.plugin-id, setting.key, field.text); }
+                                    }
+                                    ActionButton {
+                                        label: "保存";
+                                        primary: true;
+                                        clicked => { root.save-plugin-setting(setting.plugin-id, setting.key, field.text); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 5: 性能监控
+                if root.active-tab == 5 : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+
+                    VerticalLayout {
+                        padding: 20px;
+                        padding-right: 18px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "性能监控与资源诊断";
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            ActionButton { label: "立即刷新"; clicked => { root.perf-refresh(); } }
+                            ActionButton { label: "重置统计"; danger: true; clicked => { root.perf-reset(); } }
+                        }
+
+                        Text {
+                            text: "仅在停留此页时每秒采样一次，离开或关闭设置页立即停止，保持零空闲轮询。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            MetricCard { horizontal-stretch: 1; label: "主进程私有工作集"; value: root.perf-private-ws; target: "目标 ≤ 35 MB"; healthy: root.perf-private-ok; }
+                            MetricCard { horizontal-stretch: 1; label: "总进程树内存"; value: root.perf-tree-ws; target: "目标 ≤ 65 MB"; healthy: root.perf-tree-ok; }
+                            MetricCard { horizontal-stretch: 1; label: "搜索 P95 延迟"; value: root.perf-query-p95; target: "目标 ≤ 16 ms"; healthy: root.perf-query-ok; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            MetricCard { horizontal-stretch: 1; label: "CPU 占用"; value: root.perf-cpu; target: "空闲目标 < 0.1%"; healthy: true; }
+                            MetricCard { horizontal-stretch: 1; label: "系统句柄数"; value: root.perf-handles; target: "当前进程存活句柄"; healthy: true; }
+                            MetricCard { horizontal-stretch: 1; label: "运行时长"; value: root.perf-uptime; target: "自本次启动计"; healthy: true; }
+                        }
+
+                        Rectangle {
+                            height: 46px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 2px;
+                                Text { text: root.perf-query-detail; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+                                Text { text: root.perf-inventory; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 10px; }
+                            }
+                        }
+
+                        Text { text: "插件运行状态与熔断监控"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 12.5px; font-weight: 600; }
+                        Text {
+                            text: "按累计耗时降序排列。耗时为「动作发起耗时」：打开文件、网页搜索等交给系统后即返回，不代表端到端完成时间。内存与 CPU 为整个进程聚合值——内置能力与主进程同处一个地址空间，没有 per-plugin 内存边界，故无法按插件拆分。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.perf-plugins.length == 0 : Rectangle {
+                            height: 60px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            Text {
+                                text: "暂无已安装第三方插件；安装 .pipitpkg 插件后在此监控调用次数、延迟与熔断状态。";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        for p in root.perf-plugins : Rectangle {
+                            height: 54px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: p.tripped ? Theme.danger-border : Theme.card-border;
+
+                            SemanticIcon { x: 12px; y: 13px; size: 28px; kind: p.kind == "主题插件" ? "theme" : "monitor"; }
+
+                            Text {
+                                x: 50px; y: 8px; width: parent.width - 210px; height: 18px;
+                                text: p.name + "  ·  " + p.kind + "  ·  " + p.status;
+                                color: p.tripped ? Theme.danger-text : Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: 50px; y: 28px; width: parent.width - 210px; height: 16px;
+                                text: "累计 " + p.total-ms-text + " · 调用 " + p.calls + " 次 · 失败 " + p.failures + " · 平均 " + p.avg-ms-text + " · 最近 " + p.last-ms-text;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if p.tripped : ActionButton {
+                                x: parent.width - 96px;
+                                y: 13px;
+                                label: "重置熔断";
+                                danger: true;
+                                clicked => { root.reset-plugin-breaker(p.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

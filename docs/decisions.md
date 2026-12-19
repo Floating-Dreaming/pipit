@@ -1,0 +1,359 @@
+# 架构决策记录
+
+## ADR-0009：先交付可用的本地 Raycast 式工具
+
+**状态：** 已接受（2026-12-19，用户明确调整交付顺序）。
+
+**背景：** M0-01 的工程验证壳不能满足用户对实际产品的要求。用户明确要求先得到一个可日常使用、能替代 Raycast 大部分本地功能的 Windows 工具，而不是继续展示演示数据页面。
+
+**决策：**
+
+- 优先实现本地启动器闭环：`Alt + Space` 热键、紧凑命令面板、真实应用与常用目录文件、网页搜索、计算器、可选剪贴板历史、常用度、托盘和单实例。
+- UI 保持 Raycast 式信息层级与键盘路径，但不复制 Raycast/uTools 的品牌、素材或专有实现。
+- 保留安全边界：无 Node/WebView/Chromium；剪贴板必须主动开启，只读文本并跳过敏感格式，仅内存保存；外部网页只在用户执行时打开。
+- 在插件生态之前先交付可安装、可卸载、可自包含运行的 release，并保留版本资源与图标。
+
+**后果：**
+
+- 当前版本先形成可用产品，但部分查询、目录与动作逻辑位于 `apps/launcher`；进入第三方插件阶段前必须按 ADR-0001/0002 迁回 `kernel`、`catalog`、`storage` 边界。
+- 文件搜索是常用目录的启动快照，不是完整磁盘索引；应用和文件优先显示真实 Shell 图标，提取失败时回退到低饱和字母/汉字图标。
+- WASM Component 运行时、插件市场、图形化 Quicklink 编辑、AI、账号与同步仍不在当前交付中。
+- Slint Royalty-free 2.0 的发布署名条件不因本次调整而取消。
+
+本文件记录已经确认的决策。若实现发现必须改写，新增一条后续 ADR 说明原因、影响和迁移方式，不直接删除历史。
+
+## ADR-0010：视觉与交互按 Raycast 式单列信息层级实现
+
+**状态：** 已接受（2026-12-19，用户明确要求按 Raycast 交互重做）。
+
+**背景：** 初版的双栏面板、常驻详情预览、彩色字母块和大量操作按钮更像工程演示，不符合用户对 Raycast 式紧凑、键盘优先启动器的预期。
+
+**决策：**
+
+- 使用固定的 720×490 逻辑像素紧凑面板，单列结果列表，顶部搜索框，底部一行键盘提示。
+- 空查询只显示前 10 条建议，并优先展示已安装应用与常用条目；查询后展示完整匹配结果，不再用右侧常驻预览挤占结果空间。
+- 行内只显示图标、主标题、次要信息和右侧分组；操作性 affordance 统一放在底部键盘提示，避免重复按钮。
+- 真实 Shell 图标优先；提取失败时使用低饱和回退图标，不使用高饱和彩色字母块。
+- 失焦隐藏只隐藏窗口，不把之前的前台窗口抢回；`Esc`、热键切换和托盘操作才恢复前台。
+- 视觉实现不复制 Raycast/uTools 的品牌、素材、图标或专有布局。
+
+**原因：** 这是用户对“可用产品而不是演示壳”的直接要求，同时保持 Slint 软件渲染、无 WebView、无 Node 的安全与性能边界。
+
+**后果：**
+
+- 增加 `crates/ui/examples/render_preview.rs` 离屏渲染工具，用于在没有交互桌面时按实际像素检查界面。
+- 高 DPI 下窗口按固定逻辑尺寸重设，避免首次显示沿用旧窗口大小。
+- 仍受 Windows 锁屏限制，无法在本轮完成所有窗口管理/进程/Quicklink 的鼠标键盘 GUI 回归；这些路径由单元测试覆盖，不能宣称已全部实测。
+
+## ADR-0011：动作面板、拼音检索与可选加密剪贴板持久化
+
+**状态：** 已接受（2026-12-19，继续朝可日常替代 Raycast 大部分本地功能推进）。
+
+**决策：**
+
+- 引入 `Ctrl + K` 动作面板，动作由选中条目的 `Action` 类型生成，支持键盘循环选择、`Enter` 执行、`Esc` 返回；`Ctrl + Enter` 仍保留为快速辅助动作。
+- 引入 `pinyin 0.11.0`（MIT，仅 `plain` 特性）做本地中文全拼/首字母检索，搜索索引在条目构建时预计算，不在每次按键时转换。
+- 文件索引覆盖 Desktop、Documents、Downloads、Pictures、Videos、Music、OneDrive，并允许用户通过 `folders.txt` 追加最多 32 个绝对目录；唤出时后台补充新文件，过滤 `wxid_*`、缓存与临时目录，并提供“刷新文件索引”。
+- 新增文件动作：在资源管理器中显示、复制路径/名称、在终端打开、管理员运行、移到回收站；新增系统动作：清空回收站、睡眠、重启、关机、注销（均带原生确认）。
+- 默认剪贴板历史仍为仅内存；新增用户主动开启的“加密保存”模式，使用当前 Windows 用户 DPAPI 将最多 100 条 / 512 KiB 文本写入 `%LOCALAPPDATA%\\Pipit\\clipboard.dat`。关闭或清空会删除该文件，明文不落盘，仍只监听通过敏感格式过滤的 `CF_UNICODETEXT`。
+- 增加 `--query`、`--actions`、`--action-index` 仅用于可重复的本地 UI 验证；它们不改变正常热键驻留路径。
+- 增加本地二维码动作（`qrcode 0.14.1`，仅 SVG 渲染）；二维码写入临时 HTML 并用默认浏览器打开，不上传文本。
+
+**原因：** 动作面板是 Raycast 式交互的核心；中文用户需要拼音输入；文件与系统动作决定工具是否能替代日常启动器；剪贴板历史跨重启保存需要安全存储，否则隐私边界更差。
+
+**后果：**
+
+- 二进制因拼音数据与 DPAPI 链接增长到约 12.85 MB；只链接 Windows 系统 DLL（新增 `crypt32.dll`、`powrprof.dll`），无 Node/WebView/Chromium。
+- 文件索引内存占用上升，隐藏常驻私有工作集约 8–13 MiB；仍低于 35 MB 私有与 65 MB 可见进程树目标，但需要继续观察 10 分钟空闲与 24 小时泄漏。
+- DPAPI 持久化依赖当前 Windows 用户配置；换用户或损坏文件时安全地回到空历史。
+- 仍需在独立测试台完成完整键盘/鼠标回归与发布署名、签名流程。
+- Slint `AboutSlint` 已放入托盘“关于 Pipit”和命令面板“关于 Pipit”可打开的 About 窗口；完整第三方许可清单与代码签名仍在公开发布前完成。
+
+## ADR-0012：设置窗口、内置插件注册表、运行期热键重绑与 DWM 无边框修复
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户实测反馈 6 项问题与需求：需要配置首页建议显示内容的设置页面、输入后回车应默认打开第一项、希望了解并管理插件注入、希望单击结果直接打开、四周存在白边、需要可配置全局快捷键/插件/项目目录的统一设置入口。
+
+**决策：**
+
+- 新增独立 Slint 无边框深色设置窗口 `PipitSettings`（`crates/ui/ui/settings.slint`，通过托盘菜单“设置…”、命令面板“Pipit 设置”、底部“设置”按钮或 `Ctrl + ,` 打开），分为「建议与常规」「快捷键」「插件」「项目与链接」4 个页签，配置保存到 `%LOCALAPPDATA%\Pipit\settings.conf`。
+- 新增 `apps/launcher/src/plugins.rs` 内置插件注册表（`builtin.apps` / `files` / `calculator` / `units` / `transforms` / `web` / `clipboard` / `windows` / `processes` / `system`），统一控制各内置能力开关；明确第三方 Rust/WASM 沙箱插件运行时仍在架构迁移中，暂不加载外部动态库。
+- 在 `crates/platform-windows` 中引入 `HotkeySpec` / `HotkeyKey` / `register_spec`，支持在设置页即时重绑全局热键（失败时自动回滚旧热键，避免失活）；同时保留 `Alt+Space` -> `Ctrl+Alt+Space` 启动回退。
+- 修复回车默认打开第一项：输入变化时将选中项重置为结果列表第一项，并在 `TextInput` 与外层 `FocusScope` 显式路由 `Key::Return`；`activated_row_event` 在无显式选中时回退到首项。
+- 默认开启 `single_click_open`（单击直接打开，可在设置中切换回单击选中 + 双击/回车打开）与 `hide_on_focus_lost`。
+- 修复 Windows 11 无边框窗口四周白边：根因为 winit 的 `with_undecorated_shadow(true)` 触发 DWM 绘制窗口非客户区阴影/1px 亮色边框；现改为关闭 `undecorated_shadow`，并在 Win32 句柄上调用 `DwmSetWindowAttribute` 设置 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND` 与 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`，同时收紧 Slint 外层阴影模糊半径避免被透明窗口边界裁剪。
+
+**后果：**
+
+- 首页建议与插件启停即时生效并持久化；自定义搜索目录（`folders.txt`）与快捷链接（`quicklinks.tsv`）可在图形界面增删并触发后台索引刷新。
+- 所有 `settings.conf` 变更保持纯标准库读写、原子替换和大小上限（64 KiB），未引入新依赖。
+- 仍需在用户本机重新安装 release 并做桌面交互复核（尤其 DWM 白边在不同主题与 DPI 下的实际观感）。
+
+## ADR-0013：Raycast 式体验打磨、高清图标、右键菜单、异步启动与文件内容搜索
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户实测进一步提出 11 项体验反馈：自定义录制快捷键、建议项展示图标、微信/QQ 已运行时的窗口切换或重开策略、文件夹/文件/命令使用独立图标而非单字、文件名与文件内容双模式及 Raycast 式分类分组、鼠标右键打开操作菜单、点击打开卡顿、单搜索框/搜索框+列表双模式、图标像素化失真、设置页分类重构。
+
+**决策：**
+
+- **高清图标与语义矢量图标**：`crates/platform-windows/src/icons.rs` 改为优先提取 `IconSize::Large` 并用 `image::imageops::resize(..., FilterType::Lanczos3)` 平滑缩放至 `64×64`（缓存键改为 `-64.png`，单文件上限 64 KiB / 320 个）；Slint 端开启 `image-rendering: smooth`，并新增 `crates/ui/ui/icons.slint` `SemanticIcon` 矢量图标集（应用、文件夹、文件、文件内容、设置、电源、剪贴板、窗口、进程、计算、换算、网页、链接、命令、关于、二维码），同时在首页结果与「首页建议」设置项展示。
+- **异步无阻塞启动与微信/QQ 策略**：点击或回车执行打开/启动/切换窗口/打开链接时，立即记录 frecency 并隐藏主面板，再在后台线程执行 `ShellExecuteW` / `focus_window` / `Command::spawn`，消除 UI 线程卡顿。新增 `LaunchBehavior`（`FocusExisting` / `OpenNew`），在设置页可分别配置微信（`Weixin`/`WeChat`）、QQ/TIM 与默认应用的已运行窗口策略；动作面板同时提供「新开实例」。
+- **Raycast 式搜索分类与文件内容搜索**：搜索结果按「计算与转换 / 应用 / 文件与文件夹 / 文件内容 / 命令与系统 / 窗口与进程 / 剪贴板 / 网页与链接」分组显示不可选中的小节标题；新增 `apps/launcher/src/content_search.rs`，通过前缀 `in:` / `find:` / `内容:` 在后台线程有界扫描文本与代码文件（20 种后缀白名单、单文件 ≤512 KiB、最多 1,500 文件 / 50 结果，带 `generation` 取消），不拖慢主搜索热路径。
+- **右键操作菜单与单搜索框紧凑模式**：结果行支持右键直接选中并弹出操作面板；新增 `DisplayMode`（`Expanded` / `Compact`），紧凑模式下空查询仅显示 `78px` 逻辑高度搜索框，输入或打开动作面板时保持顶边锚定并向下展开至 `490px`。
+- **设置页重构与快捷键录制**：侧边栏重构为 Raycast 式 5 类（「常规与外观」「首页建议」「应用与启动」「搜索与扩展」「项目与数据」），内置交互式快捷键录制（`FocusScope` 实时捕获修饰键与主键），并在「搜索与扩展」底部固定 DPAPI 开关前增加分隔线与留白。
+
+**后果：**
+
+- 零新增第三方 crate 依赖；`cargo clippy --workspace --all-targets -- -D warnings` 0 警告，`cargo test --workspace` 150 项通过。
+- 实机验证已确认无白边、语义矢量图标清晰、分类分组、右键打开操作菜单、`in: pipit` 内容搜索、单击打开即隐藏以及设置页全部 5 个页签布局均正常。
+- 实机自测期间桌面焦点被切到其他窗口时，失焦自动隐藏正常工作；`center_settings_window` 仍使用 `560px` 逻辑高度（略低于 `preferred-height: 576px`），不影响滚动使用，后续可微调对齐。
+
+## ADR-0014：设置重构（常规/搜索/内置扩展/插件）、最近使用首页、拼音简写与独立 `.pipitpkg` 插件包
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户进一步明确产品边界与信息架构：移除无用「项目与数据」页签并独立出「插件」模块；首页应优先展示真实「最近使用」；搜索需支持 `wx`、`jqb` 等中文简写；应用/文件/网页搜索属原生核心能力而非插件；开发转换工具应可被搜索唤起；网页搜索应独立并在普通查询底部按引擎展示；内置扩展需可搜索并带二级配置页；剪贴板 DPAPI 加密应收容在剪贴板扩展内；取消「打开插件目录」，第三方插件采用独立打包格式供外部 Agent 直接制作与安装。
+
+**决策：**
+
+- **设置页重构为 4 大模块（`crates/ui/ui/settings.slint`）**：移除「项目与数据」与「打开插件目录」，固定为「常规」（显示模式、交互、热键、首页「最近使用」兜底配置、重置/关于）、「搜索」（原生应用搜索与微信/QQ 策略、文件名/内容搜索与目录管理、独立网页搜索与引擎开关+快捷链接）、「内置扩展」（可搜索的 5 类内置扩展 + 二级配置页，DPAPI 加密开关与清空按钮收容于剪贴板子页）、「插件」（独立的 `.pipitpkg` 安装/详情/卸载界面）。同时将 `center_settings_window` 逻辑高度对齐为 `576px`。
+- **独立 `.pipitpkg` 插件包格式与 CLI（`apps/launcher/src/plugin_packages.rs`、`apps/launcher/src/cli.rs`、`docs/plugin-package-spec.md`）**：定义 `PIPIT-PLUGIN-V1` 声明式包格式（体积 ≤256 KiB、最多 64 插件/64 命令、禁止 `builtin.` 前缀与 `..`、仅允许 `http://`/`https://` 的 `open_url`、`copy_text`、`fill_query`），当前明确拒绝 `runtime = wasm` 直至独立 `plugin-host` Wasmtime 工作进程上线；提供 `pipit plugin <validate|install|list|enable|disable|uninstall>` CLI 子命令，第三方 Agent 可独立制作并安装插件，无需改动 Pipit 源码或接触内部目录。示例包见 `plugins/examples/hello-tools.pipitpkg`。
+- **首页「最近使用」优先**：空查询标题改为「最近使用」，`home_suggestions_with_settings` 将真实使用过的条目（`frecency.has(id)`）置于严格高于兜底项的层级。
+- **中文简写与可发现开发工具**：补充 `jqb`/`jtb`/`剪切板`/`剪贴板`（支持前缀与搜索）及 `jsb`/`jsq`/`sz`/`zd`/`zyglq`/`rwglq`/`hsz`/`sp`/`gj`/`cq`/`kfgj`/`sjc`/`ys`/`bm`/`jm`；在 `transform_tools.rs` 新增无依赖 `uuid`（v4）与 `ts`/`timestamp`（当前 Unix 秒及时间戳转 UTC）；新增 `Action::FillQuery`，为 8 个开发转换工具提供可搜索的「开发工具」分组入口。
+- **独立网页搜索结果区**：在 `settings.conf` 新增 `web.show_in_results`、`web.edge_bing`、`web.google`、`web.baidu`、`web.github`、`web.wiki` 与 `bd ` 百度前缀；开启时在普通查询的本地结果下方「网页与链接」分节展示启用的搜索引擎（使用独立确定性条目 ID）。
+
+**后果：**
+
+- 零新增第三方 crate 依赖；`cargo clippy --workspace --all-targets -- -D warnings` 0 警告，`cargo test --workspace` 162 项通过（launcher 105、platform-windows 42、ui 15）。
+- `pipit.exe plugin validate/install/list/disable/enable/uninstall` 已用 `plugins/examples/hello-tools.pipitpkg` 实测通过。
+- 未来接入 Wasmtime `plugin-host` Worker 时，`.pipitpkg` 可平滑扩展 `runtime = wasm`，保持 CLI 与用户安装边界不变。
+
+## ADR-0015：搜索二级分类筛选、性能监控、明暗/系统主题与 iOS 26 液态玻璃、自定义滚动条及插件系统 v2（含主题插件）
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户进一步提出 4 项核心体验与架构诉求：搜索需区分文件/文件夹等类型并支持二级筛选；新增实时性能与插件监控面板；视觉需支持暗色/亮色/跟随系统三种配色、可选 iOS 26 液态玻璃效果、替换默认丑陋滚动条并建立可扩展主题架构；完善插件系统并支持独立主题插件。
+
+**决策：**
+
+- **搜索类型拆分与二级筛选栏**：在 `commands.rs` 中将目录与文件分别归入 `"文件夹"` 与 `"文件"` 分组；启动器查询非空时在搜索框下方渲染胶囊筛选栏（`全部 / 应用 / 文件 / 文件夹 / 内容 / 命令 / 插件 / 网页`），支持点击与 `Tab`/`Shift+Tab` 切换，切到「内容」自动触发带 `generation` 取消的后台正文搜索；`Esc` 优先退回「全部」再隐藏窗口。
+- **性能与插件监控（`apps/launcher/src/perf_monitor.rs`）**：设置页新增「性能监控」页签（支持搜 `性能监控` / `xnjk` 直达），显示主进程私有工作集（对照 ≤35 MB）、总进程树内存（对照 ≤65 MB）、搜索 P95 延迟（对照 ≤16 ms）、CPU %、系统句柄数、运行时长、索引计数及各插件调用次数/失败/平均延迟/熔断状态（连续失败 5 次自动熔断，支持重置）。采样定时器严格仅在打开监控页时按 1 秒触发，关闭即停，保持零空闲轮询。
+- **主题架构、iOS 26 液态玻璃与自定义滚动条**：新增 `crates/ui/ui/theme.slint`（`export global Theme` 统一语义令牌）、`apps/launcher/src/theme.rs`（`ColorMode::{Dark, Light, System}` + Windows 注册表 `AppsUseLightTheme` 读取 + 4 套内置预设）与 `crates/ui/ui/scrollbar.slint`（无箭头、透明轨道、悬停加宽的超细悬浮胶囊滚动条 `FloatingScrollbar` / `PipitScrollView`，全面替换默认滚动条）。液态玻璃开关控制半透明垂直渐变底色、顶部高光柔光、对角镜面折射描边与大圆角（`20px` vs `13px`）。`SemanticIcon` 按明暗模式动态调整对比度并新增 `"theme"` 与 `"monitor"` 矢量图标。
+- **插件系统 v2（`.pipitpkg` `PIPIT-PLUGIN-V2`，兼容 v1）**：支持 `kind = command | theme | hybrid`、`[theme]` 主题定义（严格 `#RRGGBB`/`#RRGGBBAA` 校验）、`[setting.<key>]` 插件专属配置项（在插件详情自动生成表单并隔离持久化至 `%LOCALAPPDATA%\Pipit\plugin-data\<id>.conf`）、安全模板占位符（`{query}`/`{date}`/`{time}`/`{uuid}`/`{setting.*}`）、原生文件选择弹窗（`GetOpenFileNameW`「浏览…」）及调用耗时/熔断归因。新增示例主题包 `plugins/examples/nord-frost.pipitpkg` 与 `plugins/examples/rose-glass.pipitpkg`。
+
+**后果：**
+
+- 零新增第三方 crate 依赖（仅在 `windows-sys` 启用 `Win32_System_Registry` 与 `Win32_UI_Controls_Dialogs`）。
+- `cargo clippy --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace` 172 项通过（launcher 114、platform-windows 43、ui 15）。
+- 仍保持 WASM Component `plugin-host` 作为下一阶段可执行插件运行时目标；当前 v2 `.pipitpkg` 已完整覆盖声明式命令、模板变量、专属配置、主题插件与监控熔断。
+
+## ADR-0016：可注册统一作用域（`ScopeRegistry`）、两级父子筛选、双向关键词路由与作用域热键
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户希望基于「本地 Agent 会话搜索」场景审查现有架构并补齐扩展性：主体仅保留搜索框与应用/文件核心，进程、Agent 会话等均作为插件/扩展接入；搜索结果下方分类栏需支持两级选中（如输入 `喂养` → 选 `Agent 会话` → 选 `OpenCode`）并可配置固定项；同时支持双向关键词路由（`喂养 opencode` 与 `opencode 喂养`）与按作用域绑定的全局热键（一键直达文件/文件内容/进程等搜索）。用户明确要求暂不实现具体的本地 Agent 会话扫描插件，只升级宿主架构，并补充更多主题包测试。
+
+**决策：**
+
+- **统一 `ScopeRegistry`（`apps/launcher/src/scopes.rs`）与 `.pipitpkg` `[scope.<id>]` 契约**：移除 `apps/launcher/src/main.rs` 中的硬编码 `SearchScope` 枚举。统一注册核心作用域（`all`、`apps`、`files`、`folders`、`content`）、内置扩展作用域（`commands`、`processes`、`clipboard`、`web`）以及已启用插件声明的 `[scope.<id>]`（最多 16 个/包，支持 `parent` 组成两级父子作用域、`keywords`、`placeholder`、`pinned` 与可选 `action`/`value` 声明式动作）。
+- **双向关键词路由（`parse_scoped_query`）**：未锁定作用域且输入含 ≥ 2 个词时，先匹配首词（`<kw> <query>`），再匹配末词（`<query> <kw>`），命中后剥离关键词并路由到对应作用域。`clipboard`/`processes` 作用域在调用后端搜索时自动补全前缀（`clip `/`kill `），兼容空查询热键直达与后缀路由。
+- **两级筛选栏与锁定作用域徽章（`crates/ui/ui/launcher.slint`）**：锁定或内联命中作用域时在搜索框内显示 `[ <label> × ]` 徽章（支持点击 `×` 或空查询按 `Backspace` 退出）；存在父子作用域时在主筛选栏下方展开二级 `sub-scope-chips` 行（`全部 <父>` + 子作用域列表），列表自动下移避免遮挡。
+- **可配置快捷栏与多全局热键（`crates/platform-windows` `GlobalHotkeySet`）**：新增单线程事件驱动（`GetMessageW`，零轮询）的 `register_bindings`（最多 16 个绑定，ID `0x4D31..=0x4D40`，与主热键 `0x4D30` 隔离）；设置页「搜索」新增「快捷搜索栏与作用域热键」配置区块，变更持久化至 `settings.conf`（`scope.pinned.<id>` / `scope_hotkey.<id>`），冲突自动回滚并提示。
+- **新增 4 套 `.pipitpkg` v2 主题包**（共 6 套）：`emerald-glass`（深翠琉璃）、`obsidian-amber`（黑曜琥珀）、`matcha-milk`（抹茶牛乳）、`tokyo-neon`（东京霓虹）。
+
+**后果：**
+
+- 零新增第三方 crate 依赖；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace` 180 项通过（launcher 120、platform-windows 45、ui 15）。
+- 任意本地目录的动态扫描（如实时检索本地 Agent 会话文件）仍需待独立 Wasmtime `plugin-host` Worker 与能力代理上线后启用；当前已具备完整的作用域注册、两级交互、双向关键词路由与直达热键契约。
+
+## ADR-0001：统一搜索宿主，而不是功能集合
+
+**状态：** 已接受。
+
+**决策：** Pipit 只有一个主搜索入口。应用、计算器、剪贴板、网页搜索和其他能力通过 Provider 贡献结果、动作或声明式 View。Kernel 只负责查询、排序、动作、页面栈和插件监管。
+
+**后果：**
+
+- 新功能通常不修改 Kernel。
+- 所有插件必须服从统一结果和动作模型。
+- 首版不能为了某个工具在根界面增加独立模块页。
+
+## ADR-0002：逻辑插件与物理形态分离
+
+**状态：** 已接受。
+
+**决策：** 内置应用、计算器等遵守同一插件契约，但可静态链接；剪贴板等使用原生 Worker；第三方使用 WASM Worker。
+
+**原因：** 全动态化会让内置热路径平白承担 IPC、启动和隔离成本；全静态化又会让内核膨胀并允许第三方进入主进程。
+
+**后果：**
+
+- 每个内置插件必须声明形态和预算。
+- “插件化”不能成为把业务逻辑写进 Kernel 分支的理由。
+- 只有首方受信任、无 I/O 的短任务可以同步进入主进程。
+
+## ADR-0003：全 Rust，UI 首选 Slint
+
+**状态：** 已接受；M0-01 结论为**条件 GO**（附发布署名条件）。
+
+**M0-01 验证记录（2026-12-19）：**
+
+- 锁定 Slint 1.19.1、`backend-winit`、`renderer-software` 和 winit 0.30.13。release 二进制约 12.1 MB，导入表只有 Windows 系统 DLL；没有 Node、WebView、Chromium 或 JavaScript 运行时。
+- 许可证选择 Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0。该许可允许闭源桌面应用，但分发前必须二选一：在顶层可访问的 About 中显示 `AboutSlint`，或在公开下载页显著展示 Slint attribution badge；许可文本与发布条件保存在 `LICENSES/` 和 `THIRD_PARTY_NOTICES.md`。若产品最终不能接受署名，改为商业许可或按原后备方案验证 Iced。
+- Windows 11 构建 26300.10251 + 150% 真实系统缩放下，用微软拼音实测：`nihao` 组合串与候选窗位于搜索框下方，组合期间结果保持 1000 项不变；空格只提交一次「你好」；组合中按 `Esc` 只取消组合，不关闭窗口、不产生提交。`--ime-log` 只记录长度与时间，不记录查询文本。
+- 1000 项筛选复用同一个 Slint `VecModel` 并增量增删/更新行；release 下 200 次更新从 UI 入口到模型提交 P95 为 1.31 ms，到 `request_redraw` P95 为 1.31 ms。该数字只证明内部 UI 状态提交，不代表像素已经上屏。
+- 1000 项可见窗口私有工作集 8.79 MB、工作集 32.47 MB；隐藏后 9.60 MB、组件释放后 4.18 MB。相对 0 项，1000 项在稳定可见状态只增加约 0.95 MB 私有工作集。主程序不创建子进程或 Worker。
+- 启动到组件创建 12.34 ms、模型就绪 13.31 ms、`show()` 返回 14.08 ms；事件循环探针 97.01 ms。Slint 公共 API 不能证明像素已呈现，因此热键/输入到真实上屏的精确定时仍由 M0-05/M0-09 的外部呈现证据验收，当前不把探针冒充首帧延迟。
+
+原始数据与复现命令见 `docs/benchmarks/2026-12-19-m0-01-windows.md`。尚未覆盖的上游风险是 Windows 失焦时最后一个组合字符可能丢失（Slint #10861）；M0-05 必须在“组合中输入切窗/隐藏/返回”路径再次用微软拼音验证。
+
+**决策：** Core、UI、Worker 和插件主语言使用 Rust。UI 首选 Slint，以一套界面代码覆盖 Windows 和未来 macOS。UI 边界独立于 Kernel。
+
+**原因：** 目标是去掉 Chromium/WebView/Node 底噪，同时避免立即维护两套原生 UI。Slint 具备桌面集成、声明式视图和 Rust 编译路径，是当前最合适的一体化候选。
+
+**后果：**
+
+- UI 逻辑使用 Rust，`.slint` 视图编译进程序。
+- M0 必须确认许可证、中文 IME、内存和首帧。
+- 不因为“全 Rust”就接受沉重的 GPU 场景或每帧重绘。
+
+**后备：**
+
+- 许可证不满足：验证 Iced。
+- 一套 UI 无法满足硬指标：用 `windows-rs` 和 `objc2` 分别实现薄原生 Rust Shell。
+- Kernel、协议、存储和插件不会因 UI 更换而改变。
+
+## ADR-0004：第三方插件为 Rust 到 WASM Component
+
+**状态：** 已接受。
+
+**决策：** 插件由官方 Rust SDK 编写，通过 WIT 和 Component Model 编译为 WASM，运行在独立 `plugin-host` 进程中。v0.1 一个被激活插件对应一个 Worker。
+
+**原因：**
+
+- Rust 动态库没有稳定 ABI，不能安全地热卸载或隔离错误。
+- WASM 提供跨平台制品、内存边界和能力沙箱。
+- 独立进程隔离 Host 运行时、Rust `unsafe` 和 WASM 引擎自身风险。
+
+**后果：**
+
+- 插件发布 `.wasm` 包，用户无需安装 Rust 工具链。
+- 每次按键不启动 Worker；静态命令进入宿主目录。
+- 不允许把“省 IPC”作为加载动态库的理由。
+
+## ADR-0005：全局搜索不调用第三方，动态来源显式激活
+
+**状态：** 已接受。
+
+**决策：** 全局搜索只读宿主热目录和受信任即时求值器。第三方动态 Provider 默认支持 `suggest` 和 `scoped`，用户选择“在 X 中搜索”或输入关键词后才执行。
+
+**原因：** 安装插件数量不能线性放大每次按键的 CPU、进程和不可预测延迟。
+
+**后果：**
+
+- UI 中“在剪贴板中搜索 A”是 Kernel 生成的来源提示，不是剪贴板插件在按键时返回的结果。
+- `inline` 仅保留给首方受信任 Provider 或经过明确授权和测量的来源。
+- 用户用一次 Enter 或关键词前缀换取可预测的全局速度。
+
+## ADR-0006：Windows 11 先发布
+
+**状态：** 已接受。
+
+**决策：** v0.1 只支持 Windows 11 x64；Core、协议和插件不写死 Windows，macOS 在 v0.3 方向接入。
+
+**原因：** 热键、焦点、IME、应用枚举、剪贴板和打包都需要平台实测。同时做两个完整 Shell 会放大 M0 和插件运行时风险。
+
+**后果：**
+
+- 平台接口保留在边界，但不为尚未实现的平台提前制造通用抽象。
+- 每个新平台必须实现输入、焦点、热键、能力代理和打包验收。
+
+## ADR-0007：本地优先，首版无账号和兼容层
+
+**状态：** 已接受。
+
+**决策：** 核心功能无账号可用，不上传查询；不做在线市场、同步、AI 后端，也不兼容 uTools/Raycast 插件。
+
+**原因：** 这些能力引入服务端成本、账号合规和重型兼容运行时，会破坏“超轻”和交付范围。
+
+**后果：**
+
+- 插件本地安装和内置包足以验证生态运行机制。
+- 后续兼容只能作为可选独立组件，不能进入主搜索热路径。
+
+## ADR-0008：SQLite 元数据与内容寻址对象存储
+
+**状态：** 已接受。
+
+**决策：** 设置、注册、frecency、权限和目录元数据使用 SQLite WAL；大对象和缓存使用内容寻址文件。插件通过宿主命名空间访问，不持有数据库连接。
+
+**后果：**
+
+- 数据库页缓存、日志、WAL 和插件配额必须设上限。
+- 查询热路径不进行逐候选数据库访问。
+- 敏感信息默认不进日志；剪贴板插件默认关闭并忽略敏感格式。
+
+## ADR-0017：进程搜索抽为跨平台核心，平台差异在单一注入点收敛
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 进程搜索原先只由 Windows 平台层（`pipit-platform-windows`）提供，条目标题为「结束进程 · 名称 (PID)」，普通查询很难直接搜到进程，macOS 完全没有实现。用户要求进程搜索内置插件同时兼容 Windows 与 macOS，并指出平台相关能力应按「每个平台一份实现、按系统注入」组织，避免把兼容判断散落到搜索与 UI。
+
+**决策：**
+
+- 新增 `crates/processes`（`pipit-processes`）：平台无关的进程模型 `ProcessInfo`、排序去重截断 `finalize`、名称匹配评分 `match_process` / `search`、终止保护 `termination_refusal`；平台调用只在 `#[cfg(windows)]`（Toolhelp32 快照 + `TerminateProcess`）与 `#[cfg(target_os = "macos")]`（`libproc` 的 `proc_listpids` / `proc_pidpath` + `kill`）两个模块内。
+- 启动器改调 `pipit_processes::{list, terminate, image_path, termination_refusal}`；`builtin.processes` 条目标题改为进程名本身，普通查询可按名称或 PID 直接命中，`kill` / `process` 前缀与「进程」作用域共用同一套匹配排序。
+- 进程动作面板增加「复制 PID」「在资源管理器中显示」（新增 `Action::RevealPath`），终止前先做自身/系统关键进程保护再弹原生确认。
+- macOS 目标以 `cargo check --workspace --tests --target aarch64-apple-darwin` 通过为准（补了 `image` 的非 Windows 可见性与 UI 的锁屏查询回退），本轮不做 macOS 运行时验收。
+- 系统设置搜索等后续平台专属能力按同一方向推进：每个平台一份目录/插件模块，在单一注入点按目标系统选择，共享搜索、排序、设置持久化和 UI，不把 `#[cfg]` 散落到这些层。
+
+**后果：**
+
+- 进程核心有 8 项跨平台单测，launcher 新增 3 项进程搜索测试；Windows 上真实枚举到 337 个进程并验证 `sv` → `svchost.exe`。
+- 启动器主程序仍为 Windows 优先：`apps/launcher` 与 `crates/ui` 仍有 Windows 专属调用；macOS 目前只保证测试目标可编译。
+- 分平台的系统插件注册（Windows/macOS 各自的内置插件目录）尚未实现，后续按本 ADR 的方向实施。
+
+## ADR-0018：系统设置搜索拆为按系统注入的两个内置插件
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户提出「系统设置搜索」需要同时兼容 Windows 与 macOS，并要求平台差异不散落到搜索、排序和 UI：Windows 与 macOS 各一个系统插件，按目标系统注入当前平台那一个。原先 5 个 `ms-settings:` 命令写死在共享的 `Catalog::new()` 中，其余平台没有对应能力。
+
+**决策：**
+
+- 新增 `crates/system-settings`（`pipit-system-settings`）：平台无关的 `SystemSetting` / `SystemSettingsPluginSpec` 类型，外加两份纯数据目录 `windows`（`ms-settings:` 共 85 条）与 `macos`（`x-apple.systempreferences:` 共 31 条，Ventura+ 面板 ID，按尽力而为维护）。`active()` 是全仓库唯一的按系统选择点；其余代码只读取注入后的插件描述与目录。
+- 两个独立内置插件 ID：`builtin.system_settings.windows` 与 `builtin.system_settings.macos`。`plugins.rs::builtin_plugins()` 在共享注册表后追加 `pipit_system_settings::active()` 返回的那一个，因此 Windows 构建只存在 Windows 插件、macOS 构建只存在 macOS 插件。
+- `settings.rs` 新增 `system_settings` 开关并写入 `plugin.<active-plugin-id>=<bool>`；旧 `builtin.system` 仍主管锁屏/回收站/电源动作，不再包含设置页条目（那 5 条已迁入 Windows 系统设置目录）。
+- `commands.rs` 的「系统设置」分组由 `add_system_settings_pages()` 从注入目录生成，受 `settings.plugins.system_settings` 门控；`scopes.rs` 新增 `settings` 作用域（关键词 `settings` / `sz` / `设置` / `系统设置`），并让「命令」作用域继续包含「系统设置」。
+- 打开 URI 统一走 `pipit_system_settings::is_settings_uri()` → `pipit_platform_windows::open_settings_uri()`：Windows 走既有 `shell_open`（`ShellExecuteW`，仅接受 `ms-settings:`），macOS 走系统 `open` 并校验 `x-apple.systempreferences:`，失败时回落打开 System Settings 应用；其它平台返回错误。
+- 设置页「内置扩展」新增「系统设置搜索」卡片与详情页；卡片开关调用注入插件的真实 ID（由快照传入，不在 `.slint` 中按平台写死）。
+- 两份目录在任意宿主平台都会参与单测（校验唯一性、scheme、关键词与优先级），`active()` 的注入结果由 `cfg(target_os)` 断言；macOS 侧仍以 `cargo check --workspace --tests --target aarch64-apple-darwin` 通过为验收，不做运行时验收。
+
+**后果：**
+
+- 系统设置搜索逻辑（排序、匹配、动作、设置页、作用域）不再包含平台分支；平台差异集中在 `crates/system-settings` 的两份目录与 `is_settings_uri`/`active`，以及平台层的 URI 打开实现。
+- macOS 的 `x-apple.systempreferences:` 扩展 ID 非 Apple 官方文档，可能随 macOS 版本变化；未知 ID 目前回落到打开 System Settings 应用，后续需在真实 macOS 上校准。
+- 启动器主程序仍是 Windows 优先（`apps/launcher` / `crates/ui` 存在 Windows 专属调用）；macOS 目前只保证测试目标可编译。
+
+## ADR-0019：工具前缀 token、历史记录删除与插件 `fill_query` 共用导航语义
+
+**状态：** 已接受（2026-12-19）。
+
+**背景：** 用户反馈回车 Base64 等工具后前缀与参数挤在同一输入框，光标位置不稳定、退格会逐字破坏前缀；首页「建议 / 最近」搜索历史需要支持右键删除；并确认插件配置能否复用同一套工具输入交互。
+
+**决策：**
+
+- `Action::FillQuery` 的结果若以尾随空白结尾（如 `base64 `、`b64d `、插件的 `opencode search `），进入工具 token 模式：Slint 将 `prefix.trim_end()` 渲染为独立胶囊和分隔线，输入框只编辑参数；后端仍以完整 `prefix + argument` 查询。参数为空时按 `Backspace`、点击胶囊 `×` 或按 `Esc` 会一次退出并恢复上一个查询词与作用域；普通非尾随空白 `fill_query` 仍只回填普通搜索框。
+- UI 通过 `compose-query` 把参数与 token 组合成完整查询，通过 `set-query-with-cursor` 在程序化更新时设置 UTF-8 字节光标并聚焦；结果刷新只更新列表与状态，不重写输入文本，避免光标跳动。
+- 搜索历史拆为 `Action::FillSearchQuery`（只回填普通搜索，不触发工具 token，也不重复计次）和 `Action::DeleteSearchHistory`（单条持久化删除）。首页「建议」取最常用、「最近」取最近使用且排除已出现在建议中的词；两组使用互不重叠的稳定 ID，右键操作面板提供删除入口。
+- 插件 `[command.*]` 与 `[scope.*]` 的 `fill_query` 共用该宿主流程；`[command.*]` 的 `fill_query` 也展开 `{query}` / `{setting.<key>}` 模板。模板上下文以 `[setting.*]` 声明的 `default` 为底、用户已保存配置覆盖，未编辑过默认设置即可生效。插件作者通过设置项和模板生成前缀即可复用胶囊、参数输入和退格退出，无需声明自定义 UI。
+- 结果选中语义保持两类：进入下一级/参数输入（导航 token）与直接执行。查询回填/补全以及右键 / `Ctrl+K` 动作面板属于辅助层，不构成第三种结果语义。
+
+**后果：**
+
+- 内置 Base64、URL、Hex、颜色、时间戳等前缀工具与声明式插件的尾随空格 `fill_query` 自动获得一致体验，不在宿主中写死具体工具。
+- 工具模式下参数不被作用域关键词或 `in:` 前缀误解析；作用域栏、子作用域和 Tab 分类在工具模式隐藏，退出 token 后恢复。
+- 新增 UI、launcher 与插件契约测试覆盖光标字节偏移、组合查询、空参数退格退出、历史 ID 唯一性、删除动作和插件设置模板展开；`docs/plugin-package-spec.md` 与 `docs/status.md` 同步更新。
+

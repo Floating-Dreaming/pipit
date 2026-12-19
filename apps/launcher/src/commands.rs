@@ -1,0 +1,3764 @@
+use std::path::PathBuf;
+
+use pipit_ui::LauncherItem;
+
+use crate::calculator;
+use crate::frecency::Frecency;
+use crate::plugin_packages::{
+    InstalledPlugin, PluginActionSpec, expand_plugin_template, load_plugin_settings,
+    plugin_setting_defaults, plugin_settings_with_defaults,
+};
+use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
+use crate::search_text::SearchText;
+use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT};
+use crate::transform_tools;
+use crate::units;
+
+const MAX_RESULTS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowLayout {
+    Maximize,
+    Minimize,
+    Restore,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    Center,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Launch(&'static str),
+    OpenPath(PathBuf),
+    OpenPathNewInstance(PathBuf),
+    OpenPathAsAdmin(PathBuf),
+    OpenPathInTerminal(PathBuf),
+    RevealPath(PathBuf),
+    MoveToRecycleBin(PathBuf),
+    OpenUri(String),
+    CopyText(String),
+    FillQuery(String),
+    FillSearchQuery(String),
+    DeleteSearchHistory(String),
+    EnableClipboard,
+    EnableClipboardPersistent,
+    DisableClipboard,
+    ClearClipboard,
+    Layout(isize, WindowLayout),
+    FocusWindow(isize),
+    TerminateProcess {
+        pid: u32,
+        name: String,
+    },
+    LockWorkstation,
+    OpenRecycleBin,
+    EmptyRecycleBin,
+    SleepSystem,
+    RestartSystem,
+    PowerOffSystem,
+    LogOffUser,
+    ConfirmQuit,
+    QuickLinkAdd {
+        keyword: String,
+        title: String,
+        url_template: String,
+    },
+    QuickLinkRemove(String),
+    OpenQuickLinksFile,
+    OpenSearchFoldersFile,
+    RefreshFileIndex,
+    OpenDataFolder,
+    CopyClipboardEntry(u64),
+    PinClipboardEntry(u64),
+    RemoveClipboardEntry(u64),
+    ClearPinnedClipboard,
+    ShowQrCode(String),
+    OpenSettings,
+    OpenMonitor,
+    ShowAbout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub sequence: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppEntry {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    pub group: String,
+    pub icon: Option<pipit_ui::IconImage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    pub group: String,
+    pub is_directory: bool,
+    pub icon: Option<pipit_ui::IconImage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub item: LauncherItem,
+    pub action: Action,
+    pub plugin_id: Option<String>,
+    /// 内置能力的遥测归类 ID；第三方插件用 `plugin_id`。
+    pub telemetry_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Command {
+    item: LauncherItem,
+    action: Action,
+    plugin_id: Option<String>,
+    /// 内置能力的遥测归类 ID（如 `builtin.apps`）。
+    /// 第三方插件用 `plugin_id`，内置能力不在 `.pipitpkg` 列表里，
+    /// 没有这个字段的话性能面板永远看不到它们的耗时。
+    telemetry_id: Option<String>,
+    keywords: Vec<String>,
+    title_search: SearchText,
+    keyword_search: Vec<SearchText>,
+    title_lower: String,
+    subtitle_lower: String,
+    group_lower: String,
+    priority: u8,
+}
+
+impl Command {
+    fn new(item: LauncherItem, action: Action, keywords: Vec<String>, priority: u8) -> Self {
+        let title_search = SearchText::from_text(&item.title);
+        let title_lower = item.title.to_lowercase();
+        let subtitle_lower = item.subtitle.to_lowercase();
+        let group_lower = item.group.to_lowercase();
+        let telemetry_id = telemetry_id_for_group(&item.group);
+        let keywords = keywords
+            .into_iter()
+            .map(|keyword| keyword.to_lowercase())
+            .collect::<Vec<_>>();
+        let keyword_search = keywords
+            .iter()
+            .map(|keyword| SearchText::from_text(keyword))
+            .collect();
+        Self {
+            item,
+            action,
+            plugin_id: None,
+            telemetry_id,
+            keywords,
+            title_search,
+            keyword_search,
+            title_lower,
+            subtitle_lower,
+            group_lower,
+            priority,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    commands: Vec<Command>,
+    apps: Vec<Command>,
+    files: Vec<Command>,
+    windows: Vec<Command>,
+    processes: Vec<Command>,
+    plugin_commands: Vec<Command>,
+    plugin_prefixes: Vec<PluginPrefixEntry>,
+    plugin_setting_defaults:
+        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    clipboard_enabled: bool,
+    clipboard_entries: Vec<ClipboardEntry>,
+    pinned_clipboard: Vec<u64>,
+    quicklinks: QuickLinks,
+}
+
+#[derive(Clone, Debug)]
+struct PluginPrefixEntry {
+    prefix: String,
+    id: u64,
+    plugin_id: String,
+    plugin_name: String,
+    title: String,
+    subtitle: String,
+    action: PluginActionSpec,
+}
+
+impl Catalog {
+    pub fn new() -> Self {
+        let mut commands = Vec::new();
+        add(
+            &mut commands,
+            1,
+            "打开记事本",
+            "快速记录文本与临时笔记",
+            "启动 Windows 记事本。Pipit 只打开应用，不读取或改写任何文档。",
+            "应用",
+            "记",
+            3,
+            Action::Launch("notepad.exe"),
+            &[
+                "notepad",
+                "note",
+                "记事本",
+                "便签",
+                "文本",
+                "jishiben",
+                "jsb",
+            ],
+            100,
+        );
+        add(
+            &mut commands,
+            2,
+            "打开文件资源管理器",
+            "浏览文件、下载和此电脑",
+            "启动 Windows 文件资源管理器，进入默认起始位置。",
+            "应用",
+            "文",
+            3,
+            Action::Launch("explorer.exe"),
+            &[
+                "explorer",
+                "files",
+                "文件",
+                "文件夹",
+                "资源管理器",
+                "此电脑",
+                "zyglq",
+            ],
+            95,
+        );
+        add(
+            &mut commands,
+            4,
+            "打开计算器",
+            "启动 Windows 计算器",
+            "启动系统计算器应用。也可以直接在 Pipit 搜索框输入算式获得即时结果。",
+            "应用",
+            "算",
+            4,
+            Action::Launch("calc.exe"),
+            &["calculator", "calc", "计算器", "算数", "jisuanqi", "jsq"],
+            85,
+        );
+        add(
+            &mut commands,
+            5,
+            "打开终端（PowerShell）",
+            "启动 PowerShell 命令行",
+            "启动 Windows PowerShell。命令执行发生在独立终端窗口，不占用 Pipit 主进程。",
+            "应用",
+            ">_",
+            5,
+            Action::Launch("powershell.exe"),
+            &["powershell", "terminal", "终端", "命令行", "shell", "zd"],
+            80,
+        );
+        add(
+            &mut commands,
+            6,
+            "打开任务管理器",
+            "查看进程、性能和启动项",
+            "启动 Windows 任务管理器以查看进程与系统资源。",
+            "应用",
+            "任",
+            1,
+            Action::Launch("taskmgr.exe"),
+            &[
+                "task manager",
+                "taskmgr",
+                "任务管理器",
+                "进程",
+                "性能",
+                "rwglq",
+            ],
+            75,
+        );
+        add(
+            &mut commands,
+            7,
+            "打开控制面板",
+            "经典 Windows 控制面板",
+            "启动经典 Windows 控制面板。",
+            "系统",
+            "控",
+            1,
+            Action::Launch("control.exe"),
+            &["control panel", "control", "控制面板"],
+            70,
+        );
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(profile);
+            for (id, title, subtitle, folder, icon, accent, keywords, priority) in [
+                (
+                    13,
+                    "打开下载文件夹",
+                    "快速查看浏览器下载的文件",
+                    "Downloads",
+                    "下",
+                    2,
+                    &["downloads", "下载", "文件", "xiazai"][..],
+                    48,
+                ),
+                (
+                    14,
+                    "打开文档文件夹",
+                    "浏览文档与工作文件",
+                    "Documents",
+                    "档",
+                    3,
+                    &["documents", "文档", "文件", "wendang"][..],
+                    47,
+                ),
+                (
+                    15,
+                    "打开桌面",
+                    "浏览桌面上的文件和快捷方式",
+                    "Desktop",
+                    "桌",
+                    0,
+                    &["desktop", "桌面", "文件", "zhuomian"][..],
+                    46,
+                ),
+            ] {
+                add(
+                    &mut commands,
+                    id,
+                    title,
+                    subtitle,
+                    "在文件资源管理器中打开常用文件夹。",
+                    "文件夹",
+                    icon,
+                    accent,
+                    Action::OpenPath(profile.join(folder)),
+                    keywords,
+                    priority,
+                );
+            }
+        }
+        add(
+            &mut commands,
+            22,
+            "编辑快捷链接",
+            "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv",
+            "每行格式：keyword<TAB>title<TAB>https://example.com/search?q={query}。保存后重启 Pipit 生效。",
+            "快捷链接",
+            "链",
+            4,
+            Action::OpenQuickLinksFile,
+            &["link", "quicklink", "快捷链接", "网页搜索", "lianjie"],
+            39,
+        );
+        for (id, title, subtitle, description, icon, accent, action, keywords, priority) in [
+            (
+                19,
+                "锁定工作站",
+                "立即锁定当前 Windows 会话",
+                "锁定当前 Windows 会话，不退出应用，也不丢失未保存状态。",
+                "锁",
+                1,
+                Action::LockWorkstation,
+                &["lock", "锁定", "锁屏", "锁定工作站", "suoping"][..],
+                41,
+            ),
+            (
+                20,
+                "打开回收站",
+                "查看和恢复已删除的文件",
+                "打开 Windows 回收站。",
+                "回",
+                2,
+                Action::OpenRecycleBin,
+                &[
+                    "recycle bin",
+                    "recycle",
+                    "回收站",
+                    "删除",
+                    "huishouzhan",
+                    "hsz",
+                ][..],
+                40,
+            ),
+            (
+                21,
+                "退出 Pipit",
+                "确认后注销热键并退出后台进程",
+                "退出前显示原生确认框，避免误触导致托盘与热键退出。",
+                "退",
+                1,
+                Action::ConfirmQuit,
+                &["quit", "exit", "退出", "关闭", "tuichu"][..],
+                0,
+            ),
+        ] {
+            add(
+                &mut commands,
+                id,
+                title,
+                subtitle,
+                description,
+                "系统",
+                icon,
+                accent,
+                action,
+                keywords,
+                priority,
+            );
+        }
+        for (id, title, subtitle, description, icon, accent, action, keywords, priority) in [
+            (
+                23,
+                "清空回收站",
+                "永久删除回收站中的文件",
+                "先弹出原生确认框，确认后清空当前用户的回收站；此操作不可撤销。",
+                "清",
+                1,
+                Action::EmptyRecycleBin,
+                &[
+                    "empty recycle bin",
+                    "recycle",
+                    "回收站",
+                    "清空回收站",
+                    "qingkong",
+                ][..],
+                39,
+            ),
+            (
+                24,
+                "睡眠",
+                "让电脑进入睡眠状态",
+                "先弹出原生确认框，确认后让电脑进入睡眠；未保存的工作会保持打开。",
+                "眠",
+                4,
+                Action::SleepSystem,
+                &["sleep", "睡眠", "休眠", "shuimian", "sp"][..],
+                38,
+            ),
+            (
+                25,
+                "重启电脑",
+                "重新启动 Windows",
+                "先弹出原生确认框，确认后重新启动电脑；请先保存正在编辑的文件。",
+                "重",
+                0,
+                Action::RestartSystem,
+                &["restart", "reboot", "重启", "重新启动", "chongqi", "cq"][..],
+                15,
+            ),
+            (
+                26,
+                "关机",
+                "关闭 Windows 并断电",
+                "先弹出原生确认框，确认后关闭电脑；请先保存正在编辑的文件。",
+                "关",
+                1,
+                Action::PowerOffSystem,
+                &["shutdown", "power off", "关机", "guanji", "gj"][..],
+                14,
+            ),
+            (
+                27,
+                "注销",
+                "退出当前 Windows 用户",
+                "先弹出原生确认框，确认后注销当前用户；未保存的工作可能丢失。",
+                "注",
+                3,
+                Action::LogOffUser,
+                &[
+                    "log off",
+                    "logout",
+                    "sign out",
+                    "注销",
+                    "退出用户",
+                    "zhuxiao",
+                ][..],
+                13,
+            ),
+        ] {
+            add(
+                &mut commands,
+                id,
+                title,
+                subtitle,
+                description,
+                "电源",
+                icon,
+                accent,
+                action,
+                keywords,
+                priority,
+            );
+        }
+        for (id, title, subtitle, description, icon, accent, action, keywords, priority) in [
+            (
+                28,
+                "刷新文件索引",
+                "重新扫描常用目录与 folders.txt 中的目录",
+                "在后台重新扫描文件并替换当前文件结果；不会阻塞搜索框。",
+                "刷",
+                2,
+                Action::RefreshFileIndex,
+                &[
+                    "refresh index",
+                    "reindex",
+                    "刷新索引",
+                    "文件索引",
+                    "shuaxin",
+                ][..],
+                36,
+            ),
+            (
+                29,
+                "搜索文件夹配置",
+                "打开 %LOCALAPPDATA%\\Pipit\\folders.txt",
+                "每行写一个绝对目录路径，保存后重启 Pipit 或执行“刷新文件索引”即可搜索这些目录。",
+                "夹",
+                3,
+                Action::OpenSearchFoldersFile,
+                &["folders", "搜索文件夹", "folders.txt", "添加目录", "mulu"][..],
+                35,
+            ),
+            (
+                30,
+                "打开 Pipit 数据目录",
+                "查看快捷链接、常用度与图标缓存",
+                "打开 %LOCALAPPDATA%\\Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。",
+                "目",
+                4,
+                Action::OpenDataFolder,
+                &["data", "config", "设置", "数据目录", "配置", "shezhi"][..],
+                34,
+            ),
+        ] {
+            add(
+                &mut commands,
+                id,
+                title,
+                subtitle,
+                description,
+                "系统",
+                icon,
+                accent,
+                action,
+                keywords,
+                priority,
+            );
+        }
+        add(
+            &mut commands,
+            16,
+            "开启剪贴板历史",
+            "仅在内存中记录最近复制的文本",
+            "首次使用必须由你主动开启。仅监听文本，忽略密码管理器标记和其他敏感格式；历史最多保留 100 条，退出 Pipit 后清空。",
+            "Pipit",
+            "剪",
+            4,
+            Action::EnableClipboard,
+            &[
+                "clipboard",
+                "clip",
+                "剪贴板",
+                "剪切板",
+                "历史",
+                "开启",
+                "jianqieban",
+                "jqb",
+                "jtb",
+            ],
+            44,
+        );
+        add(
+            &mut commands,
+            31,
+            "开启剪贴板历史（加密保存）",
+            "用当前 Windows 用户的 DPAPI 加密保存",
+            "主动开启后，只保存通过敏感格式过滤的文本；使用当前 Windows 用户的 DPAPI 加密，最多 100 条、512 KiB，关闭或清空时删除存储。",
+            "Pipit",
+            "存",
+            2,
+            Action::EnableClipboardPersistent,
+            &[
+                "clipboard persist",
+                "clipboard history",
+                "剪贴板",
+                "剪切板",
+                "加密保存",
+                "持久化",
+                "jianqieban",
+                "jqb",
+                "jtb",
+            ],
+            41,
+        );
+        add(
+            &mut commands,
+            17,
+            "关闭剪贴板历史",
+            "停止监听并清除内存中的记录",
+            "立即移除剪贴板监听器并清空本次会话保存的文本记录。",
+            "Pipit",
+            "剪",
+            1,
+            Action::DisableClipboard,
+            &[
+                "clipboard",
+                "clip",
+                "剪贴板",
+                "剪切板",
+                "jqb",
+                "jtb",
+                "关闭",
+                "停止",
+            ],
+            43,
+        );
+        add(
+            &mut commands,
+            32,
+            "取消全部固定剪贴板",
+            "只取消固定标记，不删除记录",
+            "用于恢复剪贴板历史按时间排序。",
+            "Pipit",
+            "钉",
+            2,
+            Action::ClearPinnedClipboard,
+            &["unpin", "取消固定", "剪贴板固定", "quxiaoguding"],
+            41,
+        );
+        add(
+            &mut commands,
+            34,
+            "Pipit 设置",
+            "配置建议内容、快捷键、插件和项目目录",
+            "打开 Pipit 设置窗口：自定义首页建议分类、全局热键、内置插件开关、自定义搜索目录与快捷链接。",
+            "Pipit",
+            "设",
+            0,
+            Action::OpenSettings,
+            &[
+                "settings",
+                "preferences",
+                "config",
+                "pipit 设置",
+                "偏好设置",
+                "设置",
+                "插件",
+                "快捷键",
+                "shezhi",
+                "chajian",
+            ],
+            45,
+        );
+        add(
+            &mut commands,
+            35,
+            "性能监控",
+            "实时查看 Pipit 内存、CPU、搜索延迟与插件状态",
+            "打开设置中的性能监控页：对照 M0 目标值监测内存、CPU、句柄、查询 P95 与插件熔断状态。",
+            "Pipit",
+            "监",
+            2,
+            Action::OpenMonitor,
+            &[
+                "monitor",
+                "perf",
+                "performance",
+                "性能",
+                "监控",
+                "性能监控",
+                "xnjk",
+                "neicun",
+            ],
+            44,
+        );
+        add(
+            &mut commands,
+            33,
+            "关于 Pipit",
+            "版本、开源许可与 Slint 署名",
+            "打开 About 窗口，可查看版本并访问 Slint 官网。",
+            "Pipit",
+            "P",
+            0,
+            Action::ShowAbout,
+            &["about", "关于", "版本", "license", "guanyu"],
+            33,
+        );
+        add(
+            &mut commands,
+            18,
+            "清空剪贴板历史",
+            "删除当前会话的全部剪贴板记录",
+            "只清空 Pipit 内存中的剪贴板历史，不改写系统当前剪贴板内容。",
+            "Pipit",
+            "清",
+            3,
+            Action::ClearClipboard,
+            &[
+                "clipboard",
+                "clip",
+                "剪贴板",
+                "剪切板",
+                "jqb",
+                "jtb",
+                "清空",
+                "删除",
+            ],
+            42,
+        );
+        // Discoverable developer transform tools (fill query prefix on Enter).
+        for (id, title, subtitle, description, action_prefix, keywords, priority) in [
+            (
+                101,
+                "Base64 编码",
+                "填充 `base64 ` 前缀并输入文本进行编码",
+                "本地 Base64 编码，不发送网络请求。回车后在输入框中填入 `base64 `。",
+                "base64 ",
+                &["base64", "b64", "encode", "编码", "开发工具", "kfgj", "bm"][..],
+                42,
+            ),
+            (
+                102,
+                "Base64 解码",
+                "填充 `b64d ` 前缀并输入 Base64 字符串解码",
+                "本地 Base64 解码，不发送网络请求。回车后在输入框中填入 `b64d `。",
+                "b64d ",
+                &[
+                    "base64",
+                    "b64d",
+                    "unbase64",
+                    "decode",
+                    "解码",
+                    "开发工具",
+                    "kfgj",
+                    "jm",
+                ][..],
+                41,
+            ),
+            (
+                103,
+                "URL 编码",
+                "填充 `urlencode ` 前缀进行百分号编码",
+                "本地 URL 百分号编码。回车后在输入框中填入 `urlencode `。",
+                "urlencode ",
+                &[
+                    "url",
+                    "urlencode",
+                    "encode",
+                    "编码",
+                    "开发工具",
+                    "kfgj",
+                    "bm",
+                ][..],
+                40,
+            ),
+            (
+                104,
+                "URL 解码",
+                "填充 `urldecode ` 前缀还原编码字符串",
+                "本地 URL 解码。回车后在输入框中填入 `urldecode `。",
+                "urldecode ",
+                &[
+                    "url",
+                    "urldecode",
+                    "decode",
+                    "解码",
+                    "开发工具",
+                    "kfgj",
+                    "jm",
+                ][..],
+                39,
+            ),
+            (
+                105,
+                "Hex 十六进制编码",
+                "填充 `hex ` 前缀将文本转为十六进制",
+                "本地十六进制编码（也支持 `unhex ` 解码）。",
+                "hex ",
+                &["hex", "unhex", "十六进制", "编码", "开发工具", "kfgj", "bm"][..],
+                38,
+            ),
+            (
+                106,
+                "颜色格式转换",
+                "填充 `color ` 前缀转换 HEX / RGB / HSL",
+                "示例：`color #ff8800` 或 `颜色 rgb(255,136,0)`。",
+                "color ",
+                &[
+                    "color",
+                    "rgb",
+                    "hex",
+                    "hsl",
+                    "颜色",
+                    "ys",
+                    "开发工具",
+                    "kfgj",
+                ][..],
+                38,
+            ),
+            (
+                107,
+                "生成 UUID v4",
+                "填充 `uuid` 立即生成随机 UUID",
+                "本地生成 UUID v4，按 Enter 复制结果。",
+                "uuid",
+                &["uuid", "guid", "id", "随机", "开发工具", "kfgj"][..],
+                40,
+            ),
+            (
+                108,
+                "时间戳转换",
+                "填充 `ts ` 查看当前或转换 Unix 时间戳",
+                "示例：`ts` 查看当前时间戳，`ts 1700000000` 转为 UTC 时间。",
+                "ts ",
+                &[
+                    "ts",
+                    "timestamp",
+                    "unix",
+                    "时间戳",
+                    "sjc",
+                    "开发工具",
+                    "kfgj",
+                ][..],
+                40,
+            ),
+        ] {
+            add(
+                &mut commands,
+                id,
+                title,
+                subtitle,
+                description,
+                "开发工具",
+                "换",
+                5,
+                Action::FillQuery(action_prefix.to_owned()),
+                keywords,
+                priority,
+            );
+        }
+        add_system_settings_pages(&mut commands);
+        Self {
+            commands,
+            apps: Vec::new(),
+            files: Vec::new(),
+            windows: Vec::new(),
+            processes: Vec::new(),
+            plugin_commands: Vec::new(),
+            plugin_prefixes: Vec::new(),
+            plugin_setting_defaults: std::collections::HashMap::new(),
+            clipboard_enabled: false,
+            clipboard_entries: Vec::new(),
+            pinned_clipboard: Vec::new(),
+            quicklinks: QuickLinks::load(),
+        }
+    }
+
+    pub fn quicklinks(&self) -> &QuickLinks {
+        &self.quicklinks
+    }
+
+    pub fn save_quicklink(&mut self, link: QuickLink) -> Result<(), String> {
+        self.quicklinks.upsert(link)
+    }
+
+    pub fn delete_quicklink(&mut self, keyword: &str) -> Result<bool, String> {
+        self.quicklinks.remove(keyword)
+    }
+
+    #[cfg(test)]
+    fn set_quicklinks_for_test(&mut self, links: Vec<QuickLink>) {
+        self.quicklinks = QuickLinks::with_entries(links);
+    }
+
+    pub fn inventory_counts(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let mut file_count = 0usize;
+        let mut folder_count = 0usize;
+        for f in &self.files {
+            if f.item.group == "文件夹" {
+                folder_count += 1;
+            } else {
+                file_count += 1;
+            }
+        }
+        (
+            self.apps.len(),
+            file_count,
+            folder_count,
+            self.commands.len(),
+            self.plugin_commands.len(),
+            self.clipboard_entries.len(),
+        )
+    }
+
+    pub fn set_installed_plugins(&mut self, plugins: Vec<InstalledPlugin>) {
+        self.plugin_commands.clear();
+        self.plugin_prefixes.clear();
+        self.plugin_setting_defaults.clear();
+        let mut next_id = u64::MAX - 50_000;
+        for installed in plugins {
+            if !installed.enabled {
+                continue;
+            }
+            let package = installed.package;
+            let plugin_id = package.id.clone();
+            let plugin_name = package.name.clone();
+            let defaults = plugin_setting_defaults(&package);
+            let plugin_settings =
+                plugin_settings_with_defaults(&package, load_plugin_settings(&plugin_id));
+            self.plugin_setting_defaults
+                .insert(plugin_id.clone(), defaults);
+            for cmd in package.commands {
+                next_id = next_id.saturating_sub(1);
+                let id = next_id;
+                let action = plugin_action_to_action(&cmd.action, "", &plugin_settings);
+                let mut keywords = cmd.keywords;
+                keywords.push(plugin_name.clone());
+                keywords.push("plugin".to_owned());
+                keywords.push("插件".to_owned());
+                if let Some(prefix) = &cmd.prefix {
+                    keywords.push(prefix.clone());
+                    self.plugin_prefixes.push(PluginPrefixEntry {
+                        prefix: prefix.clone(),
+                        id,
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        title: cmd.title.clone(),
+                        subtitle: cmd.subtitle.clone(),
+                        action: cmd.action.clone(),
+                    });
+                }
+                let subtitle = if cmd.subtitle.is_empty() {
+                    format!("插件 · {plugin_name}")
+                } else {
+                    format!("{} · {plugin_name}", cmd.subtitle)
+                };
+                let mut built = Command::new(
+                    LauncherItem {
+                        id,
+                        title: cmd.title,
+                        subtitle,
+                        description: format!(
+                            "来自已安装插件包「{}」({} v{})。",
+                            plugin_name, package.id, package.version
+                        ),
+                        group: "插件".to_owned(),
+                        icon_text: "插".to_owned(),
+                        icon_kind: match cmd.action {
+                            PluginActionSpec::OpenUrl(_) => "web",
+                            PluginActionSpec::CopyText(_) => "clipboard",
+                            PluginActionSpec::FillQuery(_) => "convert",
+                        }
+                        .to_owned(),
+                        accent: 3,
+                        shortcut: cmd.prefix.map(|p| format!("{p} ")).unwrap_or_default(),
+                        icon: None,
+                        is_header: false,
+                    },
+                    action,
+                    keywords,
+                    36,
+                );
+                built.plugin_id = Some(plugin_id.clone());
+                self.plugin_commands.push(built);
+            }
+        }
+    }
+
+    pub fn set_clipboard_enabled(&mut self, enabled: bool) {
+        self.clipboard_enabled = enabled;
+        if !enabled {
+            self.clipboard_entries.clear();
+        }
+    }
+
+    pub fn set_clipboard_entries(&mut self, entries: Vec<ClipboardEntry>) {
+        self.clipboard_entries = entries.into_iter().take(100).collect();
+    }
+
+    pub fn pin_clipboard(&mut self, sequence: u64) {
+        if !self.pinned_clipboard.contains(&sequence) {
+            self.pinned_clipboard.push(sequence);
+            self.pinned_clipboard.truncate(20);
+        }
+    }
+
+    pub fn unpin_clipboard(&mut self, sequence: u64) {
+        self.pinned_clipboard.retain(|pinned| *pinned != sequence);
+    }
+
+    pub fn remove_clipboard_entry(&mut self, sequence: u64) {
+        self.clipboard_entries
+            .retain(|entry| entry.sequence != sequence);
+        self.unpin_clipboard(sequence);
+    }
+
+    pub fn clear_pinned_clipboard(&mut self) {
+        self.pinned_clipboard.clear();
+    }
+
+    pub fn set_apps(&mut self, mut apps: Vec<AppEntry>) {
+        apps.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then(left.id.cmp(&right.id))
+        });
+        apps.dedup_by(|left, right| {
+            left.path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&right.path.to_string_lossy())
+        });
+        self.apps = apps
+            .into_iter()
+            .map(|app| {
+                let label = app
+                    .name
+                    .chars()
+                    .next()
+                    .map(|character| character.to_uppercase().collect::<String>())
+                    .unwrap_or_else(|| "A".to_owned());
+                Command::new(
+                    LauncherItem {
+                        id: app.id,
+                        title: app.name,
+                        subtitle: format!("应用 · {}", app.group),
+                        description: format!(
+                            "启动已安装应用。快捷方式位于“{}”，Pipit 不会向应用注入代码。",
+                            app.group
+                        ),
+                        group: "应用".to_owned(),
+                        icon_text: label,
+                        icon_kind: "app".to_owned(),
+                        accent: (app.id % 6) as u8,
+                        shortcut: String::new(),
+                        icon: app.icon,
+                        is_header: false,
+                    },
+                    Action::OpenPath(app.path),
+                    vec!["app".to_owned(), "应用".to_owned(), "程序".to_owned()],
+                    35,
+                )
+            })
+            .collect();
+    }
+
+    pub fn set_files(&mut self, files: Vec<FileEntry>) {
+        self.files = files
+            .into_iter()
+            .map(|file| {
+                let mut keywords = vec![
+                    "file".to_owned(),
+                    "文件".to_owned(),
+                    file.name.to_lowercase(),
+                    file.group.to_lowercase(),
+                ];
+                if let Some(extension) = file.path.extension() {
+                    keywords.push(extension.to_string_lossy().to_lowercase());
+                }
+                let kind = if file.is_directory {
+                    "文件夹"
+                } else {
+                    "文件"
+                };
+                let icon_text = if file.is_directory {
+                    "夹".to_owned()
+                } else {
+                    file.name
+                        .chars()
+                        .next()
+                        .map(|character| character.to_uppercase().collect::<String>())
+                        .unwrap_or_else(|| "文".to_owned())
+                };
+                Command::new(
+                    LauncherItem {
+                        id: file.id,
+                        title: file.name,
+                        subtitle: format!("{kind} · {}", file.group),
+                        description: format!("{} · 按 Enter 打开", file.path.display()),
+                        group: if file.is_directory {
+                            "文件夹"
+                        } else {
+                            "文件"
+                        }
+                        .to_owned(),
+                        icon_text,
+                        icon_kind: if file.is_directory { "folder" } else { "file" }.to_owned(),
+                        accent: (file.id % 6) as u8,
+                        shortcut: String::new(),
+                        icon: file.icon,
+                        is_header: false,
+                    },
+                    Action::OpenPath(file.path),
+                    keywords,
+                    20,
+                )
+            })
+            .collect();
+    }
+
+    pub fn append_files(&mut self, files: Vec<FileEntry>) {
+        let known = self
+            .files
+            .iter()
+            .map(|command| command.item.id)
+            .collect::<std::collections::HashSet<_>>();
+        let additions = files
+            .into_iter()
+            .filter(|file| !known.contains(&file.id))
+            .collect::<Vec<_>>();
+        for file in additions {
+            let kind = if file.is_directory {
+                "文件夹"
+            } else {
+                "文件"
+            };
+            let icon_text = if file.is_directory {
+                "夹".to_owned()
+            } else {
+                file.name
+                    .chars()
+                    .next()
+                    .map(|character| character.to_uppercase().collect::<String>())
+                    .unwrap_or_else(|| "文".to_owned())
+            };
+            let mut keywords = vec![
+                "file".to_owned(),
+                "文件".to_owned(),
+                file.name.to_lowercase(),
+                file.group.to_lowercase(),
+            ];
+            if let Some(extension) = file.path.extension() {
+                keywords.push(extension.to_string_lossy().to_lowercase());
+            }
+            self.files.push(Command::new(
+                LauncherItem {
+                    id: file.id,
+                    title: file.name,
+                    subtitle: format!("{kind} · {}", file.group),
+                    description: format!("{} · 按 Enter 打开", file.path.display()),
+                    group: if file.is_directory {
+                        "文件夹"
+                    } else {
+                        "文件"
+                    }
+                    .to_owned(),
+                    icon_text,
+                    icon_kind: if file.is_directory { "folder" } else { "file" }.to_owned(),
+                    accent: (file.id % 6) as u8,
+                    shortcut: String::new(),
+                    icon: file.icon,
+                    is_header: false,
+                },
+                Action::OpenPath(file.path),
+                keywords,
+                20,
+            ));
+        }
+    }
+
+    pub fn set_windows(&mut self, windows: Vec<WindowEntry>) {
+        let first_hwnd = windows.first().map(|window| window.hwnd);
+        let mut commands = windows
+            .into_iter()
+            .take(500)
+            .enumerate()
+            .flat_map(|(index, window)| {
+                let title = window.title;
+                let base_id = u64::MAX - 10_000 - index as u64 * 16;
+                let process = window.process_name;
+                let mut entries = vec![Command::new(
+                    LauncherItem {
+                        id: base_id,
+                        title: title.clone(),
+                        subtitle: format!("切换窗口 · {process}"),
+                        description: "将已打开的窗口带到前台。".to_owned(),
+                        group: "窗口".to_owned(),
+                        icon_text: "窗".to_owned(),
+                        icon_kind: "window".to_owned(),
+                        accent: 5,
+                        shortcut: String::new(),
+                        icon: None,
+                        is_header: false,
+                    },
+                    Action::FocusWindow(window.hwnd),
+                    vec![
+                        "window".to_owned(),
+                        "窗口".to_owned(),
+                        process.to_lowercase(),
+                    ],
+                    28,
+                )];
+                for (offset, (label, layout, icon, accent, english_keyword)) in [
+                    ("最大化窗口", WindowLayout::Maximize, "大", 0, "maximize"),
+                    ("最小化窗口", WindowLayout::Minimize, "小", 1, "minimize"),
+                    ("恢复窗口", WindowLayout::Restore, "复", 2, "restore"),
+                    ("窗口贴靠左半屏", WindowLayout::Left, "左", 3, "left"),
+                    ("窗口贴靠右半屏", WindowLayout::Right, "右", 4, "right"),
+                    (
+                        "窗口贴靠左上四分屏",
+                        WindowLayout::TopLeft,
+                        "↖",
+                        5,
+                        "top left",
+                    ),
+                    (
+                        "窗口贴靠右上四分屏",
+                        WindowLayout::TopRight,
+                        "↗",
+                        0,
+                        "top right",
+                    ),
+                    ("居中窗口", WindowLayout::Center, "中", 2, "center"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    entries.push(Command::new(
+                        LauncherItem {
+                            id: base_id + offset as u64 + 1,
+                            title: format!("{label} · {title}"),
+                            subtitle: format!("窗口操作 · {process}"),
+                            description:
+                                "调整所选窗口的位置和大小；多显示器时使用该窗口所在显示器的工作区。"
+                                    .to_owned(),
+                            group: "窗口管理".to_owned(),
+                            icon_text: icon.to_owned(),
+                            icon_kind: "window".to_owned(),
+                            accent,
+                            shortcut: String::new(),
+                            icon: None,
+                            is_header: false,
+                        },
+                        Action::Layout(window.hwnd, layout),
+                        vec![
+                            label.to_owned(),
+                            english_keyword.to_owned(),
+                            "window".to_owned(),
+                            "窗口".to_owned(),
+                            title.to_lowercase(),
+                            process.to_lowercase(),
+                        ],
+                        27,
+                    ));
+                }
+                entries
+            })
+            .collect::<Vec<_>>();
+        commands.retain(|command| match command.action {
+            Action::Layout(hwnd, _) => Some(hwnd) == first_hwnd,
+            _ => true,
+        });
+        self.windows = commands;
+    }
+
+    pub fn set_processes(&mut self, processes: Vec<ProcessEntry>) {
+        self.processes = processes
+            .into_iter()
+            .take(300)
+            .enumerate()
+            .map(|(index, process)| Command::new(
+                LauncherItem {
+                    id: u64::MAX - 20_000 - index as u64,
+                    title: process.name.clone(),
+                    subtitle: format!("进程 · PID {}", process.pid),
+                    description: "强制结束所选进程。执行前会显示原生确认框；Pipit 自身与系统关键 PID 会被拒绝。".to_owned(),
+                    group: "进程".to_owned(),
+                    icon_text: process
+                        .name
+                        .chars()
+                        .next()
+                        .map(|character| character.to_uppercase().collect::<String>())
+                        .unwrap_or_else(|| "进".to_owned()),
+                    icon_kind: "process".to_owned(),
+                    accent: 1,
+                    shortcut: String::new(),
+                    icon: None,
+                    is_header: false,
+                },
+                Action::TerminateProcess {
+                    pid: process.pid,
+                    name: process.name.clone(),
+                },
+                vec![
+                    "process".to_owned(),
+                    "kill".to_owned(),
+                    "进程".to_owned(),
+                    "结束".to_owned(),
+                    process.name.to_lowercase(),
+                    process.pid.to_string(),
+                ],
+                18,
+            ))
+            .collect();
+    }
+
+    #[cfg(test)]
+    pub fn search(&self, query: &str) -> Vec<SearchResult> {
+        self.search_with_settings(query, &Frecency::default(), &AppSettings::default())
+    }
+
+    pub fn search_with_settings(
+        &self,
+        query: &str,
+        frecency: &Frecency,
+        settings: &AppSettings,
+    ) -> Vec<SearchResult> {
+        // 保留原始形态：FillQuery 前缀靠尾空格区分「已填充、等待参数」与
+        // 「用户正在搜索这个词」，一旦 trim 掉就再也分不出来。
+        let raw_query = query;
+        let query = query.trim();
+        if query.eq_ignore_ascii_case("about") || query == "关于" || query == "版本" {
+            return vec![about_result()];
+        }
+        if let Some(result) = direct_target_result(query) {
+            return vec![result];
+        }
+        if settings.plugins.transforms
+            && let Some((output, detail, kind)) = transform_tools::evaluate(query)
+        {
+            return vec![SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 50,
+                    title: output.clone(),
+                    subtitle: format!("{detail} · Enter 复制"),
+                    description: format!("本地{kind}结果，不发送网络请求。"),
+                    group: "转换".to_owned(),
+                    icon_text: "换".to_owned(),
+                    icon_kind: "convert".to_owned(),
+                    accent: 5,
+                    shortcut: "复制".to_owned(),
+                    icon: None,
+                    is_header: false,
+                },
+                action: Action::CopyText(output),
+                plugin_id: None,
+                telemetry_id: Some("builtin.transforms".to_owned()),
+            }];
+        }
+        if settings.plugins.calculator
+            && let Some(calculation) = calculator::evaluate(query)
+        {
+            return vec![SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 1,
+                    title: format!("= {}", calculation.value),
+                    subtitle: format!("{} · 按 Enter 复制结果", calculation.expression),
+                    description: "由 Pipit 本地计算器安全求值。不会访问网络，也不会保存输入内容。"
+                        .to_owned(),
+                    group: "计算".to_owned(),
+                    icon_text: "=".to_owned(),
+                    icon_kind: "calc".to_owned(),
+                    accent: 0,
+                    shortcut: "复制".to_owned(),
+                    icon: None,
+                    is_header: false,
+                },
+                action: Action::CopyText(calculation.value),
+                plugin_id: None,
+                telemetry_id: Some("builtin.calculator".to_owned()),
+            }];
+        }
+        if settings.plugins.units
+            && let Some(conversion) = units::convert(query)
+        {
+            return vec![SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 3,
+                    title: conversion.output.clone(),
+                    subtitle: format!("{} · 按 Enter 复制结果", conversion.detail),
+                    description: format!(
+                        "{} → {}。由 Pipit 本地单位换算完成，不会访问网络或保存输入。",
+                        conversion.input, conversion.output
+                    ),
+                    group: "换算".to_owned(),
+                    icon_text: "换".to_owned(),
+                    icon_kind: "unit".to_owned(),
+                    accent: 2,
+                    shortcut: "复制".to_owned(),
+                    icon: None,
+                    is_header: false,
+                },
+                action: Action::CopyText(conversion.output),
+                plugin_id: None,
+                telemetry_id: Some("builtin.units".to_owned()),
+            }];
+        }
+
+        if let Some(results) = self.plugin_prefix_search(query) {
+            return results;
+        }
+        if settings.plugins.web_search {
+            if let Some(results) = self.quicklink_search(query) {
+                return results;
+            }
+            if let Some(result) = prefixed_web_search(query) {
+                return vec![result];
+            }
+        }
+        if self.clipboard_enabled
+            && let Some(results) = self.clipboard_prefix_search(query)
+        {
+            return results;
+        }
+        if let Some(results) = self.window_process_prefix_search_with_settings(query, settings) {
+            return results;
+        }
+
+        let terms = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            let mut results = self
+                .commands
+                .iter()
+                .filter(|command| self.command_allowed_in_search(command, settings))
+                .chain(self.apps.iter().filter(|_| settings.plugins.apps))
+                .filter(|command| !matches!(command.action, Action::Layout(..)))
+                .filter(|command| self.command_visible(command))
+                .map(|command| {
+                    let score = i32::from(command.priority)
+                        + frecency
+                            .score(command.item.id)
+                            .clamp(0, i64::from(i32::MAX)) as i32;
+                    (
+                        score,
+                        SearchResult {
+                            item: command.item.clone(),
+                            action: command.action.clone(),
+                            plugin_id: command.plugin_id.clone(),
+                            telemetry_id: command.telemetry_id.clone(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            results.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then(left.1.item.id.cmp(&right.1.item.id))
+            });
+            return results.into_iter().map(|(_, result)| result).collect();
+        }
+
+        let mut matches = self
+            .commands
+            .iter()
+            .filter(|command| self.command_allowed_in_search(command, settings))
+            .chain(self.apps.iter().filter(|_| settings.plugins.apps))
+            .chain(self.plugin_commands.iter())
+            .chain(self.files.iter().filter(|_| settings.plugins.files))
+            .chain(self.windows.iter().filter(|_| settings.plugins.windows))
+            .chain(self.processes.iter().filter(|_| settings.plugins.processes))
+            .filter(|command| self.command_visible(command))
+            .filter(|command| {
+                !self.awaiting_fill_query(raw_query)
+                    || !matches!(command.action, Action::FillQuery(_))
+            })
+            .filter_map(|command| {
+                let title = &command.title_lower;
+                let subtitle = &command.subtitle_lower;
+                let group = &command.group_lower;
+
+                let mut score =
+                    i32::from(command.priority) + frecency.search_boost(command.item.id);
+                for term in &terms {
+                    let term_score = if title == term {
+                        1_000
+                    } else if title.starts_with(term) {
+                        600
+                    } else if title.contains(term) {
+                        320
+                    } else if command
+                        .keywords
+                        .iter()
+                        .any(|keyword| keyword.eq_ignore_ascii_case(term))
+                    {
+                        1_500
+                    } else if command
+                        .keywords
+                        .iter()
+                        .any(|keyword| keyword.contains(term))
+                    {
+                        320
+                    } else if group.contains(term) {
+                        100
+                    } else if subtitle.contains(term) {
+                        70
+                    } else if command.title_search.initials() == term {
+                        900
+                    } else if command.title_search.initials().starts_with(term) {
+                        650
+                    } else if command.title_search.full() == term {
+                        850
+                    } else if command.title_search.full_starts_with(term) {
+                        600
+                    } else if command.title_search.initials().contains(term) {
+                        420
+                    } else if command.title_search.full_contains(term) {
+                        300
+                    } else if command
+                        .keyword_search
+                        .iter()
+                        .any(|keyword| keyword.matches_term(term))
+                    {
+                        140
+                    } else {
+                        return None;
+                    };
+                    score += term_score;
+                }
+
+                Some((
+                    score,
+                    SearchResult {
+                        item: command.item.clone(),
+                        action: command.action.clone(),
+                        plugin_id: command.plugin_id.clone(),
+                        telemetry_id: command.telemetry_id.clone(),
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        matches.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.item.id.cmp(&right.1.item.id))
+        });
+        matches.truncate(MAX_RESULTS);
+        let mut signed = matches
+            .into_iter()
+            .map(|(score, result)| (score, rank_adjust(&result) + quality_bonus(&result), result))
+            .collect::<Vec<_>>();
+        signed.sort_by(|left, right| {
+            let left_total = i64::from(left.0) + left.1;
+            let right_total = i64::from(right.0) + right.1;
+            right_total
+                .cmp(&left_total)
+                .then(left.2.item.id.cmp(&right.2.item.id))
+        });
+        let mut results = signed
+            .into_iter()
+            .map(|(_, _, result)| result)
+            .collect::<Vec<_>>();
+        if results.is_empty()
+            && let Some(prefix) = self.awaiting_fill_query_prefix(raw_query)
+        {
+            results.push(fill_query_hint_result(&prefix));
+        }
+        if self.clipboard_enabled && query.chars().count() >= 2 {
+            results.extend(self.clipboard_results(query, 5));
+            results.truncate(MAX_RESULTS);
+        }
+        if settings.plugins.web_search && !query.is_empty() {
+            let web_rows = if settings.web_search.show_in_results {
+                enabled_web_search_results(query, &settings.web_search)
+            } else if results.is_empty() {
+                vec![web_search_result_with_id(
+                    u64::MAX - 200,
+                    query,
+                    "Edge (Bing)",
+                    "https://www.bing.com/search?q=",
+                    "默认网页搜索",
+                )]
+            } else {
+                Vec::new()
+            };
+            let remaining = MAX_RESULTS.saturating_sub(results.len());
+            results.extend(web_rows.into_iter().take(remaining));
+        }
+        results
+    }
+
+    #[cfg(test)]
+    pub fn home_suggestions(&self, frecency: &Frecency) -> Vec<SearchResult> {
+        self.home_suggestions_with_settings(frecency, &AppSettings::default())
+    }
+
+    pub fn home_suggestions_with_settings(
+        &self,
+        frecency: &Frecency,
+        settings: &AppSettings,
+    ) -> Vec<SearchResult> {
+        let limit = settings
+            .suggestions
+            .limit
+            .clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT);
+
+        let mut scored = Vec::new();
+        if settings.plugins.apps && settings.suggestions.installed_apps {
+            for (app_index, app) in self
+                .apps
+                .iter()
+                .filter(|app| frecency.has(app.item.id) || is_home_app(&app.item.title))
+                .enumerate()
+            {
+                let used = frecency.has(app.item.id);
+                if !self.command_visible(app)
+                    || (!used && is_low_value_home_app(&app.item.title, &app.item.group))
+                {
+                    continue;
+                }
+                scored.push((
+                    (
+                        u8::from(used) + 1,
+                        600 + frecency.score(app.item.id),
+                        1_i64,
+                        -(app_index as i32),
+                    ),
+                    SearchResult {
+                        item: app.item.clone(),
+                        action: app.action.clone(),
+                        plugin_id: None,
+                        telemetry_id: app.telemetry_id.clone(),
+                    },
+                ));
+            }
+        }
+        for (command_index, command) in self.commands.iter().enumerate() {
+            if matches!(&command.action, Action::Layout(..))
+                || !self.command_visible(command)
+                || !self.command_allowed_in_search(command, settings)
+                || !command_allowed_in_home(command, settings)
+            {
+                continue;
+            }
+            let used = frecency.has(command.item.id);
+            let launchable = match &command.action {
+                Action::Launch(_) | Action::OpenPath(_) | Action::OpenUri(_) => 1_u8,
+                _ => 0_u8,
+            };
+            scored.push((
+                (
+                    u8::from(used) + 1,
+                    i64::from(command.priority) * 5 + frecency.score(command.item.id),
+                    i64::from(launchable),
+                    -(command_index as i32),
+                ),
+                SearchResult {
+                    item: command.item.clone(),
+                    action: command.action.clone(),
+                    plugin_id: command.plugin_id.clone(),
+                    telemetry_id: command.telemetry_id.clone(),
+                },
+            ));
+        }
+        if settings.plugins.files && settings.suggestions.recent_files {
+            for (file_index, file) in self.files.iter().take(10).enumerate() {
+                let used = frecency.has(file.item.id);
+                scored.push((
+                    (
+                        u8::from(used) + 1,
+                        180 + frecency.score(file.item.id),
+                        1_i64,
+                        -(file_index as i32),
+                    ),
+                    SearchResult {
+                        item: file.item.clone(),
+                        action: file.action.clone(),
+                        plugin_id: None,
+                        telemetry_id: file.telemetry_id.clone(),
+                    },
+                ));
+            }
+        }
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .0
+                .cmp(&left.0.0)
+                .then(right.0.1.cmp(&left.0.1))
+                .then(right.0.2.cmp(&left.0.2))
+                .then(right.0.3.cmp(&left.0.3))
+        });
+        let mut results = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, result)| result)
+            .collect::<Vec<_>>();
+        if self.clipboard_enabled && settings.suggestions.clipboard && results.len() < limit {
+            let remaining = limit - results.len();
+            results.extend(self.clipboard_results("", remaining.min(5)));
+        }
+        results
+    }
+
+    fn command_allowed_in_search(&self, command: &Command, settings: &AppSettings) -> bool {
+        if matches!(
+            command.action,
+            Action::OpenSettings
+                | Action::OpenMonitor
+                | Action::ShowAbout
+                | Action::EnableClipboard
+                | Action::EnableClipboardPersistent
+                | Action::DisableClipboard
+                | Action::ClearClipboard
+                | Action::ClearPinnedClipboard
+        ) {
+            return true;
+        }
+        match command.item.group.as_str() {
+            "应用" => settings.plugins.apps,
+            "系统" | "电源" | "文件夹" => settings.plugins.system,
+            "系统设置" => settings.plugins.system_settings,
+            "快捷链接" => settings.plugins.web_search,
+            "开发工具" => settings.plugins.transforms,
+            _ => true,
+        }
+    }
+
+    fn command_visible(&self, command: &Command) -> bool {
+        match &command.action {
+            Action::EnableClipboard | Action::EnableClipboardPersistent => !self.clipboard_enabled,
+            Action::DisableClipboard | Action::ClearClipboard => self.clipboard_enabled,
+            _ => true,
+        }
+    }
+
+    /// 回车填充前缀后，所有 FillQuery 工具项都应隐藏。
+    ///
+    /// 不能只隐藏「前缀恰好等于查询」的那一条：同族工具的关键词互相重叠
+    /// （`base64 ` 会命中前缀为 `b64d ` 的「Base64 解码」），只隐藏一条会
+    /// 让列表里继续残留工具项，用户仍会按回车又填一次前缀，陷入死循环。
+    ///
+    /// 判定用未经 trim 的原始查询：只有带尾空格才表示「已填充、等待参数」；
+    /// 不带空格说明用户正在搜这个词本身，此时工具项必须可见。
+    fn awaiting_fill_query(&self, raw_query: &str) -> bool {
+        self.commands
+            .iter()
+            .chain(self.plugin_commands.iter())
+            .any(|command| match &command.action {
+                Action::FillQuery(prefix) => raw_query == prefix,
+                _ => false,
+            })
+    }
+
+    /// 查询正好停在某个 FillQuery 前缀上、但还没带参数时，返回该前缀，
+    /// 用于给出一条「继续输入参数」的提示而不是空白列表。
+    fn awaiting_fill_query_prefix(&self, raw_query: &str) -> Option<String> {
+        self.commands
+            .iter()
+            .chain(self.plugin_commands.iter())
+            .find_map(|command| match &command.action {
+                Action::FillQuery(prefix) if raw_query == prefix => Some(prefix.clone()),
+                _ => None,
+            })
+    }
+
+    fn plugin_prefix_search(&self, query: &str) -> Option<Vec<SearchResult>> {
+        if self.plugin_prefixes.is_empty() {
+            return None;
+        }
+        let trimmed = query.trim();
+        let (prefix, arg) = trimmed.split_once(char::is_whitespace)?;
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return None;
+        }
+        let results: Vec<SearchResult> = self
+            .plugin_prefixes
+            .iter()
+            .filter(|entry| entry.prefix == prefix_lower)
+            .map(|entry| {
+                let mut plugin_settings = self
+                    .plugin_setting_defaults
+                    .get(&entry.plugin_id)
+                    .cloned()
+                    .unwrap_or_default();
+                plugin_settings.extend(load_plugin_settings(&entry.plugin_id));
+                let subtitle = if entry.subtitle.is_empty() {
+                    format!("插件 · {} · 参数: {arg}", entry.plugin_name)
+                } else {
+                    format!("{} · 参数: {arg}", entry.subtitle)
+                };
+                SearchResult {
+                    item: LauncherItem {
+                        id: entry.id,
+                        title: format!("{} · {arg}", entry.title),
+                        subtitle,
+                        description: format!("来自已安装插件「{}」。", entry.plugin_name),
+                        group: "插件".to_owned(),
+                        icon_text: "插".to_owned(),
+                        icon_kind: match entry.action {
+                            PluginActionSpec::OpenUrl(_) => "web",
+                            PluginActionSpec::CopyText(_) => "clipboard",
+                            PluginActionSpec::FillQuery(_) => "convert",
+                        }
+                        .to_owned(),
+                        accent: 3,
+                        shortcut: entry.prefix.clone(),
+                        icon: None,
+                        is_header: false,
+                    },
+                    action: plugin_action_to_action(&entry.action, arg, &plugin_settings),
+                    plugin_id: Some(entry.plugin_id.clone()),
+                    telemetry_id: None,
+                }
+            })
+            .collect();
+        (!results.is_empty()).then_some(results)
+    }
+
+    fn clipboard_prefix_search(&self, query: &str) -> Option<Vec<SearchResult>> {
+        if !self.clipboard_enabled || self.clipboard_entries.is_empty() {
+            return None;
+        }
+        let trimmed = query.trim();
+        let lower = trimmed.to_lowercase();
+        let filter = if matches!(
+            lower.as_str(),
+            "clip" | "clipboard" | "jqb" | "jtb" | "剪贴板" | "剪切板"
+        ) {
+            ""
+        } else {
+            let rest = lower
+                .strip_prefix("clip ")
+                .or_else(|| lower.strip_prefix("clipboard "))
+                .or_else(|| lower.strip_prefix("jqb "))
+                .or_else(|| lower.strip_prefix("jtb "))
+                .or_else(|| trimmed.strip_prefix("剪贴板 "))
+                .or_else(|| trimmed.strip_prefix("剪切板 "))?;
+            rest.trim()
+        };
+        Some(self.clipboard_results(filter, 100))
+    }
+
+    fn clipboard_results(&self, filter: &str, limit: usize) -> Vec<SearchResult> {
+        let terms = filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let mut results = self
+            .clipboard_entries
+            .iter()
+            .filter(|entry| {
+                let text = entry.text.to_lowercase();
+                terms.iter().all(|term| text.contains(term))
+            })
+            .map(|entry| (entry, self.pinned_clipboard.contains(&entry.sequence)))
+            .collect::<Vec<_>>();
+        results.sort_by_key(|(entry, pinned)| (!*pinned, std::cmp::Reverse(entry.sequence)));
+        results
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(index, (entry, pinned))| clipboard_result(entry, index, pinned))
+            .collect()
+    }
+
+    fn window_process_prefix_search_with_settings(
+        &self,
+        query: &str,
+        settings: &AppSettings,
+    ) -> Option<Vec<SearchResult>> {
+        let trimmed = query.trim();
+        let lower = trimmed.to_lowercase();
+        let (commands, filter, sort_by_match) = if lower == "win" || trimmed == "窗口" {
+            if !settings.plugins.windows {
+                return None;
+            }
+            (&self.windows, "", false)
+        } else if let Some(rest) = lower.strip_prefix("win ") {
+            if !settings.plugins.windows {
+                return None;
+            }
+            (&self.windows, rest.trim(), false)
+        } else if let Some(rest) = trimmed.strip_prefix("窗口 ") {
+            if !settings.plugins.windows {
+                return None;
+            }
+            (&self.windows, rest.trim(), false)
+        } else if lower == "kill" || lower == "process" {
+            if !settings.plugins.processes {
+                return None;
+            }
+            (&self.processes, "", true)
+        } else if let Some(rest) = lower.strip_prefix("kill ") {
+            if !settings.plugins.processes {
+                return None;
+            }
+            (&self.processes, rest.trim(), true)
+        } else {
+            if !settings.plugins.processes {
+                return None;
+            }
+            let rest = lower.strip_prefix("process ")?;
+            (&self.processes, rest.trim(), true)
+        };
+        let filter = filter.to_lowercase();
+        let mut ranked: Vec<(i32, SearchResult)> = commands
+            .iter()
+            .filter(|command| !matches!(command.action, Action::Layout(..)))
+            .filter_map(|command| {
+                let score = if filter.is_empty() {
+                    0
+                } else if sort_by_match {
+                    // Process names get the crate's exact/prefix/token ranking
+                    // instead of a plain substring test.
+                    pipit_processes::match_process(&command.item.title, &filter)?
+                } else if command.item.title.to_lowercase().contains(&filter)
+                    || command
+                        .keywords
+                        .iter()
+                        .any(|keyword| keyword.to_lowercase().contains(&filter))
+                {
+                    0
+                } else {
+                    return None;
+                };
+                Some((
+                    score,
+                    SearchResult {
+                        item: command.item.clone(),
+                        action: command.action.clone(),
+                        plugin_id: None,
+                        telemetry_id: command.telemetry_id.clone(),
+                    },
+                ))
+            })
+            .collect();
+        if sort_by_match {
+            ranked.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then(left.1.item.id.cmp(&right.1.item.id))
+            });
+        }
+        Some(
+            ranked
+                .into_iter()
+                .take(80)
+                .map(|(_, result)| result)
+                .collect(),
+        )
+    }
+
+    fn quicklink_search(&self, query: &str) -> Option<Vec<SearchResult>> {
+        let trimmed = query.trim();
+        if let Some((keyword, argument)) = trimmed.split_once(char::is_whitespace)
+            && let Some(result) = self.keyword_quicklink_result(keyword, argument.trim())
+        {
+            return Some(vec![result]);
+        }
+        if let Some(result) = self.keyword_quicklink_result(trimmed, "") {
+            return Some(vec![result]);
+        }
+        match quicklinks::parse_link_command(query)? {
+            LinkCommand::List => Some(self.quicklink_results("")),
+            LinkCommand::Edit => self.quicklinks.path().map(|path| {
+                vec![SearchResult {
+                    item: LauncherItem {
+                        id: u64::MAX - 4,
+                        title: "打开快捷链接配置文件".to_owned(),
+                        subtitle: path.display().to_string(),
+                        description: "编辑 quicklinks.tsv 后重新打开 Pipit 即可载入；每行格式为 keyword<TAB>title<TAB>https://...{query}。".to_owned(),
+                        group: "快捷链接".to_owned(),
+                        icon_text: "链".to_owned(),
+                        icon_kind: "link".to_owned(),
+                        accent: 4,
+                        shortcut: String::new(),
+                        icon: None,
+                        is_header: false,
+                    },
+                    action: Action::OpenQuickLinksFile,
+                    plugin_id: None,
+                    telemetry_id: Some("builtin.web".to_owned()),
+                }]
+            }),
+            LinkCommand::Add {
+                keyword,
+                title,
+                url_template,
+            } => Some(vec![SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 5,
+                    title: format!("保存快捷链接 {keyword}"),
+                    subtitle: "写入 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv".to_owned(),
+                    description: "将当前关键词和 URL 模板保存为个人快捷链接。关键词仅允许英文字母、数字、下划线和连字符。".to_owned(),
+                    group: "快捷链接".to_owned(),
+                    icon_text: "链".to_owned(),
+                    icon_kind: "link".to_owned(),
+                    accent: 4,
+                    shortcut: "保存".to_owned(),
+                    icon: None,
+                    is_header: false,
+                },
+                action: Action::QuickLinkAdd {
+                    keyword,
+                    title,
+                    url_template,
+                },
+                plugin_id: None,
+                telemetry_id: Some("builtin.web".to_owned()),
+            }]),
+            LinkCommand::Remove(keyword) => {
+                let exists = self
+                    .quicklinks
+                    .entries()
+                    .iter()
+                    .any(|link| link.keyword == keyword);
+                exists.then(|| {
+                    vec![SearchResult {
+                        item: LauncherItem {
+                            id: u64::MAX - 6,
+                            title: format!("删除快捷链接 {keyword}"),
+                            subtitle: "从 quicklinks.tsv 中移除".to_owned(),
+                            description: "删除后可用 link add 重新添加。".to_owned(),
+                            group: "快捷链接".to_owned(),
+                            icon_text: "删".to_owned(),
+                            icon_kind: "link".to_owned(),
+                            accent: 1,
+                            shortcut: "删除".to_owned(),
+                            icon: None,
+                            is_header: false,
+                        },
+                        action: Action::QuickLinkRemove(keyword),
+                        plugin_id: None,
+                        telemetry_id: Some("builtin.web".to_owned()),
+                    }]
+                })
+            }
+        }
+    }
+
+    fn quicklink_results(&self, filter: &str) -> Vec<SearchResult> {
+        let filter = filter.to_lowercase();
+        self.quicklinks
+            .entries()
+            .iter()
+            .filter(|link| {
+                filter.is_empty()
+                    || link.keyword.to_lowercase().contains(&filter)
+                    || link.title.to_lowercase().contains(&filter)
+            })
+            .enumerate()
+            .map(|(index, link)| quicklink_result(link, "", index))
+            .chain(std::iter::once(SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 7,
+                    title: "编辑快捷链接".to_owned(),
+                    subtitle: "打开 quicklinks.tsv".to_owned(),
+                    description: "快捷链接保存在本地文本文件中，不需要账号或网络。".to_owned(),
+                    group: "快捷链接".to_owned(),
+                    icon_text: "+".to_owned(),
+                    icon_kind: "link".to_owned(),
+                    accent: 0,
+                    shortcut: String::new(),
+                    icon: None,
+                    is_header: false,
+                },
+                action: self
+                    .quicklinks
+                    .path()
+                    .map_or(Action::ConfirmQuit, |_| Action::OpenQuickLinksFile),
+                plugin_id: None,
+                telemetry_id: Some("builtin.web".to_owned()),
+            }))
+            .collect()
+    }
+
+    fn keyword_quicklink_result(&self, word: &str, argument: &str) -> Option<SearchResult> {
+        self.quicklinks
+            .entries()
+            .iter()
+            .find(|link| link.keyword.eq_ignore_ascii_case(word))
+            .map(|link| quicklink_result(link, argument, 0))
+    }
+}
+
+fn about_result() -> SearchResult {
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 33,
+            title: "关于 Pipit".to_owned(),
+            subtitle: "版本、开源许可与 Slint 署名".to_owned(),
+            description: "打开 About 窗口，可查看版本并访问 Slint 官网。".to_owned(),
+            group: "Pipit".to_owned(),
+            icon_text: "P".to_owned(),
+            icon_kind: "about".to_owned(),
+            accent: 0,
+            shortcut: "打开".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::ShowAbout,
+        plugin_id: None,
+        telemetry_id: Some("builtin.pipit".to_owned()),
+    }
+}
+
+fn direct_target_result(query: &str) -> Option<SearchResult> {
+    let trimmed = query.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        return Some(SearchResult {
+            item: LauncherItem {
+                id: u64::MAX - 30,
+                title: "打开链接".to_owned(),
+                subtitle: trimmed.to_owned(),
+                description: "按 Enter 用默认浏览器打开这个链接。".to_owned(),
+                group: "网页".to_owned(),
+                icon_text: "web".to_owned(),
+                icon_kind: "web".to_owned(),
+                accent: 5,
+                shortcut: "打开".to_owned(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::OpenUri(trimmed.to_owned()),
+            plugin_id: None,
+            telemetry_id: Some("builtin.web".to_owned()),
+        });
+    }
+
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() && path.exists() {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_owned());
+        return Some(SearchResult {
+            item: LauncherItem {
+                id: u64::MAX - 31,
+                title: name,
+                subtitle: trimmed.to_owned(),
+                description: "按 Enter 打开这个路径。".to_owned(),
+                group: "路径".to_owned(),
+                icon_text: "路".to_owned(),
+                icon_kind: if path.is_dir() { "folder" } else { "file" }.to_owned(),
+                accent: 3,
+                shortcut: "打开".to_owned(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::OpenPath(path.to_path_buf()),
+            plugin_id: None,
+            telemetry_id: Some("builtin.files".to_owned()),
+        });
+    }
+
+    None
+}
+
+fn is_low_value_home_app(name: &str, group: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let group = group.trim().to_lowercase();
+    const ADMIN_GROUPS: &[&str] = &["administrative tools", "system tools", "windows tools"];
+    const ADMIN_NAMES: &[&str] = &[
+        "administrative tools",
+        "component services",
+        "computer management",
+        "character map",
+        "odbc data sources",
+        "performance monitor",
+        "resource monitor",
+        "system information",
+        "task scheduler",
+        "windows memory diagnostic",
+    ];
+    ADMIN_GROUPS.iter().any(|value| group == *value)
+        || ADMIN_NAMES.iter().any(|value| name == *value)
+}
+
+fn rank_adjust(result: &SearchResult) -> i64 {
+    match &result.action {
+        Action::OpenPath(path) => {
+            if path.extension().is_some_and(|extension| {
+                matches!(
+                    extension.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "exe" | "msi" | "lnk" | "url" | "appref-ms"
+                )
+            }) || path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_string_lossy().to_ascii_lowercase().as_str(),
+                        "start menu" | "programs" | "desktop"
+                    )
+                })
+            {
+                90
+            } else if result.item.group == "应用" {
+                160
+            } else {
+                0
+            }
+        }
+        Action::Launch(_) => 140,
+        Action::FocusWindow(_) => -700,
+        Action::TerminateProcess { .. } => -900,
+        _ => 0,
+    }
+}
+
+fn quality_bonus(result: &SearchResult) -> i64 {
+    if result.item.group == "应用" {
+        300
+    } else if result.item.group == "系统" {
+        450
+    } else if matches!(
+        result.action,
+        Action::OpenPath(_) | Action::Launch(_) | Action::OpenUri(_)
+    ) {
+        120
+    } else if matches!(
+        result.action,
+        Action::FocusWindow(_) | Action::TerminateProcess { .. }
+    ) {
+        0
+    } else {
+        260
+    }
+}
+
+fn is_home_app(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    const CURATED: &[&str] = &[
+        "visual studio code",
+        "cursor",
+        "zed",
+        "sublime text",
+        "notepad++",
+        "intellij idea",
+        "pycharm",
+        "webstorm",
+        "goland",
+        "rustrover",
+        "android studio",
+        "google chrome",
+        "microsoft edge",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "wechat",
+        "微信",
+        "qq",
+        "telegram",
+        "discord",
+        "slack",
+        "zoom",
+        "feishu",
+        "飞书",
+        "dingtalk",
+        "钉钉",
+        "spotify",
+        "网易云音乐",
+        "qq音乐",
+        "potplayer",
+        "vlc",
+        "obs studio",
+        "steam",
+        "microsoft word",
+        "microsoft excel",
+        "microsoft powerpoint",
+        "wps office",
+        "wps",
+        "notion",
+        "obsidian",
+        "typora",
+        "onenote",
+        "figma",
+        "photoshop",
+        "illustrator",
+        "blender",
+        "windows terminal",
+        "terminal",
+        "git bash",
+        "docker desktop",
+        "postman",
+        "insomnia",
+        "dbeaver",
+        "navicat",
+        "clash verge",
+        "clash for windows",
+        "v2rayn",
+        "antigravity",
+        "bitwarden",
+        "1password",
+        "everything",
+        "powertoys",
+        "notepad",
+        "calculator",
+        "task manager",
+    ];
+    CURATED.iter().any(|value| name == *value)
+}
+
+fn quicklink_result(link: &QuickLink, argument: &str, index: usize) -> SearchResult {
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 100 - index as u64,
+            title: link.title.clone(),
+            subtitle: format!("快捷链接 · {}", link.keyword),
+            description: format!(
+                "{}\n搜索参数：{}",
+                link.url_template,
+                if argument.is_empty() {
+                    "（无）"
+                } else {
+                    argument
+                }
+            ),
+            group: "快捷链接".to_owned(),
+            icon_text: "链".to_owned(),
+            icon_kind: "link".to_owned(),
+            accent: 4,
+            shortcut: "搜索".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::OpenUri(quicklinks::expand_template(&link.url_template, argument)),
+        plugin_id: None,
+        telemetry_id: Some("builtin.web".to_owned()),
+    }
+}
+
+fn clipboard_result(entry: &ClipboardEntry, index: usize, pinned: bool) -> SearchResult {
+    let collapsed = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = truncate_chars(&collapsed, 72);
+    let char_count = entry.text.chars().count();
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 2_000 - index as u64,
+            title: snippet,
+            subtitle: if pinned {
+                "剪贴板历史 · 已固定 · Enter 复制"
+            } else {
+                "剪贴板历史 · Enter 复制"
+            }
+            .to_owned(),
+            description: format!(
+                "本次会话最近复制的文本，共 {char_count} 个字符。内容仅保存在 Pipit 内存中，退出后自动清空。"
+            ),
+            group: "剪贴板".to_owned(),
+            icon_text: if pinned {
+                "钉".to_owned()
+            } else {
+                "剪".to_owned()
+            },
+            icon_kind: "clipboard".to_owned(),
+            accent: 4,
+            shortcut: "复制".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::CopyClipboardEntry(entry.sequence),
+        plugin_id: None,
+        telemetry_id: Some("builtin.clipboard".to_owned()),
+    }
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let prefix = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn prefixed_web_search(query: &str) -> Option<SearchResult> {
+    let (prefix, remainder) = query.split_once(char::is_whitespace)?;
+    let query = remainder.trim();
+    if query.is_empty() {
+        return None;
+    }
+
+    let (engine, base_url, description) = match prefix.to_ascii_lowercase().as_str() {
+        "g" => (
+            "Google",
+            "https://www.google.com/search?q=",
+            "Google 网页搜索",
+        ),
+        "b" => (
+            "Edge (Bing)",
+            "https://www.bing.com/search?q=",
+            "Bing 网页搜索",
+        ),
+        "bd" => ("百度", "https://www.baidu.com/s?wd=", "百度网页搜索"),
+        "gh" => (
+            "GitHub",
+            "https://github.com/search?type=repositories&q=",
+            "GitHub 仓库搜索",
+        ),
+        "yt" => (
+            "YouTube",
+            "https://www.youtube.com/results?search_query=",
+            "YouTube 视频搜索",
+        ),
+        "w" => (
+            "维基百科",
+            "https://zh.wikipedia.org/w/index.php?search=",
+            "中文维基百科搜索",
+        ),
+        _ => return None,
+    };
+    Some(web_search_result_with_id(
+        u64::MAX - 2,
+        query,
+        engine,
+        base_url,
+        description,
+    ))
+}
+
+fn enabled_web_search_results(
+    query: &str,
+    web: &crate::settings::WebSearchSettings,
+) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let engines = [
+        (
+            web.edge_bing,
+            "Edge (Bing)",
+            "https://www.bing.com/search?q=",
+            "Bing 网页搜索",
+        ),
+        (
+            web.google,
+            "Google",
+            "https://www.google.com/search?q=",
+            "Google 网页搜索",
+        ),
+        (
+            web.baidu,
+            "百度",
+            "https://www.baidu.com/s?wd=",
+            "百度网页搜索",
+        ),
+        (
+            web.github,
+            "GitHub",
+            "https://github.com/search?type=repositories&q=",
+            "GitHub 仓库搜索",
+        ),
+        (
+            web.wiki,
+            "维基百科",
+            "https://zh.wikipedia.org/w/index.php?search=",
+            "中文维基百科搜索",
+        ),
+    ];
+    for (idx, (enabled, engine, url, desc)) in engines.into_iter().enumerate() {
+        if enabled {
+            out.push(web_search_result_with_id(
+                u64::MAX - 200 - idx as u64,
+                query,
+                engine,
+                url,
+                desc,
+            ));
+        }
+    }
+    out
+}
+
+/// 查询停在 FillQuery 前缀上但还没有参数时的提示行。
+fn fill_query_hint_result(prefix: &str) -> SearchResult {
+    let hint = prefix.trim_end();
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 60,
+            title: format!("继续输入参数：{hint} …"),
+            subtitle: "已填充工具前缀 · 输入内容后按 Enter 执行".to_owned(),
+            description: "该工具需要参数才能执行。".to_owned(),
+            group: "开发工具".to_owned(),
+            icon_text: "换".to_owned(),
+            icon_kind: "convert".to_owned(),
+            accent: 5,
+            shortcut: String::new(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::FillQuery(prefix.to_owned()),
+        plugin_id: None,
+        telemetry_id: Some("builtin.transforms".to_owned()),
+    }
+}
+
+fn web_search_result_with_id(
+    id: u64,
+    query: &str,
+    engine: &str,
+    base_url: &str,
+    description: &str,
+) -> SearchResult {
+    let encoded = percent_encode(query);
+    SearchResult {
+        item: LauncherItem {
+            id,
+            title: format!("用 {engine} 搜索 “{query}”"),
+            subtitle: format!("{description} · 使用默认浏览器"),
+            description: format!(
+                "在默认浏览器中打开 {engine} 搜索。查询只发送给你主动选择的搜索引擎。"
+            ),
+            group: "网页".to_owned(),
+            icon_text: "搜".to_owned(),
+            icon_kind: "web".to_owned(),
+            accent: 5,
+            shortcut: "搜索".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::OpenUri(format!("{base_url}{encoded}")),
+        plugin_id: None,
+        telemetry_id: Some("builtin.web".to_owned()),
+    }
+}
+
+fn plugin_action_to_action(
+    spec: &PluginActionSpec,
+    argument: &str,
+    settings: &std::collections::HashMap<String, String>,
+) -> Action {
+    match spec {
+        PluginActionSpec::OpenUrl(template) => {
+            Action::OpenUri(expand_plugin_template(template, argument, settings, true))
+        }
+        PluginActionSpec::CopyText(text) => {
+            Action::CopyText(expand_plugin_template(text, argument, settings, false))
+        }
+        PluginActionSpec::FillQuery(prefix) => {
+            Action::FillQuery(expand_plugin_template(prefix, argument, settings, false))
+        }
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+const SYSTEM_SETTINGS_ID_BASE: u64 = u64::MAX - 30_000;
+
+/// Injects the searchable settings catalog of the plugin for this operating
+/// system. All platform selection happens in `pipit_system_settings::active()`.
+fn add_system_settings_pages(commands: &mut Vec<Command>) {
+    let Some(plugin) = pipit_system_settings::active() else {
+        return;
+    };
+    for (index, page) in plugin.settings.iter().enumerate() {
+        let action = Action::OpenUri(page.uri.to_owned());
+        let icon_kind = semantic_icon_for_command("系统设置", &action).to_owned();
+        let icon_text = page
+            .title
+            .chars()
+            .next()
+            .map(|character| character.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "设".to_owned());
+        commands.push(Command::new(
+            LauncherItem {
+                id: SYSTEM_SETTINGS_ID_BASE - index as u64,
+                title: page.title.to_owned(),
+                subtitle: page.subtitle.to_owned(),
+                description: format!(
+                    "打开{}中的“{}”页面。所有设置都在本机系统完成。",
+                    plugin.platform_label, page.title
+                ),
+                group: "系统设置".to_owned(),
+                icon_text,
+                icon_kind,
+                accent: (index % 6) as u8,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action,
+            page.keywords
+                .iter()
+                .map(|keyword| (*keyword).to_owned())
+                .collect(),
+            page.priority,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add(
+    commands: &mut Vec<Command>,
+    id: u64,
+    title: &'static str,
+    subtitle: &'static str,
+    description: &'static str,
+    group: &'static str,
+    icon_text: &'static str,
+    accent: u8,
+    action: Action,
+    keywords: &[&'static str],
+    priority: u8,
+) {
+    let icon_kind = semantic_icon_for_command(group, &action);
+    commands.push(Command::new(
+        LauncherItem {
+            id,
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+            description: description.to_owned(),
+            group: group.to_owned(),
+            icon_text: icon_text.to_owned(),
+            icon_kind: icon_kind.to_owned(),
+            accent,
+            shortcut: String::new(),
+            icon: None,
+            is_header: false,
+        },
+        action,
+        keywords
+            .iter()
+            .map(|keyword| (*keyword).to_owned())
+            .collect(),
+        priority,
+    ));
+}
+
+/// 把内置能力的 group 归类成稳定的遥测 ID。
+///
+/// 内置能力不是 `.pipitpkg` 包，没有 `plugin_id`；没有这个映射，
+/// 性能面板里它们的调用数与耗时永远是 0。
+fn telemetry_id_for_group(group: &str) -> Option<String> {
+    let id = match group {
+        "应用" => "builtin.apps",
+        "文件" | "路径" => "builtin.files",
+        "文件夹" => "builtin.folders",
+        "计算" => "builtin.calculator",
+        "换算" => "builtin.units",
+        "转换" | "开发工具" => "builtin.transforms",
+        "文件内容" => "builtin.content",
+        "窗口" | "窗口管理" => "builtin.windows",
+        "进程" => "builtin.processes",
+        "剪贴板" => "builtin.clipboard",
+        "网页" | "快捷链接" => "builtin.web",
+        "系统" | "电源" => "builtin.system",
+        "Pipit" | "设置" => "builtin.pipit",
+        _ => return None,
+    };
+    Some(id.to_owned())
+}
+
+/// 内置能力的遥测行：(id, 显示名, kind, enabled)。
+///
+/// 与 `telemetry_id_for_group` 保持一致，用于性能面板列出内置能力。
+pub fn builtin_telemetry_meta() -> Vec<(String, String, String, bool)> {
+    [
+        ("builtin.apps", "应用搜索"),
+        ("builtin.files", "文件搜索"),
+        ("builtin.folders", "文件夹"),
+        ("builtin.content", "文件内容搜索"),
+        ("builtin.calculator", "计算器"),
+        ("builtin.units", "单位换算"),
+        ("builtin.transforms", "转换工具"),
+        ("builtin.web", "网页与快捷链接"),
+        ("builtin.clipboard", "剪贴板历史"),
+        ("builtin.windows", "窗口管理"),
+        ("builtin.processes", "进程管理"),
+        ("builtin.system", "系统与电源"),
+        ("builtin.pipit", "Pipit 命令"),
+    ]
+    .into_iter()
+    .map(|(id, name)| (id.to_owned(), name.to_owned(), "内置".to_owned(), true))
+    .collect()
+}
+
+fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
+    match action {
+        Action::OpenSettings => "settings",
+        Action::OpenMonitor => "monitor",
+        Action::ShowAbout => "about",
+        Action::RefreshFileIndex | Action::OpenSearchFoldersFile => "folder",
+        Action::OpenDataFolder => "folder",
+        Action::OpenQuickLinksFile => "link",
+        Action::FillQuery(_) => "convert",
+        Action::FillSearchQuery(_) | Action::DeleteSearchHistory(_) => "search",
+        Action::EnableClipboard
+        | Action::EnableClipboardPersistent
+        | Action::DisableClipboard
+        | Action::ClearClipboard
+        | Action::ClearPinnedClipboard => "clipboard",
+        Action::LockWorkstation
+        | Action::SleepSystem
+        | Action::RestartSystem
+        | Action::PowerOffSystem
+        | Action::LogOffUser
+        | Action::ConfirmQuit => "power",
+        Action::OpenRecycleBin | Action::EmptyRecycleBin => "folder",
+        Action::Launch(program) => {
+            if program.eq_ignore_ascii_case("calc.exe") {
+                "calc"
+            } else if program.eq_ignore_ascii_case("explorer.exe") {
+                "folder"
+            } else if program.eq_ignore_ascii_case("powershell.exe") {
+                "command"
+            } else if program.eq_ignore_ascii_case("taskmgr.exe") {
+                "process"
+            } else if program.eq_ignore_ascii_case("control.exe") {
+                "settings"
+            } else {
+                "app"
+            }
+        }
+        _ => match group {
+            "文件夹" => "folder",
+            "电源" => "power",
+            "系统" => "settings",
+            "系统设置" => "settings",
+            "快捷链接" => "link",
+            "网页" => "web",
+            "应用" => "app",
+            "开发工具" => "convert",
+            "插件" => "command",
+            _ => "command",
+        },
+    }
+}
+
+fn command_allowed_in_home(command: &Command, settings: &AppSettings) -> bool {
+    match command.item.group.as_str() {
+        "应用" => settings.suggestions.builtin_tools,
+        "系统" | "电源" => settings.suggestions.system_commands,
+        "系统设置" => settings.suggestions.system_commands,
+        "文件夹" => settings.suggestions.folders,
+        "Pipit" | "快捷链接" => settings.suggestions.pipit_commands,
+        "开发工具" => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        Action, AppEntry, Catalog, ClipboardEntry, FileEntry, PluginActionSpec, ProcessEntry,
+        QuickLink, WindowEntry, WindowLayout, plugin_action_to_action,
+    };
+    use crate::frecency::Frecency;
+    use crate::settings::AppSettings;
+
+    #[test]
+    fn empty_query_lists_real_commands_with_quit_last() {
+        let catalog = Catalog::new();
+        let results = catalog.search("");
+
+        assert!(results.len() >= 10);
+        assert_eq!(results[0].item.title, "打开记事本");
+        assert!(matches!(
+            results.last().unwrap().action,
+            Action::ConfirmQuit
+        ));
+    }
+
+    #[test]
+    fn home_suggestions_prioritize_installed_apps() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: 42,
+            name: "Zed".into(),
+            path: PathBuf::from(r"C:\Zed.exe"),
+            group: "Test".into(),
+            icon: None,
+        }]);
+
+        let results = catalog.home_suggestions(&Frecency::default());
+
+        assert_eq!(results.len(), 10);
+        assert_eq!(results[0].item.title, "Zed");
+    }
+
+    #[test]
+    fn title_prefix_wins_and_keywords_match_english_or_chinese() {
+        let catalog = Catalog::new();
+
+        assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
+        assert_eq!(catalog.search("显示设置")[0].item.title, "显示设置");
+        assert_eq!(catalog.search("wifi")[0].item.title, "网络和 Internet");
+    }
+
+    #[test]
+    fn pinyin_initials_and_full_pinyin_match_chinese_titles() {
+        let catalog = Catalog::new();
+
+        let by_initials = catalog.search("jsb");
+        assert!(
+            by_initials
+                .iter()
+                .any(|result| result.item.title == "打开记事本")
+        );
+        let by_full = catalog.search("jishiben");
+        assert!(
+            by_full
+                .iter()
+                .any(|result| result.item.title == "打开记事本")
+        );
+        let by_shortcut = catalog.search("jsq");
+        assert!(
+            by_shortcut
+                .iter()
+                .any(|result| result.item.title == "打开计算器")
+        );
+    }
+
+    #[test]
+    fn system_power_and_cleanup_commands_are_searchable() {
+        let catalog = Catalog::new();
+
+        assert!(matches!(
+            catalog.search("清空回收站")[0].action,
+            Action::EmptyRecycleBin
+        ));
+        assert!(matches!(
+            catalog.search("sleep")[0].action,
+            Action::SleepSystem
+        ));
+        assert!(matches!(
+            catalog.search("重启")[0].action,
+            Action::RestartSystem
+        ));
+        assert!(matches!(
+            catalog.search("shutdown")[0].action,
+            Action::PowerOffSystem
+        ));
+        assert!(matches!(
+            catalog
+                .search("注销")
+                .into_iter()
+                .find(|result| matches!(result.action, Action::LogOffUser))
+                .map(|result| result.action)
+                .expect("log off command should be present"),
+            Action::LogOffUser
+        ));
+    }
+
+    #[test]
+    fn pinyin_initials_outrank_noisy_file_names() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: (1_u64 << 63) | 7,
+            name: "微信".into(),
+            path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\WeChat.lnk"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+        catalog.set_files(vec![super::FileEntry {
+            id: (1_u64 << 63) | 8,
+            name: "wxid_demo".into(),
+            path: PathBuf::from(r"C:\Users\Test\Documents\wxid_demo"),
+            group: "Documents".into(),
+            is_directory: true,
+            icon: None,
+        }]);
+
+        let results = catalog.search("wx");
+
+        assert_eq!(results[0].item.title, "微信");
+    }
+
+    #[test]
+    fn short_latin_query_does_not_match_chinese_names_via_pinyin_noise() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![
+            FileEntry {
+                id: 2001,
+                name: "视频".into(),
+                path: PathBuf::from(r"C:\Users\Test\Videos\视频"),
+                group: "Videos".into(),
+                is_directory: true,
+                icon: None,
+            },
+            FileEntry {
+                id: 2002,
+                name: "无标题视频 2023-11-18T122353".into(),
+                path: PathBuf::from(r"C:\Users\Test\Videos\无标题视频 2023-11-18T122353"),
+                group: "Videos".into(),
+                is_directory: true,
+                icon: None,
+            },
+            FileEntry {
+                id: 2003,
+                name: "图片视频备份".into(),
+                path: PathBuf::from(r"C:\Users\Test\Videos\图片视频备份"),
+                group: "Videos".into(),
+                is_directory: true,
+                icon: None,
+            },
+            FileEntry {
+                id: 2004,
+                name: "Pic".into(),
+                path: PathBuf::from(r"C:\Users\Test\Pictures\Pic"),
+                group: "Pictures".into(),
+                is_directory: true,
+                icon: None,
+            },
+            FileEntry {
+                id: 2005,
+                name: "Pipit验证文件".into(),
+                path: PathBuf::from(r"C:\Users\Test\Downloads\Pipit验证文件.txt"),
+                group: "Downloads".into(),
+                is_directory: false,
+                icon: None,
+            },
+        ]);
+
+        let titles = catalog
+            .search("pi")
+            .into_iter()
+            .map(|result| result.item.title)
+            .collect::<Vec<_>>();
+
+        assert!(
+            titles.iter().any(|title| title == "Pic"),
+            "英文名 Pic 仍应命中: {titles:?}"
+        );
+        assert!(
+            titles.iter().any(|title| title == "Pipit验证文件"),
+            "含英文前缀的名字仍应命中: {titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title == "视频"),
+            "pi 不应通过 shipin 命中「视频」: {titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title == "图片视频备份"),
+            "pi 不应通过 tupianshipin 命中「图片视频备份」: {titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title.starts_with("无标题视频")),
+            "pi 不应命中「无标题视频」: {titles:?}"
+        );
+
+        // 真正的拼音查询仍然可用。
+        assert!(
+            catalog
+                .search("shipin")
+                .iter()
+                .any(|result| result.item.title == "视频")
+        );
+        assert!(
+            catalog
+                .search("sp")
+                .iter()
+                .any(|result| result.item.title == "视频")
+        );
+    }
+
+    #[test]
+    fn window_results_rank_below_launchable_matches() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: (1_u64 << 63) | 9,
+            name: "Webex".into(),
+            path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Webex.lnk"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+        catalog.set_windows(vec![WindowEntry {
+            hwnd: 5,
+            title: "web".into(),
+            process_name: "web.exe".into(),
+        }]);
+
+        let results = catalog.search("web");
+
+        assert_eq!(results[0].item.title, "Webex");
+    }
+
+    #[test]
+    fn all_terms_must_match() {
+        let catalog = Catalog::new();
+        assert!(
+            catalog
+                .search("系统 蓝牙")
+                .iter()
+                .any(|result| result.item.title == "蓝牙和设备")
+        );
+        let fallback = catalog.search("蓝牙 记事本");
+        assert!(!fallback.is_empty());
+        assert!(fallback.iter().all(|item| item.item.group == "网页"));
+    }
+
+    #[test]
+    fn calculator_result_is_first_and_uses_copy_action() {
+        let catalog = Catalog::new();
+        let results = catalog.search("(12 + 8) * 3");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.title, "= 60");
+        assert_eq!(results[0].action, Action::CopyText("60".into()));
+    }
+
+    #[test]
+    fn web_prefixes_encode_unicode_and_return_one_action() {
+        let catalog = Catalog::new();
+        let results = catalog.search("g 你好 世界");
+
+        assert_eq!(results.len(), 1);
+        match &results[0].action {
+            Action::OpenUri(url) => {
+                assert_eq!(
+                    url,
+                    "https://www.google.com/search?q=%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pasted_urls_and_absolute_paths_open_directly() {
+        let catalog = Catalog::new();
+
+        let url = catalog.search("https://example.com/docs?q=1");
+        assert_eq!(url.len(), 1);
+        assert_eq!(
+            url[0].action,
+            Action::OpenUri("https://example.com/docs?q=1".into())
+        );
+
+        let temp = std::env::temp_dir();
+        let path = temp.display().to_string();
+        let direct = catalog.search(&path);
+        assert_eq!(direct.len(), 1);
+        assert!(matches!(direct[0].action, Action::OpenPath(_)));
+    }
+
+    #[test]
+    fn installed_apps_are_searchable_and_keep_their_open_action() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: (1_u64 << 63) | 42,
+            name: "Visual Studio Code".into(),
+            path: PathBuf::from(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk",
+            ),
+            group: "Development".into(),
+            icon: None,
+        }]);
+
+        let results = catalog.search("visual studio");
+        assert_eq!(results[0].item.title, "Visual Studio Code");
+        assert!(matches!(results[0].action, Action::OpenPath(_)));
+    }
+
+    #[test]
+    fn clipboard_history_requires_opt_in_and_supports_clip_prefix() {
+        let mut catalog = Catalog::new();
+        assert!(
+            catalog
+                .search("clip")
+                .iter()
+                .all(|result| result.item.group != "剪贴板")
+        );
+
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![ClipboardEntry {
+            sequence: 1,
+            text: "first copied value".into(),
+        }]);
+        let results = catalog.search("clip copied");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.group, "剪贴板");
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
+    }
+
+    #[test]
+    fn exact_keyword_commands_beat_apps_with_a_similar_prefix() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: (1_u64 << 63) | 11,
+            name: "Clipchamp".into(),
+            path: PathBuf::from(r"C:\ProgramData\Start Menu\Programs\Clipchamp.lnk"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+
+        let results = catalog.search("clip");
+
+        assert_eq!(results[0].item.title, "开启剪贴板历史");
+    }
+
+    #[test]
+    fn clipboard_pins_survive_new_capture_order_and_can_be_removed() {
+        let mut catalog = Catalog::new();
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![
+            ClipboardEntry {
+                sequence: 1,
+                text: "first".into(),
+            },
+            ClipboardEntry {
+                sequence: 2,
+                text: "second".into(),
+            },
+        ]);
+        catalog.pin_clipboard(1);
+
+        let results = catalog.search("clip");
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
+        assert!(results[0].item.subtitle.contains("已固定"));
+
+        catalog.remove_clipboard_entry(1);
+        let results = catalog.search("clip");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(2));
+    }
+
+    #[test]
+    fn unit_conversion_is_available_without_a_network() {
+        let catalog = Catalog::new();
+        let results = catalog.search("10 km to mi");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.group, "换算");
+        assert!(matches!(results[0].action, Action::CopyText(_)));
+    }
+
+    #[test]
+    fn running_processes_are_searchable_by_name_without_prefix() {
+        let mut catalog = Catalog::new();
+        catalog.set_processes(vec![
+            ProcessEntry {
+                pid: 4242,
+                name: "chrome.exe".into(),
+            },
+            ProcessEntry {
+                pid: 5151,
+                name: "notepad.exe".into(),
+            },
+        ]);
+
+        let direct = catalog.search("chrome");
+        assert!(
+            direct
+                .iter()
+                .any(|result| result.item.group == "进程" && result.item.title == "chrome.exe"),
+            "a plain query should surface running processes: {direct:?}"
+        );
+        assert_eq!(
+            direct
+                .iter()
+                .find(|result| result.item.group == "进程")
+                .map(|result| &result.action),
+            Some(&Action::TerminateProcess {
+                pid: 4242,
+                name: "chrome.exe".into(),
+            })
+        );
+        let by_pid = catalog.search("5151");
+        assert!(
+            by_pid.iter().any(|result| {
+                result.item.group == "进程" && result.item.title == "notepad.exe"
+            })
+        );
+    }
+
+    #[test]
+    fn process_prefix_ranking_prefers_exact_name_over_substring() {
+        let mut catalog = Catalog::new();
+        catalog.set_processes(vec![
+            ProcessEntry {
+                pid: 1,
+                name: "chrome-helper.exe".into(),
+            },
+            ProcessEntry {
+                pid: 2,
+                name: "chrome.exe".into(),
+            },
+        ]);
+
+        let ranked = catalog.search("kill chrome");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].item.title, "chrome.exe");
+        assert_eq!(ranked[1].item.title, "chrome-helper.exe");
+    }
+
+    #[test]
+    fn disabled_process_plugin_hides_process_results() {
+        let mut catalog = Catalog::new();
+        catalog.set_processes(vec![ProcessEntry {
+            pid: 4242,
+            name: "chrome.exe".into(),
+        }]);
+        let mut settings = AppSettings::default();
+        settings.plugins.processes = false;
+
+        let results = catalog.search_with_settings("chrome", &Frecency::default(), &settings);
+        assert!(
+            results.iter().all(|result| result.item.group != "进程"),
+            "processes must stay hidden when builtin.processes is disabled: {results:?}"
+        );
+    }
+
+    #[test]
+    fn platform_system_settings_plugin_is_searchable_and_gated() {
+        let catalog = Catalog::new();
+        let plugin = pipit_system_settings::active().expect("system settings plugin");
+        let first = &plugin.settings[0];
+        let results = catalog.search(first.title);
+        assert!(
+            results.iter().any(|result| {
+                result.item.group == "系统设置"
+                    && result.item.title == first.title
+                    && result.action == Action::OpenUri(first.uri.to_owned())
+            }),
+            "the active platform settings catalog must be searchable: {results:?}"
+        );
+
+        let mut disabled = AppSettings::default();
+        disabled.plugins.system_settings = false;
+        let hidden = catalog.search_with_settings(first.title, &Frecency::default(), &disabled);
+        assert!(
+            hidden.iter().all(|result| result.item.group != "系统设置"),
+            "disabling the settings plugin must hide its pages: {hidden:?}"
+        );
+
+        let mut system_off = AppSettings::default();
+        system_off.plugins.system = false;
+        let still = catalog.search_with_settings(first.title, &Frecency::default(), &system_off);
+        assert!(
+            still.iter().any(|result| result.item.group == "系统设置"),
+            "builtin.system does not gate the settings plugin: {still:?}"
+        );
+    }
+
+    #[test]
+    fn every_injected_system_setting_is_searchable_by_title() {
+        let catalog = Catalog::new();
+        let plugin = pipit_system_settings::active().expect("system settings plugin");
+        for page in plugin.settings {
+            let results = catalog.search(page.title);
+            assert!(
+                results.iter().any(|result| {
+                    result.item.group == "系统设置"
+                        && result.item.title == page.title
+                        && result.action == Action::OpenUri(page.uri.to_owned())
+                }),
+                "settings page {} ({}) should be searchable by its title",
+                page.title,
+                page.id
+            );
+        }
+    }
+
+    #[test]
+    fn live_process_enumeration_feeds_search() {
+        let processes = pipit_processes::list(64);
+        assert!(
+            !processes.is_empty(),
+            "platform process enumeration must return local processes"
+        );
+        let entry = processes[0].clone();
+        let mut catalog = Catalog::new();
+        catalog.set_processes(
+            processes
+                .into_iter()
+                .map(|process| ProcessEntry {
+                    pid: process.pid,
+                    name: process.name,
+                })
+                .collect(),
+        );
+
+        let results = catalog.search(&entry.name);
+        assert!(
+            results.iter().any(|result| {
+                result.item.group == "进程"
+                    && result.action
+                        == Action::TerminateProcess {
+                            pid: entry.pid,
+                            name: entry.name.clone(),
+                        }
+            }),
+            "live process {} ({}) should be searchable: {results:?}",
+            entry.name,
+            entry.pid
+        );
+    }
+
+    #[test]
+    fn home_suggestions_are_not_flooded_by_system_settings_pages() {
+        let catalog = Catalog::new();
+        let home = catalog.home_suggestions(&Frecency::default());
+        assert_eq!(home.len(), 10);
+        assert_eq!(home[0].item.title, "打开记事本");
+        let settings_rows = home
+            .iter()
+            .filter(|result| result.item.group == "系统设置")
+            .count();
+        assert!(
+            settings_rows <= 5,
+            "home suggestions must stay at the five legacy settings entries: {home:?}"
+        );
+    }
+
+    #[test]
+    fn window_and_process_prefixes_are_explicit_and_bounded() {
+        let mut catalog = Catalog::new();
+        catalog.set_windows(vec![
+            WindowEntry {
+                hwnd: 11,
+                title: "Editor - main.rs".into(),
+                process_name: "code.exe".into(),
+            },
+            WindowEntry {
+                hwnd: 22,
+                title: "Browser - docs".into(),
+                process_name: "chrome.exe".into(),
+            },
+        ]);
+        catalog.set_processes(vec![ProcessEntry {
+            pid: 4242,
+            name: "chrome.exe".into(),
+        }]);
+
+        let windows = catalog.search("win editor");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].action, Action::FocusWindow(11));
+
+        let layout = catalog.search("maximize");
+        assert!(
+            layout
+                .iter()
+                .any(|result| result.action == Action::Layout(11, WindowLayout::Maximize))
+        );
+        assert!(
+            !layout
+                .iter()
+                .any(|result| result.action == Action::Layout(22, WindowLayout::Maximize))
+        );
+
+        let processes = catalog.search("kill chrome");
+        assert_eq!(processes.len(), 1);
+        assert_eq!(
+            processes[0].action,
+            Action::TerminateProcess {
+                pid: 4242,
+                name: "chrome.exe".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn personal_quicklinks_take_priority_over_builtin_web_prefixes() {
+        let mut catalog = Catalog::new();
+        catalog.set_quicklinks_for_test(vec![QuickLink {
+            keyword: "g".into(),
+            title: "Custom Google".into(),
+            url_template: "https://example.com/?q={query}".into(),
+        }]);
+
+        let results = catalog.search("g rust");
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].action,
+            Action::OpenUri("https://example.com/?q=rust".into())
+        );
+    }
+
+    #[test]
+    fn quicklink_commands_describe_add_edit_and_remove_actions() {
+        let mut catalog = Catalog::new();
+        catalog.set_quicklinks_for_test(vec![QuickLink {
+            keyword: "gh".into(),
+            title: "GitHub".into(),
+            url_template: "https://github.com/search?q={query}".into(),
+        }]);
+
+        assert_eq!(
+            catalog.search("link add docs https://docs.example.com/?q={query}")[0].action,
+            Action::QuickLinkAdd {
+                keyword: "docs".into(),
+                title: "docs".into(),
+                url_template: "https://docs.example.com/?q={query}".into(),
+            }
+        );
+        assert_eq!(
+            catalog.search("link remove gh")[0].action,
+            Action::QuickLinkRemove("gh".into())
+        );
+        assert_eq!(catalog.search("link")[0].item.group, "快捷链接");
+    }
+
+    #[test]
+    fn settings_gate_home_suggestions_categories_and_limit() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![FileEntry {
+            id: 900_001,
+            name: "ProjectReadme".into(),
+            path: "C:\\docs\\ProjectReadme.md".into(),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        let mut settings = AppSettings::default();
+        settings.suggestions.installed_apps = false;
+        settings.suggestions.builtin_tools = false;
+        settings.suggestions.system_commands = false;
+        settings.suggestions.folders = false;
+        settings.suggestions.pipit_commands = false;
+        settings.suggestions.recent_files = true;
+        settings.suggestions.limit = 5;
+
+        let results = catalog.home_suggestions_with_settings(&Frecency::default(), &settings);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.title, "ProjectReadme");
+
+        let mut limited = AppSettings::default();
+        limited.suggestions.limit = 4;
+        assert_eq!(
+            catalog
+                .home_suggestions_with_settings(&Frecency::default(), &limited)
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn disabling_plugins_hides_their_results_while_keeping_settings_accessible() {
+        let catalog = Catalog::new();
+        let mut settings = AppSettings::default();
+        settings.plugins.calculator = false;
+        settings.plugins.units = false;
+        settings.plugins.transforms = false;
+        settings.plugins.web_search = false;
+        settings.plugins.apps = false;
+        settings.plugins.system = false;
+
+        assert!(
+            catalog
+                .search_with_settings("1+2", &Frecency::default(), &settings)
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .search_with_settings("10 km to mi", &Frecency::default(), &settings)
+                .is_empty()
+        );
+        let settings_hit = catalog.search_with_settings("设置", &Frecency::default(), &settings);
+        assert!(
+            settings_hit
+                .iter()
+                .any(|result| result.action == Action::OpenSettings)
+        );
+    }
+
+    #[test]
+    fn chinese_shorthands_find_clipboard_and_dev_tools() {
+        let mut catalog = Catalog::new();
+        assert!(
+            catalog
+                .search("jqb")
+                .iter()
+                .any(|r| r.item.title.contains("剪贴板"))
+        );
+
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![ClipboardEntry {
+            sequence: 1,
+            text: "hello pipit".into(),
+        }]);
+        let jqb = catalog.search("jqb");
+        assert_eq!(jqb.len(), 1);
+        assert_eq!(jqb[0].item.group, "剪贴板");
+
+        let b64 = catalog.search("base64");
+        assert!(
+            b64.iter()
+                .any(|r| r.item.group == "开发工具" && matches!(r.action, Action::FillQuery(_)))
+        );
+        let kfgj = catalog.search("kfgj");
+        assert!(kfgj.iter().any(|r| r.item.group == "开发工具"));
+    }
+
+    #[test]
+    fn web_search_rows_append_below_local_hits_when_enabled() {
+        let catalog = Catalog::new();
+        let results = catalog.search("notepad");
+        assert_eq!(results[0].item.title, "打开记事本");
+        assert!(
+            results
+                .iter()
+                .any(|r| r.item.group == "网页" && r.item.title.contains("Edge (Bing)"))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| r.item.group == "网页" && r.item.title.contains("Google"))
+        );
+    }
+
+    #[test]
+    fn home_suggestions_put_actually_used_items_first() {
+        let catalog = Catalog::new();
+        let mut frecency = Frecency::default();
+        // Record usage of a low-priority command (id=20: 打开回收站).
+        frecency.record(20);
+        let home = catalog.home_suggestions(&frecency);
+        assert_eq!(home[0].item.id, 20);
+    }
+
+    #[test]
+    fn installed_pipitpkg_plugins_inject_commands_and_prefix() {
+        use crate::plugin_packages::{InstalledPlugin, parse_package};
+        let pkg = parse_package(
+            "PIPIT-PLUGIN-V1\n[plugin]\nid = com.test.docs\nname = Docs\nversion = 1.0.0\n[command.rs]\ntitle = Rust Docs\nkeywords = rust, wd\nprefix = rs\naction = open_url\nvalue = https://doc.rust-lang.org/std/?search={query}\n",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new();
+        catalog.set_installed_plugins(vec![InstalledPlugin {
+            package: pkg,
+            enabled: true,
+        }]);
+
+        let by_kw = catalog.search("rust");
+        assert!(by_kw.iter().any(|r| r.item.group == "插件"));
+
+        let by_prefix = catalog.search("rs vec");
+        assert_eq!(by_prefix.len(), 1);
+        assert_eq!(
+            by_prefix[0].action,
+            Action::OpenUri("https://doc.rust-lang.org/std/?search=vec".into())
+        );
+        assert_eq!(by_prefix[0].plugin_id.as_deref(), Some("com.test.docs"));
+    }
+
+    #[test]
+    fn files_and_folders_have_distinct_groups_and_monitor_is_searchable() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![
+            FileEntry {
+                id: 1001,
+                name: "readme.md".into(),
+                path: PathBuf::from(r"C:\docs\readme.md"),
+                group: "Docs".into(),
+                is_directory: false,
+                icon: None,
+            },
+            FileEntry {
+                id: 1002,
+                name: "docs".into(),
+                path: PathBuf::from(r"C:\docs"),
+                group: "Home".into(),
+                is_directory: true,
+                icon: None,
+            },
+        ]);
+        let hits = catalog.search("readme");
+        assert!(
+            hits.iter()
+                .any(|r| r.item.id == 1001 && r.item.group == "文件")
+        );
+        let folder_hits = catalog.search("docs");
+        assert!(
+            folder_hits
+                .iter()
+                .any(|r| r.item.id == 1002 && r.item.group == "文件夹")
+        );
+        let counts = catalog.inventory_counts();
+        assert_eq!(counts.1, 1);
+        assert_eq!(counts.2, 1);
+
+        assert!(
+            catalog
+                .search("xnjk")
+                .iter()
+                .any(|r| r.action == Action::OpenMonitor)
+        );
+    }
+
+    #[test]
+    fn fill_query_tools_hide_themselves_once_the_prefix_is_filled() {
+        let catalog = Catalog::new();
+
+        // 还没填前缀：工具项本身可见，回车可以填入前缀。
+        let discoverable = catalog.search("base64");
+        assert!(
+            discoverable
+                .iter()
+                .any(|r| matches!(r.action, Action::FillQuery(_))),
+            "工具项在未填前缀时应当可见: {:?}",
+            discoverable
+                .iter()
+                .map(|r| &r.item.title)
+                .collect::<Vec<_>>()
+        );
+
+        // 回车后查询变成 "base64 "（带尾空格）：工具项必须隐藏，否则会死循环。
+        // 注意 `search` 内部会 trim，所以这里用带尾空格的形式传入才能覆盖真实路径。
+        // 只用工具表里真实存在的 action_prefix。
+        for query in ["base64 ", "b64d ", "urlencode ", "hex "] {
+            let after_fill = catalog.search(query);
+            assert!(
+                !after_fill
+                    .iter()
+                    .any(|r| matches!(r.action, Action::FillQuery(_))
+                        && r.item.id != u64::MAX - 60),
+                "前缀 {query:?} 已填充，所有 FillQuery 工具项都不应再出现: {:?}",
+                after_fill.iter().map(|r| &r.item.title).collect::<Vec<_>>()
+            );
+        }
+
+        // 带上参数后应当直接得到转换结果，而不是工具项。
+        let with_arg = catalog.search("base64 hello");
+        assert_eq!(with_arg[0].action, Action::CopyText("aGVsbG8=".into()));
+        assert!(
+            !with_arg
+                .iter()
+                .any(|r| matches!(r.action, Action::FillQuery(_)))
+        );
+    }
+
+    #[test]
+    fn awaiting_prefix_shows_a_hint_instead_of_an_empty_list() {
+        let catalog = Catalog::new();
+        let results = catalog.search("b64d ");
+        assert!(!results.is_empty(), "停在前缀上时不应是空白列表");
+        assert!(
+            results[0].item.title.starts_with("继续输入参数"),
+            "应当给出继续输入的提示: {:?}",
+            results.iter().map(|r| &r.item.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn plugin_fill_query_expands_query_and_settings_templates() {
+        let mut settings = std::collections::HashMap::new();
+        settings.insert("org".to_owned(), "pipit".to_owned());
+        let action = plugin_action_to_action(
+            &PluginActionSpec::FillQuery("{setting.org} search {query}".into()),
+            "abc",
+            &settings,
+        );
+        assert_eq!(action, Action::FillQuery("pipit search abc".into()));
+
+        let empty_arg = plugin_action_to_action(
+            &PluginActionSpec::FillQuery("{setting.org} {query}".into()),
+            "",
+            &settings,
+        );
+        assert_eq!(empty_arg, Action::FillQuery("pipit ".into()));
+    }
+
+    #[test]
+    fn plugin_fill_query_with_trailing_space_uses_the_tool_token_flow() {
+        use crate::plugin_packages::{InstalledPlugin, parse_package};
+        let pkg = parse_package(
+            "PIPIT-PLUGIN-V1\n[plugin]\nid = com.test.search\nname = Search\nversion = 1.0.0\n[command.open-search]\ntitle = OpenCode 搜索\nkeywords = opencode\naction = fill_query\nvalue = opencode search {query}\n",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new();
+        catalog.set_installed_plugins(vec![InstalledPlugin {
+            package: pkg,
+            enabled: true,
+        }]);
+
+        let discovered = catalog.search("opencode");
+        let command = discovered
+            .iter()
+            .find(|result| result.plugin_id.as_deref() == Some("com.test.search"))
+            .expect("plugin fill_query command should be discoverable");
+        assert_eq!(command.action, Action::FillQuery("opencode search ".into()));
+
+        let awaiting = catalog.search("opencode search ");
+        assert_eq!(
+            awaiting[0].action,
+            Action::FillQuery("opencode search ".into())
+        );
+        assert!(awaiting[0].item.title.starts_with("继续输入参数"));
+    }
+
+    #[test]
+    fn plugin_fill_query_and_prefix_use_declared_setting_defaults() {
+        use crate::plugin_packages::{InstalledPlugin, parse_package};
+
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V1
+[plugin]
+id = com.test.setting-default-flow
+name = Settings Flow
+version = 1.0.0
+[setting.prefix]
+label = 前缀
+default = base64
+[setting.tag]
+label = 标签
+default = pipit
+[command.search]
+title = 转 Base64
+keywords = b64demo
+action = fill_query
+value = {setting.prefix} {query}
+[command.open]
+title = 示例搜索
+keywords = exdemo
+prefix = ex
+action = open_url
+value = https://example.com/?q={setting.tag}-{query}
+",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new();
+        catalog.set_installed_plugins(vec![InstalledPlugin {
+            package: pkg,
+            enabled: true,
+        }]);
+
+        let discovered = catalog.search("b64demo");
+        let command = discovered
+            .iter()
+            .find(|result| result.plugin_id.as_deref() == Some("com.test.setting-default-flow"))
+            .expect("plugin fill_query command should be discoverable");
+        assert_eq!(command.action, Action::FillQuery("base64 ".into()));
+
+        let prefixed = catalog.search("ex hello world");
+        assert_eq!(
+            prefixed[0].action,
+            Action::OpenUri("https://example.com/?q=pipit-hello%20world".into())
+        );
+    }
+}

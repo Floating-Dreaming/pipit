@@ -1,0 +1,23 @@
+# Third-party notices
+
+This file records the Slint license gate for the current local v0.1 build; it is not yet the complete notice bundle for an external binary release. Release packaging must generate and review notices for all transitive Rust crates before distribution.
+
+## Slint 1.19.1
+
+Pipit uses Slint under the **Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0**. The license text is preserved in [`LICENSES/Slint-Royalty-free-2.0.md`](LICENSES/Slint-Royalty-free-2.0.md).
+
+Before distributing Pipit binaries, the distributor must satisfy the attribution condition by either:
+
+1. displaying the `AboutSlint` widget in a top-level-menu-accessible About screen or dialog (or on the splash screen when no such screen exists), or
+2. displaying the Slint attribution badge prominently on the public download page.
+
+The local v0.1 build now includes an accessible **关于 Pipit** window that displays the official `AboutSlint` widget; the tray menu and the `关于 Pipit` command open it. A public download page is still not defined, so external release packaging must preserve this About surface or add the public attribution badge before distribution.
+
+## pinyin 0.11.0
+
+Pipit uses the `pinyin` crate (MIT) for local Pinyin and initials search. Its license text is preserved in [`LICENSES/pinyin-MIT.txt`](LICENSES/pinyin-MIT.txt). The crate is compiled into the binary; it does not add a runtime, network dependency, or subprocess.
+
+## qrcode 0.14.1
+
+Pipit uses the `qrcode` crate (MIT OR Apache-2.0, `svg` feature only) to render QR codes for text selected in the launcher. License texts are preserved in [`LICENSES/qrcode-MIT.txt`](LICENSES/qrcode-MIT.txt) and [`LICENSES/qrcode-Apache-2.0.txt`](LICENSES/qrcode-Apache-2.0.txt). It is compiled into the binary and adds no runtime or network dependency.
+

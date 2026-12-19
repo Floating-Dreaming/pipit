@@ -1,0 +1,31 @@
+[package]
+name = "pipit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pipit launcher prototype for the M0-01 UI gate"
+
+[[bin]]
+name = "pipit"
+path = "src/main.rs"
+
+[dependencies]
+arboard.workspace = true
+pinyin.workspace = true
+qrcode.workspace = true
+pipit-platform-windows = { path = "../../crates/platform-windows" }
+pipit-processes = { path = "../../crates/processes" }
+pipit-system-settings = { path = "../../crates/system-settings" }
+pipit-ui = { path = "../../crates/ui" }
+slint.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true
+

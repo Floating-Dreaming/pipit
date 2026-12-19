@@ -1,0 +1,26 @@
+PIPIT-PLUGIN-V2
+# 浅色液态玻璃主题插件示例：Matcha Milk
+# 安装：pipit plugin install plugins/examples/matcha-milk.pipitpkg
+
+[plugin]
+id = com.pipit.theme.matcha-milk
+name = 抹茶牛乳 Matcha Milk
+version = 1.0.0
+author = Pipit Example
+description = 温润奶油浅色底配抹茶青绿强调色，柔和清新的浅色玻璃质感
+kind = theme
+runtime = declarative
+
+[theme]
+base = light
+accent = #4D7C0F
+panel_bg = #F7F7EFE0
+panel_bg_bottom = #EBF0DFEA
+sidebar_bg = #EFF2E6C0
+card_bg = #FFFFFFCA
+text_primary = #1F2918
+text_secondary = #556448
+border_color = #FFFFFFC0
+glass_tint = #A3E63536
+liquid_glass = true
+panel_radius = 22

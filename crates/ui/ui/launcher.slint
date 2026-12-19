@@ -1,0 +1,1286 @@
+import { AboutSlint } from "std-widgets.slint";
+import { SemanticIcon } from "icons.slint";
+import { FloatingScrollbar } from "scrollbar.slint";
+import { Theme } from "theme.slint";
+import {
+    PerfPluginRow,
+    PipitSettings,
+    SettingsFolderRow,
+    SettingsInstalledPluginRow,
+    SettingsPluginRow,
+    SettingsPluginSettingRow,
+    SettingsQuickLinkRow,
+    SettingsScopeRow,
+    SettingsThemeRow,
+} from "settings.slint";
+
+export {
+    PerfPluginRow,
+    PipitSettings,
+    SettingsFolderRow,
+    SettingsInstalledPluginRow,
+    SettingsPluginRow,
+    SettingsPluginSettingRow,
+    SettingsQuickLinkRow,
+    SettingsScopeRow,
+    SettingsThemeRow,
+    Theme,
+}
+
+export struct LauncherRow {
+    title: string,
+    subtitle: string,
+    description: string,
+    group: string,
+    icon-text: string,
+    icon-kind: string,
+    icon: image,
+    has-icon: bool,
+    accent: int,
+    shortcut: string,
+    selected: bool,
+    is-header: bool,
+}
+
+export struct LauncherAction {
+    title: string,
+    subtitle: string,
+    icon-text: string,
+    icon-kind: string,
+    accent: int,
+    selected: bool,
+}
+
+export struct SearchScopeChip {
+    key: string,
+    label: string,
+    count: int,
+    active: bool,
+}
+
+component KeyCap inherits Rectangle {
+    in property <string> label;
+    in property <length> cap-height: 20px;
+
+    width: max(20px, label-text.preferred-width + 12px);
+    height: cap-height;
+    border-radius: 5px;
+    background: Theme.pill-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    label-text := Text {
+        text: root.label;
+        color: Theme.text-secondary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Hint inherits Rectangle {
+    in property <string> key-label;
+    in property <string> action-label;
+
+    width: key-cap.width + action.preferred-width + 8px;
+    height: 20px;
+    background: transparent;
+
+    key-cap := KeyCap {
+        x: 0;
+        y: 0;
+        label: root.key-label;
+    }
+
+    action := Text {
+        x: key-cap.width + 5px;
+        y: 0;
+        height: 20px;
+        text: root.action-label;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+}
+
+component SearchGlyph inherits Rectangle {
+    in property <length> size: 18px;
+    in property <color> tint: Theme.text-muted;
+
+    width: size;
+    height: size;
+    background: transparent;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 18;
+        viewbox-height: 18;
+        commands: "M 7.4 1.6 A 5.8 5.8 0 1 0 7.4 13.2 A 5.8 5.8 0 1 0 7.4 1.6 Z M 11.8 11.8 L 16.4 16.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+    }
+}
+
+export component LauncherUi inherits Window {
+    title: "Pipit";
+    preferred-width: 720px;
+    preferred-height: 490px;
+    min-width: 620px;
+    min-height: 76px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    forward-focus: search-input;
+
+    in property <[LauncherRow]> rows;
+    in property <[LauncherAction]> actions;
+    in property <[SearchScopeChip]> scope-chips;
+    in property <[SearchScopeChip]> sub-scope-chips;
+    in property <string> active-scope-label: "";
+    in property <string> active-tool-prefix: "";
+    in property <string> active-tool-label: "";
+    in property <string> search-placeholder: "搜索应用、文件、文件夹或命令…";
+    in-out property <string> query-text;
+    out property <int> query-cursor-byte-offset: search-input.cursor-position-byte-offset;
+    in-out property <bool> focus-hide-armed: false;
+    in-out property <bool> suppress-foreground-restore: false;
+    in-out property <bool> hide-on-focus-lost: true;
+    in property <bool> single-click-open: true;
+    in property <bool> compact-mode: false;
+    property <bool> scope-active: !root.active-scope-label.is-empty;
+    property <bool> tool-token-active: !root.active-tool-prefix.is-empty;
+    property <bool> show-scope-bars: root.show-results && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active);
+    property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
+    property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open;
+    in property <int> selected-index: -1;
+    in property <length> selected-offset-y: 0px;
+    in property <int> selected-action: -1;
+    in property <bool> actions-open: false;
+    in property <string> status-text: "";
+    in property <bool> has-selection;
+    in property <string> selected-title;
+    in property <string> selected-subtitle;
+    in property <string> selected-description;
+    in property <string> selected-group;
+    in property <string> selected-icon-text;
+    in property <image> selected-icon;
+    in property <bool> selected-has-icon;
+    in property <int> selected-accent;
+    in property <string> selected-shortcut;
+
+    callback query-edited(text: string);
+    callback row-selected(index: int);
+    callback row-activated();
+    callback row-secondary-activated();
+    callback move-selection(delta: int);
+    callback scope-selected(key: string);
+    callback cycle-scope(delta: int);
+    callback tool-token-dismissed();
+    callback escape-pressed();
+    callback actions-requested();
+    callback actions-dismissed();
+    callback action-selected(index: int);
+    callback action-activated();
+    callback move-action(delta: int);
+    callback dismiss-requested();
+    callback settings-requested();
+    callback clipboard-captured(text: string);
+    callback files-ready();
+    callback launcher-shown();
+    callback launcher-shown-with-scope(scope-id: string);
+
+    public function commit-query-for-benchmark(text: string) {
+        root.query-text = text;
+        root.query-edited(text);
+    }
+
+    public function compose-query(argument: string) -> string {
+        return root.tool-token-active ? root.active-tool-prefix + argument : argument;
+    }
+
+    public function set-query-with-cursor(text: string, byte-offset: int) {
+        root.query-text = text;
+        search-box.scroll-x = 0px;
+        search-input.set-selection-offsets(byte-offset, byte-offset);
+        search-input.focus();
+    }
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    public function scroll-selection-into-view() {
+        if (root.selected-index >= 0 && root.selected-index < root.rows.length) {
+            if (root.selected-offset-y < -rows-flick.content-y) {
+                rows-flick.content-y = -root.selected-offset-y;
+            } else if (root.selected-offset-y + 44px > -rows-flick.content-y + rows-flick.height) {
+                rows-flick.content-y = -(root.selected-offset-y + 44px - rows-flick.height);
+            }
+        }
+    }
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (root.actions-open) {
+                if (event.text == Key.Escape || event.text == Key.Tab || (event.text == Key.K && event.modifiers.control)) {
+                    root.actions-dismissed();
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.move-action(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.move-action(-1);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.action-activated();
+                    return accept;
+                }
+                return accept;
+            }
+            if (event.text == "," && event.modifiers.control) {
+                root.settings-requested();
+                return accept;
+            }
+            if (event.text == Key.K && event.modifiers.control) {
+                root.actions-requested();
+                return accept;
+            }
+            if (event.text == Key.Backspace && root.query-text.is-empty && root.tool-token-active) {
+                root.tool-token-dismissed();
+                return accept;
+            }
+            if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
+                root.cycle-scope(event.modifiers.shift ? -1 : 1);
+                return accept;
+            }
+            if (event.text == Key.Return && event.modifiers.control) {
+                root.row-secondary-activated();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.row-activated();
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.move-selection(1);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.move-selection(-1);
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.escape-pressed();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Soft outer drop shadow
+        Rectangle {
+            x: 12px;
+            y: 10px;
+            width: root.width - 24px;
+            height: root.height - 24px;
+            border-radius: Theme.panel-radius;
+            background: Theme.shadow-color;
+            drop-shadow-blur: Theme.liquid-glass ? 18px : 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: Theme.shadow-color;
+        }
+
+        // Main panel surface with optional iOS 26 Liquid Glass gradient + specular rim
+        panel := Rectangle {
+            x: 12px;
+            y: 10px;
+            width: root.width - 24px;
+            height: root.height - 24px;
+            border-radius: Theme.panel-radius;
+            background: @linear-gradient(180deg, Theme.panel-bg 0%, Theme.panel-bg-bottom 100%);
+            border-width: 1px;
+            border-color: Theme.panel-border;
+            clip: true;
+
+            // Top specular sheen for Liquid Glass
+            if Theme.liquid-glass : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 68px;
+                background: @linear-gradient(180deg, Theme.glass-sheen 0%, transparent 100%);
+            }
+
+            // Inner diagonal glass rim highlight
+            if Theme.liquid-glass : Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                border-radius: max(1px, Theme.panel-radius - 1px);
+                background: transparent;
+                border-width: 1px;
+                border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
+            }
+
+            // Search bar header
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 56px;
+                background: transparent;
+
+                WindowMoveArea {}
+
+                SearchGlyph {
+                    x: 20px;
+                    y: 19px;
+                    size: 18px;
+                    tint: search-input.has-focus ? Theme.text-primary : Theme.text-muted;
+
+                    animate tint { duration: 120ms; }
+                }
+
+                scope-badge := Rectangle {
+                    visible: root.scope-active;
+                    x: 48px;
+                    y: 15px;
+                    width: badge-text.preferred-width + 26px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: Theme.pill-active-bg;
+                    border-width: 1px;
+                    border-color: Theme.pill-active-border;
+
+                    badge-text := Text {
+                        x: 10px;
+                        y: 0;
+                        height: parent.height;
+                        text: root.active-scope-label;
+                        color: Theme.accent-text;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: parent.width - 17px;
+                        y: 0;
+                        width: 12px;
+                        height: parent.height;
+                        text: "×";
+                        color: Theme.accent-text;
+                        font-family: "Segoe UI";
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            rows-flick.content-y = 0px;
+                            root.scope-selected("all");
+                            search-input.focus();
+                        }
+                    }
+                }
+
+                search-box := Rectangle {
+                    x: root.scope-active ? (scope-badge.x + scope-badge.width + 8px) : 50px;
+                    y: 0;
+                    width: parent.width - self.x - 54px;
+                    height: 56px;
+                    background: transparent;
+                    clip: true;
+                    property <length> scroll-x: 0px;
+                    property <length> input-offset: root.tool-token-active ? tool-chip.width + 18px : 0px;
+
+                    Text {
+                        visible: root.query-text.is-empty && search-input.preedit-text.is-empty;
+                        x: search-box.input-offset;
+                        y: 0;
+                        width: parent.width - self.x;
+                        height: parent.height;
+                        text: root.tool-token-active ? "输入参数后按 Enter 执行…" : root.search-placeholder;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 17px;
+                        vertical-alignment: center;
+                    }
+
+                    tool-chip := Rectangle {
+                        visible: root.tool-token-active;
+                        x: 0;
+                        y: 13px;
+                        width: min(220px, tool-label-text.preferred-width + 40px);
+                        height: 30px;
+                        border-radius: 9px;
+                        background: Theme.pill-active-bg;
+                        border-width: 1px;
+                        border-color: Theme.pill-active-border;
+
+                        tool-label-text := Text {
+                            x: 10px;
+                            y: 0;
+                            width: parent.width - 30px;
+                            height: parent.height;
+                            text: root.active-tool-label;
+                            color: Theme.accent-text;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        tool-dismiss-touch := TouchArea {
+                            x: parent.width - 25px;
+                            y: 0;
+                            width: 25px;
+                            height: parent.height;
+
+                            clicked => {
+                                root.tool-token-dismissed();
+                                search-input.focus();
+                            }
+                        }
+
+                        Text {
+                            x: parent.width - 24px;
+                            y: 0;
+                            width: 18px;
+                            height: parent.height;
+                            text: "×";
+                            color: tool-dismiss-touch.has-hover ? Theme.text-primary : Theme.accent-text;
+                            font-family: "Segoe UI";
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.tool-token-active : Rectangle {
+                        x: tool-chip.width + 8px;
+                        y: 17px;
+                        width: 1px;
+                        height: 22px;
+                        background: Theme.divider;
+                    }
+
+                    input-clip := Rectangle {
+                        x: search-box.input-offset;
+                        y: 0;
+                        width: parent.width - self.x;
+                        height: 100%;
+                        background: transparent;
+                        clip: true;
+
+                        search-input := TextInput {
+                            x: min(
+                                0px,
+                                max(
+                                    input-clip.width - self.width - self.text-cursor-width,
+                                    search-box.scroll-x
+                                )
+                            );
+                            width: max(input-clip.width - self.text-cursor-width, self.preferred-width);
+                            height: 100%;
+                            vertical-alignment: center;
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 17px;
+                            font-weight: 400;
+                            text <=> root.query-text;
+
+                            edited => {
+                                rows-flick.content-y = 0px;
+                                root.query-edited(root.compose-query(search-input.text));
+                            }
+
+                            accepted => {
+                                root.row-activated();
+                            }
+
+                            key-pressed(event) => {
+                                if (root.actions-open) {
+                                    if (event.text == Key.Escape || event.text == Key.Tab || (event.text == Key.K && event.modifiers.control)) {
+                                        root.actions-dismissed();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.DownArrow) {
+                                        root.move-action(1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.UpArrow) {
+                                        root.move-action(-1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Return) {
+                                        root.action-activated();
+                                        return accept;
+                                    }
+                                    return accept;
+                                }
+                                if (event.text == "," && event.modifiers.control) {
+                                    root.settings-requested();
+                                    return accept;
+                                }
+                                if (event.text == Key.K && event.modifiers.control) {
+                                    root.actions-requested();
+                                    return accept;
+                                }
+                                if (event.text == Key.Backspace && root.query-text.is-empty) {
+                                    if (root.tool-token-active) {
+                                        root.tool-token-dismissed();
+                                        return accept;
+                                    }
+                                    if (root.scope-active) {
+                                        rows-flick.content-y = 0px;
+                                        root.scope-selected("all");
+                                        return accept;
+                                    }
+                                }
+                                if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
+                                    root.cycle-scope(event.modifiers.shift ? -1 : 1);
+                                    return accept;
+                                }
+                                if (event.text == Key.Return && event.modifiers.control) {
+                                    root.row-secondary-activated();
+                                    return accept;
+                                }
+                                if (event.text == Key.Return) {
+                                    root.row-activated();
+                                    return accept;
+                                }
+                                if (event.text == Key.DownArrow) {
+                                    root.move-selection(1);
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    root.move-selection(-1);
+                                    return accept;
+                                }
+                                if (event.text == Key.Escape) {
+                                    root.escape-pressed();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+
+                            cursor-position-changed(cursor-position) => {
+                                if (cursor-position.x + search-box.scroll-x < 0px) {
+                                    search-box.scroll-x = -cursor-position.x;
+                                } else if (
+                                    cursor-position.x + search-box.scroll-x
+                                        > input-clip.width - self.text-cursor-width
+                                ) {
+                                    search-box.scroll-x = input-clip.width
+                                        - cursor-position.x
+                                        - self.text-cursor-width;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !root.query-text.is-empty : Rectangle {
+                    x: parent.width - 38px;
+                    y: 17px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: clear-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
+
+                    clear-touch := TouchArea {
+                        clicked => {
+                            root.query-text = "";
+                            search-box.scroll-x = 0px;
+                            rows-flick.content-y = 0px;
+                            root.query-edited(root.compose-query(""));
+                            search-input.focus();
+                        }
+                    }
+
+                    Text {
+                        text: "×";
+                        color: Theme.text-secondary;
+                        font-family: "Segoe UI";
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.show-results;
+                x: 0;
+                y: 55px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            // Empty-query section caption
+            Text {
+                visible: root.show-results && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                x: 20px;
+                y: 66px;
+                width: 200px;
+                height: 18px;
+                text: "最近使用";
+                color: Theme.text-muted;
+                font-family: "Microsoft YaHei UI";
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                visible: root.show-results && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                x: parent.width - 120px;
+                y: 66px;
+                width: 100px;
+                height: 18px;
+                text: "\{root.rows.length} 项";
+                color: Theme.text-muted;
+                font-family: "Microsoft YaHei UI";
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+
+            // Primary Search Type Scope Bar
+            if root.show-scope-bars : Rectangle {
+                x: 16px;
+                y: 61px;
+                width: parent.width - 32px;
+                height: 28px;
+                background: transparent;
+                clip: true;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    for chip in root.scope-chips : Rectangle {
+                        width: chip-text.preferred-width + 18px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: chip.active
+                            ? Theme.pill-active-bg
+                            : (chip-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+                        border-width: 1px;
+                        border-color: chip.active ? Theme.pill-active-border : Theme.card-border;
+
+                        animate background { duration: 100ms; }
+
+                        chip-text := Text {
+                            text: chip.count > 0
+                                ? chip.label + " " + chip.count
+                                : chip.label;
+                            color: chip.active ? Theme.accent-text : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            font-weight: chip.active ? 600 : 400;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        chip-touch := TouchArea {
+                            clicked => {
+                                rows-flick.content-y = 0px;
+                                root.scope-selected(chip.key);
+                                search-input.focus();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Two-level Sub-Scope Bar (shown when an active scope has parent/child siblings)
+            if root.show-sub-scopes : Rectangle {
+                x: 16px;
+                y: 90px;
+                width: parent.width - 32px;
+                height: 26px;
+                background: transparent;
+                clip: true;
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+
+                    Text {
+                        width: 24px;
+                        height: 22px;
+                        text: "↳";
+                        color: Theme.text-muted;
+                        font-family: "Segoe UI";
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    for sub in root.sub-scope-chips : Rectangle {
+                        width: sub-text.preferred-width + 16px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: sub.active
+                            ? Theme.accent
+                            : (sub-touch.has-hover ? Theme.card-hover : transparent);
+                        border-width: 1px;
+                        border-color: sub.active ? Theme.pill-active-border : Theme.card-border;
+
+                        animate background { duration: 90ms; }
+
+                        sub-text := Text {
+                            text: sub.count > 0
+                                ? sub.label + " " + sub.count
+                                : sub.label;
+                            color: sub.active ? #ffffff : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10px;
+                            font-weight: sub.active ? 600 : 400;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        sub-touch := TouchArea {
+                            clicked => {
+                                rows-flick.content-y = 0px;
+                                root.scope-selected(sub.key);
+                                search-input.focus();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Results list using Flickable + custom FloatingScrollbar
+            rows-container := Rectangle {
+                visible: root.show-results && root.rows.length > 0;
+                x: 10px;
+                y: root.show-sub-scopes ? 122px : (root.show-scope-bars ? 94px : 88px);
+                width: parent.width - 20px;
+                height: parent.height - (root.show-sub-scopes ? 168px : (root.show-scope-bars ? 140px : 134px));
+                background: transparent;
+                clip: true;
+
+                rows-flick := Flickable {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-drag-pan-enabled: false;
+                    content-width: self.width;
+                    content-height: max(self.height, rows-col.preferred-height);
+
+                    rows-col := VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: rows-container.width - 8px;
+                        alignment: start;
+
+                        for row[index] in root.rows : Rectangle {
+                            width: rows-col.width;
+                            height: row.is-header ? 24px : 44px;
+                            border-radius: Theme.row-radius;
+                            background: row.is-header
+                                ? transparent
+                                : row.selected
+                                    ? Theme.row-selected
+                                    : touch.has-hover
+                                        ? Theme.row-hover
+                                        : transparent;
+                            clip: true;
+
+                            animate background { duration: 70ms; }
+
+                            if row.is-header : Text {
+                                x: 12px;
+                                y: 4px;
+                                width: parent.width - 24px;
+                                height: 18px;
+                                text: row.title;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            touch := TouchArea {
+                                enabled: !row.is-header;
+                                clicked => {
+                                    root.row-selected(index);
+                                    if (root.single-click-open) {
+                                        root.row-activated();
+                                    } else {
+                                        search-input.focus();
+                                    }
+                                }
+
+                                double-clicked => {
+                                    if (!root.single-click-open) {
+                                        root.row-selected(index);
+                                        root.row-activated();
+                                    }
+                                }
+
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                        root.row-selected(index);
+                                        root.actions-requested();
+                                    }
+                                }
+                            }
+
+                            if !row.is-header && row.selected : Rectangle {
+                                x: 2px;
+                                y: 10px;
+                                width: 3px;
+                                height: 24px;
+                                border-radius: 1.5px;
+                                background: Theme.accent;
+                            }
+
+                            if !row.is-header && row.has-icon : Image {
+                                x: 12px;
+                                y: 8px;
+                                width: 28px;
+                                height: 28px;
+                                source: row.icon;
+                                image-fit: contain;
+                                image-rendering: smooth;
+                            }
+
+                            if !row.is-header && !row.has-icon : SemanticIcon {
+                                x: 12px;
+                                y: 8px;
+                                size: 28px;
+                                kind: row.icon-kind;
+                                fallback-label: row.icon-text;
+                                accent: row.accent;
+                            }
+
+                            if !row.is-header : Text {
+                                x: 52px;
+                                y: 0;
+                                width: parent.width - (root.query-text.is-empty ? 202px : 132px);
+                                height: parent.height;
+                                text: row.title;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 13px;
+                                font-weight: row.selected ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if !row.is-header : Text {
+                                x: parent.width - 134px;
+                                y: 0;
+                                width: 120px;
+                                height: parent.height;
+                                text: root.query-text.is-empty ? row.subtitle : row.group;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                FloatingScrollbar {
+                    x: parent.width - self.width;
+                    y: 2px;
+                    height: parent.height - 4px;
+                    maximum: max(0px, rows-flick.content-height - rows-flick.height);
+                    page-size: rows-flick.height;
+                    value <=> rows-flick.content-y;
+                }
+            }
+
+            // Empty results state
+            if root.show-results && root.rows.length == 0 : Rectangle {
+                x: 10px;
+                y: root.query-text.is-empty ? 88px : 94px;
+                width: parent.width - 20px;
+                height: parent.height - (root.query-text.is-empty ? 134px : 140px);
+                background: transparent;
+
+                SearchGlyph {
+                    x: (parent.width - 26px) / 2;
+                    y: parent.height / 2 - 52px;
+                    size: 26px;
+                    tint: Theme.text-muted;
+                }
+
+                Text {
+                    x: 0;
+                    y: parent.height / 2 - 6px;
+                    width: parent.width;
+                    height: 22px;
+                    text: root.query-text.is-empty && !root.tool-token-active
+                        ? "输入以开始搜索"
+                        : (root.tool-token-active ? "输入参数以执行工具" : "当前筛选下没有匹配结果");
+                    color: Theme.text-secondary;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    x: 0;
+                    y: parent.height / 2 + 20px;
+                    width: parent.width;
+                    height: 20px;
+                    text: root.query-text.is-empty
+                        ? (root.tool-token-active
+                            ? "按 Backspace 可一次性退出当前工具"
+                            : "试试应用名、简写（wx / jqb），或输入 = 计算")
+                        : "按 Tab 切换筛选分类，或按 Esc 回到「全部」";
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Action panel popup
+            if root.actions-open : Rectangle {
+                x: parent.width - 336px;
+                y: 82px;
+                width: 320px;
+                height: min(360px, 46px + root.actions.length * 44px);
+                border-radius: Theme.row-radius + 3px;
+                background: Theme.popup-bg;
+                border-width: 1px;
+                border-color: Theme.panel-border;
+                drop-shadow-blur: 20px;
+                drop-shadow-offset-y: 7px;
+                drop-shadow-color: Theme.shadow-color;
+                clip: true;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 46px;
+                    background: Theme.header-bg;
+
+                    Text {
+                        x: 16px;
+                        y: 0;
+                        width: parent.width - 32px;
+                        height: parent.height;
+                        text: "操作 · " + root.selected-title;
+                        color: Theme.text-secondary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                for action[index] in root.actions : Rectangle {
+                    y: 46px + index * 44px;
+                    width: parent.width;
+                    height: 44px;
+                    background: action.selected
+                        ? Theme.row-selected
+                        : action-touch.has-hover
+                            ? Theme.row-hover
+                            : transparent;
+                    clip: true;
+
+                    action-touch := TouchArea {
+                        clicked => {
+                            root.action-selected(index);
+                            root.action-activated();
+                        }
+                    }
+
+                    if action.selected : Rectangle {
+                        x: 0;
+                        y: 10px;
+                        width: 2.5px;
+                        height: 24px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+
+                    SemanticIcon {
+                        x: 14px;
+                        y: 10px;
+                        size: 24px;
+                        kind: action.icon-kind;
+                        fallback-label: action.icon-text;
+                        accent: action.accent;
+                    }
+
+                    Text {
+                        x: 50px;
+                        y: 5px;
+                        width: parent.width - 66px;
+                        height: 18px;
+                        text: action.title;
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 12px;
+                        font-weight: action.selected ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        x: 50px;
+                        y: 23px;
+                        width: parent.width - 66px;
+                        height: 16px;
+                        text: action.subtitle;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.show-results;
+                x: 0;
+                y: parent.height - 43px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            // Footer
+            Rectangle {
+                visible: root.show-results;
+                x: 0;
+                y: parent.height - 42px;
+                width: parent.width;
+                height: 42px;
+                background: Theme.footer-bg;
+
+                Text {
+                    x: 18px;
+                    y: 0;
+                    width: parent.width - 458px;
+                    height: parent.height;
+                    text: root.status-text.is-empty
+                        ? (root.has-selection ? root.selected-subtitle : "Pipit")
+                        : root.status-text;
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 10px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if !root.actions-open : Rectangle {
+                    x: parent.width - 434px;
+                    y: 11px;
+                    width: 40px;
+                    height: 20px;
+                    border-radius: 5px;
+                    background: settings-touch.has-hover ? Theme.card-hover : transparent;
+
+                    settings-touch := TouchArea {
+                        clicked => {
+                            root.settings-requested();
+                        }
+                    }
+
+                    Text {
+                        text: "设置";
+                        color: settings-touch.has-hover ? Theme.text-primary : Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.actions-open : Rectangle {
+                    x: parent.width - 312px;
+                    y: 11px;
+                    width: 300px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
+                    Hint { x: 78px; y: 0; key-label: "Enter"; action-label: "执行"; }
+                    Hint { x: 176px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.tool-token-active && !root.actions-open : Rectangle {
+                    x: parent.width - 386px;
+                    y: 11px;
+                    width: 372px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "Backspace"; action-label: "退出工具"; }
+                    Hint { x: 132px; y: 0; key-label: "↑↓"; action-label: "选择"; }
+                    Hint { x: 202px; y: 0; key-label: "Enter"; action-label: "执行"; }
+                    Hint { x: 286px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if !root.tool-token-active && !root.actions-open : Rectangle {
+                    x: parent.width - 386px;
+                    y: 11px;
+                    width: 372px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "Tab"; action-label: "分类"; }
+                    Hint { x: 72px; y: 0; key-label: "↑↓"; action-label: "选择"; }
+                    Hint { x: 140px; y: 0; key-label: "Enter"; action-label: "打开"; }
+                    Hint { x: 226px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
+                    Hint { x: 314px; y: 0; key-label: "Esc"; action-label: "隐藏"; }
+                }
+            }
+        }
+    }
+}
+
+export component PipitTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/pipit-tray.svg");
+    tooltip: "Pipit";
+
+    callback show-requested();
+    callback settings-requested();
+    callback about-requested();
+    callback quit-requested();
+
+    Menu {
+        MenuItem {
+            title: "显示 Pipit";
+            activated => {
+                root.show-requested();
+            }
+        }
+
+        MenuItem {
+            title: "设置…";
+            activated => {
+                root.settings-requested();
+            }
+        }
+
+        MenuItem {
+            title: "退出 Pipit";
+            activated => {
+                root.quit-requested();
+            }
+        }
+
+        MenuSeparator {}
+
+        MenuItem {
+            title: "关于 Pipit";
+            activated => {
+                root.about-requested();
+            }
+        }
+    }
+}
+
+export component PipitAbout inherits Window {
+    title: "关于 Pipit";
+    preferred-width: 520px;
+    preferred-height: 360px;
+    min-width: 420px;
+    min-height: 300px;
+    always-on-top: true;
+    background: #f4f4f6;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #f4f4f6;
+
+        Text {
+            x: 28px;
+            y: 22px;
+            width: parent.width - 56px;
+            height: 28px;
+            text: "Pipit";
+            color: #191a1f;
+            font-family: "Microsoft YaHei UI";
+            font-size: 21px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 28px;
+            y: 52px;
+            width: parent.width - 56px;
+            height: 20px;
+            text: "轻快一步，即刻抵达。 · v0.1.0";
+            color: #6b6e78;
+            font-family: "Microsoft YaHei UI";
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            x: 28px;
+            y: 84px;
+            width: parent.width - 56px;
+            height: parent.height - 132px;
+            border-radius: 12px;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #e2e3e8;
+
+            AboutSlint {
+                x: 12px;
+                y: 12px;
+                width: parent.width - 24px;
+                height: parent.height - 24px;
+            }
+        }
+
+        Text {
+            x: 28px;
+            y: parent.height - 38px;
+            width: parent.width - 56px;
+            height: 20px;
+            text: "点击上方 Slint 标识可访问 slint.dev";
+            color: #8b8e98;
+            font-family: "Microsoft YaHei UI";
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
