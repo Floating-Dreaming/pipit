@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod content_search;
 mod demo_data;
+mod devtools;
 mod file_index;
 mod frecency;
 mod ime_log;
@@ -15,6 +16,7 @@ mod quicklinks;
 mod scopes;
 mod search_history;
 mod search_text;
+mod session;
 mod settings;
 mod theme;
 mod transform_tools;
@@ -25,7 +27,7 @@ use std::{
     cell::RefCell,
     env,
     error::Error,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     process::ExitCode,
     rc::Rc,
@@ -46,10 +48,10 @@ use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use pipit_platform_windows::{GlobalHotkey, GlobalHotkeySet, HotkeySpec};
 use pipit_ui::{
-    LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherWindow,
-    SettingsInstalledPluginItem, SettingsPluginItem, SettingsPluginSettingItem,
-    SettingsQuickLinkItem, SettingsScopeItem, SettingsSnapshot, SettingsSuggestionsState,
-    SettingsThemeItem, SettingsWebSearchState, UiAction, UiEvent,
+    LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
+    PageActionItem, PageDiffLineItem, PageRowItem, SettingsInstalledPluginItem, SettingsPluginItem,
+    SettingsPluginSettingItem, SettingsQuickLinkItem, SettingsScopeItem, SettingsSnapshot,
+    SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState, UiAction, UiEvent,
 };
 use plugins::{BuiltinPluginId, builtin_plugins};
 use quicklinks::QuickLink;
@@ -100,6 +102,39 @@ struct AppState {
     recorder: Option<Rc<RefCell<Recorder>>>,
     benchmark: Option<BenchmarkProgress>,
     runtime_error: Option<String>,
+    active_page: Option<ActivePage>,
+    installed_plugins: Vec<plugin_packages::InstalledPlugin>,
+    full_results_query: String,
+    content_hit_count: usize,
+    last_file_refresh: Option<Instant>,
+    file_refresh_in_flight: Arc<AtomicBool>,
+    volatile_refresh_in_flight: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+enum ActivePage {
+    Json {
+        status: String,
+        output_is_error: bool,
+    },
+    Diff {
+        diff_lines: Vec<PageDiffLineItem>,
+        added: usize,
+        removed: usize,
+        output: String,
+        status: String,
+        output_is_error: bool,
+    },
+    Clipboard {
+        filter: String,
+        selected: Option<u64>,
+        status: String,
+    },
+    Windows {
+        filter: String,
+        selected: Option<u64>,
+        status: String,
+    },
 }
 
 #[derive(Clone)]
@@ -240,16 +275,23 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         LauncherWindow::new_product()?
     };
+    let installed_plugins = if demo_mode {
+        Vec::new()
+    } else {
+        plugin_packages::load_installed()
+    };
     view.set_single_click_open(settings.single_click_open);
     view.set_hide_on_focus_lost(settings.hide_on_focus_lost);
+    view.set_preserve_session(settings.preserve_session);
     view.set_compact_mode(settings.display_mode == DisplayMode::Compact);
     {
-        let installed = plugin_packages::load_installed();
         let palette = theme::resolve_theme(
             settings.color_mode,
             settings.liquid_glass,
+            settings.frosted,
+            settings.shadow,
             &settings.active_theme,
-            &installed,
+            &installed_plugins,
             pipit_platform_windows::system_uses_light_theme(),
         );
         view.apply_theme(&palette);
@@ -268,7 +310,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         )
     } else {
         let mut catalog = Catalog::new();
-        catalog.set_installed_plugins(plugin_packages::load_installed());
+        catalog.set_clipboard_page_enabled(settings.plugins.clipboard_page);
+        catalog.set_installed_plugins(installed_plugins.clone());
         let results = catalog.home_suggestions_with_settings(&frecency, &settings);
         let rows = rows_for_results(&results, "", settings.suggestions.limit);
         (
@@ -300,8 +343,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         .as_deref()
         .map(ImeCommitLog::create)
         .transpose()?;
-    let initial_scopes =
-        scopes::ScopeRegistry::build(&plugin_packages::load_installed(), &settings);
+    let initial_scopes = scopes::ScopeRegistry::build(&installed_plugins, &settings);
+    let initial_query_key = initial_query.trim().to_owned();
     let state = Rc::new(RefCell::new(AppState {
         backend,
         current_results: current_results.clone(),
@@ -336,6 +379,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             pending_injection_at: None,
         }),
         runtime_error: None,
+        active_page: None,
+        installed_plugins,
+        full_results_query: initial_query_key,
+        content_hit_count: 0,
+        last_file_refresh: None,
+        file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
     }));
 
     let weak_view = view.downgrade();
@@ -425,70 +475,72 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     }
 
     if !demo_mode {
+        let (scan_apps, scan_files, file_in_flight) = {
+            let mut s = state.borrow_mut();
+            let scan_apps = s.settings.plugins.apps;
+            let scan_files = s.settings.plugins.files;
+            if scan_files {
+                s.last_file_refresh = Some(Instant::now());
+                s.file_refresh_in_flight.store(true, Ordering::Relaxed);
+            }
+            (scan_apps, scan_files, Arc::clone(&s.file_refresh_in_flight))
+        };
         let files_handle = view.files_handle();
         if let Err(error) = std::thread::Builder::new()
             .name("pipit-file-index".to_owned())
             .spawn(move || {
-                let apps = pipit_platform_windows::scan_installed_apps(2_000)
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, app)| {
-                        let parsed = app
-                            .key
-                            .strip_prefix("app-")
-                            .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
-                        let key = parsed | (1_u64 << 63);
-                        Some(pipit_ui::FileHit {
-                            id: key,
-                            name: app.name,
-                            path: app.path.to_string_lossy().into_owned(),
-                            group: app.group,
-                            is_directory: false,
-                            is_app: true,
-                            icon: (index < 120)
-                                .then(|| icon_from_path(&app.path, key))
+                if scan_apps {
+                    let apps = pipit_platform_windows::scan_installed_apps(2_000)
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, app)| {
+                            let parsed = app
+                                .key
+                                .strip_prefix("app-")
+                                .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+                            let key = parsed | (1_u64 << 63);
+                            Some(pipit_ui::FileHit {
+                                id: key,
+                                name: app.name,
+                                path: app.path.to_string_lossy().into_owned(),
+                                group: app.group,
+                                is_directory: false,
+                                is_app: true,
+                                icon: (index < 64)
+                                    .then(|| icon_from_path(&app.path, key))
+                                    .flatten(),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    files_handle.report(apps);
+                }
+
+                if scan_files {
+                    let files = file_index::scan_common_files(3_000)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, file)| pipit_ui::FileHit {
+                            id: file.id,
+                            name: file.name,
+                            path: file.path.to_string_lossy().into_owned(),
+                            group: file.group,
+                            is_directory: file.is_directory,
+                            is_app: false,
+                            icon: (index < 24)
+                                .then(|| icon_from_path(&file.path, file.id))
                                 .flatten(),
                         })
-                    })
-                    .collect::<Vec<_>>();
-                files_handle.report(apps);
-
-                let files = file_index::scan_common_files(3_000)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, file)| pipit_ui::FileHit {
-                        id: file.id,
-                        name: file.name,
-                        path: file.path.to_string_lossy().into_owned(),
-                        group: file.group,
-                        is_directory: file.is_directory,
-                        is_app: false,
-                        icon: (index < 80)
-                            .then(|| icon_from_path(&file.path, file.id))
-                            .flatten(),
-                    })
-                    .collect::<Vec<_>>();
-                files_handle.report(files);
+                        .collect::<Vec<_>>();
+                    files_handle.report(files);
+                    file_in_flight.store(false, Ordering::Relaxed);
+                }
                 files_handle.report_finished();
-                let windows = pipit_platform_windows::list_windows(500)
-                    .into_iter()
-                    .map(|window| pipit_ui::WindowHit {
-                        hwnd: window.hwnd,
-                        title: window.title,
-                        process_name: window.process_name,
-                    })
-                    .collect::<Vec<_>>();
-                files_handle.report_windows(windows);
-                let processes = pipit_processes::list(300)
-                    .into_iter()
-                    .map(|process| pipit_ui::ProcessHit {
-                        pid: process.pid,
-                        name: process.name,
-                    })
-                    .collect::<Vec<_>>();
-                files_handle.report_processes(processes);
             })
         {
+            state
+                .borrow()
+                .file_refresh_in_flight
+                .store(false, Ordering::Relaxed);
             eprintln!("pipit: unable to start background file index: {error}");
         }
     }
@@ -842,20 +894,39 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     .scope_registry
                     .parse_scoped_query(&text, &state.active_scope_id)
             };
+            if !text.trim().is_empty() {
+                schedule_volatile_refresh_if_needed(&view, &mut state);
+            }
             let is_content = explicit_content.is_some() || resolved.scope_id == "content";
             if is_content {
                 let needle = explicit_content.unwrap_or_else(|| resolved.effective_query.clone());
                 let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 state.content_cancel = Arc::clone(&cancel_flag);
+                state.content_hit_count = 0;
+                if state.full_results_query != needle {
+                    let (_, base_results) = search_backend_with_home(
+                        &state.backend,
+                        &state.frecency,
+                        &state.search_history,
+                        &state.settings,
+                        &needle,
+                        false,
+                    );
+                    state.full_results = base_results;
+                    state.full_results_query = needle.clone();
+                }
                 let placeholder = content_search_placeholder(&needle);
                 let rows = vec![placeholder.item.clone()];
                 let selected_key = Some(placeholder.item.id);
                 state.selected_key = selected_key;
                 state.current_results = vec![placeholder];
-                let primary_chips = state
-                    .scope_registry
-                    .primary_chips(&state.full_results, "content");
+                let count_overrides = scope_count_overrides(&state, &needle, None);
+                let primary_chips = state.scope_registry.primary_chips_with_overrides(
+                    &state.full_results,
+                    "content",
+                    &count_overrides,
+                );
                 let sub_chips = state
                     .scope_registry
                     .sub_scope_chips(&state.full_results, "content");
@@ -903,78 +974,13 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 return;
             }
             let query_started = Instant::now();
-            let backend_query = if resolved.scope_id == "clipboard" {
-                format!("clip {}", resolved.effective_query)
-            } else if resolved.scope_id == "processes" {
-                format!("kill {}", resolved.effective_query)
-            } else if resolved.inline_triggered {
-                resolved.effective_query.clone()
-            } else {
-                text.clone()
-            };
-            let (all_rows, all_results) = search_backend(
-                &state.backend,
-                &state.frecency,
-                &state.search_history,
-                &state.settings,
-                &backend_query,
-            );
             let show_home = text.trim().is_empty() && state.active_scope_id == "all";
             let (rows, current_results, primary_chips, sub_chips, active_label, scope_placeholder) =
-                if show_home {
-                    (
-                        all_rows,
-                        all_results.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        String::new(),
-                        scopes::DEFAULT_PLACEHOLDER.to_owned(),
-                    )
-                } else {
-                    let mut filtered = state
-                        .scope_registry
-                        .filter_results(&all_results, &resolved.scope_id);
-                    let plugin_scoped = state
-                        .scope_registry
-                        .build_plugin_scope_results(&resolved.scope_id, &resolved.effective_query);
-                    for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
-                        res.item.id = u64::MAX - 200 - idx as u64;
-                        filtered.push(res);
-                    }
-                    let primary_chips = state
-                        .scope_registry
-                        .primary_chips(&all_results, &resolved.scope_id);
-                    let sub_chips = state
-                        .scope_registry
-                        .sub_scope_chips(&all_results, &resolved.scope_id);
-                    let scope_desc = state.scope_registry.get(&resolved.scope_id);
-                    let active_label = if resolved.scope_id != "all" {
-                        scope_desc.map_or_else(String::new, |s| s.label.clone())
-                    } else {
-                        String::new()
-                    };
-                    let scope_placeholder = scope_desc
-                        .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
-                        .to_owned();
-                    let rows = rows_for_results(
-                        &filtered,
-                        &resolved.effective_query,
-                        state.settings.suggestions.limit,
-                    );
-                    (
-                        rows,
-                        filtered,
-                        primary_chips,
-                        sub_chips,
-                        active_label,
-                        scope_placeholder,
-                    )
-                };
+                compute_scoped_view(&mut state, &text, &resolved, show_home, false);
             let matched_rows = rows.iter().filter(|row| !row.is_header).count();
             // Always default selection to the first item when query changes so Enter opens it directly.
             let selected_key = first_selectable_key(&rows);
             state.selected_key = selected_key;
-            state.full_results = all_results;
             state.current_results = current_results;
             state
                 .perf
@@ -1070,6 +1076,39 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 view.request_redraw();
             }
         }
+        UiEvent::PageAction { key } => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_action(&view, state, &key);
+            }
+        }
+        UiEvent::PageFilterEdited(text) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_filter_edited(&view, state, &text);
+            }
+        }
+        UiEvent::PageRowSelected(index) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_row_selected(&view, state, index);
+            }
+        }
+        UiEvent::PageRowActivated(index) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_row_activated(&view, state, index);
+            }
+        }
+        UiEvent::PageRowSecondaryActivated(index) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_row_secondary_activated(&view, state, index);
+            }
+        }
+        UiEvent::PageMoveSelection(delta) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_move_selection(&view, state, delta);
+            }
+        }
+        UiEvent::PageClosed => {
+            state.borrow_mut().active_page = None;
+        }
         UiEvent::ScopeSelected(scope_key) => {
             let Some(view) = weak_view.upgrade() else {
                 return;
@@ -1102,7 +1141,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state.borrow().content_cancel.store(true, Ordering::Relaxed);
                 let query = state.borrow().query.clone();
                 view.set_query(&query);
-                refresh_current_view(&view, state);
+                refresh_current_view_cached(&view, state, true);
             }
         }
         UiEvent::CycleScope(delta) => {
@@ -1130,7 +1169,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 );
             } else {
                 state.borrow().content_cancel.store(true, Ordering::Relaxed);
-                refresh_current_view(&view, state);
+                refresh_current_view_cached(&view, state, true);
             }
         }
         UiEvent::ToolTokenDismissed => {
@@ -1267,48 +1306,63 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if text.is_empty() {
                 return;
             }
-            let mut state = state.borrow_mut();
-            if state.clipboard_watcher.is_none() {
-                return;
-            }
-            state.clipboard_sequence = state.clipboard_sequence.saturating_add(1);
-            let sequence = state.clipboard_sequence;
-            push_clipboard_entry(
-                &mut state.clipboard_entries,
-                ClipboardEntry { sequence, text },
-            );
-            if state.clipboard_persist {
-                let stored = state
-                    .clipboard_entries
-                    .iter()
-                    .map(|entry| pipit_platform_windows::StoredClipboardEntry {
-                        text: entry.text.clone(),
-                        captured_at: pipit_platform_windows::clipboard_store::now_unix(),
-                    })
-                    .collect::<Vec<_>>();
-                let _ = pipit_platform_windows::persist_clipboard_store(&stored);
-            }
-            let entries = state.clipboard_entries.clone();
-            if let SearchBackend::Commands(catalog) = &mut state.backend {
-                catalog.set_clipboard_entries(entries);
-            }
-            let query = state.query.clone();
-            let (rows, results) = search_backend(
-                &state.backend,
-                &state.frecency,
-                &state.search_history,
-                &state.settings,
-                &query,
-            );
-            let selected = demo_data::selected_key(&rows, state.selected_key);
-            state.selected_key = selected;
-            state.current_results = results;
-            let hint = status_for_state(&state);
-            drop(state);
+            let (rows, selected, hint) = {
+                let mut state_ref = state.borrow_mut();
+                if state_ref.clipboard_watcher.is_none() {
+                    return;
+                }
+                state_ref.clipboard_sequence = state_ref.clipboard_sequence.saturating_add(1);
+                let sequence = state_ref.clipboard_sequence;
+                push_clipboard_entry(
+                    &mut state_ref.clipboard_entries,
+                    ClipboardEntry { sequence, text },
+                );
+                if state_ref.clipboard_persist {
+                    let stored = state_ref
+                        .clipboard_entries
+                        .iter()
+                        .map(|entry| pipit_platform_windows::StoredClipboardEntry {
+                            text: entry.text.clone(),
+                            captured_at: pipit_platform_windows::clipboard_store::now_unix(),
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = pipit_platform_windows::persist_clipboard_store(&stored);
+                }
+                let entries = state_ref.clipboard_entries.clone();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    catalog.set_clipboard_entries(entries);
+                }
+                let query = state_ref.query.clone();
+                let (rows, results) = search_backend(
+                    &state_ref.backend,
+                    &state_ref.frecency,
+                    &state_ref.search_history,
+                    &state_ref.settings,
+                    &query,
+                );
+                let selected = demo_data::selected_key(&rows, state_ref.selected_key);
+                state_ref.selected_key = selected;
+                state_ref.current_results = results;
+                if let Some(ActivePage::Clipboard {
+                    status: page_status,
+                    ..
+                }) = &mut state_ref.active_page
+                {
+                    page_status.clear();
+                }
+                let hint = status_for_state(&state_ref);
+                (rows, selected, hint)
+            };
 
             view.set_rows(rows, selected);
             view.set_status(&hint);
             view.request_redraw();
+            if matches!(
+                state.borrow().active_page,
+                Some(ActivePage::Clipboard { .. })
+            ) {
+                refresh_page_dynamic(&view, state);
+            }
         }
         UiEvent::FilesReady { files, finished } => {
             let Some(view) = weak_view.upgrade() else {
@@ -1378,7 +1432,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if let SearchBackend::Commands(catalog) = &mut state.borrow_mut().backend {
                 catalog.append_files(files);
             }
-            refresh_current_view(&view, state);
+            if view.is_visible() {
+                refresh_current_view(&view, state);
+            }
         }
         UiEvent::WindowsReady(windows) => {
             let Some(view) = weak_view.upgrade() else {
@@ -1392,13 +1448,32 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     process_name: window.process_name,
                 })
                 .collect::<Vec<_>>();
-            {
+            let page_open = {
                 let mut state = state.borrow_mut();
+                state
+                    .volatile_refresh_in_flight
+                    .store(false, Ordering::Relaxed);
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
                     catalog.set_windows(entries);
                 }
+                if let Some(ActivePage::Windows {
+                    status: page_status,
+                    ..
+                }) = &mut state.active_page
+                {
+                    page_status.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            if view.is_visible() {
+                if page_open {
+                    refresh_page_dynamic(&view, state);
+                } else {
+                    refresh_current_view(&view, state);
+                }
             }
-            refresh_current_view(&view, state);
         }
         UiEvent::ProcessesReady(processes) => {
             let Some(view) = weak_view.upgrade() else {
@@ -1413,11 +1488,16 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 .collect::<Vec<_>>();
             {
                 let mut state = state.borrow_mut();
+                state
+                    .volatile_refresh_in_flight
+                    .store(false, Ordering::Relaxed);
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
                     catalog.set_processes(entries);
                 }
             }
-            refresh_current_view(&view, state);
+            if view.is_visible() {
+                refresh_current_view(&view, state);
+            }
         }
         UiEvent::ContentHitsReady { generation, hits } => {
             let Some(view) = weak_view.upgrade() else {
@@ -1427,7 +1507,15 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if generation != current_gen {
                 return;
             }
-            let (rows, selected_key, status) = {
+            let (
+                rows,
+                selected_key,
+                status,
+                primary_chips,
+                sub_chips,
+                active_label,
+                scope_placeholder,
+            ) = {
                 let mut state_ref = state.borrow_mut();
                 let resolved = state_ref
                     .scope_registry
@@ -1437,6 +1525,30 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 {
                     return;
                 }
+                let hit_count = hits.len();
+                state_ref.content_hit_count = hit_count;
+                let needle = content_search::parse_content_query(&state_ref.query)
+                    .map_or_else(|| resolved.effective_query.clone(), str::to_owned);
+                let count_overrides = scope_count_overrides(&state_ref, &needle, None);
+                let primary_chips = state_ref.scope_registry.primary_chips_with_overrides(
+                    &state_ref.full_results,
+                    "content",
+                    &count_overrides,
+                );
+                let sub_chips = state_ref
+                    .scope_registry
+                    .sub_scope_chips(&state_ref.full_results, "content");
+                let scope_placeholder = state_ref
+                    .scope_registry
+                    .get("content")
+                    .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
+                    .to_owned();
+                let active_label =
+                    if state_ref.active_scope_id == "content" || resolved.inline_triggered {
+                        "文件内容".to_owned()
+                    } else {
+                        String::new()
+                    };
                 if hits.is_empty() {
                     let item = LauncherItem {
                         id: u64::MAX - 61,
@@ -1463,9 +1575,12 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         vec![item],
                         Some(u64::MAX - 61),
                         "文件内容搜索 · 0 条匹配".to_owned(),
+                        primary_chips,
+                        sub_chips,
+                        active_label,
+                        scope_placeholder,
                     )
                 } else {
-                    let count = hits.len();
                     let results = hits
                         .into_iter()
                         .map(|hit| {
@@ -1503,86 +1618,133 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     (
                         rows,
                         selected,
-                        format!("文件内容搜索 · 找到 {count} 个文件"),
+                        format!("文件内容搜索 · 找到 {hit_count} 个文件"),
+                        primary_chips,
+                        sub_chips,
+                        active_label,
+                        scope_placeholder,
                     )
                 }
             };
+            view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
             view.set_rows(rows, selected_key);
             view.set_status(&status);
             view.request_redraw();
+        }
+        UiEvent::LauncherHidden => {
+            let mut state_ref = state.borrow_mut();
+            state_ref.content_cancel.store(true, Ordering::Relaxed);
+            state_ref.action_options.clear();
+            state_ref.action_options.shrink_to_fit();
+            let windows_page_open =
+                matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
+            if session::should_clear_volatile_on_hide(windows_page_open)
+                && let SearchBackend::Commands(catalog) = &mut state_ref.backend
+            {
+                catalog.clear_volatile();
+            }
+            if !state_ref.settings.preserve_session {
+                state_ref.active_page = None;
+                state_ref.active_tool = None;
+                state_ref.query.clear();
+                state_ref.active_scope_id = "all".to_owned();
+                state_ref.full_results.clear();
+                state_ref.full_results.shrink_to_fit();
+                state_ref.full_results_query.clear();
+                state_ref.current_results.clear();
+                state_ref.current_results.shrink_to_fit();
+                state_ref.content_hit_count = 0;
+            }
         }
         UiEvent::LauncherShown => {
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let had_active_tool = {
+            let (reset_tool, active_page_kind, should_refresh_files, file_in_flight) = {
                 let mut state_ref = state.borrow_mut();
-                let had_active_tool = state_ref.active_tool.take().is_some();
-                if had_active_tool {
-                    state_ref.query.clear();
+                let preserve = state_ref.settings.preserve_session;
+                let reset_tool = if preserve {
+                    false
+                } else {
+                    state_ref.active_page = None;
+                    state_ref.active_scope_id = "all".to_owned();
+                    let had_tool = state_ref.active_tool.take().is_some();
+                    if had_tool {
+                        state_ref.query.clear();
+                    }
+                    had_tool
+                };
+                let active_page_kind = match &state_ref.active_page {
+                    Some(ActivePage::Windows { .. }) => Some("windows"),
+                    Some(ActivePage::Clipboard { .. }) => Some("clipboard"),
+                    Some(ActivePage::Json { .. }) => Some("json"),
+                    Some(ActivePage::Diff { .. }) => Some("diff"),
+                    None => None,
+                };
+                let now = Instant::now();
+                let should_refresh_files = session::should_refresh_files(
+                    state_ref.settings.plugins.files,
+                    state_ref.file_refresh_in_flight.load(Ordering::Relaxed),
+                    state_ref.last_file_refresh,
+                    now,
+                );
+                if should_refresh_files {
+                    state_ref.last_file_refresh = Some(now);
+                    state_ref
+                        .file_refresh_in_flight
+                        .store(true, Ordering::Relaxed);
                 }
-                state_ref.active_scope_id = "all".to_owned();
-                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                    catalog.set_installed_plugins(plugin_packages::load_installed());
-                }
-                had_active_tool
+                (
+                    reset_tool,
+                    active_page_kind,
+                    should_refresh_files,
+                    Arc::clone(&state_ref.file_refresh_in_flight),
+                )
             };
-            if had_active_tool {
+            if reset_tool {
                 view.set_active_tool("", "");
                 view.set_query_with_cursor("", 0);
             }
-            let _ = rebuild_scopes_and_hotkeys(state, false);
             apply_current_theme(&view, state);
-            refresh_current_view(&view, state);
-            let target_hwnd = pipit_platform_windows::last_foreground_window();
-            let files_handle = view.files_handle();
-            if let Err(error) = std::thread::Builder::new()
-                .name("pipit-visible-refresh".to_owned())
-                .spawn(move || {
-                    let files = file_index::scan_common_files(3_000)
-                        .into_iter()
-                        .take(300)
-                        .enumerate()
-                        .map(|(index, file)| pipit_ui::FileHit {
-                            id: file.id,
-                            name: file.name,
-                            path: file.path.to_string_lossy().into_owned(),
-                            group: file.group,
-                            is_directory: file.is_directory,
-                            is_app: false,
-                            icon: (index < 24)
-                                .then(|| icon_from_path(&file.path, file.id))
-                                .flatten(),
-                        })
-                        .collect::<Vec<_>>();
-                    files_handle.report_appended(files);
-                    let mut windows = pipit_platform_windows::list_windows(500);
-                    if let Some(position) =
-                        windows.iter().position(|window| window.hwnd == target_hwnd)
-                    {
-                        let target = windows.remove(position);
-                        windows.insert(0, target);
-                    }
-                    let windows = windows
-                        .into_iter()
-                        .map(|window| pipit_ui::WindowHit {
-                            hwnd: window.hwnd,
-                            title: window.title,
-                            process_name: window.process_name,
-                        })
-                        .collect::<Vec<_>>();
-                    files_handle.report_windows(windows);
-                    let processes = pipit_processes::list(300)
-                        .into_iter()
-                        .map(|process| pipit_ui::ProcessHit {
-                            pid: process.pid,
-                            name: process.name,
-                        })
-                        .collect::<Vec<_>>();
-                    files_handle.report_processes(processes);
-                })
-            {
-                eprintln!("pipit: unable to refresh visible workspace: {error}");
+            match active_page_kind {
+                Some("windows") => {
+                    schedule_volatile_refresh_if_needed(&view, &mut state.borrow_mut());
+                    refresh_page_dynamic(&view, state);
+                }
+                Some("clipboard") => {
+                    refresh_page_dynamic(&view, state);
+                }
+                Some("json") | Some("diff") => {}
+                _ => {
+                    refresh_current_view(&view, state);
+                }
+            }
+            if should_refresh_files {
+                let files_handle = view.files_handle();
+                let thread_in_flight = Arc::clone(&file_in_flight);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("pipit-file-incremental".to_owned())
+                    .spawn(move || {
+                        let files = file_index::scan_common_files(3_000)
+                            .into_iter()
+                            .take(300)
+                            .map(|file| pipit_ui::FileHit {
+                                id: file.id,
+                                name: file.name,
+                                path: file.path.to_string_lossy().into_owned(),
+                                group: file.group,
+                                is_directory: file.is_directory,
+                                is_app: false,
+                                icon: None,
+                            })
+                            .collect::<Vec<_>>();
+                        files_handle.report_appended(files);
+                        thread_in_flight.store(false, Ordering::Relaxed);
+                    })
+                {
+                    file_in_flight.store(false, Ordering::Relaxed);
+                    eprintln!("pipit: unable to refresh file snapshot: {error}");
+                }
             }
         }
         UiEvent::SettingsRequested => {
@@ -1654,6 +1816,20 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         view.set_hide_on_focus_lost(enabled);
                         save_settings_with_feedback(&view, &state_ref.settings, "失焦行为已保存");
                     }
+                    "preserve_session" => {
+                        let mut state_ref = state.borrow_mut();
+                        state_ref.settings.preserve_session = enabled;
+                        view.set_preserve_session(enabled);
+                        save_settings_with_feedback(
+                            &view,
+                            &state_ref.settings,
+                            if enabled {
+                                "已开启隐藏后记忆输入与当前页面"
+                            } else {
+                                "已改为重新唤起时清空输入与页面"
+                            },
+                        );
+                    }
                     _ => {}
                 }
                 view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -1711,6 +1887,44 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 view.update_settings(build_settings_snapshot(&state.borrow()));
             }
         }
+        UiEvent::SettingsToggleFrosted(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.frosted = enabled;
+                    save_settings_with_feedback(
+                        &view,
+                        &state_ref.settings,
+                        if enabled {
+                            "已开启磨砂质感层"
+                        } else {
+                            "已关闭磨砂质感层"
+                        },
+                    );
+                }
+                apply_current_theme(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsToggleShadow(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.shadow = enabled;
+                    save_settings_with_feedback(
+                        &view,
+                        &state_ref.settings,
+                        if enabled {
+                            "已开启面板投影"
+                        } else {
+                            "已关闭面板投影"
+                        },
+                    );
+                }
+                apply_current_theme(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
         UiEvent::SettingsSelectTheme(theme_id) => {
             if let Some(view) = weak_view.upgrade() {
                 {
@@ -1759,6 +1973,37 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         UiEvent::SettingsToggleClipboardPersist(enabled) => {
             if let Some(view) = weak_view.upgrade() {
                 toggle_clipboard_persist_setting(&view, state, enabled);
+            }
+        }
+        UiEvent::SettingsToggleClipboardPage(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                let close_page = {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.plugins.clipboard_page = enabled;
+                    save_settings_with_feedback(
+                        &view,
+                        &state_ref.settings,
+                        if enabled {
+                            "已启用剪贴板二级页面"
+                        } else {
+                            "已关闭剪贴板二级页面"
+                        },
+                    );
+                    if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                        catalog.set_clipboard_page_enabled(enabled);
+                    }
+                    let should_close = !enabled
+                        && matches!(state_ref.active_page, Some(ActivePage::Clipboard { .. }));
+                    if should_close {
+                        state_ref.active_page = None;
+                    }
+                    should_close
+                };
+                if close_page {
+                    view.close_page();
+                }
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
             }
         }
         UiEvent::SettingsClearClipboard => {
@@ -1817,16 +2062,13 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             view.set_active_tool("", "");
             let normalized = {
                 let mut state_ref = state.borrow_mut();
+                state_ref.active_page = None;
                 state_ref.active_tool = None;
                 state_ref.query.clear();
                 let target = state_ref.scope_registry.normalize_scope_id(&scope_id);
                 state_ref.active_scope_id = target.clone();
-                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                    catalog.set_installed_plugins(plugin_packages::load_installed());
-                }
                 target
             };
-            let _ = rebuild_scopes_and_hotkeys(state, false);
             apply_current_theme(&view, state);
             if normalized == "content" {
                 handle_ui_event(
@@ -1850,12 +2092,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 }
                 match plugin_packages::install_package_file(std::path::Path::new(trimmed)) {
                     Ok(pkg) => {
-                        {
-                            let mut state_ref = state.borrow_mut();
-                            if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                                catalog.set_installed_plugins(plugin_packages::load_installed());
-                            }
-                        }
+                        reload_installed_plugins(state);
                         view.clear_settings_inputs(false, false, true);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
@@ -1874,12 +2111,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if let Some(view) = weak_view.upgrade() {
                 match plugin_packages::set_plugin_enabled(&id, enabled) {
                     Ok(()) => {
-                        {
-                            let mut state_ref = state.borrow_mut();
-                            if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                                catalog.set_installed_plugins(plugin_packages::load_installed());
-                            }
-                        }
+                        reload_installed_plugins(state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
@@ -1907,10 +2139,8 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                                 state_ref.settings.active_theme = "builtin.default".to_owned();
                                 let _ = state_ref.settings.save();
                             }
-                            if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                                catalog.set_installed_plugins(plugin_packages::load_installed());
-                            }
                         }
+                        reload_installed_plugins(state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
@@ -1929,12 +2159,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if let Some(view) = weak_view.upgrade() {
                 match plugin_packages::save_plugin_setting(&plugin_id, &key, &value) {
                     Ok(()) => {
-                        {
-                            let mut state_ref = state.borrow_mut();
-                            if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-                                catalog.set_installed_plugins(plugin_packages::load_installed());
-                            }
-                        }
+                        reload_installed_plugins(state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
                         view.set_settings_feedback("插件配置已保存", false);
                     }
@@ -1952,6 +2177,13 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state.borrow_mut().perf.reset_stats();
                 push_perf_snapshot(&view, state);
                 view.set_settings_feedback("监控统计已重置", false);
+            }
+        }
+        UiEvent::SettingsPerfReleaseIdleCaches => {
+            if let Some(view) = weak_view.upgrade() {
+                release_idle_caches(state);
+                push_perf_snapshot(&view, state);
+                view.set_settings_feedback("已释放窗口/进程快照、历史图标与临时结果缓存", false);
             }
         }
         UiEvent::SettingsResetPluginBreaker(id) => {
@@ -2151,6 +2383,11 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 view.set_settings_feedback(&format!("无法打开关于窗口：{error}"), true);
             }
         }
+        UiEvent::OpenPathFailed { path, error } => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_open_path_failure(&view, state, &path, &error);
+            }
+        }
     }
 }
 
@@ -2163,50 +2400,74 @@ fn search_history_rows(history: &search_history::SearchHistory) -> Vec<SearchRes
     const SUGGESTED_ID_BASE: u64 = u64::MAX - 700;
     const RECENT_ID_BASE: u64 = u64::MAX - 720;
 
-    let suggested = history.most_used(PER_GROUP);
+    let suggested = history.most_used_entries(PER_GROUP);
     let mut rows = Vec::with_capacity(PER_GROUP * 2);
-    for (index, query) in suggested.iter().enumerate() {
+    for (index, record) in suggested.iter().enumerate() {
         rows.push(search_history_result(
-            query,
+            record,
             "建议",
             SUGGESTED_ID_BASE - index as u64,
+            history,
         ));
     }
     let mut recent_index = 0u64;
-    for query in history.recent(PER_GROUP * 2) {
-        if suggested.iter().any(|item| item == &query) {
+    for record in history.recent_entries(PER_GROUP * 2) {
+        if suggested.iter().any(|item| item.query == record.query) {
             continue;
         }
         if recent_index >= PER_GROUP as u64 {
             break;
         }
         rows.push(search_history_result(
-            &query,
+            &record,
             "最近",
             RECENT_ID_BASE - recent_index,
+            history,
         ));
         recent_index += 1;
     }
     rows
 }
 
-fn search_history_result(query: &str, group: &str, id: u64) -> SearchResult {
+fn search_history_result(
+    record: &search_history::HistoryRecord,
+    group: &str,
+    id: u64,
+    history: &search_history::SearchHistory,
+) -> SearchResult {
+    let meta = record.meta.as_ref();
+    let kind_label = meta
+        .map(|meta| meta.kind_label.trim())
+        .filter(|label| !label.is_empty());
+    let subtitle = match kind_label {
+        Some(label) => format!("{group} · {label}"),
+        None => format!("{group} · 搜索记录"),
+    };
+    let icon_kind = meta
+        .map(|meta| meta.icon_kind.as_str())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("history");
+    let icon_text = meta
+        .map(|meta| meta.icon_text.as_str())
+        .filter(|text| !text.is_empty())
+        .unwrap_or("史");
+    let accent = meta.map_or(4, |meta| meta.accent);
     SearchResult {
         item: LauncherItem {
             id,
-            title: query.to_owned(),
-            subtitle: format!("{group} · 右键删除"),
+            title: record.query.clone(),
+            subtitle,
             description: "你之前执行过的搜索词；回车填入搜索框，右键或 Ctrl+K 可删除这条记录。"
                 .to_owned(),
             group: group.to_owned(),
-            icon_text: "史".to_owned(),
-            icon_kind: "search".to_owned(),
-            accent: 4,
+            icon_text: icon_text.to_owned(),
+            icon_kind: icon_kind.to_owned(),
+            accent,
             shortcut: String::new(),
-            icon: None,
+            icon: history.icon_for_record(record),
             is_header: false,
         },
-        action: Action::FillSearchQuery(query.to_owned()),
+        action: Action::FillSearchQuery(record.query.clone()),
         plugin_id: None,
         telemetry_id: None,
     }
@@ -2219,14 +2480,34 @@ fn search_backend(
     settings: &AppSettings,
     query: &str,
 ) -> (Vec<LauncherItem>, Vec<SearchResult>) {
+    search_backend_with_home(
+        backend,
+        frecency,
+        search_history,
+        settings,
+        query,
+        query.trim().is_empty(),
+    )
+}
+
+fn search_backend_with_home(
+    backend: &SearchBackend,
+    frecency: &Frecency,
+    search_history: &search_history::SearchHistory,
+    settings: &AppSettings,
+    query: &str,
+    home: bool,
+) -> (Vec<LauncherItem>, Vec<SearchResult>) {
     match backend {
         SearchBackend::Demo(items) => (demo_data::filter(items, query), Vec::new()),
         SearchBackend::Commands(catalog) => {
-            let (mut results, is_home) = if query.trim().is_empty() {
+            let (mut results, is_home) = if home {
                 (
                     catalog.home_suggestions_with_settings(frecency, settings),
                     true,
                 )
+            } else if query.trim().is_empty() {
+                (catalog.browse_with_settings(settings), false)
             } else {
                 (
                     catalog.search_with_settings(query, frecency, settings),
@@ -2242,14 +2523,22 @@ fn search_backend(
                     results = history;
                 }
             }
-            let rows = rows_for_results(&results, query, settings.suggestions.limit);
+            let rows = rows_for_results_with_home(&results, settings.suggestions.limit, is_home);
             (rows, results)
         }
     }
 }
 
 fn rows_for_results(results: &[SearchResult], query: &str, home_limit: usize) -> Vec<LauncherItem> {
-    if query.trim().is_empty() {
+    rows_for_results_with_home(results, home_limit, query.trim().is_empty())
+}
+
+fn rows_for_results_with_home(
+    results: &[SearchResult],
+    home_limit: usize,
+    home: bool,
+) -> Vec<LauncherItem> {
+    if home {
         let limit = home_limit.clamp(
             settings::MIN_SUGGESTION_LIMIT,
             settings::MAX_SUGGESTION_LIMIT,
@@ -2274,6 +2563,7 @@ fn rows_for_results(results: &[SearchResult], query: &str, home_limit: usize) ->
         ("窗口与进程", Vec::new()),
         ("剪贴板", Vec::new()),
         ("网页与链接", Vec::new()),
+        ("软件设置", Vec::new()),
     ];
     for result in results {
         let slot = section_index_for_group(&result.item.group);
@@ -2312,9 +2602,11 @@ fn section_index_for_group(group: &str) -> usize {
         "文件夹" => 4,
         "文件" | "路径" => 5,
         "文件内容" => 6,
-        "系统" | "系统设置" | "电源" | "Pipit" => 7,
+        "系统" | "系统设置" | "电源" => 7,
         "窗口" | "窗口管理" | "进程" => 8,
         "剪贴板" => 9,
+        "网页" | "快捷链接" => 10,
+        "Pipit" | "设置" => 11,
         _ => 10,
     }
 }
@@ -2323,10 +2615,9 @@ fn rebuild_scopes_and_hotkeys(
     state: &Rc<RefCell<AppState>>,
     reregister_hotkeys: bool,
 ) -> Vec<(String, String)> {
-    let installed = plugin_packages::load_installed();
     let (bindings, activation, old_guard) = {
         let mut state_ref = state.borrow_mut();
-        let reg = scopes::ScopeRegistry::build(&installed, &state_ref.settings);
+        let reg = scopes::ScopeRegistry::build(&state_ref.installed_plugins, &state_ref.settings);
         state_ref.active_scope_id = reg.normalize_scope_id(&state_ref.active_scope_id);
         let bindings = if reregister_hotkeys {
             let mut list = Vec::new();
@@ -2432,9 +2723,8 @@ fn action_option(
         "以管理员身份运行" => "settings",
         "移到回收站" | "删除这一条" | "结束进程" => "power",
         "生成二维码" => "qr",
-        "切换到窗口" | "最大化窗口" | "最小化窗口" | "左半屏" | "右半屏" => {
-            "window"
-        }
+        "切换到窗口" | "最大化窗口" | "最小化窗口" | "左半屏" | "右半屏" | "左上分屏"
+        | "右上分屏" | "窗口居中" => "window",
         _ => "clipboard",
     };
     ActionOption {
@@ -2651,15 +2941,29 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                     1,
                     WindowLayout::Maximize,
                 ),
-                (
-                    "最小化窗口",
-                    "收起到任务栏",
-                    "小",
-                    3,
-                    WindowLayout::Minimize,
-                ),
                 ("左半屏", "贴靠到屏幕左侧", "左", 2, WindowLayout::Left),
                 ("右半屏", "贴靠到屏幕右侧", "右", 2, WindowLayout::Right),
+                (
+                    "左上分屏",
+                    "贴靠到屏幕左上象限",
+                    "↖",
+                    2,
+                    WindowLayout::TopLeft,
+                ),
+                (
+                    "右上分屏",
+                    "贴靠到屏幕右上象限",
+                    "↗",
+                    2,
+                    WindowLayout::TopRight,
+                ),
+                (
+                    "窗口居中",
+                    "在当前显示器居中",
+                    "中",
+                    4,
+                    WindowLayout::Center,
+                ),
             ] {
                 options.push(action_option(
                     title,
@@ -2725,12 +3029,1294 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
     options
 }
 
+fn page_action(
+    key: &str,
+    label: &str,
+    primary: bool,
+    danger: bool,
+    align_right: bool,
+) -> PageActionItem {
+    PageActionItem {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        primary,
+        danger,
+        align_right,
+    }
+}
+
+fn json_page_actions() -> Vec<PageActionItem> {
+    vec![
+        page_action("format", "格式化", true, false, false),
+        page_action("minify", "压缩", false, false, false),
+        page_action("validate", "校验", false, false, false),
+        page_action("escape", "转义", false, false, false),
+        page_action("unescape", "去转义", false, false, false),
+        page_action("pick_file", "读取文件", false, false, true),
+        page_action("clear", "清空", false, false, true),
+        page_action("copy", "复制结果", false, false, true),
+    ]
+}
+
+fn diff_page_actions() -> Vec<PageActionItem> {
+    vec![
+        page_action("compare", "对比", true, false, false),
+        page_action("pick_left", "读取原文", false, false, true),
+        page_action("pick_right", "读取对比", false, false, true),
+        page_action("clear", "清空", false, false, true),
+        page_action("copy", "复制 Patch", false, false, true),
+    ]
+}
+
+fn clipboard_page_actions() -> Vec<PageActionItem> {
+    vec![
+        page_action("unpin_all", "取消全部固定", false, false, true),
+        page_action("clear", "清空历史", false, true, true),
+    ]
+}
+
+fn windows_page_actions() -> Vec<PageActionItem> {
+    vec![
+        page_action("maximize", "最大化", true, false, false),
+        page_action("minimize", "最小化", false, false, false),
+        page_action("restore", "恢复", false, false, false),
+        page_action("left", "左半屏", false, false, false),
+        page_action("right", "右半屏", false, false, false),
+        page_action("top_left", "左上", false, false, false),
+        page_action("top_right", "右上", false, false, false),
+        page_action("center", "居中", false, false, true),
+    ]
+}
+
+fn json_page(input: String, output: String, status: String, output_is_error: bool) -> LauncherPage {
+    LauncherPage {
+        kind: "json".to_owned(),
+        title: "JSON 工具".to_owned(),
+        subtitle: "本地处理 · 不上传内容 · 校验、格式化、压缩、转义与去转义".to_owned(),
+        input_a: input,
+        output,
+        placeholder_a: "在此粘贴 JSON，或点击「读取文件」载入 UTF-8 文本…".to_owned(),
+        status,
+        note: "Ctrl+Enter 格式化".to_owned(),
+        primary_key: "format".to_owned(),
+        output_is_error,
+        actions: json_page_actions(),
+        ..LauncherPage::default()
+    }
+}
+
+struct DiffViewData {
+    lines: Vec<PageDiffLineItem>,
+    added: usize,
+    removed: usize,
+}
+
+fn diff_page(
+    input_a: String,
+    input_b: String,
+    output: String,
+    status: String,
+    output_is_error: bool,
+    diff: DiffViewData,
+) -> LauncherPage {
+    LauncherPage {
+        kind: "diff".to_owned(),
+        title: "文本 / 文件 Diff".to_owned(),
+        subtitle: "git diff 统一差异视图 · 双栏行号 · 复制输出标准 patch".to_owned(),
+        input_a,
+        input_b,
+        output,
+        placeholder_a: "粘贴原始文本，或点击「读取原文」选择文件…".to_owned(),
+        placeholder_b: "粘贴对比文本，或点击「读取对比」选择文件…".to_owned(),
+        status,
+        note: "Ctrl+Enter 对比".to_owned(),
+        primary_key: "compare".to_owned(),
+        output_is_error,
+        actions: diff_page_actions(),
+        diff_lines: diff.lines,
+        diff_added: diff.added,
+        diff_removed: diff.removed,
+        ..LauncherPage::default()
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn clipboard_preview(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "（空白文本）".to_owned()
+    } else {
+        truncate_chars(&collapsed, 110)
+    }
+}
+
+fn clipboard_text_stats(text: &str) -> (usize, usize) {
+    (text.chars().count(), text.lines().count().max(1))
+}
+
+fn clipboard_page_model(
+    state: &AppState,
+    filter: &str,
+    selected: Option<u64>,
+    status: Option<&str>,
+) -> (LauncherPage, Option<u64>) {
+    let terms = filter
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let pinned_state = match &state.backend {
+        SearchBackend::Commands(catalog) => Some(catalog),
+        SearchBackend::Demo(_) => None,
+    };
+    let mut matching = state
+        .clipboard_entries
+        .iter()
+        .filter(|entry| {
+            let text = entry.text.to_lowercase();
+            terms.iter().all(|term| text.contains(term))
+        })
+        .map(|entry| {
+            (
+                entry,
+                pinned_state.is_some_and(|catalog| catalog.is_clipboard_pinned(entry.sequence)),
+            )
+        })
+        .collect::<Vec<_>>();
+    matching.sort_by_key(|(entry, pinned)| (!*pinned, std::cmp::Reverse(entry.sequence)));
+
+    let effective_selected = selected
+        .filter(|sequence| {
+            matching
+                .iter()
+                .any(|(entry, _)| entry.sequence == *sequence)
+        })
+        .or_else(|| matching.first().map(|(entry, _)| entry.sequence));
+    let selected_row = effective_selected
+        .and_then(|sequence| {
+            matching
+                .iter()
+                .position(|(entry, _)| entry.sequence == sequence)
+        })
+        .map_or(-1, |index| index as i32);
+    let rows = matching
+        .iter()
+        .map(|(entry, pinned)| {
+            let (chars, lines) = clipboard_text_stats(&entry.text);
+            let subtitle = if *pinned {
+                format!("固定 · {chars} 字符 · {lines} 行")
+            } else {
+                format!("{chars} 字符 · {lines} 行")
+            };
+            PageRowItem {
+                id: entry.sequence,
+                title: clipboard_preview(&entry.text),
+                subtitle,
+                icon_kind: "clipboard".to_owned(),
+                icon_text: "剪".to_owned(),
+                accent: 4,
+                selected: effective_selected == Some(entry.sequence),
+                pinned: *pinned,
+                icon: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let default_status = if state.clipboard_entries.is_empty() {
+        "暂无记录 · 在任意应用复制文本后会自动出现".to_owned()
+    } else if filter.trim().is_empty() {
+        format!("共 {} 条 · Enter 复制 · 右键固定或取消固定", rows.len())
+    } else {
+        format!("筛选到 {} 条", rows.len())
+    };
+    let page = LauncherPage {
+        kind: "clipboard".to_owned(),
+        title: "剪贴板历史".to_owned(),
+        subtitle: format!(
+            "内置剪贴板插件 · {} 条文本记录",
+            state.clipboard_entries.len()
+        ),
+        filter: filter.to_owned(),
+        placeholder_filter: "筛选剪贴板内容…".to_owned(),
+        status: status
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or(default_status),
+        note: "Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".to_owned(),
+        actions: clipboard_page_actions(),
+        rows,
+        selected_row,
+        ..LauncherPage::default()
+    };
+    (page, effective_selected)
+}
+
+fn window_row_id(hwnd: isize) -> u64 {
+    hwnd as usize as u64
+}
+
+fn hwnd_from_row_id(id: u64) -> isize {
+    id as usize as isize
+}
+
+fn windows_page_model(
+    state: &AppState,
+    filter: &str,
+    selected: Option<u64>,
+    status: Option<&str>,
+) -> (LauncherPage, Option<u64>) {
+    let terms = filter
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let windows = match &state.backend {
+        SearchBackend::Commands(catalog) => catalog.window_entries(),
+        SearchBackend::Demo(_) => &[],
+    };
+    let matching = windows
+        .iter()
+        .filter(|window| {
+            let title = window.title.to_lowercase();
+            let process = window.process_name.to_lowercase();
+            terms
+                .iter()
+                .all(|term| title.contains(term) || process.contains(term))
+        })
+        .collect::<Vec<_>>();
+    let effective_selected = selected
+        .filter(|id| {
+            matching
+                .iter()
+                .any(|window| window_row_id(window.hwnd) == *id)
+        })
+        .or_else(|| matching.first().map(|window| window_row_id(window.hwnd)));
+    let selected_row = effective_selected
+        .and_then(|id| {
+            matching
+                .iter()
+                .position(|window| window_row_id(window.hwnd) == id)
+        })
+        .map_or(-1, |index| index as i32);
+    let rows = matching
+        .iter()
+        .map(|window| {
+            let title = if window.title.trim().is_empty() {
+                "未命名窗口".to_owned()
+            } else {
+                truncate_chars(window.title.trim(), 90)
+            };
+            PageRowItem {
+                id: window_row_id(window.hwnd),
+                title,
+                subtitle: window.process_name.clone(),
+                icon_kind: "window".to_owned(),
+                icon_text: "窗".to_owned(),
+                accent: 5,
+                selected: effective_selected == Some(window_row_id(window.hwnd)),
+                pinned: false,
+                icon: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let default_status = if rows.is_empty() {
+        "未检测到可管理窗口 · 打开应用后会自动刷新".to_owned()
+    } else if filter.trim().is_empty() {
+        format!("{} 个窗口 · Enter 切换 · 右键最大化", rows.len())
+    } else {
+        format!("筛选到 {} 个窗口", rows.len())
+    };
+    let page = LauncherPage {
+        kind: "windows".to_owned(),
+        title: "窗口管理".to_owned(),
+        subtitle: format!(
+            "首方内置原生插件 builtin.windows · {} 个可管理窗口",
+            windows.len()
+        ),
+        filter: filter.to_owned(),
+        placeholder_filter: "筛选窗口标题或进程名…".to_owned(),
+        status: status
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or(default_status),
+        note: "Enter 切换 · 右键最大化 · ↑↓ 选择".to_owned(),
+        primary_key: "maximize".to_owned(),
+        actions: windows_page_actions(),
+        rows,
+        selected_row,
+        ..LauncherPage::default()
+    };
+    (page, effective_selected)
+}
+
+fn close_active_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    state.borrow_mut().active_page = None;
+    view.close_page();
+}
+
+fn set_page_status(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, message: &str) {
+    match &mut state.borrow_mut().active_page {
+        Some(ActivePage::Json { status, .. }) | Some(ActivePage::Diff { status, .. }) => {
+            *status = message.to_owned();
+        }
+        Some(ActivePage::Clipboard { status, .. }) | Some(ActivePage::Windows { status, .. }) => {
+            *status = message.to_owned();
+        }
+        None => {}
+    }
+    view.set_status(message);
+    refresh_page_dynamic(view, state);
+}
+
+fn update_diff_status(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    status: &str,
+    output_is_error: bool,
+) {
+    {
+        let mut state_ref = state.borrow_mut();
+        if let Some(ActivePage::Diff {
+            status: slot,
+            output_is_error: error_slot,
+            ..
+        }) = &mut state_ref.active_page
+        {
+            *slot = status.to_owned();
+            *error_slot = output_is_error;
+        }
+    }
+    view.set_status(status);
+    refresh_page_dynamic(view, state);
+}
+
+fn pick_text_file_for_page(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    title: &str,
+) -> Option<PathBuf> {
+    let should_suppress = state.borrow().settings.hide_on_focus_lost;
+    if should_suppress {
+        view.begin_native_dialog();
+    }
+    let picked = pipit_platform_windows::pick_text_file(title);
+    view.finish_native_dialog();
+    picked
+}
+
+fn refresh_page_dynamic(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let current = state.borrow().active_page.clone();
+    let Some(current) = current else {
+        return;
+    };
+    match current {
+        ActivePage::Json {
+            status,
+            output_is_error,
+        } => {
+            let page = json_page(
+                view.page_input_a(),
+                view.page_output(),
+                status,
+                output_is_error,
+            );
+            view.update_page_dynamic(&page);
+        }
+        ActivePage::Diff {
+            diff_lines,
+            added,
+            removed,
+            output,
+            status,
+            output_is_error,
+        } => {
+            let page = diff_page(
+                view.page_input_a(),
+                view.page_input_b(),
+                output,
+                status,
+                output_is_error,
+                DiffViewData {
+                    lines: diff_lines,
+                    added,
+                    removed,
+                },
+            );
+            view.update_page_dynamic(&page);
+        }
+        ActivePage::Clipboard {
+            filter,
+            selected,
+            status,
+        } => {
+            let (page, effective_selected) = {
+                let state_ref = state.borrow();
+                clipboard_page_model(
+                    &state_ref,
+                    &filter,
+                    selected,
+                    (!status.trim().is_empty()).then_some(status.as_str()),
+                )
+            };
+            if let Some(ActivePage::Clipboard {
+                selected: selection,
+                ..
+            }) = &mut state.borrow_mut().active_page
+            {
+                *selection = effective_selected;
+            }
+            view.update_page_dynamic(&page);
+        }
+        ActivePage::Windows {
+            filter,
+            selected,
+            status,
+        } => {
+            let (page, effective_selected) = {
+                let state_ref = state.borrow();
+                windows_page_model(
+                    &state_ref,
+                    &filter,
+                    selected,
+                    (!status.trim().is_empty()).then_some(status.as_str()),
+                )
+            };
+            if let Some(ActivePage::Windows {
+                selected: selection,
+                ..
+            }) = &mut state.borrow_mut().active_page
+            {
+                *selection = effective_selected;
+            }
+            view.update_page_dynamic(&page);
+        }
+    }
+}
+
+fn handle_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
+    let active = state.borrow().active_page.clone();
+    match active {
+        Some(ActivePage::Json { .. }) => handle_json_page_action(view, state, key),
+        Some(ActivePage::Diff { .. }) => handle_diff_page_action(view, state, key),
+        Some(ActivePage::Clipboard { .. }) => handle_clipboard_page_action(view, state, key),
+        Some(ActivePage::Windows { .. }) => handle_windows_page_action(view, state, key),
+        None => {}
+    }
+}
+
+fn handle_json_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
+    if !state.borrow().settings.plugins.transforms {
+        close_active_page(view, state);
+        return;
+    }
+    if key == "close" {
+        close_active_page(view, state);
+        return;
+    }
+    let mut input = view.page_input_a();
+    let mut output = view.page_output();
+    let status: String;
+    let mut output_is_error = false;
+    match key {
+        "format" | "minify" => match devtools::json_format(&input, key == "minify") {
+            Ok(result) => {
+                let bytes = result.len();
+                output = result;
+                status = if key == "minify" {
+                    format!("已压缩 JSON · {bytes} 字节")
+                } else {
+                    format!("已格式化 JSON · {bytes} 字节")
+                };
+            }
+            Err(error) => {
+                output = format!("JSON 错误：{error}");
+                status = error;
+                output_is_error = true;
+            }
+        },
+        "validate" => match devtools::json_validate(&input) {
+            Ok(message) => {
+                output.clear();
+                status = message;
+            }
+            Err(error) => {
+                output = format!("JSON 错误：{error}");
+                status = error;
+                output_is_error = true;
+            }
+        },
+        "escape" | "unescape" => {
+            let result = if key == "escape" {
+                devtools::json_escape(&input)
+            } else {
+                devtools::json_unescape(&input)
+            };
+            match result {
+                Ok(result) => {
+                    let chars = result.chars().count();
+                    output = result;
+                    status = if key == "escape" {
+                        format!("转义完成 · {chars} 字符")
+                    } else {
+                        format!("去转义完成 · {chars} 字符")
+                    };
+                }
+                Err(error) => {
+                    output = format!("处理失败：{error}");
+                    status = error;
+                    output_is_error = true;
+                }
+            }
+        }
+        "pick_file" => {
+            let Some(path) = pick_text_file_for_page(view, state, "选择 JSON 或文本文件")
+            else {
+                return;
+            };
+            match devtools::load_text_file(&path) {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    input = text;
+                    view.set_page_input_a(&input);
+                    output.clear();
+                    status = format!(
+                        "已读取 {} · {chars} 字符",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                }
+                Err(error) => {
+                    output = format!("读取失败：{error}");
+                    status = error;
+                    output_is_error = true;
+                }
+            }
+        }
+        "clear" => {
+            input.clear();
+            output.clear();
+            view.set_page_input_a("");
+            status = "已清空输入与结果".to_owned();
+        }
+        "copy" => {
+            if output.is_empty() {
+                status = "暂无可复制的结果".to_owned();
+                output_is_error = true;
+            } else {
+                match arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(output.clone()))
+                {
+                    Ok(()) => status = "已复制结果".to_owned(),
+                    Err(error) => {
+                        status = format!("无法复制结果：{error}");
+                        output_is_error = true;
+                    }
+                }
+            }
+        }
+        _ => return,
+    }
+    state.borrow_mut().active_page = Some(ActivePage::Json {
+        status: status.clone(),
+        output_is_error,
+    });
+    view.set_status(&status);
+    let page = json_page(input, output, status, output_is_error);
+    view.update_page_dynamic(&page);
+}
+
+fn handle_diff_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
+    if !state.borrow().settings.plugins.transforms {
+        close_active_page(view, state);
+        return;
+    }
+    match key {
+        "close" => {
+            close_active_page(view, state);
+            return;
+        }
+        "clear" => {
+            view.set_page_inputs("", "");
+            let status = "已清空原文、对比文本与差异结果".to_owned();
+            state.borrow_mut().active_page = Some(ActivePage::Diff {
+                diff_lines: Vec::new(),
+                added: 0,
+                removed: 0,
+                output: String::new(),
+                status: status.clone(),
+                output_is_error: false,
+            });
+            view.set_status(&status);
+            let page = diff_page(
+                String::new(),
+                String::new(),
+                String::new(),
+                status,
+                false,
+                DiffViewData {
+                    lines: Vec::new(),
+                    added: 0,
+                    removed: 0,
+                },
+            );
+            view.update_page_dynamic(&page);
+            return;
+        }
+        "copy" => {
+            let output = view.page_output();
+            if output.is_empty() {
+                update_diff_status(view, state, "暂无可复制的差异 Patch", true);
+                return;
+            }
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(output)) {
+                Ok(()) => update_diff_status(view, state, "已复制 unified git diff Patch", false),
+                Err(error) => {
+                    let message = format!("无法复制差异 Patch：{error}");
+                    update_diff_status(view, state, &message, true);
+                }
+            }
+            return;
+        }
+        "pick_left" | "pick_right" => {
+            let title = if key == "pick_left" {
+                "选择原始文本文件"
+            } else {
+                "选择对比文本文件"
+            };
+            let Some(path) = pick_text_file_for_page(view, state, title) else {
+                return;
+            };
+            match devtools::load_text_file(&path) {
+                Ok(text) => {
+                    if key == "pick_left" {
+                        view.set_page_input_a(&text);
+                    } else {
+                        view.set_page_input_b(&text);
+                    }
+                }
+                Err(error) => {
+                    {
+                        let mut state_ref = state.borrow_mut();
+                        if let Some(ActivePage::Diff {
+                            diff_lines,
+                            added,
+                            removed,
+                            output,
+                            status,
+                            output_is_error,
+                        }) = &mut state_ref.active_page
+                        {
+                            diff_lines.clear();
+                            *added = 0;
+                            *removed = 0;
+                            *output = format!("读取失败：{error}");
+                            *status = error;
+                            *output_is_error = true;
+                        }
+                    }
+                    refresh_page_dynamic(view, state);
+                    view.set_status("无法读取所选文件");
+                    return;
+                }
+            }
+        }
+        "compare" => {}
+        _ => return,
+    }
+
+    let input_a = view.page_input_a();
+    let input_b = view.page_input_b();
+    match devtools::diff_text(&input_a, &input_b) {
+        Ok(result) => {
+            let diff_lines = result
+                .lines
+                .iter()
+                .map(|line| PageDiffLineItem {
+                    old_line: line.old_line.map_or_else(String::new, |n| n.to_string()),
+                    new_line: line.new_line.map_or_else(String::new, |n| n.to_string()),
+                    marker: line.marker.to_owned(),
+                    text: line.content.clone(),
+                    tone: match line.tone {
+                        devtools::DiffTone::Context => "context",
+                        devtools::DiffTone::Added => "added",
+                        devtools::DiffTone::Removed => "removed",
+                        devtools::DiffTone::Meta => "meta",
+                        devtools::DiffTone::Hunk => "hunk",
+                    }
+                    .to_owned(),
+                })
+                .collect::<Vec<_>>();
+            let status = if result.added == 0 && result.removed == 0 {
+                "两段文本完全一致，无差异".to_owned()
+            } else {
+                format!(
+                    "git diff 完成 · 新增 {} 行 · 删除 {} 行",
+                    result.added, result.removed
+                )
+            };
+            let output = result.text;
+            let added = result.added;
+            let removed = result.removed;
+            {
+                let mut state_ref = state.borrow_mut();
+                state_ref.active_page = Some(ActivePage::Diff {
+                    diff_lines: diff_lines.clone(),
+                    added,
+                    removed,
+                    output: output.clone(),
+                    status: status.clone(),
+                    output_is_error: false,
+                });
+            }
+            view.set_status(&status);
+            let page = diff_page(
+                input_a,
+                input_b,
+                output,
+                status,
+                false,
+                DiffViewData {
+                    lines: diff_lines,
+                    added,
+                    removed,
+                },
+            );
+            view.update_page_dynamic(&page);
+        }
+        Err(error) => {
+            let output = format!("对比失败：{error}");
+            {
+                let mut state_ref = state.borrow_mut();
+                state_ref.active_page = Some(ActivePage::Diff {
+                    diff_lines: Vec::new(),
+                    added: 0,
+                    removed: 0,
+                    output: output.clone(),
+                    status: error.clone(),
+                    output_is_error: true,
+                });
+            }
+            view.set_status(&error);
+            let page = diff_page(
+                input_a,
+                input_b,
+                output,
+                error,
+                true,
+                DiffViewData {
+                    lines: Vec::new(),
+                    added: 0,
+                    removed: 0,
+                },
+            );
+            view.update_page_dynamic(&page);
+        }
+    }
+}
+
+fn handle_clipboard_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
+    match key {
+        "close" => close_active_page(view, state),
+        "clear" => {
+            {
+                let mut state_ref = state.borrow_mut();
+                state_ref.clipboard_entries.clear();
+                state_ref.clipboard_sequence = 0;
+                state_ref.status_hint = "剪贴板历史已清空".to_owned();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    catalog.clear_pinned_clipboard();
+                    catalog.set_clipboard_entries(Vec::new());
+                }
+                if let Some(ActivePage::Clipboard {
+                    selected, status, ..
+                }) = &mut state_ref.active_page
+                {
+                    *selected = None;
+                    *status = "剪贴板历史已清空".to_owned();
+                }
+            }
+            let _ = pipit_platform_windows::clear_clipboard_store();
+            refresh_current_view(view, state);
+            refresh_page_dynamic(view, state);
+            view.set_status("剪贴板历史已清空");
+        }
+        "unpin_all" => {
+            {
+                let mut state_ref = state.borrow_mut();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    catalog.clear_pinned_clipboard();
+                }
+                if let Some(ActivePage::Clipboard { status, .. }) = &mut state_ref.active_page {
+                    *status = "已取消全部固定".to_owned();
+                }
+            }
+            refresh_current_view(view, state);
+            refresh_page_dynamic(view, state);
+            view.set_status("已取消全部固定");
+        }
+        _ => {}
+    }
+}
+
+fn apply_window_layout_result(hwnd: isize, layout: WindowLayout) -> Result<(), String> {
+    match layout {
+        WindowLayout::Maximize => pipit_platform_windows::maximize_window(hwnd),
+        WindowLayout::Minimize => pipit_platform_windows::minimize_window(hwnd),
+        WindowLayout::Restore => pipit_platform_windows::restore_window(hwnd),
+        WindowLayout::Left => pipit_platform_windows::snap_window_left(hwnd),
+        WindowLayout::Right => pipit_platform_windows::snap_window_right(hwnd),
+        WindowLayout::TopLeft => pipit_platform_windows::snap_window_top_left(hwnd),
+        WindowLayout::TopRight => pipit_platform_windows::snap_window_top_right(hwnd),
+        WindowLayout::Center => pipit_platform_windows::center_window_on_monitor(hwnd),
+    }
+}
+
+fn selected_window_hwnd(state: &Rc<RefCell<AppState>>) -> Option<isize> {
+    let state_ref = state.borrow();
+    let Some(ActivePage::Windows {
+        filter, selected, ..
+    }) = &state_ref.active_page
+    else {
+        return None;
+    };
+    let (page, effective) = windows_page_model(&state_ref, filter, *selected, None);
+    page.rows
+        .iter()
+        .find(|row| Some(row.id) == effective)
+        .map(|row| hwnd_from_row_id(row.id))
+}
+
+fn handle_windows_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
+    if key == "close" {
+        close_active_page(view, state);
+        return;
+    }
+    let layout = match key {
+        "maximize" => WindowLayout::Maximize,
+        "minimize" => WindowLayout::Minimize,
+        "restore" => WindowLayout::Restore,
+        "left" => WindowLayout::Left,
+        "right" => WindowLayout::Right,
+        "top_left" => WindowLayout::TopLeft,
+        "top_right" => WindowLayout::TopRight,
+        "center" => WindowLayout::Center,
+        _ => return,
+    };
+    let Some(hwnd) = selected_window_hwnd(state) else {
+        set_page_status(view, state, "请先选择一个可管理的窗口");
+        return;
+    };
+    match apply_window_layout_result(hwnd, layout) {
+        Ok(()) => {
+            state.borrow_mut().active_page = None;
+            let _ = view.hide();
+        }
+        Err(error) => {
+            let message = format!("无法调整窗口：{error}");
+            set_page_status(view, state, &message);
+        }
+    }
+}
+
+fn handle_page_filter_edited(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, text: &str) {
+    {
+        let mut state_ref = state.borrow_mut();
+        match &mut state_ref.active_page {
+            Some(ActivePage::Clipboard {
+                filter,
+                selected,
+                status,
+            })
+            | Some(ActivePage::Windows {
+                filter,
+                selected,
+                status,
+            }) => {
+                *filter = text.to_owned();
+                *selected = None;
+                status.clear();
+            }
+            _ => return,
+        }
+    }
+    refresh_page_dynamic(view, state);
+    view.scroll_page_row(0);
+}
+
+fn handle_page_row_selected(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, index: usize) {
+    let active = state.borrow().active_page.clone();
+    let Some(active) = active else {
+        return;
+    };
+    match active {
+        ActivePage::Clipboard {
+            filter, selected, ..
+        } => {
+            let id = {
+                let state_ref = state.borrow();
+                clipboard_page_model(&state_ref, &filter, selected, None)
+                    .0
+                    .rows
+                    .get(index)
+                    .map(|row| row.id)
+            };
+            if let Some(id) = id {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    if let Some(ActivePage::Clipboard { selected: slot, .. }) =
+                        &mut state_ref.active_page
+                    {
+                        *slot = Some(id);
+                    }
+                }
+                refresh_page_dynamic(view, state);
+            }
+        }
+        ActivePage::Windows {
+            filter, selected, ..
+        } => {
+            let id = {
+                let state_ref = state.borrow();
+                windows_page_model(&state_ref, &filter, selected, None)
+                    .0
+                    .rows
+                    .get(index)
+                    .map(|row| row.id)
+            };
+            if let Some(id) = id {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    if let Some(ActivePage::Windows { selected: slot, .. }) =
+                        &mut state_ref.active_page
+                    {
+                        *slot = Some(id);
+                    }
+                }
+                refresh_page_dynamic(view, state);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_page_move_selection(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, delta: i32) {
+    let active = state.borrow().active_page.clone();
+    let Some(active) = active else {
+        return;
+    };
+    let (rows, selected_row) = {
+        let state_ref = state.borrow();
+        match active {
+            ActivePage::Clipboard {
+                filter, selected, ..
+            } => {
+                let (page, _) = clipboard_page_model(&state_ref, &filter, selected, None);
+                (page.rows, page.selected_row)
+            }
+            ActivePage::Windows {
+                filter, selected, ..
+            } => {
+                let (page, _) = windows_page_model(&state_ref, &filter, selected, None);
+                (page.rows, page.selected_row)
+            }
+            _ => return,
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let len = rows.len() as i32;
+    let next = if selected_row < 0 {
+        if delta >= 0 { 0 } else { len - 1 }
+    } else {
+        (selected_row + delta).rem_euclid(len)
+    };
+    let Some(row) = rows.get(next as usize) else {
+        return;
+    };
+    let id = row.id;
+    {
+        let mut state_ref = state.borrow_mut();
+        match &mut state_ref.active_page {
+            Some(ActivePage::Clipboard { selected: slot, .. })
+            | Some(ActivePage::Windows { selected: slot, .. }) => *slot = Some(id),
+            _ => return,
+        }
+    }
+    refresh_page_dynamic(view, state);
+    view.scroll_page_row(next);
+}
+
+fn handle_page_row_activated(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, index: usize) {
+    let active = state.borrow().active_page.clone();
+    let Some(active) = active else {
+        return;
+    };
+    match active {
+        ActivePage::Clipboard {
+            filter, selected, ..
+        } => {
+            let text = {
+                let state_ref = state.borrow();
+                let (page, _) = clipboard_page_model(&state_ref, &filter, selected, None);
+                let Some(row) = page.rows.get(index) else {
+                    return;
+                };
+                state_ref
+                    .clipboard_entries
+                    .iter()
+                    .find(|entry| entry.sequence == row.id)
+                    .map(|entry| entry.text.clone())
+            };
+            let Some(text) = text else {
+                set_page_status(view, state, "该剪贴板条目已不存在");
+                return;
+            };
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+                Ok(()) => {
+                    state.borrow_mut().active_page = None;
+                    view.close_page();
+                    let _ = view.hide();
+                }
+                Err(error) => {
+                    let message = format!("无法复制到剪贴板：{error}");
+                    set_page_status(view, state, &message);
+                }
+            }
+        }
+        ActivePage::Windows {
+            filter, selected, ..
+        } => {
+            let hwnd = {
+                let state_ref = state.borrow();
+                let (page, _) = windows_page_model(&state_ref, &filter, selected, None);
+                let Some(row) = page.rows.get(index) else {
+                    return;
+                };
+                hwnd_from_row_id(row.id)
+            };
+            state.borrow_mut().active_page = None;
+            view.close_page();
+            let _ = view.hide();
+            let _ = std::thread::Builder::new()
+                .name("pipit-focus-window".to_owned())
+                .spawn(move || {
+                    let _ = pipit_platform_windows::focus_window(hwnd);
+                });
+        }
+        _ => {}
+    }
+}
+
+fn handle_page_row_secondary_activated(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    let active = state.borrow().active_page.clone();
+    let Some(active) = active else {
+        return;
+    };
+    match active {
+        ActivePage::Clipboard {
+            filter, selected, ..
+        } => {
+            let sequence = {
+                let state_ref = state.borrow();
+                let (page, _) = clipboard_page_model(&state_ref, &filter, selected, None);
+                let Some(row) = page.rows.get(index) else {
+                    return;
+                };
+                row.id
+            };
+            let pinned = {
+                let mut state_ref = state.borrow_mut();
+                let pinned = if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    if catalog.is_clipboard_pinned(sequence) {
+                        catalog.unpin_clipboard(sequence);
+                        false
+                    } else {
+                        catalog.pin_clipboard(sequence);
+                        true
+                    }
+                } else {
+                    false
+                };
+                if let Some(ActivePage::Clipboard {
+                    status,
+                    selected: slot,
+                    ..
+                }) = &mut state_ref.active_page
+                {
+                    *slot = Some(sequence);
+                    *status = if pinned {
+                        "已固定该剪贴板条目".to_owned()
+                    } else {
+                        "已取消固定该剪贴板条目".to_owned()
+                    };
+                }
+                pinned
+            };
+            refresh_current_view(view, state);
+            refresh_page_dynamic(view, state);
+            view.set_status(if pinned {
+                "已固定该剪贴板条目"
+            } else {
+                "已取消固定该剪贴板条目"
+            });
+        }
+        ActivePage::Windows {
+            filter, selected, ..
+        } => {
+            let hwnd = {
+                let state_ref = state.borrow();
+                let (page, _) = windows_page_model(&state_ref, &filter, selected, None);
+                let Some(row) = page.rows.get(index) else {
+                    return;
+                };
+                hwnd_from_row_id(row.id)
+            };
+            match apply_window_layout_result(hwnd, WindowLayout::Maximize) {
+                Ok(()) => {
+                    state.borrow_mut().active_page = None;
+                    view.close_page();
+                    let _ = view.hide();
+                }
+                Err(error) => {
+                    let message = format!("无法最大化该窗口：{error}");
+                    set_page_status(view, state, &message);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open_json_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
+    if !state.borrow().settings.plugins.transforms {
+        show_action_error(view, "开发转换工具插件已停用，请先在设置中开启".to_owned());
+        return;
+    }
+    record_success(state, key);
+    let status = "粘贴 JSON 后按 Ctrl+Enter 格式化，也可校验、压缩、转义或去转义".to_owned();
+    state.borrow_mut().active_page = Some(ActivePage::Json {
+        status: status.clone(),
+        output_is_error: false,
+    });
+    view.set_status(&status);
+    view.show_page(json_page(String::new(), String::new(), status, false));
+}
+
+fn open_diff_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
+    if !state.borrow().settings.plugins.transforms {
+        show_action_error(view, "开发转换工具插件已停用，请先在设置中开启".to_owned());
+        return;
+    }
+    record_success(state, key);
+    let status = "粘贴左右文本后按 Ctrl+Enter 生成 git diff，也可读取本地 UTF-8 文件".to_owned();
+    state.borrow_mut().active_page = Some(ActivePage::Diff {
+        diff_lines: Vec::new(),
+        added: 0,
+        removed: 0,
+        output: String::new(),
+        status: status.clone(),
+        output_is_error: false,
+    });
+    view.set_status(&status);
+    view.show_page(diff_page(
+        String::new(),
+        String::new(),
+        String::new(),
+        status,
+        false,
+        DiffViewData {
+            lines: Vec::new(),
+            added: 0,
+            removed: 0,
+        },
+    ));
+}
+
+fn open_clipboard_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
+    let (enabled, page_enabled) = {
+        let state_ref = state.borrow();
+        (
+            state_ref.settings.plugins.clipboard && state_ref.clipboard_watcher.is_some(),
+            state_ref.settings.plugins.clipboard_page,
+        )
+    };
+    if !enabled {
+        show_action_error(view, "请先在设置中开启剪贴板历史插件".to_owned());
+        return;
+    }
+    if !page_enabled {
+        show_action_error(view, "剪贴板二级页面已在设置中关闭".to_owned());
+        return;
+    }
+    record_success(state, key);
+    let (page, effective_selected) = {
+        let state_ref = state.borrow();
+        clipboard_page_model(&state_ref, "", None, None)
+    };
+    state.borrow_mut().active_page = Some(ActivePage::Clipboard {
+        filter: String::new(),
+        selected: effective_selected,
+        status: String::new(),
+    });
+    view.set_status(&page.status);
+    view.show_page(page);
+}
+
+fn open_windows_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
+    if !state.borrow().settings.plugins.windows {
+        show_action_error(view, "窗口管理插件已停用，请先在设置中开启".to_owned());
+        return;
+    }
+    record_success(state, key);
+    let (page, effective_selected) = {
+        let state_ref = state.borrow();
+        windows_page_model(&state_ref, "", None, None)
+    };
+    state.borrow_mut().active_page = Some(ActivePage::Windows {
+        filter: String::new(),
+        selected: effective_selected,
+        status: String::new(),
+    });
+    view.set_status(&page.status);
+    view.show_page(page);
+    let files_handle = view.files_handle();
+    let _ = std::thread::Builder::new()
+        .name("pipit-window-page-refresh".to_owned())
+        .spawn(move || {
+            let windows = pipit_platform_windows::list_windows(500)
+                .into_iter()
+                .map(|window| pipit_ui::WindowHit {
+                    hwnd: window.hwnd,
+                    title: window.title,
+                    process_name: window.process_name,
+                })
+                .collect::<Vec<_>>();
+            files_handle.report_windows(windows);
+        });
+}
+
 fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
     match action {
         Action::EnableClipboard => enable_clipboard(view, state, false, true),
         Action::EnableClipboardPersistent => enable_clipboard(view, state, true, true),
         Action::DisableClipboard => disable_clipboard(view, state),
         Action::ClearClipboard => clear_clipboard(view, state),
+        Action::OpenClipboardPage => open_clipboard_page(view, state, key),
+        Action::OpenJsonTool => open_json_page(view, state, key),
+        Action::OpenDiffTool => open_diff_page(view, state, key),
+        Action::OpenWindowsPage => open_windows_page(view, state, key),
         Action::QuickLinkAdd {
             keyword,
             title,
@@ -2936,6 +4522,7 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
         Action::OpenPath(path) => {
             record_success(state, key);
             let _ = view.hide();
+            let files_handle = view.files_handle();
             let (behavior, process_names) = {
                 let state_ref = state.borrow();
                 launch_policy_for_path(&path, &state_ref.current_results, key, &state_ref.settings)
@@ -2952,25 +4539,36 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
                     {
                         return;
                     }
-                    let _ = pipit_platform_windows::open_path(&path);
+                    if let Err(error) = pipit_platform_windows::open_path(&path) {
+                        files_handle
+                            .report_open_failure(path.to_string_lossy().into_owned(), error);
+                    }
                 });
         }
         Action::OpenPathNewInstance(path) => {
             record_success(state, key);
             let _ = view.hide();
+            let files_handle = view.files_handle();
             let _ = std::thread::Builder::new()
                 .name("pipit-open-path-new".to_owned())
                 .spawn(move || {
-                    let _ = pipit_platform_windows::open_path(&path);
+                    if let Err(error) = pipit_platform_windows::open_path(&path) {
+                        files_handle
+                            .report_open_failure(path.to_string_lossy().into_owned(), error);
+                    }
                 });
         }
         Action::OpenPathAsAdmin(path) => {
             record_success(state, key);
             let _ = view.hide();
+            let files_handle = view.files_handle();
             let _ = std::thread::Builder::new()
                 .name("pipit-open-admin".to_owned())
                 .spawn(move || {
-                    let _ = pipit_platform_windows::open_path_as_admin(&path);
+                    if let Err(error) = pipit_platform_windows::open_path_as_admin(&path) {
+                        files_handle
+                            .report_open_failure(path.to_string_lossy().into_owned(), error);
+                    }
                 });
         }
         Action::RevealPath(path) => match pipit_platform_windows::reveal_path(&path) {
@@ -3269,7 +4867,7 @@ fn enable_clipboard(
 }
 
 fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
-    let watcher = {
+    let (watcher, close_page) = {
         let mut state = state.borrow_mut();
         let watcher = state.clipboard_watcher.take();
         state.clipboard_persist = false;
@@ -3281,19 +4879,31 @@ fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
         state.status_hint = "剪贴板历史已关闭并清除".to_owned();
         state.active_tool = None;
         state.query.clear();
+        let close_page = matches!(state.active_page, Some(ActivePage::Clipboard { .. }));
+        if close_page {
+            state.active_page = None;
+        }
         if let SearchBackend::Commands(catalog) = &mut state.backend {
             catalog.set_clipboard_enabled(false);
+            catalog.clear_pinned_clipboard();
         }
-        watcher
+        (watcher, close_page)
     };
     drop(watcher);
     let _ = pipit_platform_windows::clear_clipboard_store();
     apply_plain_query(view, state, "");
     refresh_current_view(view, state);
+    if close_page {
+        view.close_page();
+    }
     view.set_status("剪贴板历史已关闭并清空");
 }
 
 fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let page_open = matches!(
+        state.borrow().active_page,
+        Some(ActivePage::Clipboard { .. })
+    );
     {
         let mut state = state.borrow_mut();
         state.clipboard_entries.clear();
@@ -3302,25 +4912,291 @@ fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
         state.active_tool = None;
         state.query.clear();
         if let SearchBackend::Commands(catalog) = &mut state.backend {
+            catalog.clear_pinned_clipboard();
             catalog.set_clipboard_entries(Vec::new());
+        }
+        if let Some(ActivePage::Clipboard {
+            selected, status, ..
+        }) = &mut state.active_page
+        {
+            *selected = None;
+            *status = "剪贴板历史已清空".to_owned();
         }
     }
     let _ = pipit_platform_windows::clear_clipboard_store();
     apply_plain_query(view, state, "");
     refresh_current_view(view, state);
+    if page_open {
+        refresh_page_dynamic(view, state);
+    }
     view.set_status("剪贴板历史已清空");
 }
 
-fn apply_current_theme(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
     let installed = plugin_packages::load_installed();
+    let mut state_ref = state.borrow_mut();
+    if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+        catalog.set_installed_plugins(installed.clone());
+    }
+    state_ref.installed_plugins = installed;
+}
+
+fn release_idle_caches(state: &Rc<RefCell<AppState>>) {
+    let mut state_ref = state.borrow_mut();
+    state_ref.content_cancel.store(true, Ordering::Relaxed);
+    state_ref.action_options.clear();
+    state_ref.action_options.shrink_to_fit();
+    let windows_page_open = matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
+    if session::should_clear_volatile_on_hide(windows_page_open)
+        && let SearchBackend::Commands(catalog) = &mut state_ref.backend
+    {
+        catalog.clear_volatile();
+    }
+    state_ref.search_history.clear_icon_cache();
+    if state_ref.query.trim().is_empty() && state_ref.active_scope_id == "all" {
+        state_ref.full_results.clear();
+        state_ref.full_results.shrink_to_fit();
+        state_ref.full_results_query.clear();
+    }
+}
+
+fn schedule_volatile_refresh_if_needed(view: &LauncherWindow, state: &mut AppState) {
+    let (need_windows, need_processes) = match &state.backend {
+        SearchBackend::Commands(catalog) => (
+            state.settings.plugins.windows && !catalog.has_windows(),
+            state.settings.plugins.processes && !catalog.has_processes(),
+        ),
+        SearchBackend::Demo(_) => (false, false),
+    };
+    if !need_windows && !need_processes {
+        return;
+    }
+    if state
+        .volatile_refresh_in_flight
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let in_flight = Arc::clone(&state.volatile_refresh_in_flight);
+    let target_hwnd = pipit_platform_windows::last_foreground_window();
+    let files_handle = view.files_handle();
+    if let Err(error) = std::thread::Builder::new()
+        .name("pipit-volatile-refresh".to_owned())
+        .spawn(move || {
+            if need_windows {
+                let mut windows = pipit_platform_windows::list_windows(500);
+                if let Some(position) = windows.iter().position(|window| window.hwnd == target_hwnd)
+                {
+                    let target = windows.remove(position);
+                    windows.insert(0, target);
+                }
+                let windows = windows
+                    .into_iter()
+                    .map(|window| pipit_ui::WindowHit {
+                        hwnd: window.hwnd,
+                        title: window.title,
+                        process_name: window.process_name,
+                    })
+                    .collect::<Vec<_>>();
+                files_handle.report_windows(windows);
+            }
+            if need_processes {
+                let processes = pipit_processes::list(300)
+                    .into_iter()
+                    .map(|process| pipit_ui::ProcessHit {
+                        pid: process.pid,
+                        name: process.name,
+                    })
+                    .collect::<Vec<_>>();
+                files_handle.report_processes(processes);
+            }
+            in_flight.store(false, Ordering::Relaxed);
+        })
+    {
+        state
+            .volatile_refresh_in_flight
+            .store(false, Ordering::Relaxed);
+        eprintln!("pipit: unable to refresh volatile snapshots: {error}");
+    }
+}
+
+fn scope_count_overrides(
+    state: &AppState,
+    effective_query: &str,
+    scoped_override: Option<(&'static str, usize)>,
+) -> Vec<(&'static str, usize)> {
+    let mut overrides = Vec::with_capacity(3);
+    if state.content_hit_count > 0 {
+        overrides.push(("content", state.content_hit_count));
+    }
+    if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
+        let needle = effective_query.trim().to_lowercase();
+        let clip_count = if needle.is_empty() {
+            state.clipboard_entries.len()
+        } else {
+            state
+                .clipboard_entries
+                .iter()
+                .filter(|entry| entry.text.to_lowercase().contains(&needle))
+                .count()
+        };
+        overrides.push(("clipboard", clip_count));
+    }
+    if let Some((id, count)) = scoped_override {
+        if let Some(existing) = overrides.iter_mut().find(|(k, _)| *k == id) {
+            existing.1 = count;
+        } else {
+            overrides.push((id, count));
+        }
+    }
+    overrides
+}
+
+fn compute_scoped_view(
+    state: &mut AppState,
+    raw_query: &str,
+    resolved: &scopes::ResolvedQuery,
+    show_home: bool,
+    reuse_cached_base: bool,
+) -> (
+    Vec<LauncherItem>,
+    Vec<SearchResult>,
+    Vec<pipit_ui::SearchScopeChipItem>,
+    Vec<pipit_ui::SearchScopeChipItem>,
+    String,
+    String,
+) {
+    if show_home {
+        let (all_rows, all_results) = search_backend_with_home(
+            &state.backend,
+            &state.frecency,
+            &state.search_history,
+            &state.settings,
+            raw_query,
+            true,
+        );
+        state.full_results = all_results.clone();
+        state.full_results_query.clear();
+        state.content_hit_count = 0;
+        return (
+            all_rows,
+            all_results,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            scopes::DEFAULT_PLACEHOLDER.to_owned(),
+        );
+    }
+
+    let base_query = if resolved.inline_triggered || resolved.scope_id != "all" {
+        resolved.effective_query.as_str()
+    } else {
+        raw_query
+    };
+    let can_reuse = reuse_cached_base
+        && state.full_results_query == base_query
+        && !state.full_results.is_empty();
+    let base_results = if can_reuse {
+        state.full_results.clone()
+    } else {
+        let (_, all_results) = search_backend_with_home(
+            &state.backend,
+            &state.frecency,
+            &state.search_history,
+            &state.settings,
+            base_query,
+            false,
+        );
+        if state.full_results_query != base_query {
+            state.content_hit_count = 0;
+        }
+        state.full_results = all_results.clone();
+        state.full_results_query = base_query.to_owned();
+        all_results
+    };
+
+    let (mut filtered, scoped_override) = if resolved.scope_id == "clipboard" {
+        let clip_query = format!("clip {}", resolved.effective_query);
+        let (_, results) = search_backend_with_home(
+            &state.backend,
+            &state.frecency,
+            &state.search_history,
+            &state.settings,
+            &clip_query,
+            false,
+        );
+        let count = results.len();
+        (results, Some(("clipboard", count)))
+    } else if resolved.scope_id == "processes" {
+        let proc_query = format!("kill {}", resolved.effective_query);
+        let (_, results) = search_backend_with_home(
+            &state.backend,
+            &state.frecency,
+            &state.search_history,
+            &state.settings,
+            &proc_query,
+            false,
+        );
+        let count = results.len();
+        (results, Some(("processes", count)))
+    } else {
+        (
+            state
+                .scope_registry
+                .filter_results(&base_results, &resolved.scope_id),
+            None,
+        )
+    };
+
+    let plugin_scoped = state
+        .scope_registry
+        .build_plugin_scope_results(&resolved.scope_id, &resolved.effective_query);
+    for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
+        res.item.id = u64::MAX - 200 - idx as u64;
+        filtered.push(res);
+    }
+
+    let count_overrides = scope_count_overrides(state, base_query, scoped_override);
+    let primary_chips = state.scope_registry.primary_chips_with_overrides(
+        &base_results,
+        &resolved.scope_id,
+        &count_overrides,
+    );
+    let sub_chips = state
+        .scope_registry
+        .sub_scope_chips(&base_results, &resolved.scope_id);
+    let scope_desc = state.scope_registry.get(&resolved.scope_id);
+    let active_label = if resolved.scope_id != "all" {
+        scope_desc.map_or_else(String::new, |s| s.label.clone())
+    } else {
+        String::new()
+    };
+    let scope_placeholder = scope_desc
+        .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
+        .to_owned();
+    let rows = rows_for_results_with_home(&filtered, state.settings.suggestions.limit, false);
+    (
+        rows,
+        filtered,
+        primary_chips,
+        sub_chips,
+        active_label,
+        scope_placeholder,
+    )
+}
+
+fn apply_current_theme(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let sys_light = pipit_platform_windows::system_uses_light_theme();
     let palette = {
         let state_ref = state.borrow();
         theme::resolve_theme(
             state_ref.settings.color_mode,
             state_ref.settings.liquid_glass,
+            state_ref.settings.frosted,
+            state_ref.settings.shadow,
             &state_ref.settings.active_theme,
-            &installed,
+            &state_ref.installed_plugins,
             sys_light,
         )
     };
@@ -3328,23 +5204,23 @@ fn apply_current_theme(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
 }
 
 fn push_perf_snapshot(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
-    let installed = plugin_packages::load_installed();
-    let mut plugin_meta: Vec<(String, String, String, bool)> = installed
-        .into_iter()
-        .map(|p| {
-            (
-                p.package.id,
-                p.package.name,
-                p.package.kind.display_label().to_owned(),
-                p.enabled,
-            )
-        })
-        .collect();
-    // 内置能力不是 `.pipitpkg` 包，不在 load_installed() 里；
-    // 补上它们，否则面板里看不到任何内置能力的耗时。
-    plugin_meta.extend(commands::builtin_telemetry_meta());
     let snapshot = {
         let mut state_ref = state.borrow_mut();
+        let mut plugin_meta: Vec<(String, String, String, bool)> = state_ref
+            .installed_plugins
+            .iter()
+            .map(|p| {
+                (
+                    p.package.id.clone(),
+                    p.package.name.clone(),
+                    p.package.kind.display_label().to_owned(),
+                    p.enabled,
+                )
+            })
+            .collect();
+        // 内置能力不是 `.pipitpkg` 包，不在 installed_plugins 里；
+        // 补上它们，否则面板里看不到任何内置能力的耗时。
+        plugin_meta.extend(commands::builtin_telemetry_meta());
         let counts = match &state_ref.backend {
             SearchBackend::Commands(catalog) => catalog.inventory_counts(),
             SearchBackend::Demo(items) => (items.len(), 0, 0, 0, 0, 0),
@@ -3355,6 +5231,14 @@ fn push_perf_snapshot(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
 }
 
 fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    refresh_current_view_cached(view, state, false);
+}
+
+fn refresh_current_view_cached(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    reuse_cached_base: bool,
+) {
     let (rows, selected, hint, primary_chips, sub_chips, active_label, scope_placeholder) = {
         let mut state = state.borrow_mut();
         let query = state.query.clone();
@@ -3369,73 +5253,9 @@ fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
                 .scope_registry
                 .parse_scoped_query(&query, &state.active_scope_id)
         };
-        let backend_query = if resolved.scope_id == "clipboard" {
-            format!("clip {}", resolved.effective_query)
-        } else if resolved.scope_id == "processes" {
-            format!("kill {}", resolved.effective_query)
-        } else if resolved.inline_triggered {
-            resolved.effective_query.clone()
-        } else {
-            query.clone()
-        };
-        let (all_rows, all_results) = search_backend(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            &backend_query,
-        );
         let show_home = query.trim().is_empty() && state.active_scope_id == "all";
         let (rows, results, primary_chips, sub_chips, active_label, scope_placeholder) =
-            if show_home {
-                (
-                    all_rows,
-                    all_results.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    String::new(),
-                    scopes::DEFAULT_PLACEHOLDER.to_owned(),
-                )
-            } else {
-                let mut filtered = state
-                    .scope_registry
-                    .filter_results(&all_results, &resolved.scope_id);
-                let plugin_scoped = state
-                    .scope_registry
-                    .build_plugin_scope_results(&resolved.scope_id, &resolved.effective_query);
-                for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
-                    res.item.id = u64::MAX - 200 - idx as u64;
-                    filtered.push(res);
-                }
-                let primary_chips = state
-                    .scope_registry
-                    .primary_chips(&all_results, &resolved.scope_id);
-                let sub_chips = state
-                    .scope_registry
-                    .sub_scope_chips(&all_results, &resolved.scope_id);
-                let scope_desc = state.scope_registry.get(&resolved.scope_id);
-                let active_label = if resolved.scope_id != "all" {
-                    scope_desc.map_or_else(String::new, |s| s.label.clone())
-                } else {
-                    String::new()
-                };
-                let scope_placeholder = scope_desc
-                    .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
-                    .to_owned();
-                let rows = rows_for_results(
-                    &filtered,
-                    &resolved.effective_query,
-                    state.settings.suggestions.limit,
-                );
-                (
-                    rows,
-                    filtered,
-                    primary_chips,
-                    sub_chips,
-                    active_label,
-                    scope_placeholder,
-                )
-            };
+            compute_scoped_view(&mut state, &query, &resolved, show_home, reuse_cached_base);
         let selected = if query.trim().is_empty() {
             first_selectable_key(&rows)
         } else {
@@ -3445,7 +5265,6 @@ fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
                 .or_else(|| first_selectable_key(&rows))
         };
         state.selected_key = selected;
-        state.full_results = all_results;
         state.current_results = results;
         (
             rows,
@@ -3534,6 +5353,7 @@ fn launch_policy_for_path(
 }
 
 fn open_settings_window(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    state.borrow_mut().active_page = None;
     let _ = view.hide_without_restore();
     let snapshot = build_settings_snapshot(&state.borrow());
     if let Err(error) = view.show_settings(snapshot) {
@@ -3564,9 +5384,12 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             runtime: descriptor.runtime_label.to_owned(),
             keywords: descriptor.keywords_label.to_owned(),
             enabled: state.settings.plugins.is_enabled(descriptor.id),
+            icon_kind: descriptor.icon_kind.to_owned(),
+            icon_text: descriptor.icon_text.to_owned(),
+            accent: descriptor.accent,
         })
         .collect();
-    let raw_installed = plugin_packages::load_installed();
+    let raw_installed = state.installed_plugins.clone();
     let mut themes: Vec<SettingsThemeItem> = theme::builtin_themes()
         .iter()
         .map(|t| SettingsThemeItem {
@@ -3578,10 +5401,13 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             preview_bg: t.preview_bg,
             is_light: t.base == plugin_packages::ThemeBase::Light,
             active: state.settings.active_theme == t.id,
+            icon_kind: t.icon_kind.to_owned(),
+            icon_text: t.icon_text.to_owned(),
         })
         .collect();
     for p in &raw_installed {
         if let Some(t) = &p.package.theme {
+            let (icon_kind, icon_text, _) = plugin_packages::plugin_visual(&p.package);
             let is_light = t.base == plugin_packages::ThemeBase::Light;
             let accent = t
                 .accent
@@ -3602,6 +5428,8 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 preview_bg,
                 is_light,
                 active: state.settings.active_theme == p.package.id,
+                icon_kind,
+                icon_text,
             });
         }
     }
@@ -3609,6 +5437,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
     let installed_plugins = raw_installed
         .into_iter()
         .map(|installed| {
+            let (icon_kind, icon_text, accent) = plugin_packages::plugin_visual(&installed.package);
             let pkg = installed.package;
             let saved = plugin_packages::load_plugin_settings(&pkg.id);
             for spec in &pkg.settings {
@@ -3648,6 +5477,9 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 commands_summary,
                 has_theme: pkg.theme.is_some(),
                 enabled: installed.enabled,
+                icon_kind,
+                icon_text,
+                accent,
             }
         })
         .collect();
@@ -3656,6 +5488,8 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         compact_mode: state.settings.display_mode == DisplayMode::Compact,
         color_mode: state.settings.color_mode.as_str().to_owned(),
         liquid_glass: state.settings.liquid_glass,
+        frosted: state.settings.frosted,
+        shadow: state.settings.shadow,
         active_theme: state.settings.active_theme.clone(),
         themes,
         suggestions: SettingsSuggestionsState {
@@ -3670,6 +5504,8 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         },
         single_click_open: state.settings.single_click_open,
         hide_on_focus_lost: state.settings.hide_on_focus_lost,
+        preserve_session: state.settings.preserve_session,
+        builtin_extensions_count: 7,
         wechat_focus_existing: state.settings.wechat_launch_behavior
             == LaunchBehavior::FocusExisting,
         qq_focus_existing: state.settings.qq_launch_behavior == LaunchBehavior::FocusExisting,
@@ -3697,6 +5533,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         plugin_settings,
         clipboard_enabled: state.clipboard_watcher.is_some(),
         clipboard_persist: state.clipboard_persist,
+        clipboard_page: state.settings.plugins.clipboard_page,
         transforms_enabled: state.settings.plugins.transforms,
         calculator_enabled: state.settings.plugins.calculator,
         units_enabled: state.settings.plugins.units,
@@ -3881,9 +5718,46 @@ fn toggle_plugin_setting(
         view.update_settings(build_settings_snapshot(&state.borrow()));
         return;
     }
-    {
+    let (close_page, reload_files, reload_apps) = {
         let mut state_ref = state.borrow_mut();
         state_ref.settings.plugins.set_enabled(plugin_id, enabled);
+        let mut reload_files = false;
+        let mut reload_apps = false;
+        if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+            match plugin_id {
+                BuiltinPluginId::Windows if !enabled => catalog.clear_windows(),
+                BuiltinPluginId::Processes if !enabled => catalog.clear_processes(),
+                BuiltinPluginId::Files => {
+                    if enabled {
+                        reload_files = true;
+                    } else {
+                        catalog.clear_files();
+                    }
+                }
+                BuiltinPluginId::Apps => {
+                    if enabled {
+                        reload_apps = true;
+                    } else {
+                        catalog.clear_apps();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let active_plugin_page = match plugin_id {
+            BuiltinPluginId::Transforms => matches!(
+                state_ref.active_page,
+                Some(ActivePage::Json { .. } | ActivePage::Diff { .. })
+            ),
+            BuiltinPluginId::Windows => {
+                matches!(state_ref.active_page, Some(ActivePage::Windows { .. }))
+            }
+            _ => false,
+        };
+        let close_page = !enabled && active_plugin_page;
+        if close_page {
+            state_ref.active_page = None;
+        }
         save_settings_with_feedback(
             view,
             &state_ref.settings,
@@ -3893,6 +5767,44 @@ fn toggle_plugin_setting(
                 "插件已停用"
             },
         );
+        (close_page, reload_files, reload_apps)
+    };
+    if close_page {
+        view.close_page();
+    }
+    if reload_files {
+        start_file_index_refresh(view);
+    }
+    if reload_apps {
+        let files_handle = view.files_handle();
+        let _ = std::thread::Builder::new()
+            .name("pipit-apps-reload".to_owned())
+            .spawn(move || {
+                let apps = pipit_platform_windows::scan_installed_apps(2_000)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, app)| {
+                        let parsed = app
+                            .key
+                            .strip_prefix("app-")
+                            .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+                        let key = parsed | (1_u64 << 63);
+                        Some(pipit_ui::FileHit {
+                            id: key,
+                            name: app.name,
+                            path: app.path.to_string_lossy().into_owned(),
+                            group: app.group,
+                            is_directory: false,
+                            is_app: true,
+                            icon: (index < 64)
+                                .then(|| icon_from_path(&app.path, key))
+                                .flatten(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                files_handle.report(apps);
+                files_handle.report_finished();
+            });
     }
     refresh_current_view(view, state);
     view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -3972,7 +5884,72 @@ fn record_success(state: &Rc<RefCell<AppState>>, key: u64) {
     // 只记成功执行过的查询：只输入没回车的不记，剪贴板类查询由
     // search_history::normalize 拦掉，避免把剪贴板内容写进磁盘。
     let query = state.query.clone();
-    state.search_history.record(&query);
+    let meta = state
+        .current_results
+        .iter()
+        .find(|result| result.item.id == key)
+        .and_then(history_meta_for_result);
+    state.search_history.record_with_meta(&query, meta);
+}
+
+fn history_meta_for_result(result: &SearchResult) -> Option<search_history::HistoryMeta> {
+    let item = &result.item;
+    let kind_label = match item.group.as_str() {
+        "应用" => "应用",
+        "文件" => "文件",
+        "文件夹" => "文件夹",
+        "文件内容" | "路径" => {
+            if matches!(&result.action, Action::OpenPath(path) if path.is_dir()) {
+                "文件夹"
+            } else {
+                "文件"
+            }
+        }
+        "网页" | "快捷链接" => "网页",
+        "插件" => "插件",
+        "开发工具" | "转换" => "工具",
+        "计算" => "计算",
+        "换算" => "换算",
+        "窗口" | "窗口管理" => "窗口",
+        "剪贴板" => "剪贴板",
+        "进程" => "进程",
+        "系统设置" => "系统设置",
+        "Pipit" => "软件设置",
+        _ => "命令",
+    };
+    let target_path = match &result.action {
+        Action::OpenPath(path)
+        | Action::OpenPathNewInstance(path)
+        | Action::OpenPathAsAdmin(path)
+        | Action::OpenPathInTerminal(path)
+        | Action::RevealPath(path) => {
+            let text = path.to_string_lossy().into_owned();
+            (path.is_absolute() && !text.chars().any(char::is_control)).then_some(text)
+        }
+        _ => None,
+    };
+    let icon_kind = if item.icon_kind.trim().is_empty() {
+        "history"
+    } else {
+        item.icon_kind.as_str()
+    };
+    let icon_text = if item.icon_text.trim().is_empty() {
+        item.title
+            .chars()
+            .next()
+            .map(|character| character.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "史".to_owned())
+    } else {
+        item.icon_text.clone()
+    };
+    Some(search_history::HistoryMeta {
+        kind_label: kind_label.to_owned(),
+        icon_kind: icon_kind.to_owned(),
+        icon_text,
+        accent: item.accent,
+        group_label: item.group.clone(),
+        target_path,
+    })
 }
 
 fn save_quicklink(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, link: QuickLink) {
@@ -4015,22 +5992,81 @@ fn remove_quicklink(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, keywor
 }
 
 fn execute_window_layout(view: &LauncherWindow, hwnd: isize, layout: WindowLayout) {
-    let result = match layout {
-        WindowLayout::Maximize => pipit_platform_windows::maximize_window(hwnd),
-        WindowLayout::Minimize => pipit_platform_windows::minimize_window(hwnd),
-        WindowLayout::Restore => pipit_platform_windows::restore_window(hwnd),
-        WindowLayout::Left => pipit_platform_windows::snap_window_left(hwnd),
-        WindowLayout::Right => pipit_platform_windows::snap_window_right(hwnd),
-        WindowLayout::TopLeft => pipit_platform_windows::snap_window_top_left(hwnd),
-        WindowLayout::TopRight => pipit_platform_windows::snap_window_top_right(hwnd),
-        WindowLayout::Center => pipit_platform_windows::center_window_on_monitor(hwnd),
-    };
-    match result {
+    match apply_window_layout_result(hwnd, layout) {
         Ok(()) => {
             let _ = view.hide();
         }
         Err(error) => show_action_error(view, format!("无法调整窗口：{error}")),
     }
+}
+
+fn missing_shortcut_target(path: &Path, shortcut_exists: bool, error: &str) -> bool {
+    if !shortcut_exists {
+        return false;
+    }
+    let is_shortcut = path.extension().is_some_and(|extension| {
+        matches!(
+            extension.to_string_lossy().to_ascii_lowercase().as_str(),
+            "lnk" | "url"
+        )
+    });
+    if !is_shortcut {
+        return false;
+    }
+    let lower = error.to_ascii_lowercase();
+    lower.contains("path does not exist")
+        || lower.contains("shortcut target does not exist")
+        || lower.contains("(code 2)")
+        || lower.contains("(code 3)")
+        || pipit_platform_windows::shortcut_target_missing(path)
+}
+
+fn handle_open_path_failure(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    path_text: &str,
+    error: &str,
+) {
+    let path = Path::new(path_text);
+    let shortcut_exists = path.is_file();
+    let display_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_text.to_owned());
+    if missing_shortcut_target(path, shortcut_exists, error) {
+        let message = format!(
+            "快捷方式「{display_name}」指向的目标已不存在或已被移动，无法打开。\n\n是否只把快捷方式本身移到回收站？\n不会删除目标文件、应用或其他快捷方式。"
+        );
+        if pipit_platform_windows::confirm("Pipit", &message) {
+            match pipit_platform_windows::move_to_recycle_bin(path) {
+                Ok(()) => {
+                    {
+                        let mut state_ref = state.borrow_mut();
+                        if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                            catalog.remove_app_path(path);
+                        }
+                    }
+                    refresh_current_view(view, state);
+                    let _ = view.show();
+                    view.set_status(&format!("已将失效快捷方式「{display_name}」移到回收站"));
+                    view.request_redraw();
+                }
+                Err(remove_error) => {
+                    let _ = view.show();
+                    view.set_status(&format!("无法移除失效快捷方式：{remove_error}"));
+                    view.request_redraw();
+                }
+            }
+        } else {
+            let _ = view.show();
+            view.set_status("快捷方式指向的目标已不存在，未做任何删除");
+            view.request_redraw();
+        }
+        return;
+    }
+    let _ = view.show();
+    view.set_status(&format!("无法打开「{display_name}」：{error}"));
+    view.request_redraw();
 }
 
 fn show_action_error(view: &LauncherWindow, message: String) {
@@ -4053,7 +6089,7 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
         .map(|icon| pipit_ui::IconImage {
             width: icon.width,
             height: icon.height,
-            rgba: icon.rgba,
+            rgba: Arc::from(icon.rgba),
         })
 }
 
@@ -4209,7 +6245,14 @@ mod tests {
 
     #[test]
     fn history_actions_offer_delete_for_the_selected_record() {
-        let selected = super::search_history_result("pi", "最近", 42);
+        let history = SearchHistory::default();
+        let record = crate::search_history::HistoryRecord {
+            query: "pi".into(),
+            count: 1,
+            last_used: 1,
+            meta: None,
+        };
+        let selected = super::search_history_result(&record, "最近", 42, &history);
         let options = action_options_for(&selected);
         assert!(options.iter().any(|option| matches!(
             &option.kind,
@@ -4230,6 +6273,147 @@ mod tests {
         assert_eq!(
             searched.iter().filter(|row| !row.is_header).count(),
             results.len()
+        );
+    }
+
+    #[test]
+    fn history_rows_show_kind_label_and_keep_file_icon_metadata() {
+        let history = SearchHistory::default();
+        let record = crate::search_history::HistoryRecord {
+            query: "report".into(),
+            count: 3,
+            last_used: 10,
+            meta: Some(crate::search_history::HistoryMeta {
+                kind_label: "文件".into(),
+                icon_kind: "file".into(),
+                icon_text: "报".into(),
+                accent: 3,
+                group_label: "文件".into(),
+                target_path: Some(r"C:\docs\report.pdf".into()),
+            }),
+        };
+        let row = super::search_history_result(&record, "最近", 42, &history);
+        assert_eq!(row.item.title, "report");
+        assert_eq!(row.item.subtitle, "最近 · 文件");
+        assert_eq!(row.item.icon_kind, "file");
+        assert_eq!(row.item.icon_text, "报");
+        assert_eq!(row.item.accent, 3);
+
+        let legacy = crate::search_history::HistoryRecord {
+            query: "base64".into(),
+            count: 1,
+            last_used: 10,
+            meta: None,
+        };
+        let legacy_row = super::search_history_result(&legacy, "建议", 43, &history);
+        assert_eq!(legacy_row.item.subtitle, "建议 · 搜索记录");
+        assert_eq!(legacy_row.item.icon_kind, "history");
+    }
+
+    #[test]
+    fn history_meta_maps_groups_and_records_local_target_paths() {
+        let mut file = result(
+            Action::OpenPath(std::path::PathBuf::from(r"C:\docs\report.pdf")),
+            "report.pdf",
+        );
+        file.item.group = "文件".into();
+        file.item.icon_kind = "file".into();
+        file.item.icon_text = "R".into();
+        file.item.accent = 3;
+        let meta = super::history_meta_for_result(&file).unwrap();
+        assert_eq!(meta.kind_label, "文件");
+        assert_eq!(meta.icon_kind, "file");
+        assert_eq!(meta.icon_text, "R");
+        assert_eq!(meta.accent, 3);
+        assert_eq!(meta.group_label, "文件");
+        assert_eq!(meta.target_path.as_deref(), Some(r"C:\docs\report.pdf"));
+
+        let mut settings = result(Action::OpenSettings, "Pipit 设置");
+        settings.item.group = "Pipit".into();
+        let settings_meta = super::history_meta_for_result(&settings).unwrap();
+        assert_eq!(settings_meta.kind_label, "软件设置");
+        assert_eq!(settings_meta.target_path, None);
+
+        let mut converted = result(Action::CopyText("1".into()), "转换结果");
+        converted.item.group = "转换".into();
+        assert_eq!(
+            super::history_meta_for_result(&converted)
+                .unwrap()
+                .kind_label,
+            "工具"
+        );
+    }
+
+    #[test]
+    fn missing_shortcut_target_requires_shortcut_extension_and_missing_error() {
+        let shortcut = std::path::Path::new(r"C:\Users\Yang\Desktop\Ghost.lnk");
+        assert!(super::missing_shortcut_target(
+            shortcut,
+            true,
+            "ShellExecuteW failed to run path (code 2)"
+        ));
+        assert!(super::missing_shortcut_target(
+            shortcut,
+            true,
+            "shortcut target does not exist"
+        ));
+        assert!(!super::missing_shortcut_target(
+            shortcut,
+            false,
+            "shortcut target does not exist"
+        ));
+        assert!(!super::missing_shortcut_target(
+            std::path::Path::new(r"C:\docs\report.pdf"),
+            true,
+            "path does not exist"
+        ));
+        assert!(!super::missing_shortcut_target(
+            shortcut,
+            true,
+            "access denied (code 5)"
+        ));
+    }
+
+    #[test]
+    fn rows_for_results_places_software_settings_last() {
+        let mut app = result(Action::Launch("zed.exe"), "Zed");
+        app.item.group = "应用".into();
+        let mut command = result(Action::Launch("notepad.exe"), "打开记事本");
+        command.item.group = "命令".into();
+        let mut pipit = result(Action::OpenSettings, "Pipit 设置");
+        pipit.item.group = "Pipit".into();
+
+        let rows = super::rows_for_results(&[app, command, pipit], "设置", 10);
+        let header_index = rows
+            .iter()
+            .rposition(|row| row.is_header)
+            .expect("grouped rows include section headers");
+        assert_eq!(rows[header_index].title, "软件设置");
+        assert_eq!(rows.len() - header_index - 1, 1);
+        assert_eq!(rows[header_index + 1].title, "Pipit 设置");
+    }
+
+    #[test]
+    fn empty_query_scope_browsing_lists_complete_software_settings_scope() {
+        let backend = super::SearchBackend::Commands(Box::new(crate::commands::Catalog::new()));
+        let frecency = crate::frecency::Frecency::default();
+        let history = SearchHistory::default();
+        let settings = crate::settings::AppSettings::default();
+        let (rows, results) =
+            super::search_backend_with_home(&backend, &frecency, &history, &settings, "", false);
+        let registry = crate::scopes::ScopeRegistry::default();
+        let filtered = registry.filter_results(&results, "pipit_settings");
+
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|result| result.item.group == "Pipit"));
+        assert!(
+            filtered
+                .iter()
+                .any(|result| result.action == Action::OpenSettings)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.is_header && row.title == "软件设置")
         );
     }
 }

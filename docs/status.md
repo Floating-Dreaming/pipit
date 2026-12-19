@@ -1,6 +1,6 @@
 # 项目状态
 
-更新时间：2026-12-19
+更新时间：2026-12-20
 
 ## 当前阶段
 
@@ -23,9 +23,9 @@
 - 后台建立 Desktop、Documents、Downloads、Pictures、Videos、Music、OneDrive 的有界文件快照，提取真实文件图标并支持打开；`%LOCALAPPDATA%\Pipit\folders.txt` 可追加最多 32 个绝对目录，唤出时后台补充新文件并过滤缓存/临时目录。
 - Google、Bing、GitHub、YouTube、维基百科前缀搜索与 Bing 回退。
 - 无依赖安全计算器：四则运算、括号、幂、百分号、`sqrt`、`abs`、全角运算符，结果可复制。
-- 无依赖单位换算：长度、质量、温度、数据、速度、时间、美制体积，支持中英文单位与连接词。
-- 默认关闭的剪贴板文本历史：事件驱动、敏感格式过滤、内存有界、去重、`clip` 搜索与再次复制。另提供用户主动开启的 DPAPI 加密持久化：最多 100 条 / 512 KiB，关闭或清空即删除。
-- 窗口管理：`win` 搜索/切换窗口；最大化、最小化、恢复、左右半屏、左右四分屏、居中。
+- 无依赖单位换算：长度、质量、温度、数据、速度、时间、美制体积与 30 种货币离线汇率，支持中英文单位、货币符号与连接词。
+- 默认关闭的剪贴板文本历史：事件驱动、敏感格式过滤、内存有界、去重、`clip` 搜索与再次复制。另提供用户主动开启的 DPAPI 加密持久化：最多 100 条 / 512 KiB，关闭或清空即删除；可配置开启下方剪贴板二级页面。
+- 窗口管理：明确归属首方内置原生插件 `builtin.windows`（与 `builtin.processes` 分离），`win` 搜索/切换窗口；布局集中在窗口页面与动作面板，支持最大化、最小化、恢复、左右半屏、左右四分屏、居中。
 - 进程管理：`kill 名称` / `process 名称` 搜索，经原生确认框确认后结束；拒绝 Pipit 与系统关键 PID。
 - 系统动作：锁定工作站、打开回收站、清空回收站、睡眠、重启、关机、注销、退出确认、Windows 设置各页与常用文件夹；破坏性动作全部原生确认。
 - 文件维护：`folders.txt` 自定义搜索目录、唤出时后台补充文件、手动“刷新文件索引”、过滤回收站/缓存/临时目录。
@@ -43,6 +43,13 @@
 - macOS 目标可编译检查：`cargo check --workspace --tests --target aarch64-apple-darwin` 通过（未做 macOS 运行时验收，主程序仍为 Windows 优先）。
 - 系统设置搜索内置插件（ADR-0018）：`crates/system-settings` 提供 Windows（`ms-settings:`，85 条）与 macOS（`x-apple.systempreferences:`，31 条）两份独立目录与插件描述，`active()` 按目标系统只注入一个插件（`builtin.system_settings.windows` / `builtin.system_settings.macos`）；全局搜索与 `settings`/`sz` 作用域可搜设置页，设置页「内置扩展」新增「系统设置搜索」开关；旧 `builtin.system` 保留锁屏/回收站/电源动作。
 - 工具前缀 token、搜索历史与插件设置支持（ADR-0019）：`FillQuery` 以尾随空白结尾时进入工具参数模式（如 `base64 `、`b64d ` 或插件 `fill_query`），前缀显示为独立胶囊与分隔线，输入框只编辑参数并保持 UTF-8 字节光标；空参数 `Backspace`、点击胶囊 `×` 或 `Esc` 一次退出并恢复上次查询与作用域。首页「建议」按最常用、「最近」按最近使用（排除已在建议中的词）展示搜索历史，右键或 `Ctrl+K` 可删除单条记录；插件 `[command.*]` / `[scope.*]` 的 `fill_query` 共用该流程并展开 `{query}` / `{setting.<key>}`，未保存时自动回落到 `[setting.*] default`。
+- 历史记录类型与图标（ADR-0020）：搜索历史 TSV 扩展为 9 列并兼容旧 3 列，记录文件类型、分组、图标类型和目标绝对路径；首页「建议 / 最近」显示「文件 / 应用 / …」标签，优先使用真实 Shell 图标并回落语义图标。剪贴板相关查询继续不落盘。
+- 汇率换算（ADR-0020）：`units.rs` 内置 2026-12-18 ECB 参考汇率离线快照（30 种货币），支持 `$100 to ¥`、`100 USD to CNY` 与中文货币名，结果明确标注非实时交易价，不访问网络。
+- 宿主声明式页面与开发工具（ADR-0020）：新增 JSON 工具（校验、格式化、压缩、转义、去转义、读取文件、复制结果）与文本/文件 Diff 页面（逐行高亮、变更统计、读取本地 UTF-8 文件）；输入 64 KiB、JSON 深度 48、Diff 单侧 600 行上限，由 `builtin.transforms` 插件门控并在停用时销毁页面。
+- 剪贴板二级页面与软件设置作用域（ADR-0020）：剪贴板插件新增 `plugin.clipboard_page` 开关；搜索 `clip` / `clipboard` / `jqb` / `jtb` / `剪贴板` / `剪切板` / `剪切` 时优先给出「打开剪贴板历史」并回车进入下方页面，支持筛选、Enter 复制、右键固定/取消固定、取消全部固定与清空。全局搜索新增末位「软件设置」作用域 tab（`pipit_settings`），空查询可浏览全部 `Pipit` 分组项，普通搜索把软件设置分组排在最后并降低设置/监控/关于的排序权重。
+- 失效快捷方式提示（ADR-0020）：打开本地 `.lnk` / `.url` 前探测目标是否仍存在，缺失时弹出原生确认并可仅将快捷方式本身移到回收站、从应用/文件快照移除，不删除目标文件或应用。
+- 图标与主题打磨（ADR-0020）：内置插件、内置主题与 `.pipitpkg` 主题/插件拥有各自语义图标并带首字符回退；插件包新增 `[plugin] icon` 字段；默认暗色配色对齐 VS Code 风格（`#1E1E1E` / `#252526` / `#0078D4`），收紧面板与行圆角；磨砂质感和窗口阴影拆为 `appearance.frosted` / `appearance.shadow` 独立开关，作用于启动器、设置窗与操作面板。
+- 会话记忆、作用域计数修复、按需生命周期与全局视觉重做（ADR-0021）：修复切换作用域 tab 导致计数消失的问题并支持 `←`/`→`（光标在首尾/空输入或 `Alt+←`/`Alt+→`）切换分类；新增隐藏后记忆输入词（唤出全选）与当前二级页面（JSON/Diff/剪贴板/窗口）开关（默认开启）；`IconImage` 改为 `Arc<[u8]>` + `48×48` 规范尺寸、`PipitSettings`/`PipitAbout` 改为按需创建与关闭即销毁、窗口/进程快照隐藏即释放、移除 46 条扫描线与软件模糊阴影、缓存已安装插件并节流文件增量刷新；隐藏滚动条本体视觉、去除突兀边框/分割线、全高无缝设置侧边栏、精简底栏与精确 `8×42px` 列表高度防底行裁切、重做 JSON/Diff/剪贴板/窗口页布局与全部 4 套内置 + 6 套 `.pipitpkg` 主题配色。
 
 ## 验证摘要
 
@@ -93,12 +100,31 @@
   - 离屏渲染复核工具参数态（`render_preview` `tool-demo` / `tool-demo-arg`）：胶囊、`×`、竖向分隔线、参数光标与底部 `Backspace 退出工具` 提示均无截断或重叠。
   - release：Pipit 0.1.0，15,309,824 bytes；SHA-256 `75b794e0b89d54e7c2cca703a92c4e4a7ffcb2638d3d04d3d20859d417f11ca3`；已通过 `tools/install.ps1 -SkipBuild -NoLaunch` 覆盖安装到 `%LOCALAPPDATA%\Programs\Pipit\pipit.exe`（安装文件哈希与 release 一致）并启动，窗口标题为 `Pipit`。
 
+- 七项体验修复与新增回归（ADR-0020，2026-12-19）：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（253 通过：launcher 173、platform-windows 49、processes 8、system-settings 4、ui 19）、`cargo build --release -p pipit` 全部通过。
+  - 离屏渲染复核四页面（`render_preview` `page-json` / `page-diff` / `page-clipboard` / `page-windows`）与设置页（外观、插件、剪贴板详情、主题、搜索），确认无截断、无重叠；修复剪贴板详情页触发词被裁切，操作面板投影跟随阴影开关。
+  - release：Pipit 0.1.0，15,880,192 bytes；SHA-256 `0abb48162aada5abfa805483b3a0e6039a656a2a916b28fbee5aab4e80ac94da`。构建时旧版 `pipit.exe` 仍在运行，因此未强制结束进程覆盖安装。
+  - 测试覆盖：历史 9 列元数据与旧 3 列兼容、剪贴板查询脱敏、离线汇率、JSON/Diff 有界解析与错误定位、剪贴板页面开关与入口排序、软件设置作用域及分组后置、`builtin.windows` 独立入口、失效 `.lnk` / `.url` 解析与确认删除、插件图标 token 与回退、磨砂/阴影设置。
+- 会话记忆、按需生命周期与全局视觉/主题重做回归（ADR-0021，2026-12-20）：
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（259 通过：launcher 178、platform-windows 49、processes 8、system-settings 4、ui 20）、`cargo build --release -p pipit` 全部通过；7 个示例 `.pipitpkg` 经 release `plugin validate` 全部通过。
+  - 离屏渲染逐页复核深/浅色首页与筛选栏、JSON/Diff 工具页、浅色剪贴板页及深/浅色设置页，确认无底行裁切、无滚动条本体、无突兀边框/分割线、工具栏左右对齐且状态提示不重复。
+  - release：Pipit 0.1.0，15,800,832 bytes；SHA-256 `d7260c46c6d4c99ba849ca88270e50ab193b9b60e5b9792e6d3df9780eb955af`（旧版 `pipit.exe` 仍在运行，未强制终止覆盖安装）。
+- `git diff -U3` 统一差异视图升级（2026-12-20）：
+  - `devtools.rs` 实现标准 `-U3` hunk 分组（`--- a/original`、`+++ b/modified`、`@@ -a,b +c,d @@`、删先增后、双栏 1-based 行号与标准 patch 复制输出），新增 hunk 分组/行号/无差异单测。
+  - `launcher.slint` 升级为双栏行号 gutter + 符号列 + 代码列视图、顶部 `+N` / `-M` 统计徽章、空态引导与「清空」按钮。
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（261 通过：launcher 180、platform-windows 49、processes 8、system-settings 4、ui 20）、`cargo build --release -p pipit` 全部通过。
+  - release：Pipit 0.1.0，15,889,920 bytes；SHA-256 `aed393b5e01290d09509855b131bdd96fd010571692b32f8b5a0b9f55b30c9dd`。
+
 ## 已知边界
 
 - 图标提取缓存上限 256 个，复杂 UWP 或权限受限项会回退到字母/汉字图标。
 - 文件索引不是完整 NTFS 索引；只覆盖常用目录与 `folders.txt` 中最多 32 个目录，超出预算的目录不会完整列出。
 - 窗口与进程列表在唤出时刷新，不进行后台轮询；因此已打开的列表只保证本次唤出时刻的状态。
 - 默认剪贴板历史仅内存保存；只有主动开启“加密保存”版本才会用当前用户 DPAPI 写入 `clipboard.dat`。
+- 汇率使用 2026-12-18 ECB 参考汇率离线快照，不是实时行情；后续可替换为手动更新或受控联网刷新。
+- 磨砂质感是 Slint 软件渲染下的渐变 + 细扫描线近似，不是真实背景模糊；关闭阴影会移除启动器、设置窗与操作面板的投影层。
+- 失效快捷方式探测是 best-effort：仅解析本地 `.lnk` LinkInfo 与 `file:` / 本地绝对路径 `.url`，UWP、网络快捷方式或含 `%` 环境变量的路径继续交给 Shell 尝试。
+- JSON / Diff 页面上限为 64 KiB 输入、JSON 48 层嵌套、Diff 单侧 600 行；第三方 WASM 插件声明自定义页面仍需等待后续 `plugin-host` 与 declarative view 能力。
 - Quicklink 目前通过命令和本地 TSV 编辑，没有图形化表单。
 - 第三方 Rust/WASM 插件运行时、插件市场、OCR、AI、账号/同步尚未实现。
 - 逻辑仍集中在 `apps/launcher`、`crates/ui`、`crates/platform-windows`；进入插件生态前需迁回 `kernel` / `catalog` / `storage` 边界。

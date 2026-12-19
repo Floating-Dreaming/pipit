@@ -18,7 +18,7 @@ slint::include_modules!();
 pub struct IconImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +43,88 @@ pub struct UiAction {
     pub icon_text: String,
     pub icon_kind: String,
     pub accent: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageActionItem {
+    pub key: String,
+    pub label: String,
+    pub primary: bool,
+    pub danger: bool,
+    pub align_right: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRowItem {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
+    pub selected: bool,
+    pub pinned: bool,
+    pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDiffLineItem {
+    pub old_line: String,
+    pub new_line: String,
+    pub marker: String,
+    pub text: String,
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherPage {
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub input_a: String,
+    pub input_b: String,
+    pub output: String,
+    pub filter: String,
+    pub placeholder_a: String,
+    pub placeholder_b: String,
+    pub placeholder_filter: String,
+    pub status: String,
+    pub note: String,
+    pub primary_key: String,
+    pub output_is_error: bool,
+    pub actions: Vec<PageActionItem>,
+    pub rows: Vec<PageRowItem>,
+    pub diff_lines: Vec<PageDiffLineItem>,
+    pub diff_added: usize,
+    pub diff_removed: usize,
+    pub selected_row: i32,
+}
+
+impl Default for LauncherPage {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+            input_a: String::new(),
+            input_b: String::new(),
+            output: String::new(),
+            filter: String::new(),
+            placeholder_a: String::new(),
+            placeholder_b: String::new(),
+            placeholder_filter: String::new(),
+            status: String::new(),
+            note: String::new(),
+            primary_key: String::new(),
+            output_is_error: false,
+            actions: Vec::new(),
+            rows: Vec::new(),
+            diff_lines: Vec::new(),
+            diff_added: 0,
+            diff_removed: 0,
+            selected_row: -1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +180,9 @@ pub struct SettingsPluginItem {
     pub runtime: String,
     pub keywords: String,
     pub enabled: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +206,8 @@ pub struct SettingsQuickLinkItem {
 pub struct UiThemePalette {
     pub is_light: bool,
     pub liquid_glass: bool,
+    pub frosted: bool,
+    pub shadow: bool,
     pub panel_bg: u32,
     pub panel_bg_bottom: u32,
     pub sidebar_bg: u32,
@@ -180,6 +267,8 @@ pub struct SettingsThemeItem {
     pub preview_bg: u32,
     pub is_light: bool,
     pub active: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +329,9 @@ pub struct SettingsInstalledPluginItem {
     pub commands_summary: String,
     pub has_theme: bool,
     pub enabled: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,11 +350,15 @@ pub struct SettingsSnapshot {
     pub compact_mode: bool,
     pub color_mode: String,
     pub liquid_glass: bool,
+    pub frosted: bool,
+    pub shadow: bool,
     pub active_theme: String,
     pub themes: Vec<SettingsThemeItem>,
     pub suggestions: SettingsSuggestionsState,
     pub single_click_open: bool,
     pub hide_on_focus_lost: bool,
+    pub preserve_session: bool,
+    pub builtin_extensions_count: usize,
     pub wechat_focus_existing: bool,
     pub qq_focus_existing: bool,
     pub default_focus_existing: bool,
@@ -280,6 +376,7 @@ pub struct SettingsSnapshot {
     pub plugin_settings: Vec<SettingsPluginSettingItem>,
     pub clipboard_enabled: bool,
     pub clipboard_persist: bool,
+    pub clipboard_page: bool,
     pub transforms_enabled: bool,
     pub calculator_enabled: bool,
     pub units_enabled: bool,
@@ -324,6 +421,7 @@ pub enum UiEvent {
     },
     LauncherShown,
     LauncherShownWithScope(String),
+    LauncherHidden,
     SettingsRequested,
     SettingsToggleSuggestion {
         key: String,
@@ -337,6 +435,8 @@ pub enum UiEvent {
     SettingsSetDisplayMode(String),
     SettingsSetColorMode(String),
     SettingsToggleLiquidGlass(bool),
+    SettingsToggleFrosted(bool),
+    SettingsToggleShadow(bool),
     SettingsSelectTheme(String),
     SettingsSetLaunchBehavior {
         target: String,
@@ -348,6 +448,7 @@ pub enum UiEvent {
         enabled: bool,
     },
     SettingsToggleClipboardPersist(bool),
+    SettingsToggleClipboardPage(bool),
     SettingsClearClipboard,
     SettingsToggleWebEngine {
         key: String,
@@ -367,6 +468,7 @@ pub enum UiEvent {
     },
     SettingsPerfRefresh,
     SettingsPerfReset,
+    SettingsPerfReleaseIdleCaches,
     SettingsResetPluginBreaker(String),
     PerfMonitorTick,
     SettingsAddFolder(String),
@@ -388,6 +490,19 @@ pub enum UiEvent {
     SettingsRemoveQuickLink(String),
     SettingsResetFrecency,
     SettingsOpenAbout,
+    PageAction {
+        key: String,
+    },
+    PageFilterEdited(String),
+    PageRowSelected(usize),
+    PageRowActivated(usize),
+    PageRowSecondaryActivated(usize),
+    PageMoveSelection(i32),
+    PageClosed,
+    OpenPathFailed {
+        path: String,
+        error: String,
+    },
 }
 
 type EventCallback = Rc<dyn Fn(UiEvent)>;
@@ -404,6 +519,7 @@ struct LauncherState {
     pending_windows: Arc<Mutex<Vec<WindowHit>>>,
     pending_processes: Arc<Mutex<Vec<ProcessHit>>>,
     pending_content_hits: PendingContentHits,
+    pending_open_failures: Arc<Mutex<Vec<(String, String)>>>,
     perf_timer: slint::Timer,
 }
 
@@ -420,6 +536,7 @@ impl LauncherState {
             pending_windows: Arc::new(Mutex::new(Vec::new())),
             pending_processes: Arc::new(Mutex::new(Vec::new())),
             pending_content_hits: Arc::new(Mutex::new(None)),
+            pending_open_failures: Arc::new(Mutex::new(Vec::new())),
             perf_timer: slint::Timer::default(),
         }
     }
@@ -620,7 +737,7 @@ impl RowStore {
         self.items
             .iter()
             .take(selected)
-            .map(|item| if item.is_header { 24.0 } else { 44.0 })
+            .map(|item| if item.is_header { 24.0 } else { 42.0 })
             .sum()
     }
 }
@@ -705,8 +822,10 @@ fn query_edited_event(text: SharedString) -> UiEvent {
 pub struct LauncherHandle {
     ui: slint::Weak<LauncherUi>,
     state: std::rc::Weak<LauncherState>,
-    settings: std::rc::Weak<PipitSettings>,
-    about: std::rc::Weak<PipitAbout>,
+    settings: std::rc::Weak<RefCell<Option<Rc<PipitSettings>>>>,
+    about: std::rc::Weak<RefCell<Option<Rc<PipitAbout>>>>,
+    current_theme: std::rc::Weak<RefCell<Option<UiThemePalette>>>,
+    last_settings_tab: std::rc::Weak<RefCell<i32>>,
 }
 
 impl LauncherHandle {
@@ -717,6 +836,8 @@ impl LauncherHandle {
             _tray: None,
             settings: self.settings.upgrade()?,
             about: self.about.upgrade()?,
+            current_theme: self.current_theme.upgrade()?,
+            last_settings_tab: self.last_settings_tab.upgrade()?,
         })
     }
 }
@@ -762,6 +883,7 @@ impl LauncherActivationHandle {
             }
             reset_query_ui(&ui);
             ui.set_actions_open(false);
+            clear_page_ui(&ui);
             ui.set_focus_hide_armed(false);
             ui.invoke_launcher_shown_with_scope(scope_id.into());
             sync_launcher_window_height(&ui);
@@ -794,12 +916,14 @@ impl LauncherClipboardHandle {
 
 #[derive(Clone)]
 pub struct SettingsPickerHandle {
-    settings: slint::Weak<PipitSettings>,
+    settings: Option<slint::Weak<PipitSettings>>,
 }
 
 impl SettingsPickerHandle {
     pub fn set_install_pkg_path(&self, path: String) {
-        let settings = self.settings.clone();
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(settings) = settings.upgrade() {
                 settings.set_install_pkg_path(path.into());
@@ -818,6 +942,7 @@ pub struct LauncherFilesHandle {
     pending_windows: Arc<Mutex<Vec<WindowHit>>>,
     pending_processes: Arc<Mutex<Vec<ProcessHit>>>,
     pending_content_hits: PendingContentHits,
+    pending_open_failures: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl LauncherFilesHandle {
@@ -895,6 +1020,18 @@ impl LauncherFilesHandle {
             }
         });
     }
+
+    pub fn report_open_failure(&self, path: String, error: String) {
+        if let Ok(mut pending) = self.pending_open_failures.lock() {
+            pending.push((path, error));
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -906,8 +1043,10 @@ pub struct LauncherWindow {
     ui: LauncherUi,
     state: Rc<LauncherState>,
     _tray: Option<Rc<PipitTray>>,
-    settings: Rc<PipitSettings>,
-    about: Rc<PipitAbout>,
+    settings: Rc<RefCell<Option<Rc<PipitSettings>>>>,
+    about: Rc<RefCell<Option<Rc<PipitAbout>>>>,
+    current_theme: Rc<RefCell<Option<UiThemePalette>>>,
+    last_settings_tab: Rc<RefCell<i32>>,
 }
 
 impl LauncherWindow {
@@ -954,6 +1093,7 @@ impl LauncherWindow {
         let pending_windows = Arc::clone(&state.pending_windows);
         let pending_processes = Arc::clone(&state.pending_processes);
         let pending_content_hits = Arc::clone(&state.pending_content_hits);
+        let pending_open_failures = Arc::clone(&state.pending_open_failures);
         ui.on_files_ready(move || {
             let files = pending_files
                 .lock()
@@ -983,6 +1123,11 @@ impl LauncherWindow {
                 .lock()
                 .ok()
                 .and_then(|mut pending| pending.take());
+            let open_failures = pending_open_failures
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
             if let Some(state) = files_state.upgrade() {
                 state.emit(UiEvent::FilesReady { files, finished });
                 if !appended_files.is_empty() {
@@ -997,6 +1142,9 @@ impl LauncherWindow {
                 if let Some((generation, hits)) = content_hits {
                     state.emit(UiEvent::ContentHitsReady { generation, hits });
                 }
+                for (path, error) in open_failures {
+                    state.emit(UiEvent::OpenPathFailed { path, error });
+                }
             }
         });
 
@@ -1004,6 +1152,13 @@ impl LauncherWindow {
         ui.on_launcher_shown(move || {
             if let Some(state) = shown_state.upgrade() {
                 state.emit(UiEvent::LauncherShown);
+            }
+        });
+
+        let hidden_state = Rc::downgrade(&state);
+        ui.on_launcher_hidden(move || {
+            if let Some(state) = hidden_state.upgrade() {
+                state.emit(UiEvent::LauncherHidden);
             }
         });
 
@@ -1073,6 +1228,62 @@ impl LauncherWindow {
             }
         });
 
+        let page_action_state = Rc::downgrade(&state);
+        ui.on_page_action(move |key| {
+            if let Some(state) = page_action_state.upgrade() {
+                state.emit(UiEvent::PageAction {
+                    key: key.to_string(),
+                });
+            }
+        });
+
+        let page_filter_state = Rc::downgrade(&state);
+        ui.on_page_filter_edited(move |text| {
+            if let Some(state) = page_filter_state.upgrade() {
+                state.emit(UiEvent::PageFilterEdited(text.to_string()));
+            }
+        });
+
+        let page_selected_state = Rc::downgrade(&state);
+        ui.on_page_row_selected(move |index| {
+            if let Some(state) = page_selected_state.upgrade() {
+                state.emit(UiEvent::PageRowSelected(index.max(0) as usize));
+            }
+        });
+
+        let page_activated_state = Rc::downgrade(&state);
+        ui.on_page_row_activated(move |index| {
+            if let Some(state) = page_activated_state.upgrade() {
+                state.emit(UiEvent::PageRowActivated(index.max(0) as usize));
+            }
+        });
+
+        let page_secondary_state = Rc::downgrade(&state);
+        ui.on_page_row_secondary_activated(move |index| {
+            if let Some(state) = page_secondary_state.upgrade() {
+                state.emit(UiEvent::PageRowSecondaryActivated(index.max(0) as usize));
+            }
+        });
+
+        let page_move_state = Rc::downgrade(&state);
+        ui.on_page_move_selection(move |delta| {
+            if let Some(state) = page_move_state.upgrade() {
+                state.emit(UiEvent::PageMoveSelection(delta));
+            }
+        });
+
+        let page_close_ui = ui.as_weak();
+        let page_close_state = Rc::downgrade(&state);
+        ui.on_page_close_requested(move || {
+            if let Some(ui) = page_close_ui.upgrade() {
+                clear_page_ui(&ui);
+                ui.invoke_focus_search();
+            }
+            if let Some(state) = page_close_state.upgrade() {
+                state.emit(UiEvent::PageClosed);
+            }
+        });
+
         let scope_state = Rc::downgrade(&state);
         ui.on_scope_selected(move |key| {
             if let Some(state) = scope_state.upgrade() {
@@ -1084,6 +1295,24 @@ impl LauncherWindow {
         ui.on_cycle_scope(move |delta| {
             if let Some(state) = cycle_scope_state.upgrade() {
                 state.emit(UiEvent::CycleScope(delta));
+            }
+        });
+
+        let horiz_scope_ui = ui.as_weak();
+        let horiz_scope_state = Rc::downgrade(&state);
+        ui.on_try_horizontal_scope_switch(move |delta| {
+            let Some(ui) = horiz_scope_ui.upgrade() else {
+                return false;
+            };
+            let text = ui.get_query_text();
+            let cursor = ui.get_query_cursor_byte_offset().max(0) as usize;
+            if horizontal_scope_switch_allowed(text.as_str(), cursor, delta) {
+                if let Some(state) = horiz_scope_state.upgrade() {
+                    state.emit(UiEvent::CycleScope(delta));
+                }
+                true
+            } else {
+                false
             }
         });
 
@@ -1162,9 +1391,7 @@ impl LauncherWindow {
                 if foreground_is_lock_screen() {
                     ui.set_suppress_foreground_restore(true);
                 }
-                ui.set_focus_hide_armed(false);
-                ui.set_actions_open(false);
-                let _ = ui.hide();
+                hide_launcher_ui(&ui);
                 restore_external_foreground();
             }
         });
@@ -1176,9 +1403,10 @@ impl LauncherWindow {
             }
         });
 
-        let about = Rc::new(PipitAbout::new()?);
-        let settings = Rc::new(PipitSettings::new()?);
-        wire_settings_callbacks(&settings, &state);
+        let settings: Rc<RefCell<Option<Rc<PipitSettings>>>> = Rc::new(RefCell::new(None));
+        let about: Rc<RefCell<Option<Rc<PipitAbout>>>> = Rc::new(RefCell::new(None));
+        let current_theme: Rc<RefCell<Option<UiThemePalette>>> = Rc::new(RefCell::new(None));
+        let last_settings_tab: Rc<RefCell<i32>> = Rc::new(RefCell::new(0));
         let tray = if options.hide_on_focus_lost {
             let tray = Rc::new(PipitTray::new()?);
             let show_weak = ui.as_weak();
@@ -1189,10 +1417,9 @@ impl LauncherWindow {
                     state.emit(UiEvent::SettingsRequested);
                 }
             });
-            let about_handle = Rc::clone(&about);
+            let about_slot = Rc::clone(&about);
             tray.on_about_requested(move || {
-                let _ = about_handle.show();
-                about_handle.window().request_redraw();
+                let _ = ensure_and_show_about(&about_slot);
             });
             tray.on_quit_requested(|| {
                 let _ = slint::quit_event_loop();
@@ -1209,6 +1436,8 @@ impl LauncherWindow {
             _tray: tray,
             settings,
             about,
+            current_theme,
+            last_settings_tab,
         };
         window.refresh_rows();
         window.refresh_selected_preview();
@@ -1300,14 +1529,111 @@ impl LauncherWindow {
     }
 
     pub fn apply_theme(&self, palette: &UiThemePalette) {
+        *self.current_theme.borrow_mut() = Some(palette.clone());
         apply_palette_to_global(self.ui.global::<Theme>(), palette);
-        apply_palette_to_global(self.settings.global::<Theme>(), palette);
         self.ui.window().request_redraw();
-        self.settings.window().request_redraw();
+        if let Some(settings) = self.settings.borrow().as_ref() {
+            apply_palette_to_global(settings.global::<Theme>(), palette);
+            settings.window().request_redraw();
+        }
+    }
+
+    pub fn show_page(&self, page: LauncherPage) {
+        self.close_actions();
+        apply_page_to_ui(&self.ui, &page, true);
+        self.ui.set_page_open(true);
+        sync_launcher_window_height(&self.ui);
+        self.ui.invoke_focus_page();
+        self.ui.window().request_redraw();
+    }
+
+    pub fn update_page(&self, page: &LauncherPage) {
+        apply_page_to_ui(&self.ui, page, true);
+        sync_launcher_window_height(&self.ui);
+        self.ui.window().request_redraw();
+    }
+
+    pub fn update_page_dynamic(&self, page: &LauncherPage) {
+        apply_page_to_ui(&self.ui, page, false);
+        sync_launcher_window_height(&self.ui);
+        self.ui.window().request_redraw();
+    }
+
+    pub fn close_page(&self) {
+        clear_page_ui(&self.ui);
+        sync_launcher_window_height(&self.ui);
+        self.ui.invoke_focus_search();
+        self.ui.window().request_redraw();
+    }
+
+    pub fn begin_native_dialog(&self) {
+        self.ui.set_suppress_focus_hide(true);
+        self.ui.set_focus_hide_armed(false);
+    }
+
+    pub fn finish_native_dialog(&self) {
+        self.ui.set_focus_hide_armed(false);
+        center_and_activate(&self.ui);
+        if self.ui.get_page_open() {
+            self.ui.invoke_focus_page();
+        } else {
+            self.ui.invoke_focus_search();
+        }
+        self.ui.window().request_redraw();
+        let weak = self.ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_suppress_focus_hide(false);
+            }
+        });
+    }
+
+    pub fn page_input_a(&self) -> String {
+        self.ui.get_page_input_a().to_string()
+    }
+
+    pub fn page_input_b(&self) -> String {
+        self.ui.get_page_input_b().to_string()
+    }
+
+    pub fn page_filter(&self) -> String {
+        self.ui.get_page_filter().to_string()
+    }
+
+    pub fn page_output(&self) -> String {
+        self.ui.get_page_output().to_string()
+    }
+
+    pub fn set_page_inputs(&self, input_a: &str, input_b: &str) {
+        self.ui.set_page_input_a(input_a.into());
+        self.ui.set_page_input_b(input_b.into());
+    }
+
+    pub fn set_page_input_a(&self, input_a: &str) {
+        self.ui.set_page_input_a(input_a.into());
+    }
+
+    pub fn set_page_input_b(&self, input_b: &str) {
+        self.ui.set_page_input_b(input_b.into());
+    }
+
+    pub fn set_page_filter(&self, filter: &str) {
+        self.ui.set_page_filter(filter.into());
+    }
+
+    pub fn scroll_page_row(&self, index: i32) {
+        self.ui.invoke_scroll_page_row(index);
+    }
+
+    pub fn is_page_open(&self) -> bool {
+        self.ui.get_page_open()
     }
 
     pub fn update_perf_monitor(&self, snapshot: PerfMonitorSnapshot) {
-        let s = &self.settings;
+        let settings_opt = self.settings.borrow().clone();
+        let Some(s) = settings_opt else {
+            return;
+        };
         s.set_perf_private_ws(format!("{:.1} MB", snapshot.private_ws_mb).into());
         s.set_perf_private_ok(snapshot.private_ws_mb <= 35.0);
         s.set_perf_tree_ws(format!("{:.1} MB", snapshot.tree_ws_mb).into());
@@ -1369,7 +1695,7 @@ impl LauncherWindow {
         remember_external_foreground();
         self.ui.set_focus_hide_armed(false);
         self.ui.show()?;
-        self.ui.invoke_focus_search();
+        focus_after_show(&self.ui);
         self.ui.invoke_launcher_shown();
         self.ui.window().request_redraw();
         schedule_center_and_activate(self.ui.as_weak());
@@ -1378,13 +1704,23 @@ impl LauncherWindow {
 
     pub fn hide(&self) -> Result<(), slint::PlatformError> {
         self.ui.set_focus_hide_armed(false);
-        self.ui.hide()
+        if !self.ui.get_preserve_session() {
+            clear_page_ui(&self.ui);
+        }
+        let result = self.ui.hide();
+        self.ui.invoke_launcher_hidden();
+        result
     }
 
     pub fn hide_without_restore(&self) -> Result<(), slint::PlatformError> {
         self.ui.set_focus_hide_armed(false);
         self.ui.set_actions_open(false);
-        self.ui.hide()
+        if !self.ui.get_preserve_session() {
+            clear_page_ui(&self.ui);
+        }
+        let result = self.ui.hide();
+        self.ui.invoke_launcher_hidden();
+        result
     }
 
     pub fn set_single_click_open(&self, enabled: bool) {
@@ -1395,8 +1731,16 @@ impl LauncherWindow {
         self.ui.set_hide_on_focus_lost(enabled);
     }
 
+    pub fn set_preserve_session(&self, enabled: bool) {
+        self.ui.set_preserve_session(enabled);
+    }
+
     pub fn show_settings(&self, snapshot: SettingsSnapshot) -> Result<(), slint::PlatformError> {
-        let current_tab = self.settings.get_active_tab();
+        let current_tab = self
+            .settings
+            .borrow()
+            .as_ref()
+            .map_or_else(|| *self.last_settings_tab.borrow(), |s| s.get_active_tab());
         self.show_settings_tab(snapshot, current_tab)
     }
 
@@ -1405,46 +1749,72 @@ impl LauncherWindow {
         snapshot: SettingsSnapshot,
         tab: i32,
     ) -> Result<(), slint::PlatformError> {
-        apply_settings_snapshot(&self.settings, snapshot);
-        self.settings.set_active_tab(tab);
-        self.settings.set_feedback_text(SharedString::default());
-        self.settings.set_feedback_error(false);
+        let settings = {
+            let existing = self.settings.borrow().clone();
+            if let Some(settings) = existing {
+                settings
+            } else {
+                let created = Rc::new(PipitSettings::new()?);
+                if let Some(palette) = self.current_theme.borrow().as_ref() {
+                    apply_palette_to_global(created.global::<Theme>(), palette);
+                }
+                wire_settings_callbacks(
+                    &created,
+                    &self.state,
+                    &self.settings,
+                    &self.last_settings_tab,
+                );
+                *self.settings.borrow_mut() = Some(Rc::clone(&created));
+                created
+            }
+        };
+        apply_settings_snapshot(&settings, snapshot);
+        *self.last_settings_tab.borrow_mut() = tab;
+        settings.set_active_tab(tab);
+        settings.set_feedback_text(SharedString::default());
+        settings.set_feedback_error(false);
         set_perf_timer_active(&self.state, tab == 5);
-        self.settings.show()?;
-        let settings_weak = self.settings.as_weak();
+        settings.show()?;
+        let settings_weak = settings.as_weak();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
             if let Some(settings) = settings_weak.upgrade() {
                 center_settings_window(&settings);
                 settings.window().request_redraw();
             }
         });
-        self.settings.window().request_redraw();
+        settings.window().request_redraw();
         Ok(())
     }
 
     pub fn update_settings(&self, snapshot: SettingsSnapshot) {
-        apply_settings_snapshot(&self.settings, snapshot);
-        self.settings.window().request_redraw();
+        if let Some(settings) = self.settings.borrow().as_ref() {
+            apply_settings_snapshot(settings, snapshot);
+            settings.window().request_redraw();
+        }
     }
 
     pub fn clear_settings_inputs(&self, folder: bool, quicklink: bool, plugin_pkg: bool) {
-        if folder {
-            self.settings.set_new_folder_path(SharedString::default());
-        }
-        if quicklink {
-            self.settings.set_new_link_keyword(SharedString::default());
-            self.settings.set_new_link_title(SharedString::default());
-            self.settings.set_new_link_url(SharedString::default());
-        }
-        if plugin_pkg {
-            self.settings.set_install_pkg_path(SharedString::default());
+        if let Some(settings) = self.settings.borrow().as_ref() {
+            if folder {
+                settings.set_new_folder_path(SharedString::default());
+            }
+            if quicklink {
+                settings.set_new_link_keyword(SharedString::default());
+                settings.set_new_link_title(SharedString::default());
+                settings.set_new_link_url(SharedString::default());
+            }
+            if plugin_pkg {
+                settings.set_install_pkg_path(SharedString::default());
+            }
         }
     }
 
     pub fn set_settings_feedback(&self, message: &str, is_error: bool) {
-        self.settings.set_feedback_text(message.into());
-        self.settings.set_feedback_error(is_error);
-        self.settings.window().request_redraw();
+        if let Some(settings) = self.settings.borrow().as_ref() {
+            settings.set_feedback_text(message.into());
+            settings.set_feedback_error(is_error);
+            settings.window().request_redraw();
+        }
     }
 
     pub fn request_redraw(&self) {
@@ -1492,9 +1862,7 @@ impl LauncherWindow {
     }
 
     pub fn show_about(&self) -> Result<(), slint::PlatformError> {
-        self.about.show()?;
-        self.about.window().request_redraw();
-        Ok(())
+        ensure_and_show_about(&self.about)
     }
 
     pub fn run(&self) -> Result<(), slint::PlatformError> {
@@ -1511,6 +1879,8 @@ impl LauncherWindow {
             state: Rc::downgrade(&self.state),
             settings: Rc::downgrade(&self.settings),
             about: Rc::downgrade(&self.about),
+            current_theme: Rc::downgrade(&self.current_theme),
+            last_settings_tab: Rc::downgrade(&self.last_settings_tab),
         }
     }
 
@@ -1528,7 +1898,7 @@ impl LauncherWindow {
 
     pub fn settings_picker_handle(&self) -> SettingsPickerHandle {
         SettingsPickerHandle {
-            settings: self.settings.as_weak(),
+            settings: self.settings.borrow().as_ref().map(|s| s.as_weak()),
         }
     }
 
@@ -1541,6 +1911,7 @@ impl LauncherWindow {
             pending_windows: Arc::clone(&self.state.pending_windows),
             pending_processes: Arc::clone(&self.state.pending_processes),
             pending_content_hits: Arc::clone(&self.state.pending_content_hits),
+            pending_open_failures: Arc::clone(&self.state.pending_open_failures),
         }
     }
 
@@ -1560,6 +1931,103 @@ fn close_actions_ui(ui: &LauncherUi, state: &LauncherState) {
     ui.set_selected_action(-1);
     state.actions.borrow_mut().clear();
     *state.selected_action.borrow_mut() = None;
+}
+
+fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) {
+    if include_inputs {
+        ui.set_page_kind(page.kind.as_str().into());
+        ui.set_page_title(page.title.as_str().into());
+        ui.set_page_subtitle(page.subtitle.as_str().into());
+        ui.set_page_input_a(page.input_a.as_str().into());
+        ui.set_page_input_b(page.input_b.as_str().into());
+        ui.set_page_filter(page.filter.as_str().into());
+        ui.set_page_placeholder_a(page.placeholder_a.as_str().into());
+        ui.set_page_placeholder_b(page.placeholder_b.as_str().into());
+        ui.set_page_placeholder_filter(page.placeholder_filter.as_str().into());
+        ui.set_page_primary_key(page.primary_key.as_str().into());
+    }
+    ui.set_page_output(page.output.as_str().into());
+    ui.set_page_status(page.status.as_str().into());
+    ui.set_page_note(page.note.as_str().into());
+    ui.set_page_output_is_error(page.output_is_error);
+    ui.set_page_selected_row(page.selected_row);
+
+    let actions: Vec<PageAction> = page
+        .actions
+        .iter()
+        .map(|action| PageAction {
+            key: action.key.as_str().into(),
+            label: action.label.as_str().into(),
+            primary: action.primary,
+            danger: action.danger,
+            align_right: action.align_right,
+        })
+        .collect();
+    ui.set_page_actions(ModelRc::new(VecModel::from(actions)));
+
+    let rows: Vec<PageRow> = page
+        .rows
+        .iter()
+        .map(|row| {
+            let (icon, has_icon) = row
+                .icon
+                .as_ref()
+                .map(|icon| (icon_to_slint_image(icon), true))
+                .unwrap_or_default();
+            PageRow {
+                id: row.id as i32,
+                title: row.title.as_str().into(),
+                subtitle: row.subtitle.as_str().into(),
+                icon_kind: row.icon_kind.as_str().into(),
+                icon_text: row.icon_text.as_str().into(),
+                accent: i32::from(row.accent),
+                selected: row.selected,
+                pinned: row.pinned,
+                icon,
+                has_icon,
+            }
+        })
+        .collect();
+    ui.set_page_rows(ModelRc::new(VecModel::from(rows)));
+
+    let diff_lines: Vec<PageDiffLine> = page
+        .diff_lines
+        .iter()
+        .map(|line| PageDiffLine {
+            old_line: line.old_line.as_str().into(),
+            new_line: line.new_line.as_str().into(),
+            marker: line.marker.as_str().into(),
+            text: line.text.as_str().into(),
+            tone: line.tone.as_str().into(),
+        })
+        .collect();
+    ui.set_page_diff_lines(ModelRc::new(VecModel::from(diff_lines)));
+    ui.set_page_diff_added(page.diff_added as i32);
+    ui.set_page_diff_removed(page.diff_removed as i32);
+}
+
+fn clear_page_ui(ui: &LauncherUi) {
+    if !ui.get_page_open() {
+        return;
+    }
+    ui.set_page_open(false);
+    ui.set_page_kind(SharedString::default());
+    ui.set_page_title(SharedString::default());
+    ui.set_page_subtitle(SharedString::default());
+    ui.set_page_input_a(SharedString::default());
+    ui.set_page_input_b(SharedString::default());
+    ui.set_page_output(SharedString::default());
+    ui.set_page_filter(SharedString::default());
+    ui.set_page_status(SharedString::default());
+    ui.set_page_note(SharedString::default());
+    ui.set_page_actions(ModelRc::new(VecModel::from(Vec::<PageAction>::new())));
+    ui.set_page_rows(ModelRc::new(VecModel::from(Vec::<PageRow>::new())));
+    ui.set_page_diff_lines(ModelRc::new(VecModel::from(Vec::<PageDiffLine>::new())));
+    ui.set_page_diff_added(0);
+    ui.set_page_diff_removed(0);
+    ui.set_page_selected_row(-1);
+    ui.set_page_output_is_error(false);
+    sync_launcher_window_height(ui);
 }
 
 fn select_action(ui: &LauncherUi, state: &LauncherState, index: usize) {
@@ -1625,6 +2093,78 @@ fn select_backend() -> Result<(), slint::PlatformError> {
     selector.select()
 }
 
+fn hide_launcher_ui(ui: &LauncherUi) {
+    ui.set_focus_hide_armed(false);
+    ui.set_actions_open(false);
+    if !ui.get_preserve_session() {
+        clear_page_ui(ui);
+    }
+    let _ = ui.hide();
+    ui.invoke_launcher_hidden();
+}
+
+fn focus_after_show(ui: &LauncherUi) {
+    if ui.get_page_open() {
+        ui.invoke_focus_page();
+    } else if ui.get_preserve_session() && ui.get_active_tool_prefix().is_empty() {
+        let len = ui.get_query_text().len();
+        if len > 0 {
+            ui.invoke_select_query_range(0, len as i32);
+        } else {
+            ui.invoke_focus_search();
+        }
+    } else {
+        ui.invoke_focus_search();
+    }
+}
+
+fn horizontal_scope_switch_allowed(text: &str, cursor_byte_offset: usize, delta: i32) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    if text.is_empty() {
+        return true;
+    }
+    let clamped = cursor_byte_offset.min(text.len());
+    if delta < 0 {
+        clamped == 0
+    } else {
+        clamped >= text.len()
+    }
+}
+
+fn ensure_and_show_about(
+    slot: &Rc<RefCell<Option<Rc<PipitAbout>>>>,
+) -> Result<(), slint::PlatformError> {
+    let about = {
+        let existing = slot.borrow().clone();
+        if let Some(about) = existing {
+            about
+        } else {
+            let created = Rc::new(PipitAbout::new()?);
+            let close_slot = Rc::downgrade(slot);
+            let close_weak = created.as_weak();
+            created.window().on_close_requested(move || {
+                if let Some(about) = close_weak.upgrade() {
+                    let _ = about.hide();
+                }
+                let slot_weak = close_slot.clone();
+                slint::Timer::single_shot(Duration::from_millis(0), move || {
+                    if let Some(slot) = slot_weak.upgrade() {
+                        *slot.borrow_mut() = None;
+                    }
+                });
+                CloseRequestResponse::HideWindow
+            });
+            *slot.borrow_mut() = Some(Rc::clone(&created));
+            created
+        }
+    };
+    about.show()?;
+    about.window().request_redraw();
+    Ok(())
+}
+
 fn install_focus_loss_hiding(ui: &LauncherUi) {
     let ui_weak = ui.as_weak();
     ui.window().on_winit_window_event(move |window, event| {
@@ -1639,12 +2179,19 @@ fn install_focus_loss_hiding(ui: &LauncherUi) {
                 }
                 ui.set_focus_hide_armed(true);
             }
+            winit::event::WindowEvent::Focused(false) if ui.get_suppress_focus_hide() => {
+                ui.set_suppress_focus_hide(false);
+            }
             winit::event::WindowEvent::Focused(false)
                 if ui.get_focus_hide_armed() && ui.get_hide_on_focus_lost() =>
             {
                 ui.set_focus_hide_armed(false);
                 ui.set_actions_open(false);
+                if !ui.get_preserve_session() {
+                    clear_page_ui(&ui);
+                }
                 let _ = window.hide();
+                ui.invoke_launcher_hidden();
             }
             _ => {}
         }
@@ -1654,20 +2201,22 @@ fn install_focus_loss_hiding(ui: &LauncherUi) {
 
 fn toggle_launcher(ui: &LauncherUi) {
     if ui.window().is_visible() {
-        ui.set_focus_hide_armed(false);
-        ui.set_actions_open(false);
-        let _ = ui.hide();
+        hide_launcher_ui(ui);
         restore_external_foreground();
         return;
     }
 
     remember_external_foreground();
-    reset_query_ui(ui);
     ui.set_actions_open(false);
-    ui.invoke_query_edited(SharedString::default());
+    if !ui.get_preserve_session() {
+        reset_query_ui(ui);
+        clear_page_ui(ui);
+        ui.invoke_query_edited(SharedString::default());
+    }
+    sync_launcher_window_height(ui);
     ui.set_focus_hide_armed(false);
     if ui.show().is_ok() {
-        ui.invoke_focus_search();
+        focus_after_show(ui);
         ui.invoke_launcher_shown();
         ui.window().request_redraw();
         schedule_center_and_activate(ui.as_weak());
@@ -1724,12 +2273,15 @@ fn schedule_center_and_activate(ui: slint::Weak<LauncherUi>) {
         };
         center_and_activate(&ui);
         ui.set_focus_hide_armed(true);
-        ui.invoke_focus_search();
+        focus_after_show(&ui);
         ui.window().request_redraw();
     });
 }
 
 fn desired_launcher_logical_height(ui: &LauncherUi) -> f64 {
+    if ui.get_page_open() {
+        return 640.0;
+    }
     let show_results = !ui.get_compact_mode()
         || !ui.get_query_text().is_empty()
         || !ui.get_active_scope_label().is_empty()
@@ -1924,6 +2476,8 @@ fn color_from_argb(argb: u32) -> slint::Color {
 fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_is_light(p.is_light);
     theme.set_liquid_glass(p.liquid_glass);
+    theme.set_frosted(p.frosted);
+    theme.set_shadow_enabled(p.shadow);
     theme.set_panel_bg(color_from_argb(p.panel_bg));
     theme.set_panel_bg_bottom(color_from_argb(p.panel_bg_bottom));
     theme.set_sidebar_bg(color_from_argb(p.sidebar_bg));
@@ -1965,28 +2519,63 @@ fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_row_radius(p.row_radius);
 }
 
-fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherState>) {
+fn wire_settings_callbacks(
+    settings: &Rc<PipitSettings>,
+    state: &Rc<LauncherState>,
+    settings_slot: &Rc<RefCell<Option<Rc<PipitSettings>>>>,
+    last_tab_slot: &Rc<RefCell<i32>>,
+) {
     let close_state = Rc::downgrade(state);
+    let close_slot = Rc::downgrade(settings_slot);
+    let close_tab_slot = Rc::downgrade(last_tab_slot);
+    let close_win_weak = settings.as_weak();
     settings.window().on_close_requested(move || {
         if let Some(state) = close_state.upgrade() {
             state.perf_timer.stop();
         }
+        if let (Some(tab_slot), Some(settings)) =
+            (close_tab_slot.upgrade(), close_win_weak.upgrade())
+        {
+            *tab_slot.borrow_mut() = settings.get_active_tab();
+            let _ = settings.hide();
+        }
+        let slot_weak = close_slot.clone();
+        slint::Timer::single_shot(Duration::from_millis(0), move || {
+            if let Some(slot) = slot_weak.upgrade() {
+                *slot.borrow_mut() = None;
+            }
+        });
         CloseRequestResponse::HideWindow
     });
 
     let close_weak = settings.as_weak();
     let close_state_cb = Rc::downgrade(state);
+    let close_slot_cb = Rc::downgrade(settings_slot);
+    let close_tab_slot_cb = Rc::downgrade(last_tab_slot);
     settings.on_close_requested(move || {
         if let Some(state) = close_state_cb.upgrade() {
             state.perf_timer.stop();
         }
         if let Some(settings) = close_weak.upgrade() {
+            if let Some(tab_slot) = close_tab_slot_cb.upgrade() {
+                *tab_slot.borrow_mut() = settings.get_active_tab();
+            }
             let _ = settings.hide();
         }
+        let slot_weak = close_slot_cb.clone();
+        slint::Timer::single_shot(Duration::from_millis(0), move || {
+            if let Some(slot) = slot_weak.upgrade() {
+                *slot.borrow_mut() = None;
+            }
+        });
     });
 
     let tab_state = Rc::downgrade(state);
+    let tab_slot = Rc::downgrade(last_tab_slot);
     settings.on_tab_changed(move |tab| {
+        if let Some(slot) = tab_slot.upgrade() {
+            *slot.borrow_mut() = tab;
+        }
         if let Some(state) = tab_state.upgrade() {
             set_perf_timer_active(&state, tab == 5);
         }
@@ -2035,6 +2624,12 @@ fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherStat
     settings.on_toggle_liquid_glass(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleLiquidGlass(enabled)
     }));
+    settings.on_toggle_frosted(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleFrosted(enabled)
+    }));
+    settings.on_toggle_shadow(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleShadow(enabled)
+    }));
     settings.on_select_theme(emit_event!(state, |id| {
         UiEvent::SettingsSelectTheme(id.to_string())
     }));
@@ -2056,6 +2651,9 @@ fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherStat
     settings.on_toggle_clipboard_persist(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleClipboardPersist(enabled)
     }));
+    settings.on_toggle_clipboard_page(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleClipboardPage(enabled)
+    }));
     settings.on_clear_clipboard(emit_event!(state, || UiEvent::SettingsClearClipboard));
     settings.on_toggle_web_engine(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleWebEngine {
@@ -2072,13 +2670,16 @@ fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherStat
                 "剪贴板历史 clipboard clip jqb jtb 剪切板 dpapi 加密",
             ));
             settings.set_show_ext_transforms(hit(
-                "开发转换工具 transforms kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc",
+                "开发转换工具 transforms kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc json diff 校验 格式化 转义 对比",
             ));
             settings.set_show_ext_calc(hit(
-                "计算与单位换算 calculator units calc km mi gb mb 温度 华氏 摄氏 算式",
+                "计算与单位换算 calculator units calc km mi gb mb 温度 华氏 摄氏 算式 汇率 货币 currency exchange usd cny eur jpy gbp",
             ));
             settings.set_show_ext_windows(hit(
-                "窗口与进程管理 windows processes win maximize left right center kill process 窗口 进程 分屏",
+                "窗口管理 windows win maximize left right center 窗口 分屏 贴靠",
+            ));
+            settings.set_show_ext_processes(hit(
+                "进程管理 processes kill process 进程 结束",
             ));
             settings.set_show_ext_system(hit(
                 "系统与电源动作 system power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 设置",
@@ -2110,6 +2711,9 @@ fn wire_settings_callbacks(settings: &Rc<PipitSettings>, state: &Rc<LauncherStat
     }));
     settings.on_perf_refresh(emit_event!(state, || UiEvent::SettingsPerfRefresh));
     settings.on_perf_reset(emit_event!(state, || UiEvent::SettingsPerfReset));
+    settings.on_perf_release_idle_caches(emit_event!(state, || {
+        UiEvent::SettingsPerfReleaseIdleCaches
+    }));
     settings.on_reset_plugin_breaker(emit_event!(state, |id| {
         UiEvent::SettingsResetPluginBreaker(id.to_string())
     }));
@@ -2150,6 +2754,8 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     settings.set_compact_mode(snapshot.compact_mode);
     settings.set_color_mode(snapshot.color_mode.into());
     settings.set_liquid_glass(snapshot.liquid_glass);
+    settings.set_frosted(snapshot.frosted);
+    settings.set_shadow_enabled(snapshot.shadow);
     settings.set_active_theme(snapshot.active_theme.into());
     let theme_rows: Vec<SettingsThemeRow> = snapshot
         .themes
@@ -2163,6 +2769,8 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
             preview_bg: color_from_argb(t.preview_bg),
             is_light: t.is_light,
             active: t.active,
+            icon_kind: t.icon_kind.into(),
+            icon_text: t.icon_text.into(),
         })
         .collect();
     settings.set_themes(ModelRc::new(VecModel::from(theme_rows)));
@@ -2176,6 +2784,8 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     settings.set_suggestion_limit(snapshot.suggestions.limit as i32);
     settings.set_single_click_open(snapshot.single_click_open);
     settings.set_hide_on_focus_lost(snapshot.hide_on_focus_lost);
+    settings.set_preserve_session(snapshot.preserve_session);
+    settings.set_builtin_extensions_count(snapshot.builtin_extensions_count as i32);
     settings.set_apps_enabled(snapshot.apps_enabled);
     settings.set_files_enabled(snapshot.files_enabled);
     settings.set_wechat_focus_existing(snapshot.wechat_focus_existing);
@@ -2206,6 +2816,9 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
             runtime: plugin.runtime.into(),
             keywords: plugin.keywords.into(),
             enabled: plugin.enabled,
+            icon_kind: plugin.icon_kind.into(),
+            icon_text: plugin.icon_text.into(),
+            accent: i32::from(plugin.accent),
         })
         .collect::<Vec<_>>();
     settings.set_plugins(ModelRc::new(VecModel::from(plugin_rows)));
@@ -2225,6 +2838,9 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
             commands_summary: plugin.commands_summary.into(),
             has_theme: plugin.has_theme,
             enabled: plugin.enabled,
+            icon_kind: plugin.icon_kind.into(),
+            icon_text: plugin.icon_text.into(),
+            accent: i32::from(plugin.accent),
         })
         .collect::<Vec<_>>();
     settings.set_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
@@ -2244,6 +2860,7 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
 
     settings.set_clipboard_enabled(snapshot.clipboard_enabled);
     settings.set_clipboard_persist(snapshot.clipboard_persist);
+    settings.set_clipboard_page_enabled(snapshot.clipboard_page);
     settings.set_transforms_enabled(snapshot.transforms_enabled);
     settings.set_calculator_enabled(snapshot.calculator_enabled);
     settings.set_units_enabled(snapshot.units_enabled);
@@ -2659,6 +3276,8 @@ mod tests {
                 compact_mode: true,
                 color_mode: "dark".into(),
                 liquid_glass: true,
+                frosted: true,
+                shadow: true,
                 active_theme: "builtin.default".into(),
                 themes: vec![SettingsThemeItem {
                     id: "builtin.default".into(),
@@ -2669,6 +3288,8 @@ mod tests {
                     preview_bg: 0xFF1B1B1F,
                     is_light: false,
                     active: true,
+                    icon_kind: "theme".into(),
+                    icon_text: "主".into(),
                 }],
                 suggestions: SettingsSuggestionsState {
                     installed_apps: true,
@@ -2682,6 +3303,8 @@ mod tests {
                 },
                 single_click_open: true,
                 hide_on_focus_lost: false,
+                preserve_session: true,
+                builtin_extensions_count: 7,
                 wechat_focus_existing: true,
                 qq_focus_existing: false,
                 default_focus_existing: true,
@@ -2709,6 +3332,9 @@ mod tests {
                     runtime: "内置原生".into(),
                     keywords: "应用".into(),
                     enabled: true,
+                    icon_kind: "app".into(),
+                    icon_text: "应".into(),
+                    accent: 0,
                 }],
                 installed_plugins: vec![SettingsInstalledPluginItem {
                     id: "com.example.demo".into(),
@@ -2722,10 +3348,14 @@ mod tests {
                     commands_summary: "Open Docs (rs)".into(),
                     has_theme: false,
                     enabled: true,
+                    icon_kind: "plugin".into(),
+                    icon_text: "D".into(),
+                    accent: 4,
                 }],
                 plugin_settings: vec![],
                 clipboard_enabled: false,
                 clipboard_persist: false,
+                clipboard_page: true,
                 transforms_enabled: true,
                 calculator_enabled: true,
                 units_enabled: true,
@@ -2775,5 +3405,104 @@ mod tests {
             moved_row_event(&mut store, 1),
             Some(UiEvent::RowSelected(10))
         );
+    }
+
+    #[test]
+    fn page_dynamic_update_preserves_user_inputs_and_filter() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.set_page_open(true);
+        ui.set_page_input_a("typed json".into());
+        ui.set_page_input_b("right side".into());
+        ui.set_page_filter("needle".into());
+
+        let page = LauncherPage {
+            kind: "clipboard".into(),
+            title: "should not overwrite dynamically".into(),
+            output: "fresh output".into(),
+            status: "fresh status".into(),
+            rows: vec![PageRowItem {
+                id: 1,
+                title: "row".into(),
+                subtitle: "subtitle".into(),
+                icon_kind: "clipboard".into(),
+                icon_text: "剪".into(),
+                accent: 4,
+                selected: true,
+                pinned: false,
+                icon: None,
+            }],
+            selected_row: 0,
+            ..Default::default()
+        };
+        apply_page_to_ui(&ui, &page, false);
+
+        assert_eq!(ui.get_page_input_a().as_str(), "typed json");
+        assert_eq!(ui.get_page_input_b().as_str(), "right side");
+        assert_eq!(ui.get_page_filter().as_str(), "needle");
+        assert_eq!(ui.get_page_output().as_str(), "fresh output");
+        assert_eq!(ui.get_page_status().as_str(), "fresh status");
+        assert_eq!(ui.get_page_rows().row_count(), 1);
+        assert_eq!(ui.get_page_selected_row(), 0);
+    }
+
+    #[test]
+    fn page_filter_return_activates_once_and_escape_closes_once() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let closed = Rc::new(RefCell::new(0));
+        let activated_log = Rc::clone(&activated);
+        ui.on_page_row_activated(move |index| activated_log.borrow_mut().push(index));
+        let closed_counter = Rc::clone(&closed);
+        ui.on_page_close_requested(move || *closed_counter.borrow_mut() += 1);
+        ui.show().unwrap();
+
+        ui.set_page_open(true);
+        ui.set_page_kind("clipboard".into());
+        ui.set_page_rows(ModelRc::new(VecModel::from(vec![PageRow {
+            id: 1,
+            title: "first".into(),
+            subtitle: String::new().into(),
+            icon_kind: "clipboard".into(),
+            icon_text: "剪".into(),
+            accent: 4,
+            selected: true,
+            pinned: false,
+            icon: Default::default(),
+            has_icon: false,
+        }])));
+        ui.set_page_selected_row(0);
+        ui.invoke_focus_page();
+
+        let window = ui.window();
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Return.into(),
+        });
+        assert_eq!(activated.borrow().as_slice(), [0]);
+
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert_eq!(*closed.borrow(), 1);
+    }
+
+    #[test]
+    fn horizontal_scope_switch_respects_utf8_cursor_boundaries() {
+        assert!(horizontal_scope_switch_allowed("", 0, -1));
+        assert!(horizontal_scope_switch_allowed("", 0, 1));
+        assert!(!horizontal_scope_switch_allowed("", 0, 0));
+
+        let text = "中文json";
+        let end = text.len();
+        assert_eq!(end, 10);
+
+        assert!(horizontal_scope_switch_allowed(text, 0, -1));
+        assert!(!horizontal_scope_switch_allowed(text, 0, 1));
+        assert!(!horizontal_scope_switch_allowed(text, 3, -1));
+        assert!(!horizontal_scope_switch_allowed(text, 3, 1));
+        assert!(!horizontal_scope_switch_allowed(text, end, -1));
+        assert!(horizontal_scope_switch_allowed(text, end, 1));
+        assert!(horizontal_scope_switch_allowed(text, end + 5, 1));
     }
 }

@@ -1,26 +1,26 @@
 PIPIT-PLUGIN-V2
-# 深色液态玻璃主题插件示例：Tokyo Neon
+# 深色主题插件示例：Tokyo Neon
 # 安装：pipit plugin install plugins/examples/tokyo-neon.pipitpkg
 
 [plugin]
 id = com.pipit.theme.tokyo-neon
 name = 东京霓虹 Tokyo Neon
-version = 1.0.0
+version = 1.1.0
 author = Pipit Example
-description = 深靛夜幕底色配霓虹紫粉强调色，现代高辨识度赛博玻璃风格
+description = 深靛夜幕底色配克制紫罗兰霓虹强调色，现代利落
 kind = theme
 runtime = declarative
 
 [theme]
 base = dark
-accent = #C084FC
-panel_bg = #16132ADA
-panel_bg_bottom = #0D0B1CE8
-sidebar_bg = #120F24C0
-card_bg = #FFFFFF18
+accent = #A78BFA
+panel_bg = #171525F8
+panel_bg_bottom = #11101CFC
+sidebar_bg = #131120FF
+card_bg = #201D33FF
 text_primary = #F5F3FF
-text_secondary = #B4A9D6
-border_color = #E879F948
-glass_tint = #C084FC28
+text_secondary = #A8A2C6
+border_color = #A78BFA28
+glass_tint = #C084FC12
 liquid_glass = true
-panel_radius = 22
+panel_radius = 16

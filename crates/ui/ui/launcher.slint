@@ -1,4 +1,4 @@
-import { AboutSlint } from "std-widgets.slint";
+import { AboutSlint, ScrollView } from "std-widgets.slint";
 import { SemanticIcon } from "icons.slint";
 import { FloatingScrollbar } from "scrollbar.slint";
 import { Theme } from "theme.slint";
@@ -58,23 +58,51 @@ export struct SearchScopeChip {
     active: bool,
 }
 
+export struct PageAction {
+    key: string,
+    label: string,
+    primary: bool,
+    danger: bool,
+    align-right: bool,
+}
+
+export struct PageRow {
+    id: int,
+    title: string,
+    subtitle: string,
+    icon-kind: string,
+    icon-text: string,
+    accent: int,
+    selected: bool,
+    pinned: bool,
+    icon: image,
+    has-icon: bool,
+}
+
+export struct PageDiffLine {
+    old-line: string,
+    new-line: string,
+    marker: string,
+    text: string,
+    tone: string,
+}
+
 component KeyCap inherits Rectangle {
     in property <string> label;
-    in property <length> cap-height: 20px;
+    in property <length> cap-height: 19px;
 
-    width: max(20px, label-text.preferred-width + 12px);
+    width: max(20px, label-text.preferred-width + 11px);
     height: cap-height;
     border-radius: 5px;
     background: Theme.pill-bg;
-    border-width: 1px;
-    border-color: Theme.card-border;
+    border-width: 0px;
 
     label-text := Text {
         text: root.label;
         color: Theme.text-secondary;
         font-family: "Microsoft YaHei UI";
-        font-size: 10px;
-        font-weight: 600;
+        font-size: 9.5px;
+        font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -127,6 +155,115 @@ component SearchGlyph inherits Rectangle {
     }
 }
 
+component PageTextEdit inherits Rectangle {
+    in-out property <string> text <=> editor.text;
+    in property <string> placeholder;
+    in property <bool> read-only: false;
+    in property <bool> multiline: true;
+    in property <bool> danger: false;
+    in property <int> font-size: 12;
+    out property <bool> focused: editor.has-focus;
+    callback edited(text: string);
+    callback escape();
+    callback submit();
+    callback move(int);
+
+    background: transparent;
+    clip: true;
+
+    public function focus-input() {
+        editor.focus();
+    }
+
+    public function select-all-text() {
+        editor.select-all();
+    }
+
+    if root.text.is-empty && !root.placeholder.is-empty && !editor.has-focus : Text {
+        x: 12px;
+        y: 10px;
+        width: parent.width - 24px;
+        text: root.placeholder;
+        color: Theme.text-muted.with-alpha(0.72);
+        font-family: "Microsoft YaHei UI";
+        font-size: root.font-size * 1px;
+        wrap: word-wrap;
+    }
+
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        interactive: root.multiline;
+        content-width: self.width;
+        content-height: max(self.height, editor.preferred-height + 20px);
+
+        editor := TextInput {
+            x: 10px;
+            y: 8px;
+            width: flick.width - 18px;
+            height: root.multiline ? max(flick.height - 16px, self.preferred-height) : 30px;
+            single-line: !root.multiline;
+            wrap: word-wrap;
+            vertical-alignment: root.multiline ? top : center;
+            read-only: root.read-only;
+            color: root.danger ? Theme.danger-text : (root.read-only ? Theme.text-secondary : Theme.text-primary);
+            selection-background-color: Theme.accent.with-alpha(0.45);
+            selection-foreground-color: Theme.text-primary;
+            font-family: root.multiline ? "Cascadia Mono" : "Microsoft YaHei UI";
+            font-size: root.font-size * 1px;
+
+            edited => {
+                root.edited(self.text);
+            }
+
+            cursor-position-changed(cpos) => {
+                if (root.multiline) {
+                    if (cpos.y + flick.content-y < 0px) {
+                        flick.content-y = 0px;
+                    } else if (cpos.y + flick.content-y > flick.height - 24px) {
+                        flick.content-y = min(0px, -(cpos.y - flick.height + 24px));
+                    }
+                }
+            }
+
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.escape();
+                    return accept;
+                }
+                if (event.text == Key.Return && event.modifiers.control) {
+                    root.submit();
+                    return accept;
+                }
+                if (!root.multiline && event.text == Key.Return) {
+                    root.submit();
+                    return accept;
+                }
+                if (!root.multiline && event.text == Key.DownArrow) {
+                    root.move(1);
+                    return accept;
+                }
+                if (!root.multiline && event.text == Key.UpArrow) {
+                    root.move(-1);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+    if root.multiline : FloatingScrollbar {
+        x: parent.width - self.width;
+        y: 4px;
+        height: parent.height - 8px;
+        maximum: max(0px, flick.content-height - flick.height);
+        page-size: flick.height;
+        value <=> flick.content-y;
+    }
+}
+
 export component LauncherUi inherits Window {
     title: "Pipit";
     preferred-width: 720px;
@@ -150,14 +287,17 @@ export component LauncherUi inherits Window {
     out property <int> query-cursor-byte-offset: search-input.cursor-position-byte-offset;
     in-out property <bool> focus-hide-armed: false;
     in-out property <bool> suppress-foreground-restore: false;
+    in-out property <bool> suppress-focus-hide: false;
     in-out property <bool> hide-on-focus-lost: true;
+    in-out property <bool> preserve-session: true;
+    in-out property <bool> tab-nav-active: false;
     in property <bool> single-click-open: true;
     in property <bool> compact-mode: false;
     property <bool> scope-active: !root.active-scope-label.is-empty;
     property <bool> tool-token-active: !root.active-tool-prefix.is-empty;
-    property <bool> show-scope-bars: root.show-results && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active);
+    property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active);
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
-    property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open;
+    property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
     in property <int> selected-index: -1;
     in property <length> selected-offset-y: 0px;
     in property <int> selected-action: -1;
@@ -173,6 +313,27 @@ export component LauncherUi inherits Window {
     in property <bool> selected-has-icon;
     in property <int> selected-accent;
     in property <string> selected-shortcut;
+    in-out property <bool> page-open: false;
+    in property <string> page-kind: "";
+    in property <string> page-title: "";
+    in property <string> page-subtitle: "";
+    in-out property <string> page-input-a: "";
+    in-out property <string> page-input-b: "";
+    in-out property <string> page-output: "";
+    in-out property <string> page-filter: "";
+    in property <string> page-placeholder-a: "";
+    in property <string> page-placeholder-b: "";
+    in property <string> page-placeholder-filter: "";
+    in property <string> page-status: "";
+    in property <string> page-note: "";
+    in property <string> page-primary-key: "";
+    in property <bool> page-output-is-error: false;
+    in property <[PageAction]> page-actions;
+    in property <[PageRow]> page-rows;
+    in property <[PageDiffLine]> page-diff-lines;
+    in property <int> page-diff-added: 0;
+    in property <int> page-diff-removed: 0;
+    in property <int> page-selected-row: -1;
 
     callback query-edited(text: string);
     callback row-selected(index: int);
@@ -181,6 +342,7 @@ export component LauncherUi inherits Window {
     callback move-selection(delta: int);
     callback scope-selected(key: string);
     callback cycle-scope(delta: int);
+    callback try-horizontal-scope-switch(delta: int) -> bool;
     callback tool-token-dismissed();
     callback escape-pressed();
     callback actions-requested();
@@ -194,6 +356,14 @@ export component LauncherUi inherits Window {
     callback files-ready();
     callback launcher-shown();
     callback launcher-shown-with-scope(scope-id: string);
+    callback launcher-hidden();
+    callback page-action(key: string);
+    callback page-filter-edited(text: string);
+    callback page-row-selected(index: int);
+    callback page-row-activated(index: int);
+    callback page-row-secondary-activated(index: int);
+    callback page-move-selection(delta: int);
+    callback page-close-requested();
 
     public function commit-query-for-benchmark(text: string) {
         root.query-text = text;
@@ -206,8 +376,16 @@ export component LauncherUi inherits Window {
 
     public function set-query-with-cursor(text: string, byte-offset: int) {
         root.query-text = text;
+        root.tab-nav-active = false;
         search-box.scroll-x = 0px;
         search-input.set-selection-offsets(byte-offset, byte-offset);
+        search-input.focus();
+    }
+
+    public function select-query-range(start-byte: int, end-byte: int) {
+        root.tab-nav-active = false;
+        search-box.scroll-x = 0px;
+        search-input.set-selection-offsets(start-byte, end-byte);
         search-input.focus();
     }
 
@@ -215,12 +393,30 @@ export component LauncherUi inherits Window {
         search-input.focus();
     }
 
+    public function focus-page() {
+        if (root.page-kind == "json" || root.page-kind == "diff") {
+            page-input-a.focus-input();
+        } else {
+            page-filter.focus-input();
+        }
+    }
+
+    public function scroll-page-row(index: int) {
+        if (index >= 0) {
+            if (index * 48px < -page-rows-flick.content-y) {
+                page-rows-flick.content-y = -(index * 48px);
+            } else if ((index + 1) * 48px > -page-rows-flick.content-y + page-rows-flick.height) {
+                page-rows-flick.content-y = -((index + 1) * 48px - page-rows-flick.height);
+            }
+        }
+    }
+
     public function scroll-selection-into-view() {
         if (root.selected-index >= 0 && root.selected-index < root.rows.length) {
             if (root.selected-offset-y < -rows-flick.content-y) {
                 rows-flick.content-y = -root.selected-offset-y;
-            } else if (root.selected-offset-y + 44px > -rows-flick.content-y + rows-flick.height) {
-                rows-flick.content-y = -(root.selected-offset-y + 44px - rows-flick.height);
+            } else if (root.selected-offset-y + 42px > -rows-flick.content-y + rows-flick.height) {
+                rows-flick.content-y = -(root.selected-offset-y + 42px - rows-flick.height);
             }
         }
     }
@@ -230,6 +426,27 @@ export component LauncherUi inherits Window {
         height: 100%;
 
         key-pressed(event) => {
+            if (root.page-open) {
+                if (event.text == Key.Escape) {
+                    root.page-close-requested();
+                    return accept;
+                }
+                if (root.page-kind == "clipboard" || root.page-kind == "windows") {
+                    if (event.text == Key.DownArrow) {
+                        root.page-move-selection(1);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.page-move-selection(-1);
+                        return accept;
+                    }
+                    if (event.text == Key.Return && root.page-selected-row >= 0) {
+                        root.page-row-activated(root.page-selected-row);
+                        return accept;
+                    }
+                }
+                return reject;
+            }
             if (root.actions-open) {
                 if (event.text == Key.Escape || event.text == Key.Tab || (event.text == Key.K && event.modifiers.control)) {
                     root.actions-dismissed();
@@ -262,8 +479,31 @@ export component LauncherUi inherits Window {
                 return accept;
             }
             if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
+                root.tab-nav-active = true;
                 root.cycle-scope(event.modifiers.shift ? -1 : 1);
                 return accept;
+            }
+            if (root.show-scope-bars && !root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
+                if (event.modifiers.alt || root.tab-nav-active) {
+                    root.tab-nav-active = true;
+                    root.cycle-scope(-1);
+                    return accept;
+                }
+                if (root.try-horizontal-scope-switch(-1)) {
+                    root.tab-nav-active = true;
+                    return accept;
+                }
+            }
+            if (root.show-scope-bars && !root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
+                if (event.modifiers.alt || root.tab-nav-active) {
+                    root.tab-nav-active = true;
+                    root.cycle-scope(1);
+                    return accept;
+                }
+                if (root.try-horizontal-scope-switch(1)) {
+                    root.tab-nav-active = true;
+                    return accept;
+                }
             }
             if (event.text == Key.Return && event.modifiers.control) {
                 root.row-secondary-activated();
@@ -288,17 +528,23 @@ export component LauncherUi inherits Window {
             return reject;
         }
 
-        // Soft outer drop shadow
-        Rectangle {
-            x: 12px;
-            y: 10px;
-            width: root.width - 24px;
-            height: root.height - 24px;
-            border-radius: Theme.panel-radius;
-            background: Theme.shadow-color;
-            drop-shadow-blur: Theme.liquid-glass ? 18px : 14px;
-            drop-shadow-offset-y: 4px;
-            drop-shadow-color: Theme.shadow-color;
+        // Lightweight layered outer elevation halo (no software Gaussian blur)
+        if Theme.shadow-enabled : Rectangle {
+            x: 8px;
+            y: 9px;
+            width: root.width - 16px;
+            height: root.height - 16px;
+            border-radius: Theme.panel-radius + 4px;
+            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.08 : 0.18);
+        }
+
+        if Theme.shadow-enabled : Rectangle {
+            x: 10px;
+            y: 11px;
+            width: root.width - 20px;
+            height: root.height - 20px;
+            border-radius: Theme.panel-radius + 2px;
+            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.12 : 0.28);
         }
 
         // Main panel surface with optional iOS 26 Liquid Glass gradient + specular rim
@@ -312,6 +558,37 @@ export component LauncherUi inherits Window {
             border-width: 1px;
             border-color: Theme.panel-border;
             clip: true;
+
+            // Frosted surface layer (single gradient, no per-row scanline rectangles)
+            if Theme.frosted && !Theme.is-light : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: @linear-gradient(
+                    135deg,
+                    #ffffff0c 0%,
+                    transparent 36%,
+                    #ffffff06 54%,
+                    transparent 78%,
+                    #00000018 100%
+                );
+            }
+
+            if Theme.frosted && Theme.is-light : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: @linear-gradient(
+                    135deg,
+                    #ffffff40 0%,
+                    transparent 36%,
+                    #ffffff1c 54%,
+                    transparent 78%,
+                    #0f172a08 100%
+                );
+            }
 
             // Top specular sheen for Liquid Glass
             if Theme.liquid-glass : Rectangle {
@@ -334,8 +611,9 @@ export component LauncherUi inherits Window {
                 border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
             }
 
-            // Search bar header
+            // Search bar header (hidden while a full secondary page is open)
             Rectangle {
+                visible: !root.page-open;
                 x: 0;
                 y: 0;
                 width: parent.width;
@@ -489,6 +767,7 @@ export component LauncherUi inherits Window {
                         clip: true;
 
                         search-input := TextInput {
+                            enabled: !root.page-open;
                             x: min(
                                 0px,
                                 max(
@@ -506,6 +785,7 @@ export component LauncherUi inherits Window {
                             text <=> root.query-text;
 
                             edited => {
+                                root.tab-nav-active = false;
                                 rows-flick.content-y = 0px;
                                 root.query-edited(root.compose-query(search-input.text));
                             }
@@ -542,6 +822,9 @@ export component LauncherUi inherits Window {
                                     root.actions-requested();
                                     return accept;
                                 }
+                                if (event.text == Key.Backspace || event.text == Key.Delete) {
+                                    root.tab-nav-active = false;
+                                }
                                 if (event.text == Key.Backspace && root.query-text.is-empty) {
                                     if (root.tool-token-active) {
                                         root.tool-token-dismissed();
@@ -554,8 +837,33 @@ export component LauncherUi inherits Window {
                                     }
                                 }
                                 if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
+                                    root.tab-nav-active = true;
                                     root.cycle-scope(event.modifiers.shift ? -1 : 1);
                                     return accept;
+                                }
+                                if (root.show-scope-bars && !root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                    if (event.modifiers.alt || root.tab-nav-active) {
+                                        root.tab-nav-active = true;
+                                        root.cycle-scope(-1);
+                                        return accept;
+                                    }
+                                    if (root.try-horizontal-scope-switch(-1)) {
+                                        root.tab-nav-active = true;
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                if (root.show-scope-bars && !root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                    if (event.modifiers.alt || root.tab-nav-active) {
+                                        root.tab-nav-active = true;
+                                        root.cycle-scope(1);
+                                        return accept;
+                                    }
+                                    if (root.try-horizontal-scope-switch(1)) {
+                                        root.tab-nav-active = true;
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
                                 if (event.text == Key.Return && event.modifiers.control) {
                                     root.row-secondary-activated();
@@ -606,6 +914,7 @@ export component LauncherUi inherits Window {
 
                     clear-touch := TouchArea {
                         clicked => {
+                            root.tab-nav-active = false;
                             root.query-text = "";
                             search-box.scroll-x = 0px;
                             rows-flick.content-y = 0px;
@@ -625,8 +934,884 @@ export component LauncherUi inherits Window {
                 }
             }
 
+            // Host-owned secondary page (JSON / Diff / Clipboard / Windows)
+            page-root := Rectangle {
+                visible: root.page-open;
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height - 38px;
+                background: transparent;
+
+                // Top page header (draggable)
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 54px;
+                    background: Theme.header-bg;
+
+                    WindowMoveArea {}
+
+                    Rectangle {
+                        x: 14px;
+                        y: 13px;
+                        width: 62px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: page-back-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
+                        border-width: 0px;
+
+                        Text {
+                            text: "‹ 返回";
+                            color: page-back-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        page-back-touch := TouchArea {
+                            clicked => { root.page-close-requested(); }
+                        }
+                    }
+
+                    SemanticIcon {
+                        x: 86px;
+                        y: 13px;
+                        size: 28px;
+                        kind: root.page-kind == "json"
+                            ? "json"
+                            : root.page-kind == "diff"
+                                ? "diff"
+                                : root.page-kind == "clipboard"
+                                    ? "clipboard"
+                                    : root.page-kind == "windows"
+                                        ? "window"
+                                        : "plugin";
+                        fallback-label: "页";
+                    }
+
+                    Text {
+                        x: 124px;
+                        y: 8px;
+                        width: parent.width - 220px;
+                        height: 20px;
+                        text: root.page-title;
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 14.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        x: 124px;
+                        y: 28px;
+                        width: parent.width - 220px;
+                        height: 17px;
+                        text: root.page-subtitle;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        x: parent.width - 84px;
+                        y: 13px;
+                        width: 70px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: page-close-touch.has-hover ? Theme.pill-bg : transparent;
+                        border-width: 0px;
+
+                        Text {
+                            text: "Esc 关闭";
+                            color: page-close-touch.has-hover ? Theme.text-primary : Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        page-close-touch := TouchArea {
+                            clicked => { root.page-close-requested(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: 0;
+                    y: 54px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                // Action toolbar (left-aligned primary/transform actions, right-aligned utility/IO actions)
+                HorizontalLayout {
+                    visible: root.page-actions.length > 0 && root.page-kind != "clipboard";
+                    x: 16px;
+                    y: 64px;
+                    width: parent.width - 32px;
+                    height: 32px;
+                    spacing: 0px;
+
+                    for action in root.page-actions : Rectangle {
+                        visible: !action.align-right;
+                        width: action.align-right ? 0px : (page-left-text.preferred-width + 28px);
+                        height: 30px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: max(0px, parent.width - 6px);
+                            height: parent.height;
+                            border-radius: 8px;
+                            background: action.primary
+                                ? (page-left-touch.has-hover ? Theme.accent-hover : Theme.accent)
+                                : (action.danger
+                                    ? (page-left-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
+                                    : (page-left-touch.has-hover ? Theme.card-hover : Theme.pill-bg));
+                            border-width: 0px;
+
+                            page-left-text := Text {
+                                text: action.label;
+                                color: action.primary
+                                    ? #ffffff
+                                    : (action.danger ? Theme.danger-text : Theme.text-secondary);
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11px;
+                                font-weight: action.primary ? 600 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            page-left-touch := TouchArea {
+                                clicked => { root.page-action(action.key); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+                    }
+
+                    for action in root.page-actions : Rectangle {
+                        visible: action.align-right;
+                        width: action.align-right ? (page-right-text.preferred-width + 28px) : 0px;
+                        height: 30px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 6px;
+                            y: 0;
+                            width: max(0px, parent.width - 6px);
+                            height: parent.height;
+                            border-radius: 8px;
+                            background: action.primary
+                                ? (page-right-touch.has-hover ? Theme.accent-hover : Theme.accent)
+                                : (action.danger
+                                    ? (page-right-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
+                                    : (page-right-touch.has-hover ? Theme.card-hover : Theme.pill-bg));
+                            border-width: 0px;
+
+                            page-right-text := Text {
+                                text: action.label;
+                                color: action.primary
+                                    ? #ffffff
+                                    : (action.danger ? Theme.danger-text : Theme.text-secondary);
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11px;
+                                font-weight: action.primary ? 600 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            page-right-touch := TouchArea {
+                                clicked => { root.page-action(action.key); }
+                            }
+                        }
+                    }
+                }
+
+                // Clipboard inline actions on the filter row (right side)
+                HorizontalLayout {
+                    visible: root.page-kind == "clipboard";
+                    x: 334px;
+                    y: 64px;
+                    width: parent.width - 350px;
+                    height: 34px;
+                    spacing: 6px;
+                    alignment: end;
+
+                    for action in root.page-actions : Rectangle {
+                        width: clip-act-text.preferred-width + 22px;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: action.danger
+                            ? (clip-act-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
+                            : (clip-act-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+                        border-width: 0px;
+
+                        clip-act-text := Text {
+                            text: action.label;
+                            color: action.danger ? Theme.danger-text : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        clip-act-touch := TouchArea {
+                            clicked => { root.page-action(action.key); }
+                        }
+                    }
+                }
+
+                // JSON input editor (shared with Diff left pane)
+                json-input-card := Rectangle {
+                    visible: root.page-kind == "json" || root.page-kind == "diff";
+                    x: 16px;
+                    y: 106px;
+                    width: (parent.width - 44px) / 2;
+                    height: root.page-kind == "json" ? parent.height - 120px : 196px;
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: page-input-a.focused
+                        ? Theme.pill-active-border
+                        : Theme.input-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 30px;
+                        background: Theme.header-bg;
+
+                        Text {
+                            x: 12px;
+                            y: 0;
+                            height: parent.height;
+                            text: root.page-kind == "json" ? "JSON 输入" : "原始文本";
+                            color: Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+                    }
+
+                    page-input-a := PageTextEdit {
+                        x: 2px;
+                        y: 32px;
+                        width: parent.width - 4px;
+                        height: parent.height - 34px;
+                        text <=> root.page-input-a;
+                        placeholder: root.page-placeholder-a;
+                        multiline: true;
+                        font-size: 12;
+                        escape => { root.page-close-requested(); }
+                        submit => { root.page-action(root.page-primary-key); }
+                    }
+                }
+
+                // Diff right pane
+                diff-input-card := Rectangle {
+                    visible: root.page-kind == "diff";
+                    x: 28px + (parent.width - 44px) / 2;
+                    y: 106px;
+                    width: (parent.width - 44px) / 2;
+                    height: 196px;
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: page-input-b.focused
+                        ? Theme.pill-active-border
+                        : Theme.input-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 30px;
+                        background: Theme.header-bg;
+
+                        Text {
+                            x: 12px;
+                            y: 0;
+                            height: parent.height;
+                            text: "对比文本";
+                            color: Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+                    }
+
+                    page-input-b := PageTextEdit {
+                        x: 2px;
+                        y: 32px;
+                        width: parent.width - 4px;
+                        height: parent.height - 34px;
+                        text <=> root.page-input-b;
+                        placeholder: root.page-placeholder-b;
+                        multiline: true;
+                        font-size: 12;
+                        escape => { root.page-close-requested(); }
+                        submit => { root.page-action(root.page-primary-key); }
+                    }
+                }
+
+                // JSON output
+                Rectangle {
+                    visible: root.page-kind == "json";
+                    x: 28px + (parent.width - 44px) / 2;
+                    y: 106px;
+                    width: (parent.width - 44px) / 2;
+                    height: parent.height - 120px;
+                    border-radius: 10px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: root.page-output-is-error ? Theme.danger-border : Theme.card-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 30px;
+                        background: Theme.header-bg;
+
+                        Text {
+                            x: 12px;
+                            y: 0;
+                            height: parent.height;
+                            text: "结果 · 可选中复制";
+                            color: root.page-output-is-error ? Theme.danger-text : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+                    }
+
+                    page-output-edit := PageTextEdit {
+                        x: 2px;
+                        y: 32px;
+                        width: parent.width - 4px;
+                        height: parent.height - 34px;
+                        text <=> root.page-output;
+                        placeholder: "格式化、压缩或转义后的结果会显示在这里";
+                        read-only: true;
+                        multiline: true;
+                        danger: root.page-output-is-error;
+                        font-size: 12;
+                        escape => { root.page-close-requested(); }
+                    }
+                }
+
+                // Diff output lines (Git unified diff view with dual line-number gutters)
+                Rectangle {
+                    visible: root.page-kind == "diff";
+                    x: 16px;
+                    y: 312px;
+                    width: parent.width - 32px;
+                    height: parent.height - 326px;
+                    border-radius: 10px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 30px;
+                        background: Theme.header-bg;
+
+                        Text {
+                            x: 12px;
+                            y: 0;
+                            height: parent.height;
+                            text: "git diff · 统一差异视图";
+                            color: Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        if root.page-diff-added > 0 || root.page-diff-removed > 0 : HorizontalLayout {
+                            x: parent.width - 148px;
+                            y: 6px;
+                            width: 136px;
+                            height: 18px;
+                            spacing: 8px;
+                            alignment: end;
+
+                            if root.page-diff-added > 0 : Rectangle {
+                                width: diff-add-badge.preferred-width + 12px;
+                                height: 18px;
+                                border-radius: 5px;
+                                background: Theme.is-light ? #dafbe1 : #2ea04328;
+
+                                diff-add-badge := Text {
+                                    text: "+" + root.page-diff-added;
+                                    color: Theme.is-light ? #1a7f37 : #56d364;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if root.page-diff-removed > 0 : Rectangle {
+                                width: diff-del-badge.preferred-width + 12px;
+                                height: 18px;
+                                border-radius: 5px;
+                                background: Theme.is-light ? #ffebe9 : #f8514928;
+
+                                diff-del-badge := Text {
+                                    text: "-" + root.page-diff-removed;
+                                    color: Theme.is-light ? #cf222e : #ff7b72;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+                    }
+
+                    if root.page-diff-lines.length == 0 : Text {
+                        x: 0;
+                        y: 30px;
+                        width: parent.width;
+                        height: parent.height - 30px;
+                        text: "在上方粘贴原文与对比文本，按 Ctrl+Enter 或点击「对比」生成 git diff";
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    page-diff-flick := Flickable {
+                        visible: root.page-diff-lines.length > 0;
+                        x: 0;
+                        y: 30px;
+                        width: parent.width;
+                        height: parent.height - 30px;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: max(self.height, page-diff-col.preferred-height);
+
+                        page-diff-col := VerticalLayout {
+                            x: 0;
+                            y: 0;
+                            width: page-diff-flick.width;
+                            alignment: start;
+
+                            for line in root.page-diff-lines : Rectangle {
+                                width: page-diff-col.width;
+                                height: 22px;
+                                background: line.tone == "added"
+                                    ? (Theme.is-light ? #dafbe1 : #2ea04322)
+                                    : line.tone == "removed"
+                                        ? (Theme.is-light ? #ffebe9 : #f8514924)
+                                        : line.tone == "hunk"
+                                            ? (Theme.is-light ? #ddf4ff : #388bfd20)
+                                            : line.tone == "meta"
+                                                ? Theme.header-bg
+                                                : transparent;
+
+                                // Dual line-number gutters for content lines
+                                if line.tone == "added" || line.tone == "removed" || line.tone == "context" : Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    width: 38px;
+                                    height: parent.height;
+                                    background: line.tone == "added"
+                                        ? (Theme.is-light ? #ccffd8 : #2ea04338)
+                                        : line.tone == "removed"
+                                            ? (Theme.is-light ? #ffd7d5 : #f8514938)
+                                            : transparent;
+
+                                    Text {
+                                        x: 2px;
+                                        y: 0;
+                                        width: parent.width - 8px;
+                                        height: parent.height;
+                                        text: line.old-line;
+                                        color: line.tone == "removed"
+                                            ? (Theme.is-light ? #a40e26 : #ffa198)
+                                            : Theme.text-muted;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 10.5px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 1px;
+                                        y: 0;
+                                        width: 1px;
+                                        height: parent.height;
+                                        background: Theme.divider;
+                                    }
+                                }
+
+                                if line.tone == "added" || line.tone == "removed" || line.tone == "context" : Rectangle {
+                                    x: 38px;
+                                    y: 0;
+                                    width: 38px;
+                                    height: parent.height;
+                                    background: line.tone == "added"
+                                        ? (Theme.is-light ? #ccffd8 : #2ea04338)
+                                        : line.tone == "removed"
+                                            ? (Theme.is-light ? #ffd7d5 : #f8514938)
+                                            : transparent;
+
+                                    Text {
+                                        x: 2px;
+                                        y: 0;
+                                        width: parent.width - 8px;
+                                        height: parent.height;
+                                        text: line.new-line;
+                                        color: line.tone == "added"
+                                            ? (Theme.is-light ? #116329 : #7ee787)
+                                            : Theme.text-muted;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 10.5px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 1px;
+                                        y: 0;
+                                        width: 1px;
+                                        height: parent.height;
+                                        background: Theme.divider;
+                                    }
+                                }
+
+                                if line.tone == "hunk" : Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    width: 76px;
+                                    height: parent.height;
+                                    background: Theme.is-light ? #ccebff : #388bfd30;
+
+                                    Text {
+                                        text: "⋯";
+                                        color: Theme.is-light ? #0550ae : #79c0ff;
+                                        font-family: "Cascadia Mono";
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if line.tone == "added" || line.tone == "removed" || line.tone == "context" : Text {
+                                    x: 76px;
+                                    y: 0;
+                                    width: 20px;
+                                    height: parent.height;
+                                    text: line.marker;
+                                    color: line.tone == "added"
+                                        ? (Theme.is-light ? #1a7f37 : #56d364)
+                                        : line.tone == "removed"
+                                            ? (Theme.is-light ? #cf222e : #ff7b72)
+                                            : Theme.text-muted;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    x: (line.tone == "added" || line.tone == "removed" || line.tone == "context")
+                                        ? 96px
+                                        : (line.tone == "hunk" ? 86px : 12px);
+                                    y: 0;
+                                    width: parent.width - self.x - 10px;
+                                    height: parent.height;
+                                    text: line.text;
+                                    color: line.tone == "added"
+                                        ? (Theme.is-light ? #116329 : #e6ffec)
+                                        : line.tone == "removed"
+                                            ? (Theme.is-light ? #82071e : #ffdcd7)
+                                            : line.tone == "hunk"
+                                                ? (Theme.is-light ? #0550ae : #79c0ff)
+                                                : line.tone == "meta"
+                                                    ? Theme.text-muted
+                                                    : Theme.text-secondary;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11px;
+                                    font-weight: line.tone == "meta" ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    FloatingScrollbar {
+                        x: parent.width - self.width;
+                        y: 32px;
+                        height: parent.height - 36px;
+                        maximum: max(0px, page-diff-flick.content-height - page-diff-flick.height);
+                        page-size: page-diff-flick.height;
+                        value <=> page-diff-flick.content-y;
+                    }
+                }
+
+                // List page filter
+                Rectangle {
+                    visible: root.page-kind == "clipboard" || root.page-kind == "windows";
+                    x: 16px;
+                    y: root.page-kind == "clipboard" ? 64px : 104px;
+                    width: 308px;
+                    height: 34px;
+                    border-radius: 9px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: page-filter.focused
+                        ? Theme.pill-active-border
+                        : Theme.input-border;
+                    clip: true;
+
+                    page-filter := PageTextEdit {
+                        x: 0;
+                        y: 1px;
+                        width: parent.width;
+                        height: parent.height - 2px;
+                        text <=> root.page-filter;
+                        placeholder: root.page-placeholder-filter;
+                        multiline: false;
+                        font-size: 12;
+                        edited(text) => { root.page-filter-edited(text); }
+                        escape => { root.page-close-requested(); }
+                        submit => {
+                            if (root.page-selected-row >= 0) {
+                                root.page-row-activated(root.page-selected-row);
+                            }
+                        }
+                        move(delta) => { root.page-move-selection(delta); }
+                    }
+                }
+
+                Text {
+                    visible: root.page-kind == "windows";
+                    x: 338px;
+                    y: 104px;
+                    width: parent.width - 354px;
+                    height: 34px;
+                    text: root.page-note;
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                // Clipboard / window list
+                Rectangle {
+                    visible: root.page-kind == "clipboard" || root.page-kind == "windows";
+                    x: 16px;
+                    y: root.page-kind == "clipboard" ? 108px : 148px;
+                    width: parent.width - 32px;
+                    height: root.page-kind == "clipboard" ? parent.height - 122px : parent.height - 162px;
+                    border-radius: 10px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+
+                    page-rows-flick := Flickable {
+                        x: 6px;
+                        y: 4px;
+                        width: parent.width - 12px;
+                        height: parent.height - 8px;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: max(self.height, page-rows-col.preferred-height);
+
+                        page-rows-col := VerticalLayout {
+                            x: 0;
+                            y: 0;
+                            width: page-rows-flick.width;
+                            alignment: start;
+
+                            for row[index] in root.page-rows : Rectangle {
+                                width: page-rows-col.width;
+                                height: 48px;
+                                border-radius: Theme.row-radius;
+                                background: row.selected
+                                    ? Theme.row-selected
+                                    : (row-touch.has-hover ? Theme.row-hover : transparent);
+                                clip: true;
+
+                                if row.has-icon : Image {
+                                    x: 12px;
+                                    y: 10px;
+                                    width: 28px;
+                                    height: 28px;
+                                    source: row.icon;
+                                    image-fit: contain;
+                                    image-rendering: smooth;
+                                }
+
+                                if !row.has-icon : SemanticIcon {
+                                    x: 12px;
+                                    y: 10px;
+                                    size: 28px;
+                                    kind: row.icon-kind;
+                                    fallback-label: row.icon-text;
+                                    accent: row.accent;
+                                }
+
+                                Text {
+                                    x: 50px;
+                                    y: 5px;
+                                    width: parent.width - 120px;
+                                    height: 19px;
+                                    text: row.title;
+                                    color: Theme.text-primary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 12px;
+                                    font-weight: row.selected ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: 50px;
+                                    y: 24px;
+                                    width: parent.width - 120px;
+                                    height: 17px;
+                                    text: row.subtitle;
+                                    color: Theme.text-muted;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if row.pinned : Rectangle {
+                                    x: parent.width - 58px;
+                                    y: 14px;
+                                    width: 42px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    background: Theme.accent-soft;
+                                    border-width: 0px;
+
+                                    Text {
+                                        text: "固定";
+                                        color: Theme.accent-text;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 9.5px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                row-touch := TouchArea {
+                                    clicked => { root.page-row-selected(index); }
+                                    double-clicked => {
+                                        root.page-row-selected(index);
+                                        root.page-row-activated(index);
+                                    }
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                            root.page-row-selected(index);
+                                            root.page-row-secondary-activated(index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FloatingScrollbar {
+                        x: parent.width - self.width;
+                        y: 4px;
+                        height: parent.height - 8px;
+                        maximum: max(0px, page-rows-flick.content-height - page-rows-flick.height);
+                        page-size: page-rows-flick.height;
+                        value <=> page-rows-flick.content-y;
+                    }
+
+                    if root.page-rows.length == 0 : Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.page-kind == "windows"
+                            ? "当前没有可管理的窗口"
+                            : "暂无剪贴板记录 · 复制文本后会自动出现在这里";
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
             Rectangle {
-                visible: root.show-results;
+                visible: root.show-results && !root.page-open;
                 x: 0;
                 y: 55px;
                 width: parent.width;
@@ -636,7 +1821,7 @@ export component LauncherUi inherits Window {
 
             // Empty-query section caption
             Text {
-                visible: root.show-results && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                visible: root.show-results && !root.page-open && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
                 x: 20px;
                 y: 66px;
                 width: 200px;
@@ -650,7 +1835,7 @@ export component LauncherUi inherits Window {
             }
 
             Text {
-                visible: root.show-results && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                visible: root.show-results && !root.page-open && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
                 x: parent.width - 120px;
                 y: 66px;
                 width: 100px;
@@ -663,28 +1848,31 @@ export component LauncherUi inherits Window {
                 vertical-alignment: center;
             }
 
-            // Primary Search Type Scope Bar
-            if root.show-scope-bars : Rectangle {
+            // Primary Search Type Scope Bar (horizontally scrollable so chips never clip silently)
+            if root.show-scope-bars : Flickable {
                 x: 16px;
                 y: 61px;
                 width: parent.width - 32px;
                 height: 28px;
-                background: transparent;
-                clip: true;
+                interactive: true;
+                content-width: max(self.width, scope-chips-row.preferred-width);
+                content-height: self.height;
 
-                HorizontalLayout {
+                scope-chips-row := HorizontalLayout {
+                    x: 0;
+                    y: 2px;
                     spacing: 6px;
                     alignment: start;
 
                     for chip in root.scope-chips : Rectangle {
                         width: chip-text.preferred-width + 18px;
                         height: 24px;
-                        border-radius: 12px;
+                        border-radius: 8px;
                         background: chip.active
                             ? Theme.pill-active-bg
                             : (chip-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
-                        border-width: 1px;
-                        border-color: chip.active ? Theme.pill-active-border : Theme.card-border;
+                        border-width: chip.active ? 1px : 0px;
+                        border-color: Theme.pill-active-border;
 
                         animate background { duration: 100ms; }
 
@@ -738,12 +1926,11 @@ export component LauncherUi inherits Window {
                     for sub in root.sub-scope-chips : Rectangle {
                         width: sub-text.preferred-width + 16px;
                         height: 22px;
-                        border-radius: 11px;
+                        border-radius: 7px;
                         background: sub.active
                             ? Theme.accent
-                            : (sub-touch.has-hover ? Theme.card-hover : transparent);
-                        border-width: 1px;
-                        border-color: sub.active ? Theme.pill-active-border : Theme.card-border;
+                            : (sub-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+                        border-width: 0px;
 
                         animate background { duration: 90ms; }
 
@@ -770,13 +1957,13 @@ export component LauncherUi inherits Window {
                 }
             }
 
-            // Results list using Flickable + custom FloatingScrollbar
+            // Results list (exact multiple of 42px row height to avoid half-clipped bottom rows; no scrollbar chrome)
             rows-container := Rectangle {
-                visible: root.show-results && root.rows.length > 0;
+                visible: root.show-results && !root.page-open && root.rows.length > 0;
                 x: 10px;
-                y: root.show-sub-scopes ? 122px : (root.show-scope-bars ? 94px : 88px);
+                y: root.show-sub-scopes ? 118px : (root.show-scope-bars ? 88px : 84px);
                 width: parent.width - 20px;
-                height: parent.height - (root.show-sub-scopes ? 168px : (root.show-scope-bars ? 140px : 134px));
+                height: root.show-sub-scopes ? 294px : 336px;
                 background: transparent;
                 clip: true;
 
@@ -792,12 +1979,12 @@ export component LauncherUi inherits Window {
                     rows-col := VerticalLayout {
                         x: 0;
                         y: 0;
-                        width: rows-container.width - 8px;
+                        width: rows-container.width;
                         alignment: start;
 
                         for row[index] in root.rows : Rectangle {
                             width: rows-col.width;
-                            height: row.is-header ? 24px : 44px;
+                            height: row.is-header ? 24px : 42px;
                             border-radius: Theme.row-radius;
                             background: row.is-header
                                 ? transparent
@@ -807,8 +1994,6 @@ export component LauncherUi inherits Window {
                                         ? Theme.row-hover
                                         : transparent;
                             clip: true;
-
-                            animate background { duration: 70ms; }
 
                             if row.is-header : Text {
                                 x: 12px;
@@ -849,18 +2034,9 @@ export component LauncherUi inherits Window {
                                 }
                             }
 
-                            if !row.is-header && row.selected : Rectangle {
-                                x: 2px;
-                                y: 10px;
-                                width: 3px;
-                                height: 24px;
-                                border-radius: 1.5px;
-                                background: Theme.accent;
-                            }
-
                             if !row.is-header && row.has-icon : Image {
                                 x: 12px;
-                                y: 8px;
+                                y: 7px;
                                 width: 28px;
                                 height: 28px;
                                 source: row.icon;
@@ -870,7 +2046,7 @@ export component LauncherUi inherits Window {
 
                             if !row.is-header && !row.has-icon : SemanticIcon {
                                 x: 12px;
-                                y: 8px;
+                                y: 7px;
                                 size: 28px;
                                 kind: row.icon-kind;
                                 fallback-label: row.icon-text;
@@ -919,7 +2095,7 @@ export component LauncherUi inherits Window {
             }
 
             // Empty results state
-            if root.show-results && root.rows.length == 0 : Rectangle {
+            if root.show-results && !root.page-open && root.rows.length == 0 : Rectangle {
                 x: 10px;
                 y: root.query-text.is-empty ? 88px : 94px;
                 width: parent.width - 20px;
@@ -967,8 +2143,18 @@ export component LauncherUi inherits Window {
                 }
             }
 
+            // Lightweight shadow backing behind action popup (no software blur)
+            if root.actions-open && !root.page-open && Theme.shadow-enabled : Rectangle {
+                x: parent.width - 339px;
+                y: 84px;
+                width: 326px;
+                height: min(366px, 52px + root.actions.length * 44px);
+                border-radius: Theme.row-radius + 5px;
+                background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.14 : 0.28);
+            }
+
             // Action panel popup
-            if root.actions-open : Rectangle {
+            if root.actions-open && !root.page-open : Rectangle {
                 x: parent.width - 336px;
                 y: 82px;
                 width: 320px;
@@ -977,9 +2163,6 @@ export component LauncherUi inherits Window {
                 background: Theme.popup-bg;
                 border-width: 1px;
                 border-color: Theme.panel-border;
-                drop-shadow-blur: 20px;
-                drop-shadow-offset-y: 7px;
-                drop-shadow-color: Theme.shadow-color;
                 clip: true;
 
                 Rectangle {
@@ -1072,43 +2255,45 @@ export component LauncherUi inherits Window {
             Rectangle {
                 visible: root.show-results;
                 x: 0;
-                y: parent.height - 43px;
+                y: parent.height - 39px;
                 width: parent.width;
                 height: 1px;
                 background: Theme.divider;
             }
 
-            // Footer
+            // Clean, uncluttered footer bar
             Rectangle {
                 visible: root.show-results;
                 x: 0;
-                y: parent.height - 42px;
+                y: parent.height - 38px;
                 width: parent.width;
-                height: 42px;
+                height: 38px;
                 background: Theme.footer-bg;
 
                 Text {
                     x: 18px;
                     y: 0;
-                    width: parent.width - 458px;
+                    width: root.page-open ? (parent.width - 280px) : (parent.width - 376px);
                     height: parent.height;
-                    text: root.status-text.is-empty
-                        ? (root.has-selection ? root.selected-subtitle : "Pipit")
-                        : root.status-text;
-                    color: Theme.text-muted;
+                    text: root.page-open
+                        ? (root.page-status.is-empty ? root.page-note : root.page-status)
+                        : (root.status-text.is-empty
+                            ? (root.has-selection ? root.selected-subtitle : "Pipit")
+                            : root.status-text);
+                    color: root.page-open && root.page-output-is-error ? Theme.danger-text : Theme.text-muted;
                     font-family: "Microsoft YaHei UI";
-                    font-size: 10px;
+                    font-size: 10.5px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
 
-                if !root.actions-open : Rectangle {
-                    x: parent.width - 434px;
-                    y: 11px;
-                    width: 40px;
-                    height: 20px;
-                    border-radius: 5px;
-                    background: settings-touch.has-hover ? Theme.card-hover : transparent;
+                if !root.actions-open && !root.page-open : Rectangle {
+                    x: parent.width - 344px;
+                    y: 8px;
+                    width: 44px;
+                    height: 22px;
+                    border-radius: 6px;
+                    background: settings-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
 
                     settings-touch := TouchArea {
                         clicked => {
@@ -1118,51 +2303,78 @@ export component LauncherUi inherits Window {
 
                     Text {
                         text: "设置";
-                        color: settings-touch.has-hover ? Theme.text-primary : Theme.text-muted;
+                        color: settings-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
                         font-family: "Microsoft YaHei UI";
                         font-size: 10.5px;
+                        font-weight: 500;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
                 }
 
-                if root.actions-open : Rectangle {
-                    x: parent.width - 312px;
-                    y: 11px;
-                    width: 300px;
+                if !root.actions-open && !root.page-open : Rectangle {
+                    x: parent.width - 291px;
+                    y: 12px;
+                    width: 1px;
+                    height: 14px;
+                    background: Theme.divider;
+                }
+
+                if root.page-open && (root.page-kind == "json" || root.page-kind == "diff") : Rectangle {
+                    x: parent.width - 210px;
+                    y: 9px;
+                    width: 196px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "Ctrl Enter"; action-label: "执行"; }
+                    Hint { x: 118px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.page-open && (root.page-kind == "clipboard" || root.page-kind == "windows") : Rectangle {
+                    x: parent.width - 252px;
+                    y: 9px;
+                    width: 238px;
                     height: 20px;
                     background: transparent;
 
                     Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
-                    Hint { x: 78px; y: 0; key-label: "Enter"; action-label: "执行"; }
-                    Hint { x: 176px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                    Hint { x: 74px; y: 0; key-label: "Enter"; action-label: "执行"; }
+                    Hint { x: 162px; y: 0; key-label: "Esc"; action-label: "返回"; }
                 }
 
-                if root.tool-token-active && !root.actions-open : Rectangle {
-                    x: parent.width - 386px;
-                    y: 11px;
-                    width: 372px;
+                if root.actions-open : Rectangle {
+                    x: parent.width - 252px;
+                    y: 9px;
+                    width: 238px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "Enter"; action-label: "执行"; }
+                    Hint { x: 96px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.tool-token-active && !root.actions-open && !root.page-open : Rectangle {
+                    x: parent.width - 280px;
+                    y: 9px;
+                    width: 266px;
                     height: 20px;
                     background: transparent;
 
                     Hint { x: 0; y: 0; key-label: "Backspace"; action-label: "退出工具"; }
-                    Hint { x: 132px; y: 0; key-label: "↑↓"; action-label: "选择"; }
-                    Hint { x: 202px; y: 0; key-label: "Enter"; action-label: "执行"; }
-                    Hint { x: 286px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                    Hint { x: 144px; y: 0; key-label: "Enter"; action-label: "执行"; }
                 }
 
-                if !root.tool-token-active && !root.actions-open : Rectangle {
-                    x: parent.width - 386px;
-                    y: 11px;
-                    width: 372px;
+                if !root.tool-token-active && !root.actions-open && !root.page-open : Rectangle {
+                    x: parent.width - 280px;
+                    y: 9px;
+                    width: 266px;
                     height: 20px;
                     background: transparent;
 
-                    Hint { x: 0; y: 0; key-label: "Tab"; action-label: "分类"; }
-                    Hint { x: 72px; y: 0; key-label: "↑↓"; action-label: "选择"; }
-                    Hint { x: 140px; y: 0; key-label: "Enter"; action-label: "打开"; }
-                    Hint { x: 226px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
-                    Hint { x: 314px; y: 0; key-label: "Esc"; action-label: "隐藏"; }
+                    Hint { x: 0; y: 0; key-label: "Tab / ←→"; action-label: "分类"; }
+                    Hint { x: 106px; y: 0; key-label: "Enter"; action-label: "打开"; }
+                    Hint { x: 186px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
                 }
             }
         }

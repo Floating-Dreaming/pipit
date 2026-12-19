@@ -132,6 +132,7 @@ pub struct PluginPackage {
     pub version: String,
     pub author: String,
     pub description: String,
+    pub icon: Option<String>,
     pub kind: PluginKind,
     pub runtime: PluginRuntime,
     pub theme: Option<PluginThemeSpec>,
@@ -274,6 +275,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
     let mut version = None;
     let mut author = String::new();
     let mut description = String::new();
+    let mut icon: Option<String> = None;
     let mut explicit_kind: Option<PluginKind> = None;
     let mut runtime = PluginRuntime::Declarative;
 
@@ -475,6 +477,14 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 "version" => version = Some(val.to_string()),
                 "author" => author = unescape_value(val),
                 "description" => description = unescape_value(val),
+                "icon" => {
+                    if !is_valid_icon_token(val) {
+                        return Err(format!(
+                            "第 {line_no} 行: `icon` 仅允许 1-24 位小写字母、数字或连字符"
+                        ));
+                    }
+                    icon = Some(val.to_ascii_lowercase());
+                }
                 "kind" => match val.to_ascii_lowercase().as_str() {
                     "command" => explicit_kind = Some(PluginKind::Command),
                     "theme" => explicit_kind = Some(PluginKind::Theme),
@@ -856,6 +866,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         version,
         author,
         description,
+        icon,
         kind,
         runtime,
         theme,
@@ -863,6 +874,41 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         commands,
         scopes,
     })
+}
+
+pub fn plugin_visual(package: &PluginPackage) -> (String, String, u8) {
+    let mut hash = 0u32;
+    for byte in package.id.bytes() {
+        hash = hash.wrapping_mul(33).wrapping_add(u32::from(byte));
+    }
+    let accent = (hash % 6) as u8;
+    let fallback = package
+        .name
+        .chars()
+        .find(|character| !character.is_whitespace())
+        .map(|character| character.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "插".to_owned());
+    let kind = package.icon.clone().unwrap_or_else(|| {
+        if package.theme.is_some() {
+            match hash % 4 {
+                0 => "theme",
+                1 => "theme-ice",
+                2 => "theme-iris",
+                _ => "theme-warm",
+            }
+            .to_owned()
+        } else {
+            "plugin".to_owned()
+        }
+    });
+    (kind, fallback, accent)
+}
+
+fn is_valid_icon_token(value: &str) -> bool {
+    (1..=24).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn validate_action(
@@ -1502,5 +1548,71 @@ action = open_url
     fn rejects_non_pipitpkg_extension() {
         let err = validate_package_file(Path::new("C:/tmp/plugin.txt")).unwrap_err();
         assert!(err.contains(PACKAGE_EXTENSION));
+    }
+
+    #[test]
+    fn parses_declared_icon_tokens_and_rejects_invalid_ones() {
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V2
+[plugin]
+id = com.example.icons
+name = Icon Pack
+version = 1.0.0
+kind = command
+icon = code
+[command.run]
+title = Run
+action = copy_text
+value = ok
+",
+        )
+        .unwrap();
+        assert_eq!(pkg.icon.as_deref(), Some("code"));
+        let (kind, glyph, accent) = plugin_visual(&pkg);
+        assert_eq!(kind, "code");
+        assert_eq!(glyph, "I");
+        assert!(accent < 6);
+
+        let long = "x".repeat(25);
+        for bad in ["Code", "bad icon", "a.b", "", long.as_str()] {
+            let text = format!(
+                "PIPIT-PLUGIN-V1\n[plugin]\nid = com.example.badicon\nname = Bad\nversion = 1.0.0\nicon = {bad}\n[command.run]\ntitle = Run\naction = copy_text\nvalue = ok\n"
+            );
+            assert!(
+                parse_package(&text).is_err(),
+                "icon {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_and_command_packages_get_distinct_fallback_icons() {
+        let theme = parse_package(
+            "\
+PIPIT-PLUGIN-V2
+[plugin]
+id = com.example.theme-fallback
+name = Fallback Theme
+version = 1.0.0
+kind = theme
+[theme]
+base = dark
+accent = #88C0D0
+",
+        )
+        .unwrap();
+        let (kind, glyph, accent) = plugin_visual(&theme);
+        assert!(matches!(
+            kind.as_str(),
+            "theme" | "theme-ice" | "theme-iris" | "theme-warm"
+        ));
+        assert_eq!(glyph, "F");
+        assert!(accent < 6);
+
+        let command = parse_package(VALID_PKG).unwrap();
+        let (kind, glyph, _) = plugin_visual(&command);
+        assert_eq!(kind, "plugin");
+        assert_eq!(glyph, "开");
     }
 }

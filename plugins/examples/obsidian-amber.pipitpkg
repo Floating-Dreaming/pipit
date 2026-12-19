@@ -1,26 +1,26 @@
 PIPIT-PLUGIN-V2
-# 深色液态玻璃主题插件示例：Obsidian Amber
+# 深色主题插件示例：Obsidian Amber
 # 安装：pipit plugin install plugins/examples/obsidian-amber.pipitpkg
 
 [plugin]
 id = com.pipit.theme.obsidian-amber
 name = 黑曜琥珀 Obsidian Amber
-version = 1.0.0
+version = 1.1.0
 author = Pipit Example
-description = 暖黑曜石底色配熔金琥珀强调色，低刺眼温暖液态玻璃
+description = 暖黑曜石底色配克制熔金琥珀强调色，柔和层次
 kind = theme
 runtime = declarative
 
 [theme]
 base = dark
 accent = #F59E0B
-panel_bg = #1C1814DC
-panel_bg_bottom = #120F0CE8
-sidebar_bg = #161310C0
-card_bg = #FFFFFF15
-text_primary = #FEF3C7
-text_secondary = #C9B79C
-border_color = #F59E0B42
-glass_tint = #F59E0B20
+panel_bg = #1A1714F8
+panel_bg_bottom = #14110FFC
+sidebar_bg = #151210FF
+card_bg = #231F1BFF
+text_primary = #FAF5EE
+text_secondary = #B4A79B
+border_color = #F59E0B28
+glass_tint = #F59E0B12
 liquid_glass = true
-panel_radius = 20
+panel_radius = 16

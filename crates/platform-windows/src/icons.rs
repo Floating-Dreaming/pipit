@@ -13,7 +13,7 @@ use std::{
 
 const CACHE_MAX_FILES: usize = 320;
 const CACHE_MAX_BYTES: usize = 64 * 1024;
-const TARGET_ICON_SIDE: u32 = 64;
+const TARGET_ICON_SIDE: u32 = 48;
 const MAX_EXTRACTED_SIDE: u32 = 512;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB`\x82";
@@ -40,7 +40,7 @@ pub fn icon_cache_dir() -> Option<PathBuf> {
 }
 
 fn cache_file_name(key: u64) -> String {
-    format!("{key:016x}-64.png")
+    format!("{key:016x}-48.png")
 }
 
 fn validate_raster(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
@@ -119,7 +119,7 @@ fn encode_png_raster(raster: &IconRaster) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Normalizes a square icon and caps its memory footprint at 64x64 RGBA
+/// Normalizes a square icon and caps its memory footprint at 48x48 RGBA
 /// using smooth Lanczos3 resampling so scaled icons remain sharp at high DPI.
 fn normalize_raster(raster: IconRaster) -> Result<IconRaster, String> {
     validate_raster(raster.width, raster.height, &raster.rgba)?;
@@ -450,9 +450,9 @@ mod tests {
 
     #[test]
     fn cache_names_are_fixed_width_lowercase_png_names() {
-        assert_eq!(cache_file_name(0), "0000000000000000-64.png");
-        assert_eq!(cache_file_name(0xabcd), "000000000000abcd-64.png");
-        assert_eq!(cache_file_name(u64::MAX), "ffffffffffffffff-64.png");
+        assert_eq!(cache_file_name(0), "0000000000000000-48.png");
+        assert_eq!(cache_file_name(0xabcd), "000000000000abcd-48.png");
+        assert_eq!(cache_file_name(u64::MAX), "ffffffffffffffff-48.png");
     }
 
     #[test]
@@ -498,16 +498,16 @@ mod tests {
     }
 
     #[test]
-    fn large_square_icons_are_reduced_to_64_pixels() {
+    fn large_square_icons_are_reduced_to_48_pixels() {
         let source = IconRaster {
             width: 96,
             height: 96,
             rgba: vec![0x5a; 96 * 96 * 4],
         };
         let normalized = normalize_raster(source).expect("normalize square icon");
-        assert_eq!(normalized.width, 64);
-        assert_eq!(normalized.height, 64);
-        assert_eq!(normalized.rgba.len(), 64 * 64 * 4);
+        assert_eq!(normalized.width, 48);
+        assert_eq!(normalized.height, 48);
+        assert_eq!(normalized.rgba.len(), 48 * 48 * 4);
         assert!(normalized.rgba.iter().all(|byte| *byte == 0x5a));
     }
 

@@ -1,26 +1,26 @@
 PIPIT-PLUGIN-V2
-# 浅色液态玻璃主题插件示例：Rose Glass
+# 浅色主题插件示例：Rose Glass
 # 安装：pipit plugin install plugins/examples/rose-glass.pipitpkg
 
 [plugin]
 id = com.pipit.theme.rose-glass
 name = 晨雾玫瑰 Rose Glass
-version = 1.0.0
+version = 1.1.0
 author = Pipit Example
-description = 柔和浅色液态玻璃主题，清透玫瑰粉强调色
+description = 干净微粉柔白底色配玫瑰莓红强调色，柔和优雅
 kind = theme
 runtime = declarative
 
 [theme]
 base = light
 accent = #E11D48
-panel_bg = #FFF5F7DC
-panel_bg_bottom = #FCE7F0E6
-sidebar_bg = #FCEBF1BC
-card_bg = #FFFFFFC4
-text_primary = #2A1620
-text_secondary = #6E4A5C
-border_color = #FFFFFFB8
-glass_tint = #FDA4AF42
+panel_bg = #FDF8FAFA
+panel_bg_bottom = #F7EFF2FD
+sidebar_bg = #F5ECF0FF
+card_bg = #FFFFFFFF
+text_primary = #26141C
+text_secondary = #6B4A58
+border_color = #26141C1A
+glass_tint = #FDA4AF1C
 liquid_glass = true
-panel_radius = 22
+panel_radius = 16

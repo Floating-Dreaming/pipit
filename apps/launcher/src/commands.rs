@@ -6,7 +6,7 @@ use crate::calculator;
 use crate::frecency::Frecency;
 use crate::plugin_packages::{
     InstalledPlugin, PluginActionSpec, expand_plugin_template, load_plugin_settings,
-    plugin_setting_defaults, plugin_settings_with_defaults,
+    plugin_setting_defaults, plugin_settings_with_defaults, plugin_visual,
 };
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
 use crate::search_text::SearchText;
@@ -78,6 +78,10 @@ pub enum Action {
     OpenSettings,
     OpenMonitor,
     ShowAbout,
+    OpenClipboardPage,
+    OpenJsonTool,
+    OpenDiffTool,
+    OpenWindowsPage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,12 +186,14 @@ pub struct Catalog {
     apps: Vec<Command>,
     files: Vec<Command>,
     windows: Vec<Command>,
+    window_entries: Vec<WindowEntry>,
     processes: Vec<Command>,
     plugin_commands: Vec<Command>,
     plugin_prefixes: Vec<PluginPrefixEntry>,
     plugin_setting_defaults:
         std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     clipboard_enabled: bool,
+    clipboard_page_enabled: bool,
     clipboard_entries: Vec<ClipboardEntry>,
     pinned_clipboard: Vec<u64>,
     quicklinks: QuickLinks,
@@ -202,6 +208,9 @@ struct PluginPrefixEntry {
     title: String,
     subtitle: String,
     action: PluginActionSpec,
+    icon_kind: String,
+    icon_text: String,
+    accent: u8,
 }
 
 impl Catalog {
@@ -567,6 +576,30 @@ impl Catalog {
         }
         add(
             &mut commands,
+            36,
+            "打开剪贴板历史",
+            "进入剪贴板页面 · 可筛选、复制、固定和删除",
+            "打开由内置剪贴板插件提供的下方页面。回车即可进入完整历史，支持筛选、固定、删除与清空；可在设置中关闭此页面入口。",
+            "剪贴板",
+            "剪",
+            4,
+            Action::OpenClipboardPage,
+            &[
+                "clipboard",
+                "clip",
+                "剪贴板",
+                "剪切板",
+                "剪切",
+                "历史",
+                "剪贴板历史",
+                "jianqieban",
+                "jqb",
+                "jtb",
+            ],
+            60,
+        );
+        add(
+            &mut commands,
             16,
             "开启剪贴板历史",
             "仅在内存中记录最近复制的文本",
@@ -858,17 +891,92 @@ impl Catalog {
                 priority,
             );
         }
+        add(
+            &mut commands,
+            109,
+            "JSON 工具",
+            "校验、格式化、压缩、转义与去转义",
+            "打开下方 JSON 工具页面：粘贴或输入 JSON，在页面中选择格式化、压缩、校验、转义或去转义，并可一键复制完整结果。",
+            "开发工具",
+            "J",
+            4,
+            Action::OpenJsonTool,
+            &[
+                "json",
+                "json 工具",
+                "json工具",
+                "格式化",
+                "校验",
+                "转义",
+                "去除转义",
+                "开发工具",
+                "kfgj",
+            ],
+            55,
+        );
+        add(
+            &mut commands,
+            110,
+            "文本 Diff",
+            "左右对比两段文本，逐行高亮新增与删除",
+            "打开下方文本 Diff 页面：左右粘贴原始文本与对比文本，逐行查看新增、删除与上下文，并统计变更数量。",
+            "开发工具",
+            "D",
+            4,
+            Action::OpenDiffTool,
+            &[
+                "diff",
+                "文本 diff",
+                "文本对比",
+                "文件 diff",
+                "对比",
+                "比较",
+                "开发工具",
+                "kfgj",
+            ],
+            54,
+        );
+        add(
+            &mut commands,
+            111,
+            "窗口管理",
+            "切换窗口并在页面中分屏、最大化或居中",
+            "打开由内置原生插件 builtin.windows 提供的窗口管理页面：选择任意已打开窗口后执行最大化、最小化、左右半屏、四分屏与居中。",
+            "窗口",
+            "窗",
+            5,
+            Action::OpenWindowsPage,
+            &[
+                "windows",
+                "window manager",
+                "窗口管理",
+                "窗口",
+                "布局",
+                "分屏",
+                "maximize",
+                "max",
+                "minimize",
+                "restore",
+                "center",
+                "split",
+                "snap",
+                "win",
+            ],
+            50,
+        );
         add_system_settings_pages(&mut commands);
         Self {
             commands,
             apps: Vec::new(),
             files: Vec::new(),
             windows: Vec::new(),
+            window_entries: Vec::new(),
             processes: Vec::new(),
             plugin_commands: Vec::new(),
             plugin_prefixes: Vec::new(),
             plugin_setting_defaults: std::collections::HashMap::new(),
             clipboard_enabled: false,
+            clipboard_page_enabled: true,
             clipboard_entries: Vec::new(),
             pinned_clipboard: Vec::new(),
             quicklinks: QuickLinks::load(),
@@ -924,6 +1032,7 @@ impl Catalog {
             let package = installed.package;
             let plugin_id = package.id.clone();
             let plugin_name = package.name.clone();
+            let (plugin_icon_kind, plugin_icon_text, plugin_accent) = plugin_visual(&package);
             let defaults = plugin_setting_defaults(&package);
             let plugin_settings =
                 plugin_settings_with_defaults(&package, load_plugin_settings(&plugin_id));
@@ -947,6 +1056,9 @@ impl Catalog {
                         title: cmd.title.clone(),
                         subtitle: cmd.subtitle.clone(),
                         action: cmd.action.clone(),
+                        icon_kind: plugin_icon_kind.clone(),
+                        icon_text: plugin_icon_text.clone(),
+                        accent: plugin_accent,
                     });
                 }
                 let subtitle = if cmd.subtitle.is_empty() {
@@ -964,14 +1076,9 @@ impl Catalog {
                             plugin_name, package.id, package.version
                         ),
                         group: "插件".to_owned(),
-                        icon_text: "插".to_owned(),
-                        icon_kind: match cmd.action {
-                            PluginActionSpec::OpenUrl(_) => "web",
-                            PluginActionSpec::CopyText(_) => "clipboard",
-                            PluginActionSpec::FillQuery(_) => "convert",
-                        }
-                        .to_owned(),
-                        accent: 3,
+                        icon_text: plugin_icon_text.clone(),
+                        icon_kind: plugin_icon_kind.clone(),
+                        accent: plugin_accent,
                         shortcut: cmd.prefix.map(|p| format!("{p} ")).unwrap_or_default(),
                         icon: None,
                         is_header: false,
@@ -991,6 +1098,28 @@ impl Catalog {
         if !enabled {
             self.clipboard_entries.clear();
         }
+    }
+
+    pub fn set_clipboard_page_enabled(&mut self, enabled: bool) {
+        self.clipboard_page_enabled = enabled;
+    }
+
+    pub fn remove_app_path(&mut self, path: &std::path::Path) -> bool {
+        let target = path.to_string_lossy();
+        let before = self.apps.len() + self.files.len();
+        let matches_target = |command: &Command| match &command.action {
+            Action::OpenPath(command_path) => {
+                command_path.to_string_lossy().eq_ignore_ascii_case(&target)
+            }
+            _ => false,
+        };
+        self.apps.retain(|app| !matches_target(app));
+        self.files.retain(|file| !matches_target(file));
+        before != self.apps.len() + self.files.len()
+    }
+
+    pub fn is_clipboard_pinned(&self, sequence: u64) -> bool {
+        self.pinned_clipboard.contains(&sequence)
     }
 
     pub fn set_clipboard_entries(&mut self, entries: Vec<ClipboardEntry>) {
@@ -1179,21 +1308,21 @@ impl Catalog {
     }
 
     pub fn set_windows(&mut self, windows: Vec<WindowEntry>) {
-        let first_hwnd = windows.first().map(|window| window.hwnd);
-        let mut commands = windows
+        self.window_entries = windows.iter().take(500).cloned().collect();
+        self.windows = windows
             .into_iter()
             .take(500)
             .enumerate()
-            .flat_map(|(index, window)| {
-                let title = window.title;
-                let base_id = u64::MAX - 10_000 - index as u64 * 16;
+            .map(|(index, window)| {
                 let process = window.process_name;
-                let mut entries = vec![Command::new(
+                Command::new(
                     LauncherItem {
-                        id: base_id,
-                        title: title.clone(),
+                        id: u64::MAX - 10_000 - index as u64,
+                        title: window.title,
                         subtitle: format!("切换窗口 · {process}"),
-                        description: "将已打开的窗口带到前台。".to_owned(),
+                        description:
+                            "将已打开的窗口带到前台；按 Ctrl+K 或右键可执行布局动作，或搜索“窗口管理”进入页面。"
+                                .to_owned(),
                         group: "窗口".to_owned(),
                         icon_text: "窗".to_owned(),
                         icon_kind: "window".to_owned(),
@@ -1203,74 +1332,54 @@ impl Catalog {
                         is_header: false,
                     },
                     Action::FocusWindow(window.hwnd),
-                    vec![
-                        "window".to_owned(),
-                        "窗口".to_owned(),
-                        process.to_lowercase(),
-                    ],
+                    vec!["window".to_owned(), process.to_lowercase()],
                     28,
-                )];
-                for (offset, (label, layout, icon, accent, english_keyword)) in [
-                    ("最大化窗口", WindowLayout::Maximize, "大", 0, "maximize"),
-                    ("最小化窗口", WindowLayout::Minimize, "小", 1, "minimize"),
-                    ("恢复窗口", WindowLayout::Restore, "复", 2, "restore"),
-                    ("窗口贴靠左半屏", WindowLayout::Left, "左", 3, "left"),
-                    ("窗口贴靠右半屏", WindowLayout::Right, "右", 4, "right"),
-                    (
-                        "窗口贴靠左上四分屏",
-                        WindowLayout::TopLeft,
-                        "↖",
-                        5,
-                        "top left",
-                    ),
-                    (
-                        "窗口贴靠右上四分屏",
-                        WindowLayout::TopRight,
-                        "↗",
-                        0,
-                        "top right",
-                    ),
-                    ("居中窗口", WindowLayout::Center, "中", 2, "center"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    entries.push(Command::new(
-                        LauncherItem {
-                            id: base_id + offset as u64 + 1,
-                            title: format!("{label} · {title}"),
-                            subtitle: format!("窗口操作 · {process}"),
-                            description:
-                                "调整所选窗口的位置和大小；多显示器时使用该窗口所在显示器的工作区。"
-                                    .to_owned(),
-                            group: "窗口管理".to_owned(),
-                            icon_text: icon.to_owned(),
-                            icon_kind: "window".to_owned(),
-                            accent,
-                            shortcut: String::new(),
-                            icon: None,
-                            is_header: false,
-                        },
-                        Action::Layout(window.hwnd, layout),
-                        vec![
-                            label.to_owned(),
-                            english_keyword.to_owned(),
-                            "window".to_owned(),
-                            "窗口".to_owned(),
-                            title.to_lowercase(),
-                            process.to_lowercase(),
-                        ],
-                        27,
-                    ));
-                }
-                entries
+                )
             })
-            .collect::<Vec<_>>();
-        commands.retain(|command| match command.action {
-            Action::Layout(hwnd, _) => Some(hwnd) == first_hwnd,
-            _ => true,
-        });
-        self.windows = commands;
+            .collect();
+    }
+
+    pub fn window_entries(&self) -> &[WindowEntry] {
+        &self.window_entries
+    }
+
+    pub fn has_windows(&self) -> bool {
+        !self.windows.is_empty() || !self.window_entries.is_empty()
+    }
+
+    pub fn has_processes(&self) -> bool {
+        !self.processes.is_empty()
+    }
+
+    pub fn clear_volatile(&mut self) {
+        self.windows.clear();
+        self.windows.shrink_to_fit();
+        self.window_entries.clear();
+        self.window_entries.shrink_to_fit();
+        self.processes.clear();
+        self.processes.shrink_to_fit();
+    }
+
+    pub fn clear_windows(&mut self) {
+        self.windows.clear();
+        self.windows.shrink_to_fit();
+        self.window_entries.clear();
+        self.window_entries.shrink_to_fit();
+    }
+
+    pub fn clear_processes(&mut self) {
+        self.processes.clear();
+        self.processes.shrink_to_fit();
+    }
+
+    pub fn clear_files(&mut self) {
+        self.files.clear();
+        self.files.shrink_to_fit();
+    }
+
+    pub fn clear_apps(&mut self) {
+        self.apps.clear();
+        self.apps.shrink_to_fit();
     }
 
     pub fn set_processes(&mut self, processes: Vec<ProcessEntry>) {
@@ -1707,6 +1816,75 @@ impl Catalog {
         results
     }
 
+    /// Empty-query listing for an explicitly chosen scope.
+    ///
+    /// Unlike home suggestions (which are capped and curated for the default
+    /// landing view), this returns every visible entry so tabs such as
+    /// 「软件设置」 or 「文件」 show their complete contents before typing.
+    pub fn browse_with_settings(&self, settings: &AppSettings) -> Vec<SearchResult> {
+        let mut entries: Vec<(u8, u64, SearchResult)> = Vec::new();
+        let mut push = |priority: u8, command: &Command| {
+            if matches!(command.action, Action::Layout(..)) {
+                return;
+            }
+            entries.push((
+                priority,
+                command.item.id,
+                SearchResult {
+                    item: command.item.clone(),
+                    action: command.action.clone(),
+                    plugin_id: command.plugin_id.clone(),
+                    telemetry_id: command.telemetry_id.clone(),
+                },
+            ));
+        };
+        for command in self
+            .commands
+            .iter()
+            .filter(|command| self.command_allowed_in_search(command, settings))
+            .filter(|command| self.command_visible(command))
+        {
+            push(command.priority, command);
+        }
+        if settings.plugins.apps {
+            for command in self
+                .apps
+                .iter()
+                .filter(|command| self.command_visible(command))
+            {
+                push(command.priority, command);
+            }
+        }
+        for command in &self.plugin_commands {
+            push(command.priority, command);
+        }
+        if settings.plugins.files {
+            for command in self
+                .files
+                .iter()
+                .filter(|command| self.command_visible(command))
+            {
+                push(command.priority, command);
+            }
+        }
+        if settings.plugins.windows {
+            for command in &self.windows {
+                push(command.priority, command);
+            }
+        }
+        if settings.plugins.processes {
+            for command in &self.processes {
+                push(command.priority, command);
+            }
+        }
+        entries.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+        entries
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|(_, _, result)| result)
+            .collect()
+    }
+
     fn command_allowed_in_search(&self, command: &Command, settings: &AppSettings) -> bool {
         if matches!(
             command.action,
@@ -1727,14 +1905,19 @@ impl Catalog {
             "系统设置" => settings.plugins.system_settings,
             "快捷链接" => settings.plugins.web_search,
             "开发工具" => settings.plugins.transforms,
+            "窗口" | "窗口管理" => settings.plugins.windows,
             _ => true,
         }
     }
 
     fn command_visible(&self, command: &Command) -> bool {
         match &command.action {
+            Action::OpenClipboardPage => self.clipboard_enabled && self.clipboard_page_enabled,
             Action::EnableClipboard | Action::EnableClipboardPersistent => !self.clipboard_enabled,
             Action::DisableClipboard | Action::ClearClipboard => self.clipboard_enabled,
+            Action::ClearPinnedClipboard => {
+                self.clipboard_enabled && !self.pinned_clipboard.is_empty()
+            }
             _ => true,
         }
     }
@@ -1803,14 +1986,9 @@ impl Catalog {
                         subtitle,
                         description: format!("来自已安装插件「{}」。", entry.plugin_name),
                         group: "插件".to_owned(),
-                        icon_text: "插".to_owned(),
-                        icon_kind: match entry.action {
-                            PluginActionSpec::OpenUrl(_) => "web",
-                            PluginActionSpec::CopyText(_) => "clipboard",
-                            PluginActionSpec::FillQuery(_) => "convert",
-                        }
-                        .to_owned(),
-                        accent: 3,
+                        icon_text: entry.icon_text.clone(),
+                        icon_kind: entry.icon_kind.clone(),
+                        accent: entry.accent,
                         shortcut: entry.prefix.clone(),
                         icon: None,
                         is_header: false,
@@ -1825,15 +2003,16 @@ impl Catalog {
     }
 
     fn clipboard_prefix_search(&self, query: &str) -> Option<Vec<SearchResult>> {
-        if !self.clipboard_enabled || self.clipboard_entries.is_empty() {
+        if !self.clipboard_enabled {
             return None;
         }
         let trimmed = query.trim();
         let lower = trimmed.to_lowercase();
-        let filter = if matches!(
+        let exact_keyword = matches!(
             lower.as_str(),
-            "clip" | "clipboard" | "jqb" | "jtb" | "剪贴板" | "剪切板"
-        ) {
+            "clip" | "clipboard" | "jqb" | "jtb" | "剪贴板" | "剪切板" | "剪切"
+        );
+        let filter = if exact_keyword {
             ""
         } else {
             let rest = lower
@@ -1842,10 +2021,40 @@ impl Catalog {
                 .or_else(|| lower.strip_prefix("jqb "))
                 .or_else(|| lower.strip_prefix("jtb "))
                 .or_else(|| trimmed.strip_prefix("剪贴板 "))
-                .or_else(|| trimmed.strip_prefix("剪切板 "))?;
+                .or_else(|| trimmed.strip_prefix("剪切板 "))
+                .or_else(|| trimmed.strip_prefix("剪切 "))?;
             rest.trim()
         };
-        Some(self.clipboard_results(filter, 100))
+        let mut results = Vec::new();
+        if exact_keyword && self.clipboard_page_enabled {
+            results.extend(self.clipboard_page_result());
+        }
+        if !exact_keyword
+            && !lower.starts_with("clip ")
+            && !lower.starts_with("clipboard ")
+            && !lower.starts_with("jqb ")
+            && !lower.starts_with("jtb ")
+            && !trimmed.starts_with("剪贴板 ")
+            && !trimmed.starts_with("剪切板 ")
+            && !trimmed.starts_with("剪切 ")
+        {
+            return None;
+        }
+        let remaining = 100usize.saturating_sub(results.len());
+        results.extend(self.clipboard_results(filter, remaining));
+        (!results.is_empty()).then_some(results)
+    }
+
+    fn clipboard_page_result(&self) -> Option<SearchResult> {
+        self.commands
+            .iter()
+            .find(|command| matches!(command.action, Action::OpenClipboardPage))
+            .map(|command| SearchResult {
+                item: command.item.clone(),
+                action: command.action.clone(),
+                plugin_id: command.plugin_id.clone(),
+                telemetry_id: Some("builtin.clipboard".to_owned()),
+            })
     }
 
     fn clipboard_results(&self, filter: &str, limit: usize) -> Vec<SearchResult> {
@@ -1878,12 +2087,7 @@ impl Catalog {
     ) -> Option<Vec<SearchResult>> {
         let trimmed = query.trim();
         let lower = trimmed.to_lowercase();
-        let (commands, filter, sort_by_match) = if lower == "win" || trimmed == "窗口" {
-            if !settings.plugins.windows {
-                return None;
-            }
-            (&self.windows, "", false)
-        } else if let Some(rest) = lower.strip_prefix("win ") {
+        let (commands, filter, sort_by_match) = if let Some(rest) = lower.strip_prefix("win ") {
             if !settings.plugins.windows {
                 return None;
             }
@@ -2194,6 +2398,9 @@ fn is_low_value_home_app(name: &str, group: &str) -> bool {
 
 fn rank_adjust(result: &SearchResult) -> i64 {
     match &result.action {
+        Action::OpenClipboardPage => 120,
+        Action::OpenJsonTool | Action::OpenDiffTool | Action::OpenWindowsPage => 100,
+        Action::OpenSettings | Action::OpenMonitor | Action::ShowAbout => -140,
         Action::OpenPath(path) => {
             if path.extension().is_some_and(|extension| {
                 matches!(
@@ -2709,6 +2916,10 @@ fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
         Action::OpenSettings => "settings",
         Action::OpenMonitor => "monitor",
         Action::ShowAbout => "about",
+        Action::OpenClipboardPage => "clipboard",
+        Action::OpenJsonTool => "json",
+        Action::OpenDiffTool => "diff",
+        Action::OpenWindowsPage => "window",
         Action::RefreshFileIndex | Action::OpenSearchFoldersFile => "folder",
         Action::OpenDataFolder => "folder",
         Action::OpenQuickLinksFile => "link",
@@ -2762,6 +2973,8 @@ fn command_allowed_in_home(command: &Command, settings: &AppSettings) -> bool {
         "系统" | "电源" => settings.suggestions.system_commands,
         "系统设置" => settings.suggestions.system_commands,
         "文件夹" => settings.suggestions.folders,
+        "剪贴板" => settings.suggestions.clipboard,
+        "窗口" | "窗口管理" => settings.suggestions.builtin_tools,
         "Pipit" | "快捷链接" => settings.suggestions.pipit_commands,
         "开发工具" => false,
         _ => true,
@@ -2774,7 +2987,7 @@ mod tests {
 
     use super::{
         Action, AppEntry, Catalog, ClipboardEntry, FileEntry, PluginActionSpec, ProcessEntry,
-        QuickLink, WindowEntry, WindowLayout, plugin_action_to_action,
+        QuickLink, WindowEntry, plugin_action_to_action,
     };
     use crate::frecency::Frecency;
     use crate::settings::AppSettings;
@@ -3138,13 +3351,15 @@ mod tests {
         catalog.pin_clipboard(1);
 
         let results = catalog.search("clip");
-        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
-        assert!(results[0].item.subtitle.contains("已固定"));
+        assert_eq!(results[0].action, Action::OpenClipboardPage);
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(1));
+        assert!(results[1].item.subtitle.contains("已固定"));
 
         catalog.remove_clipboard_entry(1);
         let results = catalog.search("clip");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].action, Action::CopyClipboardEntry(2));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].action, Action::OpenClipboardPage);
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(2));
     }
 
     #[test]
@@ -3362,12 +3577,12 @@ mod tests {
         assert!(
             layout
                 .iter()
-                .any(|result| result.action == Action::Layout(11, WindowLayout::Maximize))
+                .any(|result| result.action == Action::OpenWindowsPage)
         );
         assert!(
             !layout
                 .iter()
-                .any(|result| result.action == Action::Layout(22, WindowLayout::Maximize))
+                .any(|result| matches!(result.action, Action::Layout(..)))
         );
 
         let processes = catalog.search("kill chrome");
@@ -3502,8 +3717,10 @@ mod tests {
             text: "hello pipit".into(),
         }]);
         let jqb = catalog.search("jqb");
-        assert_eq!(jqb.len(), 1);
+        assert_eq!(jqb.len(), 2);
+        assert_eq!(jqb[0].action, Action::OpenClipboardPage);
         assert_eq!(jqb[0].item.group, "剪贴板");
+        assert_eq!(jqb[1].action, Action::CopyClipboardEntry(1));
 
         let b64 = catalog.search("base64");
         assert!(
@@ -3760,5 +3977,194 @@ value = https://example.com/?q={setting.tag}-{query}
             prefixed[0].action,
             Action::OpenUri("https://example.com/?q=pipit-hello%20world".into())
         );
+    }
+
+    #[test]
+    fn clipboard_page_switch_only_hides_the_page_entry() {
+        let mut catalog = Catalog::new();
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![ClipboardEntry {
+            sequence: 1,
+            text: "hello pipit".into(),
+        }]);
+
+        for query in ["剪切", "剪切板", "剪贴板", "clip"] {
+            let results = catalog.search(query);
+            assert_eq!(
+                results[0].action,
+                Action::OpenClipboardPage,
+                "query {query:?} should open the clipboard page first"
+            );
+        }
+        assert_eq!(
+            catalog.search("clip hello")[0].action,
+            Action::CopyClipboardEntry(1)
+        );
+
+        catalog.set_clipboard_page_enabled(false);
+        for query in ["剪切", "剪切板", "剪贴板"] {
+            let results = catalog.search(query);
+            assert!(
+                !results
+                    .iter()
+                    .any(|result| result.action == Action::OpenClipboardPage),
+                "query {query:?} must not expose the page when disabled"
+            );
+        }
+        assert_eq!(
+            catalog.search("clip hello")[0].action,
+            Action::CopyClipboardEntry(1)
+        );
+
+        catalog.set_clipboard_page_enabled(true);
+        catalog.set_clipboard_entries(Vec::new());
+        assert_eq!(catalog.search("剪切")[0].action, Action::OpenClipboardPage);
+    }
+
+    #[test]
+    fn remove_app_path_drops_matching_apps_and_files() {
+        let shortcut = PathBuf::from(r"C:\Users\Yang\Desktop\Ghost App.lnk");
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: 77,
+            name: "Ghost App".into(),
+            path: shortcut.clone(),
+            group: "Desktop".into(),
+            icon: None,
+        }]);
+        catalog.set_files(vec![FileEntry {
+            id: 900_077,
+            name: "Ghost App.lnk".into(),
+            path: shortcut.clone(),
+            group: "Desktop".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        assert!(catalog.search("ghost").iter().any(|result| matches!(
+            &result.action,
+            Action::OpenPath(path) if path == &shortcut
+        )));
+        assert!(catalog.remove_app_path(&shortcut));
+        assert!(!catalog.search("ghost").iter().any(|result| matches!(
+            &result.action,
+            Action::OpenPath(path) if path == &shortcut
+        )));
+        assert!(!catalog.remove_app_path(&shortcut));
+    }
+
+    #[test]
+    fn plugin_commands_forward_declared_icon_kind() {
+        use crate::plugin_packages::{InstalledPlugin, parse_package};
+
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V2
+[plugin]
+id = com.test.icon
+name = Icon Plugin
+version = 1.0.0
+kind = command
+icon = code
+[command.run]
+title = Icon Tool
+keywords = icontool
+action = copy_text
+value = ok
+",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new();
+        catalog.set_installed_plugins(vec![InstalledPlugin {
+            package: pkg,
+            enabled: true,
+        }]);
+        let result = catalog
+            .search("icontool")
+            .into_iter()
+            .find(|result| result.plugin_id.as_deref() == Some("com.test.icon"))
+            .expect("plugin command should be searchable");
+        assert_eq!(result.item.icon_kind, "code");
+
+        let browsed = catalog.browse_with_settings(&AppSettings::default());
+        let browsed_plugin = browsed
+            .iter()
+            .find(|result| result.plugin_id.as_deref() == Some("com.test.icon"))
+            .expect("plugin command should be listed when browsing");
+        assert_eq!(browsed_plugin.item.icon_kind, "code");
+    }
+
+    #[test]
+    fn browse_lists_complete_scope_contents_without_home_cap() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(
+            (0..12)
+                .map(|index| FileEntry {
+                    id: 910_000 + index,
+                    name: format!("browse-file-{index:02}.txt"),
+                    path: PathBuf::from(format!(r"C:\docs\browse-file-{index:02}.txt")),
+                    group: "Docs".into(),
+                    is_directory: false,
+                    icon: None,
+                })
+                .collect(),
+        );
+        let browsed = catalog.browse_with_settings(&AppSettings::default());
+
+        let files = browsed
+            .iter()
+            .filter(|result| result.item.group == "文件")
+            .count();
+        assert_eq!(files, 12);
+        assert!(
+            browsed
+                .iter()
+                .any(|result| result.action == Action::OpenSettings)
+        );
+        assert!(
+            !browsed
+                .iter()
+                .any(|result| result.action == Action::OpenClipboardPage)
+        );
+    }
+
+    #[test]
+    fn clear_helpers_release_volatile_file_and_app_caches() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: 1,
+            name: "Demo".into(),
+            path: PathBuf::from(r"C:\Demo.lnk"),
+            group: "Apps".into(),
+            icon: None,
+        }]);
+        catalog.set_files(vec![FileEntry {
+            id: 2,
+            name: "demo.txt".into(),
+            path: PathBuf::from(r"C:\demo.txt"),
+            group: "Docs".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+        catalog.set_windows(vec![WindowEntry {
+            hwnd: 42,
+            title: "Editor".into(),
+            process_name: "code.exe".into(),
+        }]);
+        catalog.set_processes(vec![ProcessEntry {
+            pid: 99,
+            name: "code.exe".into(),
+        }]);
+        assert!(catalog.has_windows());
+        assert!(catalog.has_processes());
+
+        catalog.clear_volatile();
+        assert!(!catalog.has_windows());
+        assert!(!catalog.has_processes());
+
+        catalog.clear_files();
+        catalog.clear_apps();
+        let (apps, files, folders, _, _, _) = catalog.inventory_counts();
+        assert_eq!((apps, files, folders), (0, 0, 0));
     }
 }

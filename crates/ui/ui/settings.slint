@@ -9,6 +9,9 @@ export struct SettingsPluginRow {
     runtime: string,
     keywords: string,
     enabled: bool,
+    icon-kind: string,
+    icon-text: string,
+    accent: int,
 }
 
 export struct SettingsPluginSettingRow {
@@ -31,6 +34,9 @@ export struct SettingsInstalledPluginRow {
     commands-summary: string,
     has-theme: bool,
     enabled: bool,
+    icon-kind: string,
+    icon-text: string,
+    accent: int,
 }
 
 export struct SettingsThemeRow {
@@ -42,6 +48,8 @@ export struct SettingsThemeRow {
     preview-bg: color,
     is-light: bool,
     active: bool,
+    icon-kind: string,
+    icon-text: string,
 }
 
 export struct PerfPluginRow {
@@ -84,14 +92,13 @@ component ToggleSwitch inherits Rectangle {
     height: 22px;
     border-radius: 11px;
     background: root.checked ? Theme.accent : Theme.pill-bg;
-    border-width: 1px;
-    border-color: root.checked ? Theme.pill-active-border : Theme.card-border;
+    border-width: 0px;
 
     animate background { duration: 110ms; }
 
     Rectangle {
-        x: root.checked ? parent.width - self.width - 2px : 2px;
-        y: 2px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
         width: 16px;
         height: 16px;
         border-radius: 8px;
@@ -113,27 +120,18 @@ component NavTab inherits Rectangle {
     in property <bool> active;
     callback clicked();
 
-    height: 36px;
-    border-radius: 9px;
+    height: 34px;
+    border-radius: 8px;
     background: root.active
         ? Theme.row-selected
         : nav-touch.has-hover
             ? Theme.row-hover
             : transparent;
 
-    if root.active : Rectangle {
-        x: 2px;
-        y: 9px;
-        width: 3px;
-        height: 18px;
-        border-radius: 1.5px;
-        background: Theme.accent;
-    }
-
     Text {
-        x: 13px;
+        x: 12px;
         y: 0;
-        width: parent.width - 52px;
+        width: parent.width - 48px;
         height: parent.height;
         text: root.label;
         color: root.active ? Theme.text-primary : Theme.text-secondary;
@@ -144,14 +142,15 @@ component NavTab inherits Rectangle {
     }
 
     if !root.badge.is-empty : Text {
-        x: parent.width - 42px;
+        x: parent.width - 40px;
         y: 0;
-        width: 30px;
+        width: 28px;
         height: parent.height;
         text: root.badge;
-        color: Theme.text-muted;
+        color: root.active ? Theme.accent-text : Theme.text-muted;
         font-family: "Microsoft YaHei UI";
-        font-size: 10px;
+        font-size: 10.5px;
+        font-weight: root.active ? 600 : 400;
         horizontal-alignment: right;
         vertical-alignment: center;
     }
@@ -234,7 +233,7 @@ component ActionButton inherits Rectangle {
     in property <bool> danger: false;
     callback clicked();
 
-    width: max(62px, btn-text.preferred-width + 20px);
+    width: max(62px, btn-text.preferred-width + 22px);
     height: 28px;
     border-radius: 7px;
     background: root.primary
@@ -242,12 +241,7 @@ component ActionButton inherits Rectangle {
         : root.danger
             ? (btn-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
             : (btn-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
-    border-width: 1px;
-    border-color: root.primary
-        ? Theme.pill-active-border
-        : root.danger
-            ? Theme.danger-border
-            : Theme.card-border;
+    border-width: 0px;
 
     btn-text := Text {
         text: root.label;
@@ -277,12 +271,12 @@ component PillButton inherits Rectangle {
 
     width: max(42px, pill-text.preferred-width + 18px);
     height: 26px;
-    border-radius: 13px;
+    border-radius: 7px;
     background: root.active
         ? Theme.pill-active-bg
         : (pill-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
-    border-width: 1px;
-    border-color: root.active ? Theme.pill-active-border : Theme.card-border;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.pill-active-border;
 
     pill-text := Text {
         text: root.label;
@@ -627,6 +621,7 @@ export component PipitSettings inherits Window {
     in property <bool> show-ext-transforms: true;
     in property <bool> show-ext-calc: true;
     in property <bool> show-ext-windows: true;
+    in property <bool> show-ext-processes: true;
     in property <bool> show-ext-system: true;
     in property <bool> show-ext-system-settings: true;
 
@@ -638,8 +633,12 @@ export component PipitSettings inherits Window {
     in property <bool> compact-mode: false;
     in property <bool> single-click-open: true;
     in property <bool> hide-on-focus-lost: true;
+    in property <bool> preserve-session: true;
+    in property <int> builtin-extensions-count: 7;
     in property <string> color-mode: "dark";
     in property <bool> liquid-glass: true;
+    in property <bool> frosted: true;
+    in property <bool> shadow-enabled: true;
     in property <string> active-theme: "builtin.default";
     in property <[SettingsThemeRow]> themes;
 
@@ -678,6 +677,7 @@ export component PipitSettings inherits Window {
     // Built-in extensions
     in property <bool> clipboard-enabled: false;
     in property <bool> clipboard-persist: false;
+    in property <bool> clipboard-page-enabled: true;
     in property <bool> transforms-enabled: true;
     in property <bool> calculator-enabled: true;
     in property <bool> units-enabled: true;
@@ -720,6 +720,8 @@ export component PipitSettings inherits Window {
     callback tab-changed(tab: int);
     callback set-color-mode(mode: string);
     callback toggle-liquid-glass(enabled: bool);
+    callback toggle-frosted(enabled: bool);
+    callback toggle-shadow(enabled: bool);
     callback select-theme(id: string);
     callback toggle-suggestion(key: string, enabled: bool);
     callback set-suggestion-limit(limit: int);
@@ -729,6 +731,7 @@ export component PipitSettings inherits Window {
     callback apply-hotkey(spec: string);
     callback toggle-plugin(id: string, enabled: bool);
     callback toggle-clipboard-persist(enabled: bool);
+    callback toggle-clipboard-page(enabled: bool);
     callback clear-clipboard();
     callback toggle-web-engine(key: string, enabled: bool);
     callback ext-search-edited(text: string);
@@ -746,6 +749,7 @@ export component PipitSettings inherits Window {
     callback save-plugin-setting(plugin-id: string, key: string, value: string);
     callback perf-refresh();
     callback perf-reset();
+    callback perf-release-idle-caches();
     callback reset-plugin-breaker(id: string);
     callback reset-frecency();
     callback open-about();
@@ -791,17 +795,23 @@ export component PipitSettings inherits Window {
             return reject;
         }
 
-        // Outer soft shadow
-        Rectangle {
-            x: 12px;
+        // Lightweight layered outer elevation halo (no software Gaussian blur)
+        if root.shadow-enabled : Rectangle {
+            x: 8px;
+            y: 8px;
+            width: root.width - 16px;
+            height: root.height - 16px;
+            border-radius: Theme.panel-radius + 4px;
+            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.08 : 0.16);
+        }
+
+        if root.shadow-enabled : Rectangle {
+            x: 10px;
             y: 10px;
-            width: root.width - 24px;
-            height: root.height - 24px;
-            border-radius: Theme.panel-radius;
-            background: Theme.shadow-color;
-            drop-shadow-blur: Theme.liquid-glass ? 18px : 14px;
-            drop-shadow-offset-y: 4px;
-            drop-shadow-color: Theme.shadow-color;
+            width: root.width - 20px;
+            height: root.height - 20px;
+            border-radius: Theme.panel-radius + 2px;
+            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.12 : 0.24);
         }
 
         panel := Rectangle {
@@ -823,6 +833,36 @@ export component PipitSettings inherits Window {
                 background: @linear-gradient(180deg, Theme.glass-sheen 0%, transparent 100%);
             }
 
+            if root.frosted && !Theme.is-light : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: @linear-gradient(
+                    135deg,
+                    #ffffff0e 0%,
+                    transparent 34%,
+                    #ffffff07 52%,
+                    transparent 76%,
+                    #00000018 100%
+                );
+            }
+
+            if root.frosted && Theme.is-light : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                background: @linear-gradient(
+                    135deg,
+                    #ffffff38 0%,
+                    transparent 34%,
+                    #ffffff1e 52%,
+                    transparent 76%,
+                    #0000000a 100%
+                );
+            }
+
             if Theme.liquid-glass : Rectangle {
                 x: 1px;
                 y: 1px;
@@ -834,87 +874,42 @@ export component PipitSettings inherits Window {
                 border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
             }
 
-            // Header bar
+            // Full-height seamless sidebar (6 categories, no harsh top header slice)
             Rectangle {
                 x: 0;
                 y: 0;
-                width: parent.width;
-                height: 48px;
-                background: Theme.header-bg;
-
-                WindowMoveArea {}
-
-                Text {
-                    x: 20px;
-                    y: 0;
-                    width: 160px;
-                    height: parent.height;
-                    text: "Pipit 设置";
-                    color: Theme.text-primary;
-                    font-family: "Microsoft YaHei UI";
-                    font-size: 14px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                if !root.feedback-text.is-empty : Text {
-                    x: 184px;
-                    y: 0;
-                    width: parent.width - 240px;
-                    height: parent.height;
-                    text: root.feedback-text;
-                    color: root.feedback-error ? Theme.danger-text : Theme.success-text;
-                    font-family: "Microsoft YaHei UI";
-                    font-size: 11px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+                width: 176px;
+                height: parent.height;
+                background: Theme.sidebar-bg;
 
                 Rectangle {
-                    x: parent.width - 40px;
-                    y: 11px;
-                    width: 26px;
-                    height: 26px;
-                    border-radius: 7px;
-                    background: close-touch.has-hover ? Theme.card-hover : transparent;
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 48px;
+                    background: transparent;
 
-                    close-touch := TouchArea {
-                        clicked => {
-                            root.recording-hotkey = false;
-                            root.close-requested();
-                        }
-                    }
+                    WindowMoveArea {}
 
                     Text {
-                        text: "×";
-                        color: Theme.text-secondary;
-                        font-family: "Segoe UI";
-                        font-size: 16px;
-                        horizontal-alignment: center;
+                        x: 18px;
+                        y: 0;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        text: "Pipit 设置";
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 14px;
+                        font-weight: 600;
                         vertical-alignment: center;
                     }
                 }
-            }
-
-            Rectangle {
-                x: 0;
-                y: 48px;
-                width: parent.width;
-                height: 1px;
-                background: Theme.divider;
-            }
-
-            // Sidebar (6 categories)
-            Rectangle {
-                x: 0;
-                y: 49px;
-                width: 168px;
-                height: parent.height - 49px;
-                background: Theme.sidebar-bg;
 
                 VerticalLayout {
-                    padding: 12px;
+                    y: 48px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 4px;
                     spacing: 4px;
                     alignment: start;
 
@@ -950,7 +945,7 @@ export component PipitSettings inherits Window {
 
                     NavTab {
                         label: "内置扩展";
-                        badge: "5";
+                        badge: "\{root.builtin-extensions-count}";
                         active: root.active-tab == 3;
                         clicked => {
                             root.recording-hotkey = false;
@@ -984,9 +979,9 @@ export component PipitSettings inherits Window {
                 }
 
                 Text {
-                    x: 16px;
-                    y: parent.height - 34px;
-                    width: parent.width - 32px;
+                    x: 18px;
+                    y: parent.height - 32px;
+                    width: parent.width - 36px;
                     height: 20px;
                     text: "Esc 关闭 · v0.1.0";
                     color: Theme.text-muted;
@@ -996,20 +991,71 @@ export component PipitSettings inherits Window {
                 }
             }
 
+            // Whisper-thin vertical hairline between sidebar and content
             Rectangle {
-                x: 168px;
-                y: 49px;
+                x: 176px;
+                y: 0;
                 width: 1px;
-                height: parent.height - 49px;
+                height: parent.height;
                 background: Theme.divider;
+            }
+
+            // Right-side minimal draggable top bar (no horizontal divider)
+            Rectangle {
+                x: 177px;
+                y: 0;
+                width: parent.width - 177px;
+                height: 40px;
+                background: transparent;
+
+                WindowMoveArea {}
+
+                if !root.feedback-text.is-empty : Text {
+                    x: 20px;
+                    y: 0;
+                    width: parent.width - 72px;
+                    height: parent.height;
+                    text: root.feedback-text;
+                    color: root.feedback-error ? Theme.danger-text : Theme.success-text;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 38px;
+                    y: 8px;
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 7px;
+                    background: close-touch.has-hover ? Theme.pill-bg : transparent;
+
+                    close-touch := TouchArea {
+                        clicked => {
+                            root.recording-hotkey = false;
+                            root.close-requested();
+                        }
+                    }
+
+                    Text {
+                        text: "×";
+                        color: close-touch.has-hover ? Theme.text-primary : Theme.text-muted;
+                        font-family: "Segoe UI";
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
             }
 
             // Content area
             content := Rectangle {
-                x: 169px;
-                y: 49px;
-                width: parent.width - 169px;
-                height: parent.height - 49px;
+                x: 177px;
+                y: 40px;
+                width: parent.width - 177px;
+                height: parent.height - 40px;
                 background: transparent;
                 clip: true;
 
@@ -1097,6 +1143,13 @@ export component PipitSettings inherits Window {
                             subtitle: "点击其他窗口后自动收起启动面板";
                             checked: root.hide-on-focus-lost;
                             toggled(value) => { root.toggle-behavior("hide_on_focus_lost", value); }
+                        }
+
+                        SettingToggleRow {
+                            title: "隐藏后记忆输入与当前页面";
+                            subtitle: "重新唤起时保留上次查询词（全选便于直接改写）或正在编辑的 JSON / Diff 等页面";
+                            checked: root.preserve-session;
+                            toggled(value) => { root.toggle-behavior("preserve_session", value); }
                         }
 
                         Rectangle { height: 4px; background: transparent; }
@@ -1264,12 +1317,82 @@ export component PipitSettings inherits Window {
                             }
                         }
 
+                        Rectangle {
+                            height: 54px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            SemanticIcon { x: 12px; y: 13px; size: 28px; kind: "theme-ice"; }
+
+                            Text {
+                                x: 50px;
+                                y: 8px;
+                                width: 220px;
+                                height: 18px;
+                                text: "面板材质风格";
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                x: 50px;
+                                y: 27px;
+                                width: 240px;
+                                height: 16px;
+                                text: "统一控制透明度、折射描边与圆角（高不透明度保证文字清晰）";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                x: parent.width - 216px;
+                                y: 14px;
+                                width: 202px;
+                                height: 26px;
+                                spacing: 6px;
+                                alignment: end;
+
+                                PillButton {
+                                    label: "实色";
+                                    active: !root.frosted && !root.liquid-glass;
+                                    clicked => {
+                                        root.toggle-liquid-glass(false);
+                                        root.toggle-frosted(false);
+                                    }
+                                }
+                                PillButton {
+                                    label: "磨砂";
+                                    active: root.frosted && !root.liquid-glass;
+                                    clicked => {
+                                        root.toggle-liquid-glass(false);
+                                        root.toggle-frosted(true);
+                                    }
+                                }
+                                PillButton {
+                                    label: "液态玻璃";
+                                    active: root.liquid-glass;
+                                    clicked => {
+                                        root.toggle-frosted(true);
+                                        root.toggle-liquid-glass(true);
+                                    }
+                                }
+                            }
+                        }
+
                         SettingToggleRow {
-                            title: "iOS 26 液态玻璃效果";
-                            subtitle: "启用半透明折射层、对角镜面高光描边、顶部柔光与大圆角";
-                            icon-kind: "theme";
-                            checked: root.liquid-glass;
-                            toggled(value) => { root.toggle-liquid-glass(value); }
+                            title: "窗口外框投影";
+                            subtitle: "在窗口外缘绘制轻量层次描边，无软件模糊开销";
+                            icon-kind: "theme-warm";
+                            checked: root.shadow-enabled;
+                            toggled(value) => { root.toggle-shadow(value); }
                         }
 
                         Rectangle { height: 4px; background: transparent; }
@@ -1311,12 +1434,20 @@ export component PipitSettings inherits Window {
                                 border-width: 1px;
                                 border-color: t.is-light ? #00000018 : #ffffff28;
 
+                                SemanticIcon {
+                                    x: 5px;
+                                    y: 5px;
+                                    size: 24px;
+                                    kind: t.icon-kind;
+                                    fallback-label: t.icon-text;
+                                }
+
                                 Rectangle {
-                                    x: 10px;
-                                    y: 12px;
-                                    width: 22px;
-                                    height: 12px;
-                                    border-radius: 6px;
+                                    x: 27px;
+                                    y: 24px;
+                                    width: 11px;
+                                    height: 9px;
+                                    border-radius: 4px;
                                     background: t.accent;
                                 }
                             }
@@ -1644,13 +1775,22 @@ export component PipitSettings inherits Window {
                             toggled(v) => { root.toggle-plugin("builtin.calculator", v); root.toggle-plugin("builtin.units", v); }
                         }
                         if root.show-ext-windows : ExtensionCard {
-                            title: "窗口与进程管理";
-                            subtitle: "切换已打开窗口、分屏布局与安全结束进程";
-                            keywords: "win · maximize · left · kill · process";
+                            title: "窗口管理";
+                            subtitle: "内置原生插件：切换已打开窗口，并通过操作面板或窗口页面进行布局";
+                            keywords: "win · maximize · left · right · center";
                             icon-kind: "window"; icon-accent: 3;
-                            checked: root.windows-enabled || root.processes-enabled;
-                            configure => { root.selected-extension = "windows_proc"; }
-                            toggled(v) => { root.toggle-plugin("builtin.windows", v); root.toggle-plugin("builtin.processes", v); }
+                            checked: root.windows-enabled;
+                            configure => { root.selected-extension = "windows"; }
+                            toggled(v) => { root.toggle-plugin("builtin.windows", v); }
+                        }
+                        if root.show-ext-processes : ExtensionCard {
+                            title: "进程管理";
+                            subtitle: "内置原生插件：搜索运行中进程，经确认后安全结束";
+                            keywords: "kill · process · 结束进程";
+                            icon-kind: "process"; icon-accent: 1;
+                            checked: root.processes-enabled;
+                            configure => { root.selected-extension = "processes"; }
+                            toggled(v) => { root.toggle-plugin("builtin.processes", v); }
                         }
                         if root.show-ext-system : ExtensionCard {
                             title: "系统与电源动作";
@@ -1682,7 +1822,9 @@ export component PipitSettings inherits Window {
                         HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
                         SettingToggleRow { title: "启用剪贴板监听"; subtitle: "仅事件驱动记录纯文本，自动忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
                         SettingToggleRow { title: "DPAPI 加密持久化保存"; subtitle: "重启后保留最多 100 条历史，使用当前 Windows 用户凭据加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
+                        SettingToggleRow { title: "启用剪贴板二级页面"; subtitle: "搜索「剪贴 / 剪贴板」回车打开可筛选、固定和删除的完整历史页面（由内置剪贴板插件提供）"; icon-kind: "plugin"; icon-accent: 4; checked: root.clipboard-page-enabled; toggled(v) => { root.toggle-clipboard-page(v); } }
                         ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪切板、剪贴板，或加关键词过滤。"; }
+                        ToolDocCard { title: "剪贴板页面"; trigger: "剪贴板 → 回车"; desc: "搜索「剪切」或「剪贴板」后回车进入下方页面；支持筛选、复制、固定与删除，可在上方关闭页面入口。"; }
                         HorizontalLayout { alignment: start; ActionButton { label: "清空当前剪贴板历史"; danger: true; clicked => { root.clear-clipboard(); } } }
                     }
                 }
@@ -1702,6 +1844,8 @@ export component PipitSettings inherits Window {
                         ToolDocCard { title: "颜色格式转换"; trigger: "color #ff8800"; desc: "支持 #RGB、#RRGGBB、rgb(r,g,b) 互转 HEX / RGB / HSL"; }
                         ToolDocCard { title: "生成 UUID v4"; trigger: "uuid"; desc: "回车直接复制随机生成的 UUID v4"; }
                         ToolDocCard { title: "时间戳转换"; trigger: "ts [秒或毫秒]"; desc: "输入 ts 查看当前 Unix 秒数，或输入 ts 1700000000 转 UTC"; }
+                        ToolDocCard { title: "JSON 工具（页面）"; trigger: "json / JSON 工具"; desc: "在下方页面中输入 JSON，支持校验、格式化、压缩、转义与去转义，并可复制完整结果"; }
+                        ToolDocCard { title: "文本 Diff（页面）"; trigger: "diff / 文本对比"; desc: "左右粘贴两段文本，逐行高亮新增与删除行并统计变更数量"; }
                     }
                 }
 
@@ -1712,22 +1856,33 @@ export component PipitSettings inherits Window {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
                         HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "计算与单位换算"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
                         SettingToggleRow { title: "启用即时计算器"; subtitle: "本地安全求值，按回车直接复制结果"; icon-kind: "calc"; icon-accent: 0; checked: root.calculator-enabled; toggled(v) => { root.toggle-plugin("builtin.calculator", v); } }
-                        SettingToggleRow { title: "启用单位换算"; subtitle: "支持长度、质量、温度、数据、速度、时间与体积"; icon-kind: "unit"; icon-accent: 2; checked: root.units-enabled; toggled(v) => { root.toggle-plugin("builtin.units", v); } }
+                        SettingToggleRow { title: "启用单位与汇率换算"; subtitle: "支持长度、质量、温度、数据、速度、时间、体积，以及离线 ECB 参考汇率"; icon-kind: "unit"; icon-accent: 2; checked: root.units-enabled; toggled(v) => { root.toggle-plugin("builtin.units", v); } }
                         ToolDocCard { title: "四则与括号运算"; trigger: "(12+8)*3"; desc: "支持 + - * / ^ %、sqrt()、abs()、round()"; }
                         ToolDocCard { title: "单位换算示例"; trigger: "10 km to mi"; desc: "也支持中文：20C 转 华氏、1024 MB to GB"; }
+                        ToolDocCard { title: "汇率换算（离线快照）"; trigger: "100 USD to CNY"; desc: "支持 USD/CNY/EUR/JPY/GBP 等 30 种币种及中文名称；使用 2026-12-18 ECB 参考汇率快照，非实时交易价"; }
                     }
                 }
 
-                if root.active-tab == 3 && root.selected-extension == "windows_proc" : PipitScrollView {
+                if root.active-tab == 3 && root.selected-extension == "windows" : PipitScrollView {
                     width: content.width;
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
-                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "窗口与进程管理"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
-                        SettingToggleRow { title: "启用窗口切换与分屏布局"; subtitle: "快速切换到已打开窗口，或最大化/贴靠左半屏/居中"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "窗口管理"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
+                        SettingToggleRow { title: "启用窗口管理"; subtitle: "首方内置原生插件 builtin.windows，与进程管理相互独立"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
+                        ToolDocCard { title: "打开窗口页面"; trigger: "窗口管理 / win"; desc: "进入下方窗口页面选择窗口；也可直接搜索标题或进程名，在结果操作面板（Ctrl+K）中使用最大化、最小化、左右半屏、四分屏与居中。"; }
+                        ToolDocCard { title: "专注的交互分工"; trigger: "列表搜索 + 页面布局"; desc: "普通搜索只返回窗口切换项，不再为每个窗口重复生成 8 条布局命令；布局集中在操作面板与窗口页面，避免结果噪音。"; }
+                    }
+                }
+
+                if root.active-tab == 3 && root.selected-extension == "processes" : PipitScrollView {
+                    width: content.width;
+                    height: content.height;
+                    VerticalLayout {
+                        padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
+                        HorizontalLayout { spacing: 10px; alignment: start; ActionButton { label: "‹ 返回内置扩展"; clicked => { root.selected-extension = ""; } } Text { text: "进程管理"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } }
                         SettingToggleRow { title: "启用进程管理"; subtitle: "结束进程前强制弹出原生确认框，拒绝结束系统关键进程"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
-                        ToolDocCard { title: "切换窗口"; trigger: "win <标题>"; desc: "也可输入中文「窗口 <标题>」"; }
-                        ToolDocCard { title: "结束进程"; trigger: "kill <进程名>"; desc: "也可使用 process <进程名> 搜索"; }
+                        ToolDocCard { title: "结束进程"; trigger: "kill <进程名>"; desc: "也可使用 process <进程名> 搜索；此功能属于 builtin.processes，与窗口管理分离。"; }
                     }
                 }
 
@@ -1826,8 +1981,9 @@ export component PipitSettings inherits Window {
                                 x: 12px;
                                 y: 20px;
                                 size: 28px;
-                                kind: plugin.has-theme ? "theme" : "command";
-                                accent: 3;
+                                kind: plugin.icon-kind;
+                                fallback-label: plugin.icon-text;
+                                accent: plugin.accent;
                             }
 
                             Text {
@@ -1986,15 +2142,17 @@ export component PipitSettings inherits Window {
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
+                            ActionButton { label: "释放空闲缓存"; clicked => { root.perf-release-idle-caches(); } }
                             ActionButton { label: "立即刷新"; clicked => { root.perf-refresh(); } }
                             ActionButton { label: "重置统计"; danger: true; clicked => { root.perf-reset(); } }
                         }
 
                         Text {
-                            text: "仅在停留此页时每秒采样一次，离开或关闭设置页立即停止，保持零空闲轮询。";
+                            text: "仅在停留此页时每秒采样一次，离开或关闭立即停止 · 设置窗关闭即销毁 · 窗口/进程列表按需加载，隐藏即释放。";
                             color: Theme.text-muted;
                             font-family: "Microsoft YaHei UI";
                             font-size: 10.5px;
+                            wrap: word-wrap;
                         }
 
                         HorizontalLayout {

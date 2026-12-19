@@ -187,6 +187,16 @@ impl ScopeRegistry {
                 source: ScopeSource::BuiltinExtension,
                 provider: ScopeProvider::Groups(&["网页", "快捷链接"]),
             },
+            ScopeDescriptor {
+                id: "pipit_settings".to_owned(),
+                label: "软件设置".to_owned(),
+                parent_id: None,
+                keywords: vec_owned(&["pipit", "rjsz", "软件设置", "pipit 设置"]),
+                placeholder: "搜索 Pipit 软件设置与内置管理项…".to_owned(),
+                pinned: true,
+                source: ScopeSource::BuiltinExtension,
+                provider: ScopeProvider::Groups(&["Pipit"]),
+            },
         ];
 
         let mut plugin_defaults_by_id = HashMap::new();
@@ -333,10 +343,20 @@ impl ScopeRegistry {
         }
     }
 
+    #[cfg(test)]
     pub fn primary_chips(
         &self,
         all_results: &[SearchResult],
         active_scope_id: &str,
+    ) -> Vec<SearchScopeChipItem> {
+        self.primary_chips_with_overrides(all_results, active_scope_id, &[])
+    }
+
+    pub fn primary_chips_with_overrides(
+        &self,
+        all_results: &[SearchResult],
+        active_scope_id: &str,
+        count_overrides: &[(&str, usize)],
     ) -> Vec<SearchScopeChipItem> {
         let active = self.normalize_scope_id(active_scope_id);
         let active_ancestor = self.active_ancestor_id(&active).unwrap_or("all");
@@ -354,7 +374,13 @@ impl ScopeRegistry {
             if !include {
                 continue;
             }
-            let count = self.count_for_scope(all_results, &scope.id);
+            let count = count_overrides
+                .iter()
+                .find(|(id, _)| *id == scope.id.as_str())
+                .map_or_else(
+                    || self.count_for_scope(all_results, &scope.id),
+                    |(_, count)| *count,
+                );
             chips.push(SearchScopeChipItem {
                 key: scope.id.clone(),
                 label: scope.label.clone(),
@@ -819,5 +845,127 @@ value = {setting.prefix} {query}
         let filtered = reg.filter_results(&[page, web], "settings");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].item.group, "系统设置");
+    }
+
+    #[test]
+    fn software_settings_scope_is_pinned_after_web_and_filters_pipit_group() {
+        let reg = agent_registry(false);
+        let scope = reg.get("pipit_settings").expect("software settings scope");
+        assert!(scope.pinned);
+        assert_eq!(scope.label, "软件设置");
+        assert_eq!(scope.provider, ScopeProvider::Groups(&["Pipit"]));
+
+        let chips = reg.primary_chips(&[], "all");
+        let keys = chips
+            .iter()
+            .map(|chip| chip.key.as_str())
+            .collect::<Vec<_>>();
+        let pipit_pos = keys
+            .iter()
+            .position(|key| *key == "pipit_settings")
+            .expect("software settings chip must be pinned");
+        let web_pos = keys.iter().position(|key| *key == "web").unwrap();
+        assert!(
+            pipit_pos > web_pos,
+            "software settings should be the last core tab"
+        );
+
+        let prefix = reg.parse_scoped_query("rjsz 剪贴板", "all");
+        assert_eq!(prefix.scope_id, "pipit_settings");
+        assert_eq!(prefix.effective_query, "剪贴板");
+        assert!(prefix.inline_triggered);
+
+        let pipit = SearchResult {
+            item: LauncherItem {
+                id: 1,
+                title: "清空剪贴板历史".into(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: "Pipit".into(),
+                icon_text: String::new(),
+                icon_kind: "clipboard".into(),
+                accent: 0,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::ClearClipboard,
+            plugin_id: None,
+            telemetry_id: None,
+        };
+        let app = SearchResult {
+            item: LauncherItem {
+                id: 2,
+                title: "Clipboard App".into(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: "应用".into(),
+                icon_text: String::new(),
+                icon_kind: "app".into(),
+                accent: 0,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::OpenPath(std::path::PathBuf::from(r"C:\Apps\Clipboard.lnk")),
+            plugin_id: None,
+            telemetry_id: None,
+        };
+        let filtered = reg.filter_results(&[pipit, app], "pipit_settings");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].item.group, "Pipit");
+    }
+
+    #[test]
+    fn primary_chips_with_overrides_preserve_other_tab_counts() {
+        let reg = ScopeRegistry::build(&[], &AppSettings::default());
+        let app = SearchResult {
+            item: LauncherItem {
+                id: 1,
+                title: "Code".into(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: "应用".into(),
+                icon_text: String::new(),
+                icon_kind: "app".into(),
+                accent: 0,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::OpenPath(std::path::PathBuf::from(r"C:\Apps\Code.lnk")),
+            plugin_id: None,
+            telemetry_id: None,
+        };
+        let file = SearchResult {
+            item: LauncherItem {
+                id: 2,
+                title: "code.rs".into(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: "文件".into(),
+                icon_text: String::new(),
+                icon_kind: "file".into(),
+                accent: 1,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::OpenPath(std::path::PathBuf::from(r"C:\code.rs")),
+            plugin_id: None,
+            telemetry_id: None,
+        };
+        let base = vec![app, file];
+        let chips = reg.primary_chips_with_overrides(
+            &base,
+            "processes",
+            &[("processes", 4), ("content", 7), ("clipboard", 2)],
+        );
+        let count_of = |key: &str| chips.iter().find(|c| c.key == key).map(|c| c.count);
+        assert_eq!(count_of("all"), Some(2));
+        assert_eq!(count_of("apps"), Some(1));
+        assert_eq!(count_of("files"), Some(1));
+        assert_eq!(count_of("processes"), Some(4));
+        assert_eq!(count_of("content"), Some(7));
     }
 }

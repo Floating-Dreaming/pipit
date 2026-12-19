@@ -1,26 +1,26 @@
 PIPIT-PLUGIN-V2
-# 深色液态玻璃主题插件示例：Emerald Glass
+# 深色主题插件示例：Emerald Glass
 # 安装：pipit plugin install plugins/examples/emerald-glass.pipitpkg
 
 [plugin]
 id = com.pipit.theme.emerald-glass
 name = 深翠琉璃 Emerald Glass
-version = 1.0.0
+version = 1.1.0
 author = Pipit Example
-description = 深翠绿暗色液态玻璃主题，搭配清透薄荷高光强调色
+description = 沉稳墨绿暗色主题，搭配柔和薄荷强调色与极细边线
 kind = theme
 runtime = declarative
 
 [theme]
 base = dark
-accent = #34D399
-panel_bg = #0E1F1BD8
-panel_bg_bottom = #081412E6
-sidebar_bg = #0A1815BC
-card_bg = #FFFFFF16
+accent = #10B981
+panel_bg = #121B19F8
+panel_bg_bottom = #0D1412FC
+sidebar_bg = #0F1715FF
+card_bg = #182421FF
 text_primary = #ECFDF5
-text_secondary = #9CC7B8
-border_color = #34D39948
-glass_tint = #34D39924
+text_secondary = #94B8AC
+border_color = #10B98128
+glass_tint = #34D39912
 liquid_glass = true
-panel_radius = 22
+panel_radius = 16

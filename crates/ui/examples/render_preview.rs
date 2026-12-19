@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use pipit_ui::{
-    LauncherAction, LauncherRow, LauncherUi, PerfPluginRow, PipitSettings, SearchScopeChip,
-    SettingsFolderRow, SettingsInstalledPluginRow, SettingsPluginRow, SettingsPluginSettingRow,
-    SettingsQuickLinkRow, SettingsScopeRow, SettingsThemeRow, Theme,
+    LauncherAction, LauncherRow, LauncherUi, PageAction, PageDiffLine, PageRow, PerfPluginRow,
+    PipitSettings, SearchScopeChip, SettingsFolderRow, SettingsInstalledPluginRow,
+    SettingsPluginRow, SettingsPluginSettingRow, SettingsQuickLinkRow, SettingsScopeRow,
+    SettingsThemeRow, Theme,
 };
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -84,55 +85,277 @@ fn sample_rows(selected: usize) -> Vec<LauncherRow> {
         .collect()
 }
 
+fn page_action(
+    key: &str,
+    label: &str,
+    primary: bool,
+    danger: bool,
+    align_right: bool,
+) -> PageAction {
+    PageAction {
+        key: key.into(),
+        label: label.into(),
+        primary,
+        danger,
+        align_right,
+    }
+}
+
+fn page_row(
+    id: i32,
+    title: &str,
+    subtitle: &str,
+    icon_kind: &str,
+    selected: bool,
+    pinned: bool,
+) -> PageRow {
+    let (icon_text, accent) = match icon_kind {
+        "clipboard" => ("剪", 4),
+        "window" => ("窗", 5),
+        _ => ("页", 0),
+    };
+    PageRow {
+        id,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        icon_kind: icon_kind.into(),
+        icon_text: icon_text.into(),
+        accent,
+        selected,
+        pinned,
+        icon: slint::Image::default(),
+        has_icon: false,
+    }
+}
+
+fn apply_page_preview(ui: &LauncherUi, demo: &str) {
+    ui.set_page_open(true);
+    ui.set_page_output_is_error(false);
+    ui.set_page_selected_row(-1);
+    match demo {
+        "page-json" => {
+            let input =
+                r#"{"name":"Pipit","version":"0.1.0","features":["搜索","计算","窗口管理"]}"#;
+            let output = "{\n  \"name\": \"Pipit\",\n  \"version\": \"0.1.0\",\n  \"features\": [\n    \"搜索\",\n    \"计算\",\n    \"窗口管理\"\n  ]\n}";
+            ui.set_page_kind("json".into());
+            ui.set_page_title("JSON 工具".into());
+            ui.set_page_subtitle("本地处理 · 不上传内容 · 校验、格式化、压缩、转义与去转义".into());
+            ui.set_page_input_a(input.into());
+            ui.set_page_output(output.into());
+            ui.set_page_placeholder_a("在此粘贴 JSON，或点击「读取文件」载入 UTF-8 文本…".into());
+            ui.set_page_primary_key("format".into());
+            ui.set_page_status("校验通过 · 已格式化 · 81 字符 · 7 行".into());
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("format", "格式化", true, false, false),
+                page_action("minify", "压缩", false, false, false),
+                page_action("validate", "校验", false, false, false),
+                page_action("escape", "转义", false, false, false),
+                page_action("unescape", "去转义", false, false, false),
+                page_action("pick_file", "读取文件", false, false, true),
+                page_action("clear", "清空", false, false, true),
+                page_action("copy", "复制结果", false, false, true),
+            ])));
+        }
+        "page-diff" => {
+            let left = "theme = dark\nradius = 8\nshadow = false\nlayout = compact\nfont = yahei";
+            let right = "theme = dark\nradius = 12\nshadow = true\nlayout = comfortable\nfont = yahei\naccent = blue";
+            let lines = [
+                ("", "", "", "--- a/original", "meta"),
+                ("", "", "", "+++ b/modified", "meta"),
+                ("", "", "@@", "@@ -1,5 +1,6 @@", "hunk"),
+                ("1", "1", " ", "theme = dark", "context"),
+                ("2", "", "-", "radius = 8", "removed"),
+                ("3", "", "-", "shadow = false", "removed"),
+                ("4", "", "-", "layout = compact", "removed"),
+                ("", "2", "+", "radius = 12", "added"),
+                ("", "3", "+", "shadow = true", "added"),
+                ("", "4", "+", "layout = comfortable", "added"),
+                ("5", "5", " ", "font = yahei", "context"),
+                ("", "6", "+", "accent = blue", "added"),
+            ]
+            .into_iter()
+            .map(|(old_line, new_line, marker, text, tone)| PageDiffLine {
+                old_line: old_line.into(),
+                new_line: new_line.into(),
+                marker: marker.into(),
+                text: text.into(),
+                tone: tone.into(),
+            })
+            .collect::<Vec<_>>();
+            ui.set_page_kind("diff".into());
+            ui.set_page_title("文本 / 文件 Diff".into());
+            ui.set_page_subtitle("git diff 统一差异视图 · 双栏行号 · 复制输出标准 patch".into());
+            ui.set_page_input_a(left.into());
+            ui.set_page_input_b(right.into());
+            ui.set_page_placeholder_a("粘贴原始文本，或点击「读取原文」选择文件…".into());
+            ui.set_page_placeholder_b("粘贴对比文本，或点击「读取对比」选择文件…".into());
+            ui.set_page_primary_key("compare".into());
+            ui.set_page_status("对比完成 · 新增 4 行 · 删除 3 行".into());
+            ui.set_page_diff_added(4);
+            ui.set_page_diff_removed(3);
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("compare", "对比", true, false, false),
+                page_action("pick_left", "读取原文", false, false, true),
+                page_action("pick_right", "读取对比", false, false, true),
+                page_action("clear", "清空", false, false, true),
+                page_action("copy", "复制 Patch", false, false, true),
+            ])));
+            ui.set_page_diff_lines(ModelRc::new(VecModel::from(lines)));
+        }
+        "page-clipboard" => {
+            ui.set_page_kind("clipboard".into());
+            ui.set_page_title("剪贴板历史".into());
+            ui.set_page_subtitle("内置剪贴板插件 · 4 条文本记录".into());
+            ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
+            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_status("共 4 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("unpin_all", "取消全部固定", false, false, true),
+                page_action("clear", "清空历史", false, true, true),
+            ])));
+            ui.set_page_rows(ModelRc::new(VecModel::from(vec![
+                page_row(
+                    12,
+                    "git status && cargo test --workspace",
+                    "固定 · 35 字符 · 1 行",
+                    "clipboard",
+                    true,
+                    true,
+                ),
+                page_row(
+                    11,
+                    "https://github.com/openai/codex",
+                    "固定 · 31 字符 · 1 行",
+                    "clipboard",
+                    false,
+                    true,
+                ),
+                page_row(
+                    10,
+                    "Pipit 搜索框支持拼音首字母，也支持中文关键词和 Alt+Space 唤起。",
+                    "37 字符 · 1 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    9,
+                    "curl -s http://127.0.0.1:8787/health",
+                    "41 字符 · 1 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+            ])));
+            ui.set_page_selected_row(0);
+        }
+        "page-windows" => {
+            ui.set_page_kind("windows".into());
+            ui.set_page_title("窗口管理".into());
+            ui.set_page_subtitle("首方内置原生插件 builtin.windows · 4 个可管理窗口".into());
+            ui.set_page_placeholder_filter("筛选窗口标题或进程名…".into());
+            ui.set_page_note("Enter 切换 · 右键最大化 · ↑↓ 选择".into());
+            ui.set_page_primary_key("maximize".into());
+            ui.set_page_status("4 个窗口 · Enter 切换 · 右键最大化".into());
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("maximize", "最大化", true, false, false),
+                page_action("minimize", "最小化", false, false, false),
+                page_action("restore", "恢复", false, false, false),
+                page_action("left", "左半屏", false, false, false),
+                page_action("right", "右半屏", false, false, false),
+                page_action("top_left", "左上", false, false, false),
+                page_action("top_right", "右上", false, false, false),
+                page_action("center", "居中", false, false, true),
+            ])));
+            ui.set_page_rows(ModelRc::new(VecModel::from(vec![
+                page_row(
+                    1,
+                    "Pipit — D:\\code\\pipit",
+                    "pipit.exe",
+                    "window",
+                    true,
+                    false,
+                ),
+                page_row(
+                    2,
+                    "Visual Studio Code — main.rs",
+                    "Code.exe",
+                    "window",
+                    false,
+                    false,
+                ),
+                page_row(
+                    3,
+                    "Windows Terminal — PowerShell",
+                    "WindowsTerminal.exe",
+                    "window",
+                    false,
+                    false,
+                ),
+                page_row(
+                    4,
+                    "Microsoft Edge — Pipit 设计与状态文档",
+                    "msedge.exe",
+                    "window",
+                    false,
+                    false,
+                ),
+            ])));
+            ui.set_page_selected_row(0);
+        }
+        _ => {}
+    }
+}
+
 fn apply_preview_light_theme(theme: &Theme<'_>, glass: bool) {
     theme.set_is_light(true);
     theme.set_liquid_glass(glass);
     theme.set_panel_bg(slint::Color::from_argb_u8(
-        if glass { 0xDC } else { 0xFA },
+        if glass { 0xFA } else { 0xFF },
         0xF8,
-        0xFA,
-        0xFC,
+        0xF9,
+        0xFB,
     ));
     theme.set_panel_bg_bottom(slint::Color::from_argb_u8(
-        if glass { 0xE6 } else { 0xFA },
-        0xED,
-        0xF1,
-        0xF7,
+        if glass { 0xFD } else { 0xFF },
+        0xF3,
+        0xF5,
+        0xF8,
     ));
-    theme.set_sidebar_bg(slint::Color::from_argb_u8(
-        if glass { 0xB8 } else { 0xF5 },
-        0xF1,
-        0xF4,
-        0xF9,
-    ));
-    theme.set_header_bg(slint::Color::from_argb_u8(0x99, 0xFF, 0xFF, 0xFF));
-    theme.set_footer_bg(slint::Color::from_argb_u8(0xAA, 0xEE, 0xF1, 0xF6));
-    theme.set_card_bg(slint::Color::from_argb_u8(0xB8, 0xFF, 0xFF, 0xFF));
-    theme.set_card_hover(slint::Color::from_argb_u8(0xDC, 0xFF, 0xFF, 0xFF));
-    theme.set_card_border(slint::Color::from_argb_u8(0x22, 0x0F, 0x17, 0x2A));
-    theme.set_input_bg(slint::Color::from_argb_u8(0xCC, 0xFF, 0xFF, 0xFF));
-    theme.set_input_border(slint::Color::from_argb_u8(0x28, 0x0F, 0x17, 0x2A));
-    theme.set_row_selected(slint::Color::from_argb_u8(0x1F, 0x0F, 0x17, 0x2A));
-    theme.set_row_hover(slint::Color::from_argb_u8(0x0E, 0x0F, 0x17, 0x2A));
-    theme.set_pill_bg(slint::Color::from_argb_u8(0x99, 0xFF, 0xFF, 0xFF));
-    theme.set_pill_active_bg(slint::Color::from_argb_u8(0x24, 0x25, 0x63, 0xEB));
-    theme.set_pill_active_border(slint::Color::from_argb_u8(0xFF, 0x3B, 0x82, 0xF6));
-    theme.set_panel_border(slint::Color::from_argb_u8(0xB0, 0xFF, 0xFF, 0xFF));
-    theme.set_divider(slint::Color::from_argb_u8(0x14, 0x0F, 0x17, 0x2A));
-    theme.set_glass_rim_top(slint::Color::from_argb_u8(0xD8, 0xFF, 0xFF, 0xFF));
-    theme.set_glass_rim_bottom(slint::Color::from_argb_u8(0x2A, 0x0F, 0x17, 0x2A));
-    theme.set_glass_sheen(slint::Color::from_argb_u8(0x52, 0xFF, 0xFF, 0xFF));
-    theme.set_shadow_color(slint::Color::from_argb_u8(0x44, 0x0F, 0x17, 0x2A));
-    theme.set_text_primary(slint::Color::from_argb_u8(0xFF, 0x14, 0x18, 0x21));
-    theme.set_text_secondary(slint::Color::from_argb_u8(0xFF, 0x47, 0x55, 0x69));
-    theme.set_text_muted(slint::Color::from_argb_u8(0xFF, 0x64, 0x74, 0x8B));
+    theme.set_sidebar_bg(slint::Color::from_argb_u8(0xFF, 0xF0, 0xF2, 0xF6));
+    theme.set_header_bg(slint::Color::from_argb_u8(0xFF, 0xF8, 0xF9, 0xFB));
+    theme.set_footer_bg(slint::Color::from_argb_u8(0xFF, 0xF2, 0xF4, 0xF8));
+    theme.set_card_bg(slint::Color::from_argb_u8(0xFF, 0xFF, 0xFF, 0xFF));
+    theme.set_card_hover(slint::Color::from_argb_u8(0xFF, 0xF4, 0xF6, 0xFA));
+    theme.set_card_border(slint::Color::from_argb_u8(0x0E, 0x0F, 0x17, 0x2A));
+    theme.set_input_bg(slint::Color::from_argb_u8(0xFF, 0xFF, 0xFF, 0xFF));
+    theme.set_input_border(slint::Color::from_argb_u8(0x18, 0x0F, 0x17, 0x2A));
+    theme.set_row_selected(slint::Color::from_argb_u8(0x16, 0x25, 0x63, 0xEB));
+    theme.set_row_hover(slint::Color::from_argb_u8(0x0A, 0x0F, 0x17, 0x2A));
+    theme.set_pill_bg(slint::Color::from_argb_u8(0x0B, 0x0F, 0x17, 0x2A));
+    theme.set_pill_active_bg(slint::Color::from_argb_u8(0x1A, 0x25, 0x63, 0xEB));
+    theme.set_pill_active_border(slint::Color::from_argb_u8(0x48, 0x25, 0x63, 0xEB));
+    theme.set_panel_border(slint::Color::from_argb_u8(0x18, 0x0F, 0x17, 0x2A));
+    theme.set_divider(slint::Color::from_argb_u8(0x0B, 0x0F, 0x17, 0x2A));
+    theme.set_glass_rim_top(slint::Color::from_argb_u8(0xCC, 0xFF, 0xFF, 0xFF));
+    theme.set_glass_rim_bottom(slint::Color::from_argb_u8(0x12, 0x0F, 0x17, 0x2A));
+    theme.set_glass_sheen(slint::Color::from_argb_u8(0x2C, 0xFF, 0xFF, 0xFF));
+    theme.set_shadow_color(slint::Color::from_argb_u8(0x52, 0x0F, 0x17, 0x2A));
+    theme.set_text_primary(slint::Color::from_argb_u8(0xFF, 0x11, 0x18, 0x27));
+    theme.set_text_secondary(slint::Color::from_argb_u8(0xFF, 0x4B, 0x55, 0x63));
+    theme.set_text_muted(slint::Color::from_argb_u8(0xFF, 0x6B, 0x72, 0x80));
     theme.set_accent(slint::Color::from_argb_u8(0xFF, 0x25, 0x63, 0xEB));
     theme.set_accent_text(slint::Color::from_argb_u8(0xFF, 0x1D, 0x4E, 0xD8));
+    theme.set_accent_soft(slint::Color::from_argb_u8(0x14, 0x25, 0x63, 0xEB));
+    theme.set_danger_bg(slint::Color::from_argb_u8(0x14, 0xDC, 0x26, 0x26));
+    theme.set_danger_hover(slint::Color::from_argb_u8(0x24, 0xDC, 0x26, 0x26));
+    theme.set_danger_border(slint::Color::from_argb_u8(0x36, 0xDC, 0x26, 0x26));
+    theme.set_danger_text(slint::Color::from_argb_u8(0xFF, 0xB9, 0x1C, 0x1C));
     theme.set_success_text(slint::Color::from_argb_u8(0xFF, 0x04, 0x78, 0x57));
-    theme.set_scrollbar_thumb(slint::Color::from_argb_u8(0x30, 0x0F, 0x17, 0x2A));
-    theme.set_scrollbar_thumb_hover(slint::Color::from_argb_u8(0x5A, 0x0F, 0x17, 0x2A));
-    theme.set_panel_radius(if glass { 20.0 } else { 13.0 });
-    theme.set_row_radius(if glass { 11.0 } else { 8.0 });
+    theme.set_scrollbar_thumb(slint::Color::from_argb_u8(0x00, 0x0F, 0x17, 0x2A));
+    theme.set_scrollbar_thumb_hover(slint::Color::from_argb_u8(0x00, 0x0F, 0x17, 0x2A));
+    theme.set_panel_radius(if glass { 16.0 } else { 12.0 });
+    theme.set_row_radius(8.0);
 }
 
 fn apply_named_theme(theme: &Theme<'_>, name: &str) {
@@ -231,6 +454,8 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             preview_bg: slint::Color::from_rgb_u8(0x1B, 0x1B, 0x1F),
             is_light: false,
             active: !light,
+            icon_kind: "theme".into(),
+            icon_text: "主".into(),
         },
         SettingsThemeRow {
             id: "builtin.liquid-ice".into(),
@@ -241,6 +466,8 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             preview_bg: slint::Color::from_rgb_u8(0x13, 0x20, 0x2E),
             is_light: false,
             active: false,
+            icon_kind: "theme-ice".into(),
+            icon_text: "冰".into(),
         },
         SettingsThemeRow {
             id: "com.pipit.theme.rose-glass".into(),
@@ -251,6 +478,8 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             preview_bg: slint::Color::from_rgb_u8(0xFF, 0xF5, 0xF7),
             is_light: true,
             active: light,
+            icon_kind: "theme-rose".into(),
+            icon_text: "玫".into(),
         },
     ])));
     ui.set_installed_plugins(ModelRc::new(VecModel::from(vec![
@@ -267,6 +496,9 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
                 .into(),
             has_theme: false,
             enabled: true,
+            icon_kind: "code".into(),
+            icon_text: "R".into(),
+            accent: 4,
         },
         SettingsInstalledPluginRow {
             id: "com.pipit.theme.nord-frost".into(),
@@ -280,6 +512,9 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             commands_summary: "".into(),
             has_theme: true,
             enabled: true,
+            icon_kind: "theme-nord".into(),
+            icon_text: "北".into(),
+            accent: 1,
         },
     ])));
     ui.set_plugin_settings(ModelRc::new(VecModel::from(vec![
@@ -340,6 +575,9 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             runtime: "内置原生".into(),
             keywords: "应用名 · 拼音首字母".into(),
             enabled: true,
+            icon_kind: "app".into(),
+            icon_text: "应".into(),
+            accent: 0,
         },
         SettingsPluginRow {
             id: "builtin.files".into(),
@@ -348,6 +586,9 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             runtime: "内置原生".into(),
             keywords: "文件名 · 扩展名".into(),
             enabled: true,
+            icon_kind: "file".into(),
+            icon_text: "文".into(),
+            accent: 1,
         },
         SettingsPluginRow {
             id: "builtin.clipboard".into(),
@@ -356,6 +597,9 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             runtime: "原生监听".into(),
             keywords: "clip · 剪贴板".into(),
             enabled: false,
+            icon_kind: "clipboard".into(),
+            icon_text: "剪".into(),
+            accent: 4,
         },
     ])));
     ui.set_folders(ModelRc::new(VecModel::from(vec![SettingsFolderRow {
@@ -440,6 +684,11 @@ fn main() {
     let theme_arg = args.next().unwrap_or_default();
     let scope_demo = theme_arg == "scope-demo" || args.next().is_some_and(|v| v == "scope-demo");
     let tool_demo = query == "tool-demo" || query == "tool-demo-arg";
+    let page_demo = matches!(
+        query.as_str(),
+        "page-json" | "page-diff" | "page-clipboard" | "page-windows"
+    );
+    let preview_height = if page_demo { 640 } else { HEIGHT };
     let empty = false;
     let actions_open = false;
 
@@ -450,7 +699,7 @@ fn main() {
     if !theme_arg.is_empty() && theme_arg != "scope-demo" {
         apply_named_theme(&ui.global::<Theme>(), &theme_arg);
     }
-    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    window.set_size(PhysicalSize::new(WIDTH, preview_height));
     if tool_demo {
         ui.set_active_tool_prefix("base64 ".into());
         ui.set_active_tool_label("base64".into());
@@ -485,6 +734,9 @@ fn main() {
                 active: false,
             },
         ])));
+    }
+    if page_demo {
+        apply_page_preview(&ui, &query);
     }
     if !query.is_empty() && !tool_demo {
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
@@ -580,7 +832,7 @@ fn main() {
     }
     ui.show().unwrap();
 
-    let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * HEIGHT) as usize];
+    let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * preview_height) as usize];
     let mut drawn = false;
     for _ in 0..4 {
         window.request_redraw();
@@ -590,10 +842,10 @@ fn main() {
     }
     assert!(drawn, "nothing was rendered");
 
-    let mut image = image::RgbaImage::new(WIDTH, HEIGHT);
+    let mut image = image::RgbaImage::new(WIDTH, preview_height);
     for (pixel, src) in image.pixels_mut().zip(buffer.iter()) {
         *pixel = image::Rgba([src.red, src.green, src.blue, src.alpha]);
     }
     image.save(&out).unwrap();
-    println!("wrote {} ({}x{})", out.display(), WIDTH, HEIGHT);
+    println!("wrote {} ({}x{})", out.display(), WIDTH, preview_height);
 }

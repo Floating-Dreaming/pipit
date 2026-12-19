@@ -1,26 +1,26 @@
 PIPIT-PLUGIN-V2
-# 深色液态玻璃主题插件示例：Nord Frost
+# 深色主题插件示例：Nord Frost
 # 安装：pipit plugin install plugins/examples/nord-frost.pipitpkg
 
 [plugin]
 id = com.pipit.theme.nord-frost
 name = 北欧冰霜 Nord Frost
-version = 1.0.0
+version = 1.1.0
 author = Pipit Example
-description = 北欧冷青蓝深色主题，搭配 iOS 26 液态玻璃折射描边
+description = 经典北欧冷灰蓝深色主题，高可读性与极细边线
 kind = theme
 runtime = declarative
 
 [theme]
 base = dark
-accent = #88C0D0
-panel_bg = #1B212CD4
-panel_bg_bottom = #121720E0
-sidebar_bg = #151A24B8
-card_bg = #FFFFFF16
-text_primary = #ECEFF4
-text_secondary = #AEB9CC
-border_color = #88C0D044
-glass_tint = #88C0D020
+accent = #7DD3FC
+panel_bg = #1C212BF8
+panel_bg_bottom = #161B23FC
+sidebar_bg = #161B24FF
+card_bg = #232A36FF
+text_primary = #EEF2F7
+text_secondary = #9EAAC0
+border_color = #88C0D028
+glass_tint = #88C0D012
 liquid_glass = true
-panel_radius = 22
+panel_radius = 16

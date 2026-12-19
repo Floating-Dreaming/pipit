@@ -94,6 +94,7 @@ pub struct PluginSettings {
     pub web_search: bool,
     pub clipboard: bool,
     pub clipboard_persist: bool,
+    pub clipboard_page: bool,
     pub windows: bool,
     pub processes: bool,
     pub system: bool,
@@ -111,6 +112,7 @@ impl Default for PluginSettings {
             web_search: true,
             clipboard: false,
             clipboard_persist: false,
+            clipboard_page: true,
             windows: true,
             processes: true,
             system: true,
@@ -186,9 +188,12 @@ pub struct AppSettings {
     pub display_mode: DisplayMode,
     pub color_mode: ColorMode,
     pub liquid_glass: bool,
+    pub frosted: bool,
+    pub shadow: bool,
     pub active_theme: String,
     pub single_click_open: bool,
     pub hide_on_focus_lost: bool,
+    pub preserve_session: bool,
     pub default_launch_behavior: LaunchBehavior,
     pub wechat_launch_behavior: LaunchBehavior,
     pub qq_launch_behavior: LaunchBehavior,
@@ -207,9 +212,12 @@ impl Default for AppSettings {
             display_mode: DisplayMode::Expanded,
             color_mode: ColorMode::Dark,
             liquid_glass: true,
+            frosted: true,
+            shadow: true,
             active_theme: "builtin.default".to_owned(),
             single_click_open: true,
             hide_on_focus_lost: true,
+            preserve_session: true,
             default_launch_behavior: LaunchBehavior::FocusExisting,
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::FocusExisting,
@@ -289,6 +297,16 @@ pub fn parse(text: &str) -> AppSettings {
                     settings.liquid_glass = flag;
                 }
             }
+            "appearance.frosted" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.frosted = flag;
+                }
+            }
+            "appearance.shadow" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.shadow = flag;
+                }
+            }
             "appearance.theme" => {
                 if !value.is_empty() && value.len() <= 64 {
                     settings.active_theme = value.to_owned();
@@ -317,6 +335,11 @@ pub fn parse(text: &str) -> AppSettings {
             "behavior.hide_on_focus_lost" => {
                 if let Some(flag) = parse_bool(value) {
                     settings.hide_on_focus_lost = flag;
+                }
+            }
+            "behavior.preserve_session" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.preserve_session = flag;
                 }
             }
             "suggestions.installed_apps" => {
@@ -395,6 +418,11 @@ pub fn parse(text: &str) -> AppSettings {
                     settings.plugins.clipboard_persist = flag;
                 }
             }
+            "plugin.clipboard_page" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.plugins.clipboard_page = flag;
+                }
+            }
             _ => {
                 if let Some(plugin_id) = key.strip_prefix("plugin.")
                     && let Some(id) = BuiltinPluginId::parse(plugin_id)
@@ -428,6 +456,8 @@ pub fn serialize(settings: &AppSettings) -> String {
         format!("ui.display_mode={}", settings.display_mode.as_str()),
         format!("appearance.color_mode={}", settings.color_mode.as_str()),
         format!("appearance.liquid_glass={}", settings.liquid_glass),
+        format!("appearance.frosted={}", settings.frosted),
+        format!("appearance.shadow={}", settings.shadow),
         format!("appearance.theme={}", settings.active_theme),
         format!(
             "apps.default_launch={}",
@@ -443,6 +473,7 @@ pub fn serialize(settings: &AppSettings) -> String {
             "behavior.hide_on_focus_lost={}",
             settings.hide_on_focus_lost
         ),
+        format!("behavior.preserve_session={}", settings.preserve_session),
         format!(
             "suggestions.installed_apps={}",
             settings.suggestions.installed_apps
@@ -513,6 +544,7 @@ pub fn serialize(settings: &AppSettings) -> String {
             "plugin.clipboard_persist={}",
             settings.plugins.clipboard_persist
         ),
+        format!("plugin.clipboard_page={}", settings.plugins.clipboard_page),
         format!(
             "plugin.builtin.windows={}",
             settings.plugins.is_enabled(BuiltinPluginId::Windows)
@@ -585,9 +617,12 @@ mod tests {
             display_mode: DisplayMode::Compact,
             color_mode: ColorMode::System,
             liquid_glass: false,
+            frosted: false,
+            shadow: false,
             active_theme: "builtin.liquid-ice".to_owned(),
             single_click_open: false,
             hide_on_focus_lost: false,
+            preserve_session: false,
             default_launch_behavior: LaunchBehavior::OpenNew,
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::OpenNew,
@@ -609,6 +644,7 @@ mod tests {
                 calculator: false,
                 clipboard: true,
                 clipboard_persist: true,
+                clipboard_page: false,
                 ..Default::default()
             },
             pinned_scopes: HashMap::from([

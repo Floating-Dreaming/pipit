@@ -29,7 +29,10 @@ pipit plugin install path\to\my-plugin.pipitpkg
 | `author` | 否 | 作者名称 |
 | `description` | 否 | 插件用途简介 |
 | `kind` | 否 | `command` / `theme` / `hybrid`（缺省自动推断） |
+| `icon` | 否 | 1–24 位小写字母/数字/`-` 组成的语义图标 token；缺省或未知时回退到内置图标或插件名首字符 |
 | `runtime` | 否 | 默认 `declarative`；`wasm` 待独立 `plugin-host` Wasmtime 工作进程上线后开放 |
+
+`icon` 推荐使用宿主内置语义 token：`app`、`file`、`folder`、`settings`、`system`、`power`、`clipboard`、`window`、`process`、`monitor`、`theme`、`theme-ice`、`theme-iris`、`theme-warm`、`calc`、`unit`、`convert`、`currency`、`web`、`link`、`command`、`code`、`about`、`qr`、`search`、`history`、`plugin`、`json`、`diff`。未声明 `icon` 时，主题包会按插件 ID 哈希分配一套主题图标，其它包使用 `plugin` 图标；声明了未知 token 时，界面回退显示插件名称首字符的圆角图标。
 
 ## 主题定义（`[theme]`）
 

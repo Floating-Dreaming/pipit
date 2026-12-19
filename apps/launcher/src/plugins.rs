@@ -59,6 +59,9 @@ pub struct PluginDescriptor {
     pub runtime_label: &'static str,
     pub keywords_label: &'static str,
     pub default_enabled: bool,
+    pub icon_kind: &'static str,
+    pub icon_text: &'static str,
+    pub accent: u8,
 }
 
 const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
@@ -69,6 +72,9 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置原生",
         keywords_label: "应用名 · 拼音首字母",
         default_enabled: true,
+        icon_kind: "app",
+        icon_text: "应",
+        accent: 0,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Files,
@@ -77,6 +83,9 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置原生",
         keywords_label: "文件名 · 扩展名",
         default_enabled: true,
+        icon_kind: "file",
+        icon_text: "文",
+        accent: 1,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Calculator,
@@ -85,22 +94,31 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置热路径",
         keywords_label: "= · 1+2*3 · sqrt(9)",
         default_enabled: true,
+        icon_kind: "calc",
+        icon_text: "=",
+        accent: 2,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Units,
         name: "单位换算",
-        description: "长度、质量、温度、数据、速度、时间与体积换算",
+        description: "长度、质量、温度、数据、速度、时间、体积与离线汇率换算",
         runtime_label: "内置热路径",
         keywords_label: "10 km to mi · 20C 转 华氏",
         default_enabled: true,
+        icon_kind: "currency",
+        icon_text: "汇",
+        accent: 3,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Transforms,
         name: "开发转换工具",
-        description: "Base64、URL 编解码、时间戳、UUID、哈希与二维码",
+        description: "Base64、URL 编解码、JSON、文本 Diff、时间戳、UUID、颜色与二维码",
         runtime_label: "内置热路径",
         keywords_label: "b64 · url · uuid · ts",
         default_enabled: true,
+        icon_kind: "code",
+        icon_text: "开",
+        accent: 4,
     },
     PluginDescriptor {
         id: BuiltinPluginId::WebSearch,
@@ -109,14 +127,20 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "声明式",
         keywords_label: "g · b · gh · yt · w · link",
         default_enabled: true,
+        icon_kind: "web",
+        icon_text: "网",
+        accent: 0,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Clipboard,
         name: "剪贴板历史",
-        description: "默认关闭；事件驱动记录文本并忽略敏感格式",
+        description: "默认关闭；事件驱动记录文本并忽略敏感格式，可配置二级页面入口",
         runtime_label: "原生监听",
         keywords_label: "clip · 剪贴板",
         default_enabled: false,
+        icon_kind: "clipboard",
+        icon_text: "剪",
+        accent: 4,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Windows,
@@ -125,6 +149,9 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置原生",
         keywords_label: "win · maximize · left",
         default_enabled: true,
+        icon_kind: "window",
+        icon_text: "窗",
+        accent: 5,
     },
     PluginDescriptor {
         id: BuiltinPluginId::Processes,
@@ -133,6 +160,9 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置原生",
         keywords_label: "kill · process",
         default_enabled: true,
+        icon_kind: "process",
+        icon_text: "进",
+        accent: 1,
     },
     PluginDescriptor {
         id: BuiltinPluginId::System,
@@ -141,6 +171,9 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
         runtime_label: "内置原生",
         keywords_label: "锁屏 · 回收站 · 电源",
         default_enabled: true,
+        icon_kind: "system",
+        icon_text: "系",
+        accent: 2,
     },
 ];
 
@@ -158,6 +191,9 @@ pub fn builtin_plugins() -> Vec<PluginDescriptor> {
             runtime_label: spec.runtime_label,
             keywords_label: spec.keywords_label,
             default_enabled: spec.default_enabled,
+            icon_kind: "settings",
+            icon_text: "设",
+            accent: 1,
         });
     }
     plugins

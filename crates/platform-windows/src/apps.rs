@@ -25,6 +25,7 @@ const MAX_DIRECTORIES: usize = 2_048;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_ENTRIES_PER_DIRECTORY: usize = 2_000;
 const MAX_URL_BYTES: usize = 2_048;
+const MAX_SHORTCUT_BYTES: u64 = 256 * 1024;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -63,6 +64,9 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("path does not exist".to_owned());
     }
+    if shortcut_target_missing(path) {
+        return Err("shortcut target does not exist".to_owned());
+    }
 
     #[cfg(windows)]
     {
@@ -98,6 +102,9 @@ pub fn open_path_as_admin(path: &Path) -> Result<(), String> {
     validate_open_path_syntax(path)?;
     if !path.exists() {
         return Err("path does not exist".to_owned());
+    }
+    if shortcut_target_missing(path) {
+        return Err("shortcut target does not exist".to_owned());
     }
 
     #[cfg(windows)]
@@ -324,6 +331,241 @@ fn is_shortcut_path(path: &Path) -> bool {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("lnk") || extension.eq_ignore_ascii_case("url")
         })
+}
+
+/// Best-effort check whether an existing `.lnk` or `.url` shortcut points to a
+/// local target that no longer exists.
+///
+/// Returns `false` when the target cannot be determined (for example UWP
+/// shortcuts, network links, or URLs with a non-file scheme), so the shell
+/// still gets the chance to open it.
+pub fn shortcut_target_missing(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SHORTCUT_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let target = if extension.eq_ignore_ascii_case("lnk") {
+        lnk_local_target(&bytes)
+    } else if extension.eq_ignore_ascii_case("url") {
+        url_shortcut_target(&bytes)
+    } else {
+        None
+    };
+    target.is_some_and(|target| !target.exists())
+}
+
+const SHELL_LINK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const SHELL_LINK_HEADER_SIZE: usize = 0x4C;
+
+fn lnk_local_target(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    if bytes.len() < SHELL_LINK_HEADER_SIZE {
+        return None;
+    }
+    let header_size = read_u32_le(bytes, 0)? as usize;
+    if header_size != SHELL_LINK_HEADER_SIZE || bytes.get(4..20)? != SHELL_LINK_CLSID.as_slice() {
+        return None;
+    }
+    let flags = read_u32_le(bytes, 20)?;
+    let mut offset = SHELL_LINK_HEADER_SIZE;
+    if flags & 0x01 != 0 {
+        let id_list_size = read_u16_le(bytes, offset)? as usize;
+        offset = offset.checked_add(2)?.checked_add(id_list_size)?;
+    }
+    if flags & 0x02 == 0 {
+        return None;
+    }
+    let info_start = offset;
+    let info_size = read_u32_le(bytes, info_start)? as usize;
+    if info_size < 0x1C {
+        return None;
+    }
+    let info_end = info_start.checked_add(info_size)?;
+    if info_end > bytes.len() {
+        return None;
+    }
+    let info_header_size = read_u32_le(bytes, info_start + 4)? as usize;
+    if info_header_size < 0x1C {
+        return None;
+    }
+    let info_flags = read_u32_le(bytes, info_start + 8)?;
+    if info_flags & 0x01 == 0 {
+        return None;
+    }
+    let area = &bytes[info_start..info_end];
+
+    let mut target = None;
+    if info_header_size >= 0x24 {
+        let base_offset = read_u32_le(area, 0x1C).unwrap_or(0) as usize;
+        let suffix_offset = read_u32_le(area, 0x20).unwrap_or(0) as usize;
+        if base_offset != 0
+            && suffix_offset != 0
+            && let (Some(base), Some(suffix)) = (
+                read_utf16_z(area, base_offset),
+                read_utf16_z(area, suffix_offset),
+            )
+        {
+            target = join_shortcut_target(base, suffix);
+        }
+    }
+    if target.is_none() {
+        let base_offset = read_u32_le(area, 0x10)? as usize;
+        let suffix_offset = read_u32_le(area, 0x18)? as usize;
+        if base_offset == 0 {
+            return None;
+        }
+        let base = read_ascii_z(area, base_offset)?;
+        let suffix = if suffix_offset == 0 {
+            String::new()
+        } else {
+            read_ascii_z(area, suffix_offset)?
+        };
+        target = join_shortcut_target(base, suffix);
+    }
+    target
+}
+
+fn join_shortcut_target(base: String, suffix: String) -> Option<std::path::PathBuf> {
+    let combined = format!("{base}{suffix}");
+    let trimmed = combined.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('%')
+        || trimmed.chars().any(char::is_control)
+        || !looks_like_absolute_local_path(trimmed)
+    {
+        return None;
+    }
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+fn looks_like_absolute_local_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = value.starts_with(r"\\") && !value.starts_with(r"\\.\");
+    drive_absolute || unc
+}
+
+fn url_shortcut_target(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode_utf16_le(&bytes[2..])
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("URL") {
+            continue;
+        }
+        let value = value.trim();
+        if value.len() >= 5 && value[..5].eq_ignore_ascii_case("file:") {
+            return file_url_to_path(&value[5..]);
+        }
+        if looks_like_absolute_local_path(value) {
+            return Some(std::path::PathBuf::from(value));
+        }
+        return None;
+    }
+    None
+}
+
+fn file_url_to_path(rest: &str) -> Option<std::path::PathBuf> {
+    let decoded = percent_decode(rest)?;
+    let mut path = decoded.replace('/', "\\");
+    if let Some(stripped) = path.strip_prefix(r"\\localhost\") {
+        path = stripped.to_owned();
+    } else if let Some(stripped) = path.strip_prefix(r"\\\") {
+        path = stripped.to_owned();
+    }
+    looks_like_absolute_local_path(&path).then(|| std::path::PathBuf::from(path))
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            output.push((high << 4) | low);
+            index += 3;
+        } else {
+            output.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_ascii_z(bytes: &[u8], offset: usize) -> Option<String> {
+    let tail = bytes.get(offset..)?;
+    let end = tail.iter().position(|&byte| byte == 0)?;
+    let slice = &tail[..end];
+    if slice.is_empty() {
+        return Some(String::new());
+    }
+    if slice.iter().any(|&byte| byte >= 0x80) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok().map(str::to_owned)
+}
+
+fn read_utf16_z(bytes: &[u8], offset: usize) -> Option<String> {
+    let tail = bytes.get(offset..)?;
+    let mut units = Vec::new();
+    let mut index = 0;
+    while index + 1 < tail.len() {
+        let unit = u16::from_le_bytes([tail[index], tail[index + 1]]);
+        if unit == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
+        index += 2;
+    }
+    None
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> String {
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect::<Vec<_>>();
+    String::from_utf16_lossy(&units)
 }
 
 fn should_skip_shortcut(name: &str) -> bool {
@@ -781,5 +1023,160 @@ mod tests {
             assert!(validate_open_path_syntax(Path::new("/opt/apps/App.lnk")).is_ok());
             assert!(validate_open_path_syntax(Path::new("relative/App.lnk")).is_err());
         }
+    }
+
+    fn synthetic_lnk(ansi_base: &str, ansi_suffix: &str, unicode: Option<(&str, &str)>) -> Vec<u8> {
+        let mut header = vec![0u8; SHELL_LINK_HEADER_SIZE];
+        header[0..4].copy_from_slice(&(SHELL_LINK_HEADER_SIZE as u32).to_le_bytes());
+        header[4..20].copy_from_slice(&SHELL_LINK_CLSID);
+        header[20..24].copy_from_slice(&0x02u32.to_le_bytes());
+
+        let info_header_size: u32 = if unicode.is_some() { 0x24 } else { 0x1C };
+        let base_offset = info_header_size as usize;
+        let suffix_offset = base_offset + ansi_base.len() + 1;
+        let ansi_len = ansi_base.len() + 1 + ansi_suffix.len() + 1;
+        let mut info_tail = Vec::new();
+        info_tail.extend_from_slice(ansi_base.as_bytes());
+        info_tail.push(0);
+        info_tail.extend_from_slice(ansi_suffix.as_bytes());
+        info_tail.push(0);
+
+        let (unicode_base_offset, unicode_suffix_offset) = if let Some((base, suffix)) = unicode {
+            let base_pos = base_offset + ansi_len;
+            let suffix_pos = base_pos + base.encode_utf16().count() * 2 + 2;
+            for unit in base.encode_utf16().chain(std::iter::once(0)) {
+                info_tail.extend_from_slice(&unit.to_le_bytes());
+            }
+            for unit in suffix.encode_utf16().chain(std::iter::once(0)) {
+                info_tail.extend_from_slice(&unit.to_le_bytes());
+            }
+            (base_pos as u32, suffix_pos as u32)
+        } else {
+            (0, 0)
+        };
+
+        let info_size = info_header_size as usize + info_tail.len();
+        let mut info = Vec::with_capacity(info_size);
+        info.extend_from_slice(&(info_size as u32).to_le_bytes());
+        info.extend_from_slice(&info_header_size.to_le_bytes());
+        info.extend_from_slice(&0x01u32.to_le_bytes());
+        info.extend_from_slice(&(info_header_size).to_le_bytes());
+        info.extend_from_slice(&(base_offset as u32).to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&(suffix_offset as u32).to_le_bytes());
+        if unicode.is_some() {
+            info.extend_from_slice(&unicode_base_offset.to_le_bytes());
+            info.extend_from_slice(&unicode_suffix_offset.to_le_bytes());
+        }
+        info.extend_from_slice(&info_tail);
+
+        header.extend_from_slice(&info);
+        header
+    }
+
+    #[test]
+    fn lnk_parser_reads_local_target_from_link_info() {
+        let plain = synthetic_lnk(r"C:\apps\Demo.exe", "", None);
+        assert_eq!(
+            lnk_local_target(&plain),
+            Some(std::path::PathBuf::from(r"C:\apps\Demo.exe"))
+        );
+
+        let with_suffix = synthetic_lnk(r"C:\apps", r"\Demo.exe", None);
+        assert_eq!(
+            lnk_local_target(&with_suffix),
+            Some(std::path::PathBuf::from(r"C:\apps\Demo.exe"))
+        );
+
+        let unicode = synthetic_lnk(r"C:\fallback\app.exe", "", Some((r"C:\应用\工具.exe", "")));
+        assert_eq!(
+            lnk_local_target(&unicode),
+            Some(std::path::PathBuf::from(r"C:\应用\工具.exe"))
+        );
+
+        assert_eq!(lnk_local_target(b"not a shell link"), None);
+        let mut no_link_info = synthetic_lnk(r"C:\apps\Demo.exe", "", None);
+        no_link_info[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(lnk_local_target(&no_link_info), None);
+        let mut gbk_base = synthetic_lnk(r"C:\apps\Demo.exe", "", None);
+        let gbk_pos = gbk_base.len() - r"C:\apps\Demo.exe".len() - 2;
+        gbk_base[gbk_pos] = 0xB2;
+        gbk_base[gbk_pos + 1] = 0xE2;
+        assert_eq!(lnk_local_target(&gbk_base), None);
+    }
+
+    #[test]
+    fn url_parser_handles_local_file_urls_and_ignores_web_urls() {
+        assert_eq!(
+            url_shortcut_target(
+                b"[InternetShortcut]\r\nURL=file:///C:/Users/Yang/Desktop/demo%20file.txt\r\n"
+            ),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Yang\Desktop\demo file.txt"
+            ))
+        );
+        assert_eq!(
+            url_shortcut_target(b"URL=file://localhost/C:/tools/app.exe\n"),
+            Some(std::path::PathBuf::from(r"C:\tools\app.exe"))
+        );
+        assert_eq!(
+            url_shortcut_target(b"URL=C:\\tools\\app.exe\n"),
+            Some(std::path::PathBuf::from(r"C:\tools\app.exe"))
+        );
+        assert_eq!(
+            url_shortcut_target(b"[InternetShortcut]\nURL=https://example.com\n"),
+            None
+        );
+        assert_eq!(
+            url_shortcut_target("URL=file:///C:/应用/工具.exe".as_bytes()),
+            Some(std::path::PathBuf::from(r"C:\应用\工具.exe"))
+        );
+    }
+
+    #[test]
+    fn shortcut_target_missing_detects_dead_targets_only_for_existing_shortcuts() {
+        let unique = format!(
+            "pipit-shortcut-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let directory = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&directory).unwrap();
+
+        let dead_lnk = directory.join("dead.lnk");
+        fs::write(
+            &dead_lnk,
+            synthetic_lnk(r"C:\pipit-missing\ghost.exe", "", None),
+        )
+        .unwrap();
+        assert!(shortcut_target_missing(&dead_lnk));
+
+        let dead_url = directory.join("dead.url");
+        fs::write(
+            &dead_url,
+            b"[InternetShortcut]\r\nURL=C:\\pipit-missing\\ghost.exe\r\n",
+        )
+        .unwrap();
+        assert!(shortcut_target_missing(&dead_url));
+
+        let live_url = directory.join("live.url");
+        fs::write(
+            &live_url,
+            b"[InternetShortcut]\r\nURL=https://example.com\r\n",
+        )
+        .unwrap();
+        assert!(!shortcut_target_missing(&live_url));
+
+        let text = directory.join("notes.txt");
+        fs::write(
+            &text,
+            synthetic_lnk(r"C:\pipit-missing\ghost.exe", "", None),
+        )
+        .unwrap();
+        assert!(!shortcut_target_missing(&text));
+        assert!(!shortcut_target_missing(&directory.join("missing.lnk")));
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

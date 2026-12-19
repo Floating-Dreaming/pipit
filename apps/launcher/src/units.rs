@@ -24,12 +24,19 @@ pub fn convert(query: &str) -> Option<Conversion> {
     }
 
     let normalized = normalize_query(input);
-    let (value, remainder) = parse_number_prefix(&normalized)?;
+    let (leading_currency, numeric_input) = match split_leading_currency(&normalized) {
+        Some((currency, rest)) => (Some(currency), rest),
+        None => (None, normalized.as_str()),
+    };
+    let (value, remainder) = parse_number_prefix(numeric_input)?;
     if !value.is_finite() || value == 0.0 || value.abs() > MAX_ABS_VALUE {
         return None;
     }
 
-    let (source, target) = split_conversion(remainder)?;
+    let (source, target) = match leading_currency {
+        Some(currency) => split_prefixed_conversion(remainder, currency)?,
+        None => split_conversion(remainder)?,
+    };
     if source.dimension() != target.dimension() {
         return None;
     }
@@ -42,7 +49,10 @@ pub fn convert(query: &str) -> Option<Conversion> {
     let value_text = format_number(value)?;
     let result_text = format_number(converted)?;
     let output = format!("{result_text} {}", target.display());
-    let detail = format!("{value_text} {} = {output}", source.display());
+    let mut detail = format!("{value_text} {} = {output}", source.display());
+    if source.dimension() == Dimension::Currency {
+        detail.push_str(" · ECB 参考汇率 2026-12-18 快照 · 非实时交易价");
+    }
 
     Some(Conversion {
         input: input.to_owned(),
@@ -132,6 +142,32 @@ fn parse_number_prefix(input: &str) -> Option<(f64, &str)> {
 
     let value = number_text.parse::<f64>().ok()?;
     Some((value, input.get(end..)?))
+}
+
+fn split_leading_currency(input: &str) -> Option<(UnitId, &str)> {
+    let first = input.chars().next()?;
+    if !matches!(first, '$' | '€' | '£' | '¥' | '￥' | '₺' | '₹' | '₩') {
+        return None;
+    }
+    let source = parse_unit(&first.to_string())?;
+    Some((source, input.get(first.len_utf8()..)?))
+}
+
+fn split_prefixed_conversion(remainder: &str, source: UnitId) -> Option<(UnitId, UnitId)> {
+    let remainder = remainder.trim();
+    for (start, end) in connector_spans(remainder) {
+        if start != 0 {
+            continue;
+        }
+        let right = remainder.get(end..)?.trim();
+        let Some(target) = parse_unit(right) else {
+            continue;
+        };
+        if source.dimension() == target.dimension() {
+            return Some((source, target));
+        }
+    }
+    None
 }
 
 fn split_conversion(remainder: &str) -> Option<(UnitId, UnitId)> {
@@ -232,6 +268,149 @@ enum Dimension {
     Speed,
     Time,
     Volume,
+    Currency,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CurrencyCode {
+    Eur,
+    Usd,
+    Jpy,
+    Czk,
+    Dkk,
+    Gbp,
+    Huf,
+    Pln,
+    Ron,
+    Sek,
+    Chf,
+    Isk,
+    Nok,
+    Try,
+    Aud,
+    Brl,
+    Cad,
+    Cny,
+    Hkd,
+    Idr,
+    Ils,
+    Inr,
+    Krw,
+    Mxn,
+    Myr,
+    Nzd,
+    Php,
+    Sgd,
+    Thb,
+    Zar,
+}
+
+impl CurrencyCode {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Eur => "EUR",
+            Self::Usd => "USD",
+            Self::Jpy => "JPY",
+            Self::Czk => "CZK",
+            Self::Dkk => "DKK",
+            Self::Gbp => "GBP",
+            Self::Huf => "HUF",
+            Self::Pln => "PLN",
+            Self::Ron => "RON",
+            Self::Sek => "SEK",
+            Self::Chf => "CHF",
+            Self::Isk => "ISK",
+            Self::Nok => "NOK",
+            Self::Try => "TRY",
+            Self::Aud => "AUD",
+            Self::Brl => "BRL",
+            Self::Cad => "CAD",
+            Self::Cny => "CNY",
+            Self::Hkd => "HKD",
+            Self::Idr => "IDR",
+            Self::Ils => "ILS",
+            Self::Inr => "INR",
+            Self::Krw => "KRW",
+            Self::Mxn => "MXN",
+            Self::Myr => "MYR",
+            Self::Nzd => "NZD",
+            Self::Php => "PHP",
+            Self::Sgd => "SGD",
+            Self::Thb => "THB",
+            Self::Zar => "ZAR",
+        }
+    }
+
+    fn per_eur(self) -> f64 {
+        match self {
+            Self::Eur => 1.0,
+            Self::Usd => 1.0704,
+            Self::Jpy => 172.87,
+            Self::Czk => 24.500,
+            Self::Dkk => 7.4756,
+            Self::Gbp => 0.83648,
+            Self::Huf => 365.70,
+            Self::Pln => 4.4383,
+            Self::Ron => 5.3497,
+            Self::Sek => 11.2830,
+            Self::Chf => 0.9293,
+            Self::Isk => 136.40,
+            Self::Nok => 10.7000,
+            Self::Try => 55.0372,
+            Self::Aud => 1.6548,
+            Self::Brl => 6.0752,
+            Self::Cad => 1.5453,
+            Self::Cny => 7.1757,
+            Self::Hkd => 8.3868,
+            Self::Idr => 19717.36,
+            Self::Ils => 3.5508,
+            Self::Inr => 98.8130,
+            Self::Krw => 1439.74,
+            Self::Mxn => 21.3959,
+            Self::Myr => 4.4807,
+            Self::Nzd => 1.9989,
+            Self::Php => 68.660,
+            Self::Sgd => 1.3933,
+            Self::Thb => 36.608,
+            Self::Zar => 18.9676,
+        }
+    }
+
+    fn from_alias(key: &str) -> Option<Self> {
+        Some(match key {
+            "eur" | "€" | "欧元" => Self::Eur,
+            "usd" | "$" | "美元" | "美金" | "刀" => Self::Usd,
+            "jpy" | "日元" | "日圆" => Self::Jpy,
+            "czk" | "捷克克朗" => Self::Czk,
+            "dkk" | "丹麦克朗" => Self::Dkk,
+            "gbp" | "£" | "英镑" => Self::Gbp,
+            "huf" | "匈牙利福林" => Self::Huf,
+            "pln" | "波兰兹罗提" => Self::Pln,
+            "ron" | "罗马尼亚列伊" => Self::Ron,
+            "sek" | "瑞典克朗" => Self::Sek,
+            "chf" | "瑞士法郎" | "瑞郎" => Self::Chf,
+            "isk" | "冰岛克朗" => Self::Isk,
+            "nok" | "挪威克朗" => Self::Nok,
+            "try" | "₺" | "土耳其里拉" | "里拉" => Self::Try,
+            "aud" | "澳元" | "澳币" => Self::Aud,
+            "brl" | "巴西雷亚尔" | "雷亚尔" => Self::Brl,
+            "cad" | "加元" | "加币" | "加拿大元" => Self::Cad,
+            "cny" | "rmb" | "¥" | "￥" | "人民币" | "元" => Self::Cny,
+            "hkd" | "港币" | "港元" => Self::Hkd,
+            "idr" | "印尼盾" | "印度尼西亚盾" => Self::Idr,
+            "ils" | "以色列谢克尔" | "谢克尔" => Self::Ils,
+            "inr" | "₹" | "印度卢比" => Self::Inr,
+            "krw" | "₩" | "韩元" | "韩币" => Self::Krw,
+            "mxn" | "墨西哥比索" => Self::Mxn,
+            "myr" | "马来西亚林吉特" | "马币" => Self::Myr,
+            "nzd" | "新西兰元" | "纽币" => Self::Nzd,
+            "php" | "菲律宾比索" => Self::Php,
+            "sgd" | "新加坡元" | "新币" => Self::Sgd,
+            "thb" | "泰铢" => Self::Thb,
+            "zar" | "南非兰特" => Self::Zar,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +451,7 @@ enum UnitId {
     Milliliter,
     Liter,
     GallonUs,
+    Currency(CurrencyCode),
 }
 
 impl UnitId {
@@ -294,6 +474,7 @@ impl UnitId {
             }
             Self::Second | Self::Minute | Self::Hour | Self::Day => Dimension::Time,
             Self::Milliliter | Self::Liter | Self::GallonUs => Dimension::Volume,
+            Self::Currency(_) => Dimension::Currency,
         }
     }
 
@@ -326,6 +507,7 @@ impl UnitId {
             Self::Liter => 1.0,
             Self::GallonUs => 3.785_411_784,
             Self::Celsius | Self::Fahrenheit | Self::Kelvin => 1.0,
+            Self::Currency(code) => 1.0 / code.per_eur(),
         }
     }
 
@@ -360,6 +542,7 @@ impl UnitId {
             Self::Milliliter => "ml",
             Self::Liter => "L",
             Self::GallonUs => "gal",
+            Self::Currency(code) => code.code(),
         }
     }
 
@@ -409,7 +592,7 @@ fn parse_unit(text: &str) -> Option<UnitId> {
         "gal" | "gallon" | "gallons" | "usgal" | "us-gallon" | "加仑" | "美制加仑" | "美加仑" => {
             UnitId::GallonUs
         }
-        _ => return None,
+        other => UnitId::Currency(CurrencyCode::from_alias(other)?),
     })
 }
 
@@ -670,5 +853,21 @@ mod tests {
         assert_eq!(convert("1 L to kg"), None);
         assert_eq!(convert("1 hour to km"), None);
         assert_eq!(convert("1 MB to m/s"), None);
+        assert_eq!(convert("1 USD to km"), None);
+    }
+
+    #[test]
+    fn converts_currencies_with_offline_ecb_snapshot() {
+        assert_eq!(output("100 USD to CNY").as_deref(), Some("670.3756 CNY"));
+        assert_eq!(
+            output("100 美元 转 人民币").as_deref(),
+            Some("670.3756 CNY")
+        );
+        assert_eq!(output("100 EUR to JPY").as_deref(), Some("17287 JPY"));
+        assert_eq!(output("$100 to ¥").as_deref(), Some("670.3756 CNY"));
+        let conversion = convert("100 usd to cny").unwrap();
+        assert!(conversion.detail.contains("ECB 参考汇率"));
+        assert!(conversion.detail.contains("非实时交易价"));
+        assert_eq!(convert("100 USD to XYZ"), None);
     }
 }

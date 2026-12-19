@@ -8,7 +8,7 @@ export component SemanticIcon inherits Rectangle {
 
     width: size;
     height: size;
-    border-radius: max(6px, size * 0.26);
+    border-radius: max(5px, size * 0.24);
     property <color> base-fg: root.kind == "folder"
         ? (Theme.is-light ? #b45309 : #f4be64)
         : root.kind == "file" || root.kind == "content"
@@ -35,6 +35,22 @@ export component SemanticIcon inherits Rectangle {
                                                     ? (Theme.is-light ? #2563eb : #85b2ff)
                                                     : root.kind == "app"
                                                         ? (Theme.is-light ? #3730a3 : #9cb4ff)
+                                                    : root.kind == "plugin"
+                                                        ? (Theme.is-light ? #6d28d9 : #c4b5fd)
+                                                        : root.kind == "json" || root.kind == "code"
+                                                            ? (Theme.is-light ? #0f766e : #7dd3c7)
+                                                            : root.kind == "diff"
+                                                                ? (Theme.is-light ? #be185d : #f9a8d4)
+                                                                : root.kind == "currency"
+                                                                    ? (Theme.is-light ? #a16207 : #f7cf6b)
+                                                                    : root.kind == "theme-ice"
+                                                                        ? (Theme.is-light ? #0284c7 : #70d4fa)
+                                                                        : root.kind == "theme-iris"
+                                                                            ? (Theme.is-light ? #7c3aed : #b7a4ff)
+                                                                            : root.kind == "theme-warm"
+                                                                                ? (Theme.is-light ? #b45309 : #f5bd72)
+                                                                                : root.kind == "search" || root.kind == "history"
+                                                                                    ? (Theme.is-light ? #475569 : #b9c3d6)
                                                         : accent == 0
                                                             ? (Theme.is-light ? #1d4ed8 : #85b2ff)
                                                             : accent == 1
@@ -48,7 +64,19 @@ export component SemanticIcon inherits Rectangle {
                                                                             : (Theme.is-light ? #0e7490 : #86dcea);
 
     background: root.base-fg.with-alpha(Theme.is-light ? 0.13 : 0.16);
+    border-width: 1px;
+    border-color: root.base-fg.with-alpha(Theme.is-light ? 0.15 : 0.18);
     property <color> fg: root.base-fg;
+    property <bool> known-kind: root.kind == "folder" || root.kind == "file" || root.kind == "content"
+        || root.kind == "app" || root.kind == "settings" || root.kind == "system"
+        || root.kind == "power" || root.kind == "clipboard" || root.kind == "window"
+        || root.kind == "process" || root.kind == "monitor" || root.kind == "theme"
+        || root.kind == "theme-ice" || root.kind == "theme-iris" || root.kind == "theme-warm"
+        || root.kind == "calc" || root.kind == "unit" || root.kind == "convert"
+        || root.kind == "currency" || root.kind == "web" || root.kind == "link"
+        || root.kind == "command" || root.kind == "code" || root.kind == "about"
+        || root.kind == "qr" || root.kind == "search" || root.kind == "history"
+        || root.kind == "plugin" || root.kind == "json" || root.kind == "diff";
 
     // Folder icon
     if root.kind == "folder" : Path {
@@ -190,7 +218,7 @@ export component SemanticIcon inherits Rectangle {
     }
 
     // Theme / Palette icon
-    if root.kind == "theme" : Path {
+    if root.kind == "theme" || root.kind == "theme-ice" || root.kind == "theme-iris" || root.kind == "theme-warm" : Path {
         x: root.size * 0.2;
         y: root.size * 0.2;
         width: root.size * 0.6;
@@ -201,6 +229,99 @@ export component SemanticIcon inherits Rectangle {
         fill: root.fg.with-alpha(0.18);
         stroke: root.fg;
         stroke-width: 1.6px;
+        stroke-line-join: round;
+    }
+
+    // Search / history icon
+    if root.kind == "search" || root.kind == "history" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 10.5 4 A 6.5 6.5 0 1 0 10.5 17 A 6.5 6.5 0 1 0 10.5 4 Z M 15.5 15.5 L 20.5 20.5";
+        fill: transparent;
+        stroke: root.fg;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+    }
+
+    // Plugin / package icon
+    if root.kind == "plugin" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 8 3.5 L 12 3.5 L 12 6.5 C 12 7.7 13.3 7.7 13.3 6.5 C 13.3 5.2 14.5 4.6 15.6 5.4 C 16.7 6.2 16.7 7.8 15.6 8.6 L 15.5 8.8 L 20 8.8 L 20 13 L 17.2 13 C 16 13 16 14.2 17.2 14.2 C 18.5 14.2 19 15.5 18.2 16.5 C 17.4 17.6 15.8 17.6 15 16.5 L 14.7 16.2 L 14.7 20.5 L 4 20.5 L 4 9.5 L 7.2 9.5 C 8.4 9.5 8.4 8.2 7.2 8.2 C 5.9 8.2 5.4 7 6.2 5.9 C 7 4.8 8.6 4.8 9.4 5.9 L 9.7 6.2 L 9.7 4.2";
+        fill: root.fg.with-alpha(0.16);
+        stroke: root.fg;
+        stroke-width: 1.6px;
+        stroke-line-join: round;
+    }
+
+    // JSON braces icon
+    if root.kind == "json" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 8.5 4 C 6.8 4 6.2 5 6.2 6.6 L 6.2 9.3 C 6.2 10.6 5.4 11.4 4 12 C 5.4 12.6 6.2 13.4 6.2 14.7 L 6.2 17.4 C 6.2 19 6.8 20 8.5 20 M 15.5 4 C 17.2 4 17.8 5 17.8 6.6 L 17.8 9.3 C 17.8 10.6 18.6 11.4 20 12 C 18.6 12.6 17.8 13.4 17.8 14.7 L 17.8 17.4 C 17.8 19 17.2 20 15.5 20 M 10 8.5 L 10 8.9 M 14 12 L 14 12.4 M 10 15.5 L 10 15.9";
+        fill: transparent;
+        stroke: root.fg;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+
+    // Diff icon
+    if root.kind == "diff" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 4 5 L 10 5 M 4 9 L 10 9 M 4 15 L 10 15 M 4 19 L 10 19 M 14 5 L 20 5 M 14 9 L 20 9 M 14 15 L 20 15 M 14 19 L 20 19 M 12 3 L 12 12 M 12 12 L 9.5 9.5 M 12 12 L 14.5 9.5 M 12 21 L 12 12";
+        fill: transparent;
+        stroke: root.fg;
+        stroke-width: 1.7px;
+        stroke-line-cap: round;
+    }
+
+    // Currency icon
+    if root.kind == "currency" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 8 7.5 L 12 12.5 L 16 7.5 M 12 12.5 L 12 17.5 M 8.5 12.5 L 15.5 12.5 M 8.5 15.5 L 15.5 15.5";
+        fill: transparent;
+        stroke: root.fg;
+        stroke-width: 1.7px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+
+    // Code icon
+    if root.kind == "code" : Path {
+        x: root.size * 0.2;
+        y: root.size * 0.2;
+        width: root.size * 0.6;
+        height: root.size * 0.6;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 8 7 L 3 12 L 8 17 M 16 7 L 21 12 L 16 17 M 13.5 5 L 10.5 19";
+        fill: transparent;
+        stroke: root.fg;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
         stroke-line-join: round;
     }
 
@@ -312,8 +433,8 @@ export component SemanticIcon inherits Rectangle {
         stroke-line-join: round;
     }
 
-    // Fallback text only when no semantic kind matched
-    if root.kind == "" : Text {
+    // Fallback text for empty or unknown semantic kinds
+    if !root.known-kind : Text {
         text: root.fallback-label;
         color: root.fg;
         font-family: "Segoe UI Variable Text";

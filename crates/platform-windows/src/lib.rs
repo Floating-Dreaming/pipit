@@ -770,6 +770,40 @@ mod windows {
         (!path.is_empty()).then(|| std::path::PathBuf::from(path))
     }
 
+    /// Opens the native Windows file picker for a plain text file.
+    pub fn pick_text_file(title: &str) -> Option<std::path::PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let mut file_buf = vec![0u16; 1024];
+        let filter: Vec<u16> = "文本与代码文件 (*.txt;*.md;*.json;*.rs;*.py;*.js;*.ts;*.toml;*.log)\0*.txt;*.md;*.json;*.rs;*.py;*.js;*.ts;*.toml;*.log\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = wide_null(title);
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..OPENFILENAMEW::default()
+        };
+        // SAFETY: All pointers in OPENFILENAMEW refer to live buffers that outlive the
+        // synchronous GetOpenFileNameW call, and lStructSize matches OPENFILENAMEW.
+        let ok = unsafe { GetOpenFileNameW(&raw mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..end]);
+        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+    }
+
     /// Best-effort foreground activation for a Win32 window handle.
     pub fn activate_window(hwnd: isize) {
         if hwnd == 0 {
@@ -979,7 +1013,8 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{
     GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
-    register, register_bindings, register_spec, shell_open, system_uses_light_theme,
+    pick_text_file, register, register_bindings, register_spec, shell_open,
+    system_uses_light_theme,
 };
 
 #[cfg(not(windows))]
@@ -1047,17 +1082,22 @@ mod stub {
     pub fn pick_pipitpkg_file() -> Option<std::path::PathBuf> {
         None
     }
+
+    pub fn pick_text_file(_title: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 #[cfg(not(windows))]
 pub use stub::{
     GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
-    register, register_bindings, register_spec, shell_open, system_uses_light_theme,
+    pick_text_file, register, register_bindings, register_spec, shell_open,
+    system_uses_light_theme,
 };
 
 pub use apps::{
     InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,
-    reveal_path, scan_installed_apps,
+    reveal_path, scan_installed_apps, shortcut_target_missing,
 };
 pub use clipboard::{ClipboardText, ClipboardWatcher, start as start_clipboard_watcher};
 pub use clipboard_store::{
