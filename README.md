@@ -6,7 +6,7 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 
 ## 当前版本
 
-当前是 **v0.1 本地可用版**，已在本机完成安装与实测。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.2.0**，Windows 11 x64 本地可用版。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -14,6 +14,8 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 - 中文拼音与首字母搜索：`wx` 匹配“微信”，`jsb` 匹配“打开记事本”；应用与系统命令优先于同名缓存文件。
 - `Alt + Space` 在任意应用中显示或隐藏；失焦自动隐藏。
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；重复启动会唤醒已有实例，不会产生第二个进程。
+- 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
+- 支持声明式与 WASM 动态插件：`.pipitpkg` v3、ZIP 内图标、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行。
 - 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
 - 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
 - 提供 `cargo run -p pipit-ui --example render_preview -- <out.png>` 离屏渲染工具，便于无桌面时检查界面像素。
@@ -33,6 +35,9 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 | 系统与文件夹 | Windows 设置各页、记事本、计算器、资源管理器、PowerShell、任务管理器、控制面板、下载/文档/桌面；清空回收站、睡眠、重启、关机、注销 |
 | 常用度 | 只保存条目标识、次数和时间到 `%LOCALAPPDATA%\Pipit\frecency.tsv`，不保存查询文本 |
 | 托盘与单实例 | 隐藏后保持热键监听；托盘可显示或退出；再次启动只唤醒已有窗口 |
+| 插件与主题 | 声明式/主题/混合 `.pipitpkg`（v1 兼容、v2、v3），支持类型化配置（含 DPAPI 加密密钥）、多动作、宿主渲染页面、作用域与主题覆写；统一插件中心管理内置与第三方插件 |
+| WASM 动态插件 | 独立 `pipit-plugin-host.exe` + wasmi 运行时；权限代理限制网络白名单、KV 存储、通知与剪贴板写入；燃料/内存限额、超时强杀、空闲 30 秒回收与熔断；Rust SDK 与 WIT 定义位于 `sdk/rust`、`wit/` |
+| 系统集成 | 当前用户开机自启（Windows `HKCU\...\Run`，macOS `LaunchAgents`）、可配置任务栏托盘/菜单栏快捷入口（插件可注入）与 Windows 通知 |
 
 ### 快捷入口
 
@@ -63,12 +68,12 @@ link remove docs
 powershell -ExecutionPolicy Bypass -File .\tools\install.ps1
 ```
 
-默认安装到 `%LOCALAPPDATA%\Programs\Pipit\pipit.exe`，创建开始菜单快捷方式、配置开机隐藏驻留并启动。可选参数：
+默认安装 `pipit.exe` 与 `pipit-plugin-host.exe` 到 `%LOCALAPPDATA%\Programs\Pipit\`，创建开始菜单快捷方式、配置开机隐藏驻留并启动。可选参数：
 
 - `-NoStartWithWindows`：不创建当前用户的启动文件夹快捷方式。
 - `-DesktopShortcut`：创建桌面快捷方式。
 - `-NoLaunch`：安装后不立即启动。
-- `-SkipBuild`：直接安装已有的 `target\release\pipit.exe`。
+- `-SkipBuild`：直接安装已有的 `target\release\pipit.exe` 与 `pipit-plugin-host.exe`。
 
 卸载：
 
@@ -86,10 +91,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p pipit
+cargo build --release -p pipit -p pipit-plugin-host
 ```
 
-release 程序位于 `target\release\pipit.exe`，Windows 版本信息、应用图标与托盘图标均已嵌入。
+release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `target\release\pipit-plugin-host.exe`；Windows 版本信息、应用图标与托盘图标均已嵌入。发布包必须同时携带两个可执行文件，它们需要位于同一目录。
 
 ## 隐私与安全边界
 
@@ -98,6 +103,7 @@ release 程序位于 `target\release\pipit.exe`，Windows 版本信息、应用�
 - 默认剪贴板历史仅保存在内存，最多 100 条且总量不超过 512 KiB；退出即清空，不写日志。
 - 只有主动执行「开启剪贴板历史（加密保存）」才会用当前 Windows 用户的 DPAPI 写入 `%LOCALAPPDATA%\\Pipit\\clipboard.dat`；关闭或清空会删除该文件，明文不落盘。
 - 网页只在用户选择结果并按 `Enter` 后交给默认浏览器；计算、应用与文件搜索不访问网络。
+- 第三方 WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行，不能直接访问文件系统、进程或注册表；网络仅允许清单声明的域名白名单（并阻断本地/私网地址），存储、通知和剪贴板写入均经 Capability Broker 校验。
 - 不包含账号、云同步、遥测上传、在线市场或远程核心依赖。
 
 ## 当前边界
@@ -105,11 +111,11 @@ release 程序位于 `target\release\pipit.exe`，Windows 版本信息、应用�
 - 应用和文件图标提取到 32×32 有界缓存；复杂 UWP 或权限受限项会回退到字母/汉字图标。
 - 文件搜索不是完整 NTFS 索引；覆盖常用目录与 `folders.txt` 中最多 32 个绝对目录，唤出时后台补充新文件，也可执行“刷新文件索引”。
 - 窗口/进程列表只在唤出时刷新，不做后台轮询。
-- 第三方 WASM 插件、市场、图形化 Quicklink 表单、OCR、AI 与账号同步尚未实现。
-- `kernel` / `catalog` / `storage` 仍未独立；插件扩展前需要完成模块化。
+- 插件市场、图形化 Quicklink 表单、OCR、AI 与账号同步尚未实现；第三方 WASM 插件暂不支持声明自定义页面。
+- `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆分；`kernel` / `storage` 仍未独立。
 
-设计文档仍是长期架构依据；本轮用户导向交付的范围与权衡记录在 `docs/decisions.md` 的 ADR-0009、视觉重做的 ADR-0010 与剪贴板持久化的 ADR-0011，当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/2026-12-19-pipit-v0.1-windows.md`。
+设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0025），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/2026-12-19-pipit-v0.1-windows.md`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`。
 
 ## 许可证
 
-UI 使用 Slint 1.19.1。第三方许可与发布前署名义务见 `THIRD_PARTY_NOTICES.md` 和 `LICENSES/`。
+UI 使用 Slint 1.19.1，WASM 插件宿主使用 wasmi 2.0.6。第三方许可与发布前署名义务见 `THIRD_PARTY_NOTICES.md` 和 `LICENSES/`。

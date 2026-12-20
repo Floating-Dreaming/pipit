@@ -4,13 +4,13 @@
 
 ## 当前阶段
 
-**Pipit 0.1 本地可用版已实现、安装并配置为开机隐藏驻留。**
+**Pipit 0.2.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
 ```
 
-登录后由启动文件夹中的 `--hidden` 快捷方式在托盘常驻；按 `Alt + Space` 显示或隐藏。
+登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 `Alt + Space` 显示或隐藏。
 
 ## 已实现
 
@@ -147,6 +147,9 @@
   - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（290 通过、0 失败）全部通过。
   - release：`pipit.exe` `16,643,584` bytes（SHA-256 `0e3235736340dc78cf729ef6ae38b2a65af5eb2b4ebbfcce471174351c46ab5d`）；`pipit-plugin-host.exe` `1,428,480` bytes（SHA-256 `2088ad2bcf7c8c7e9e79ca377547a66939c3c9a47bb0b9c6a97bb44c6190a655`），已通过 `tools/install.ps1 -SkipBuild` 覆盖安装到 `%LOCALAPPDATA%\Programs\Pipit\`（源与目标哈希一致）。
   - `--hidden` 启动 3 秒采样：私有内存 `25.9 MB`（低于 `35 MB` 门限）、工作集 `50.88 MB`、句柄 `361`、活跃 `pipit-plugin-host` 子进程 `0`。
+- v0.2.0 发布准备（2026-12-20）：
+  - 工作区版本升至 `0.2.0`；GitHub Actions `Release package` 工作流在 `v0.2.0` 标签上构建 `pipit` 与 `pipit-plugin-host`，发布说明模板为 `docs/release-notes/v0.2.0.md`。
+  - 发布包同时包含 `pipit.exe`、`pipit-plugin-host.exe`、README、第三方声明、许可证文件及插件开发规范文档，并生成 `SHA256SUMS.txt`。
 
 ## 已知边界
 
@@ -157,17 +160,17 @@
 - 汇率使用 2026-12-18 ECB 参考汇率离线快照，不是实时行情；后续可替换为手动更新或受控联网刷新。
 - 磨砂质感是 Slint 软件渲染下的渐变 + 细扫描线近似，不是真实背景模糊；关闭阴影会移除启动器、设置窗与操作面板的投影层。
 - 失效快捷方式探测是 best-effort：仅解析本地 `.lnk` LinkInfo 与 `file:` / 本地绝对路径 `.url`，UWP、网络快捷方式或含 `%` 环境变量的路径继续交给 Shell 尝试。
-- JSON / Diff 页面上限为 64 KiB 输入、JSON 48 层嵌套、Diff 单侧 600 行；第三方 WASM 插件声明自定义页面仍需等待后续 `plugin-host` 与 declarative view 能力。
+- JSON / Diff 页面上限为 64 KiB 输入、JSON 48 层嵌套、Diff 单侧 600 行；第三方 WASM 插件声明自定义页面仍未支持，声明式 `[page.*]` 页面由宿主统一渲染。
 - Quicklink 目前通过命令和本地 TSV 编辑，没有图形化表单。
-- 第三方 Rust/WASM 插件运行时、插件市场、OCR、AI、账号/同步尚未实现。
-- 逻辑仍集中在 `apps/launcher`、`crates/ui`、`crates/platform-windows`；进入插件生态前需迁回 `kernel` / `catalog` / `storage` 边界。
-- Slint Royalty-free 2.0 的署名条件已通过“关于 Pipit”窗口中的 `AboutSlint` 实现；公开发布前仍需完成完整第三方许可清单与签名流程。
+- 声明式与 WASM 插件运行时已实现；插件市场、OCR、AI、账号/同步与代码签名尚未实现。
+- `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` / `sdk/rust` / `workers/plugin-host` 已拆分；查询与动作状态仍集中在 `apps/launcher`，`kernel` / `storage` 尚未独立。
+- Slint Royalty-free 2.0 的署名条件已通过“关于 Pipit”窗口中的 `AboutSlint` 实现；wasmi 许可已登记在 `THIRD_PARTY_NOTICES.md`，完整第三方许可清单与签名流程仍需在正式分发前补齐。
 
 ## 下一步
 
 1. 为文件/应用快照增加 OS 变更通知（当前为唤出时刷新与手动刷新）。
-2. 将查询/排序/动作状态迁入 `kernel`，热目录迁入 `catalog`，持久化迁入 `storage`。
-3. 在稳定契约上实现 WIT、Rust SDK、WASM Component 与独立 `plugin-host` Worker。
+2. 将查询/排序/动作状态迁入 `kernel`，持久化迁入 `storage`（热目录已迁入 `catalog`）。
+3. 完善 Rust SDK/WIT 与 WASM 插件能力（自定义声明式页面、签名与更新机制）。
 4. 增加图形化 Quicklink 编辑、OCR、24 小时泄漏与 10 分钟隐藏空闲验收。
 5. 完成完整第三方许可清单、签名与正式安装包。
 
