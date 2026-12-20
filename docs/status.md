@@ -147,9 +147,10 @@
   - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（290 通过、0 失败）全部通过。
   - release：`pipit.exe` `16,643,584` bytes（SHA-256 `0e3235736340dc78cf729ef6ae38b2a65af5eb2b4ebbfcce471174351c46ab5d`）；`pipit-plugin-host.exe` `1,428,480` bytes（SHA-256 `2088ad2bcf7c8c7e9e79ca377547a66939c3c9a47bb0b9c6a97bb44c6190a655`），已通过 `tools/install.ps1 -SkipBuild` 覆盖安装到 `%LOCALAPPDATA%\Programs\Pipit\`（源与目标哈希一致）。
   - `--hidden` 启动 3 秒采样：私有内存 `25.9 MB`（低于 `35 MB` 门限）、工作集 `50.88 MB`、句柄 `361`、活跃 `pipit-plugin-host` 子进程 `0`。
-- v0.2.0 发布准备（2026-12-20）：
-  - 工作区版本升至 `0.2.0`；GitHub Actions `Release package` 工作流在 `v0.2.0` 标签上构建 `pipit` 与 `pipit-plugin-host`，发布说明模板为 `docs/release-notes/v0.2.0.md`。
-  - 发布包同时包含 `pipit.exe`、`pipit-plugin-host.exe`、README、第三方声明、许可证文件及插件开发规范文档，并生成 `SHA256SUMS.txt`。
+- v0.2.0 GitHub Release 发布（2026-12-20）：
+  - 工作区版本升至 `0.2.0`；GitHub Actions `Release package` run #5 在 `v0.2.0` 标签上完成格式检查、clippy、290 项测试、release 构建与发布，正式 Release 已发布。
+  - 资产：`Pipit-v0.2.0-windows-x64.zip`（8,794,816 bytes，SHA-256 `abff50d5fa85d79bb3173dba2238b9dcb512d9c67e691a6fde513cd35cd0169f`）、`pipit.exe`（16,648,704 bytes，SHA-256 `0643ee2e743d465967c8189dbe58a173fdc32ce01d882746c76a39c11cd63e4b`）、`pipit-plugin-host.exe`（1,428,992 bytes，SHA-256 `438b9e14c04c553d0bffe186ea351eaff744fc7ef4e9b369f9bcf8090820dc8a`）与 `SHA256SUMS.txt`；zip 内同时包含 README、第三方声明、5 份许可证与插件规范/开发指南。
+  - Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.2.0
 
 ## 已知边界
 
