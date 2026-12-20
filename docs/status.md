@@ -173,12 +173,15 @@
   - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（311 通过、0 失败）、release 构建与覆盖安装全部通过。
   - release：`pipit.exe` 17,063,424 bytes（SHA-256 `E96540BF9F9EF5B2E47DFE39E5EECE542521702D419D2690FE9713E4C83E45F7`），`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `59FB1059E2B452AF0056D25DE21DA4C31A0BC917F1375E1F8A728D2F659AA5CD`）；源与 `%LOCALAPPDATA%\Programs\Pipit\` 安装产物哈希一致。`--hidden` 3 秒采样私有内存 26.59 MB（低于 35 MB 门限）、工作集 51.95 MB、句柄 356、活跃 worker 0。
 
-- ADR-0028 图标缓存版本隔离、旧缓存迁移与容量淘汰（2026-12-20，**已纳入 v0.4.0**）：
+- ADR-0028 图标缓存版本隔离、旧缓存迁移与容量淘汰（2026-12-20，**已随 v0.4.0 发布**）：
   - 当前 48×48 图标保存在 `%LOCALAPPDATA%\Pipit\icons\v2`，旧目录不参与 320 项配额；只统计当前格式有效文件，满额淘汰最旧项，临时与无关文件不再阻塞写入。
   - 首次读取可识别的无后缀、`-64.png` 与 `-48.png` 旧缓存时，将其规范化到 48×48 并写入 `v2`，不重新进入 Windows Shell；全新配置可创建多级缓存目录。
   - 保留本机 320 个旧文件的实测：v0.3 隐藏态私有工作集 `23.30 MB`、总工作集 `51.57 MB`、句柄 `353`；v0.4 首次迁移为 `10.23 MB`、`36.59 MB`、`331`，再次启动为 `7.25 MB`、`25.82 MB`、`222`。显示主窗口再次启动为私有工作集 `11.48 MB`、总工作集 `34.79 MB`、句柄 `255`。
   - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 为 316 项通过、0 失败；release 构建、覆盖安装与安装产物哈希核对通过。
   - 本机构建：`pipit.exe` 17,067,520 bytes（SHA-256 `dd2cd4f7db245220775585ef5457254fff65637f26ea8641032d36cb5332067a`），`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `5c387bc2865084de368884db7c08df72d0b39dd3874c5ad0b303e2e4031403b5`）。完整方法见 `docs/benchmarks/2026-12-20-pipit-v0.4.0-memory.md`。
+  - v0.4.0 GitHub Release 发布（2026-12-20）：GitHub Actions `Release package` run `50632712736` 在 `v0.4.0` 标签上完成格式检查、clippy、316 项测试、release 构建与正式发布；下载资产已逐项核对。
+  - 发布资产：`Pipit-v0.4.0-windows-x64.zip`（8,948,760 bytes，SHA-256 `faabefbca46283b524a830f3103a067f9a793ea1a2a8b654bea92e236678236d`）、`pipit.exe`（17,072,640 bytes，SHA-256 `8fe47ad89524dbbe989b9e1b0466041f53dd5b80b4baa3f10f44b135447c86d5`）、`pipit-plugin-host.exe`（1,428,992 bytes，SHA-256 `ecb07fe898efe0359481d3fcb972c9ab929788aaf0a9dd1950161119c822abfa`）与 `SHA256SUMS.txt`；zip 内同时包含 README、第三方声明、5 份许可证及插件规范/开发指南。
+  - Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.4.0
 
 ## 已知边界
 
