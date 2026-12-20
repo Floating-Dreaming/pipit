@@ -392,6 +392,7 @@ export component LauncherUi inherits Window {
     }
 
     public function focus-search() {
+        root.nav-zone = 0;
         search-input.focus();
     }
 
@@ -405,11 +406,15 @@ export component LauncherUi inherits Window {
 
     public function normalize-nav-zone() {
         if (root.nav-zone == 1 && !root.show-scope-bars) {
-            root.nav-zone = 0;
+            root.focus-search();
         } else if (root.nav-zone == 2 && !root.show-sub-scopes) {
-            root.nav-zone = root.show-scope-bars ? 1 : 0;
+            if (root.show-scope-bars) {
+                root.nav-zone = 1;
+            } else {
+                root.focus-search();
+            }
         } else if (root.nav-zone == 3 && (!root.show-results || root.rows.length == 0)) {
-            root.nav-zone = 0;
+            root.focus-search();
         }
     }
 
@@ -444,13 +449,13 @@ export component LauncherUi inherits Window {
         root.normalize-nav-zone();
         if (delta < 0) {
             if (root.nav-zone == 3) {
-                if (root.selection-at-first || root.rows.length == 0) {
+                if (root.selection-at-first || root.selected-index < 0 || root.rows.length == 0) {
                     if (root.show-sub-scopes) {
                         root.nav-zone = 2;
                     } else if (root.show-scope-bars) {
                         root.nav-zone = 1;
                     } else {
-                        root.nav-zone = 0;
+                        root.focus-search();
                     }
                 } else {
                     root.move-selection(-1);
@@ -458,11 +463,15 @@ export component LauncherUi inherits Window {
                 return true;
             }
             if (root.nav-zone == 2) {
-                root.nav-zone = root.show-scope-bars ? 1 : 0;
+                if (root.show-scope-bars) {
+                    root.nav-zone = 1;
+                } else {
+                    root.focus-search();
+                }
                 return true;
             }
             if (root.nav-zone == 1) {
-                root.nav-zone = 0;
+                root.focus-search();
                 return true;
             }
             return false;
@@ -474,7 +483,6 @@ export component LauncherUi inherits Window {
             }
             if (root.show-results && root.rows.length > 0) {
                 root.nav-zone = 3;
-                root.move-selection(1);
                 return true;
             }
             return false;
@@ -720,13 +728,30 @@ export component LauncherUi inherits Window {
                 height: 56px;
                 background: transparent;
 
+                Rectangle {
+                    x: 12px;
+                    y: 7px;
+                    width: parent.width - 24px;
+                    height: 42px;
+                    border-radius: 12px;
+                    background: root.nav-zone == 0
+                        ? Theme.input-bg
+                        : Theme.input-bg.with-alpha(0.58);
+                    border-width: 1px;
+                    border-color: root.nav-zone == 0
+                        ? Theme.accent.with-alpha(0.62)
+                        : Theme.input-border;
+                    animate background { duration: 120ms; }
+                    animate border-color { duration: 120ms; }
+                }
+
                 WindowMoveArea {}
 
                 SearchGlyph {
                     x: 20px;
                     y: 19px;
                     size: 18px;
-                    tint: search-input.has-focus ? Theme.text-primary : Theme.text-muted;
+                    tint: root.nav-zone == 0 ? Theme.accent-text : Theme.text-secondary;
 
                     animate tint { duration: 120ms; }
                 }
@@ -877,6 +902,7 @@ export component LauncherUi inherits Window {
                             );
                             width: max(input-clip.width - self.text-cursor-width, self.preferred-width);
                             height: 100%;
+                            text-cursor-width: root.nav-zone == 0 ? 1px : 0px;
                             vertical-alignment: center;
                             color: Theme.text-primary;
                             font-family: "Microsoft YaHei UI";
@@ -2002,123 +2028,161 @@ export component LauncherUi inherits Window {
                 vertical-alignment: center;
             }
 
-            // Primary Search Type Scope Bar (horizontally scrollable so chips never clip silently)
-            if root.show-scope-bars : Flickable {
+            // Primary scope track
+            if root.show-scope-bars : Rectangle {
                 x: 16px;
-                y: 61px;
+                y: 60px;
                 width: parent.width - 32px;
-                height: 28px;
-                interactive: true;
-                content-width: max(self.width, scope-chips-row.preferred-width);
-                content-height: self.height;
+                height: 30px;
+                border-radius: 10px;
+                clip: true;
+                background: root.nav-zone == 1
+                    ? Theme.accent.with-alpha(0.11)
+                    : Theme.pill-bg;
+                border-width: 1px;
+                border-color: root.nav-zone == 1
+                    ? Theme.accent.with-alpha(0.62)
+                    : Theme.card-border;
+                animate background { duration: 110ms; }
+                animate border-color { duration: 110ms; }
 
-                scope-chips-row := HorizontalLayout {
-                    x: 0;
-                    y: 2px;
-                    spacing: 6px;
-                    alignment: start;
+                Flickable {
+                    x: 3px;
+                    y: 3px;
+                    width: parent.width - 6px;
+                    height: 24px;
+                    interactive: true;
+                    content-width: max(self.width, scope-chips-row.preferred-width);
+                    content-height: self.height;
 
-                    for chip in root.scope-chips : Rectangle {
-                        width: chip-text.preferred-width + 18px;
-                        height: 24px;
-                        border-radius: 8px;
-                        background: chip.active
-                            ? Theme.pill-active-bg
-                            : (chip-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
-                        border-width: chip.active ? 1px : 0px;
-                        border-color: root.nav-zone == 1 ? Theme.accent : Theme.pill-active-border;
+                    scope-chips-row := HorizontalLayout {
+                        x: 0;
+                        y: 0;
+                        spacing: 4px;
+                        alignment: start;
 
-                        animate background { duration: 100ms; }
+                        for chip in root.scope-chips : Rectangle {
+                            width: chip-text.preferred-width + 18px;
+                            height: 24px;
+                            border-radius: 7px;
+                            background: chip.active
+                                ? Theme.card-bg
+                                : (chip-touch.has-hover
+                                    ? Theme.card-hover.with-alpha(0.72)
+                                    : transparent);
+                            border-width: chip.active ? 1px : 0px;
+                            border-color: chip.active ? Theme.pill-active-border : transparent;
 
-                        chip-text := Text {
-                            text: chip.count > 0
-                                ? chip.label + " " + chip.count
-                                : chip.label;
-                            color: chip.active ? Theme.accent-text : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
-                            font-size: 10.5px;
-                            font-weight: chip.active ? 600 : 400;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                            animate background { duration: 100ms; }
 
-                        chip-touch := TouchArea {
-                            clicked => {
-                                root.nav-zone = 0;
-                                rows-flick.content-y = 0px;
-                                root.scope-selected(chip.key);
-                                search-input.focus();
+                            chip-text := Text {
+                                text: chip.count > 0
+                                    ? chip.label + " " + chip.count
+                                    : chip.label;
+                                color: chip.active ? Theme.accent-text : Theme.text-secondary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                font-weight: chip.active ? 600 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            chip-touch := TouchArea {
+                                clicked => {
+                                    root.nav-zone = 0;
+                                    rows-flick.content-y = 0px;
+                                    root.scope-selected(chip.key);
+                                    search-input.focus();
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Secondary scope tabs: quiet text tabs with an accent underline
-            if root.show-sub-scopes : Flickable {
+            // Secondary scope track
+            if root.show-sub-scopes : Rectangle {
                 x: 16px;
-                y: 87px;
+                y: 94px;
                 width: parent.width - 32px;
-                height: 31px;
-                interactive: true;
-                content-width: max(self.width, sub-chips-row.preferred-width);
-                content-height: self.height;
+                height: 32px;
+                border-radius: 10px;
+                clip: true;
+                background: root.nav-zone == 2
+                    ? Theme.accent.with-alpha(0.11)
+                    : Theme.pill-bg;
+                border-width: 1px;
+                border-color: root.nav-zone == 2
+                    ? Theme.accent.with-alpha(0.62)
+                    : Theme.card-border;
+                animate background { duration: 110ms; }
+                animate border-color { duration: 110ms; }
 
-                sub-chips-row := HorizontalLayout {
-                    x: 0;
-                    y: 0;
-                    spacing: 2px;
-                    alignment: start;
+                Flickable {
+                    x: 3px;
+                    y: 3px;
+                    width: parent.width - 6px;
+                    height: 26px;
+                    interactive: true;
+                    content-width: max(self.width, sub-chips-row.preferred-width);
+                    content-height: self.height;
 
-                    for sub in root.sub-scope-chips : Rectangle {
-                        width: sub-text.preferred-width + 22px;
-                        height: 31px;
-                        background: transparent;
+                    sub-chips-row := HorizontalLayout {
+                        x: 0;
+                        y: 0;
+                        spacing: 4px;
+                        alignment: start;
 
-                        Rectangle {
-                            x: 0;
-                            y: 4px;
-                            width: parent.width;
-                            height: 24px;
+                        for sub in root.sub-scope-chips : Rectangle {
+                            width: sub-label.preferred-width
+                                + (sub.count > 0 ? sub-count.preferred-width + 20px : 18px);
+                            height: 26px;
                             border-radius: 7px;
-                            background: sub-touch.has-hover && !sub.active
-                                ? Theme.card-hover
-                                : transparent;
+                            background: sub.active
+                                ? Theme.card-bg
+                                : (sub-touch.has-hover
+                                    ? Theme.card-hover.with-alpha(0.72)
+                                    : transparent);
+                            border-width: sub.active ? 1px : 0px;
+                            border-color: sub.active ? Theme.pill-active-border : transparent;
                             animate background { duration: 90ms; }
-                        }
 
-                        sub-text := Text {
-                            x: 0;
-                            y: -1px;
-                            width: parent.width;
-                            height: parent.height;
-                            text: sub.count > 0
-                                ? sub.label + " " + sub.count
-                                : sub.label;
-                            color: sub.active ? Theme.accent-text : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
-                            font-size: 11px;
-                            font-weight: sub.active ? 600 : 500;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                            sub-label := Text {
+                                x: 9px;
+                                y: 0;
+                                width: self.preferred-width;
+                                height: parent.height;
+                                text: sub.label;
+                                color: sub.active ? Theme.accent-text : Theme.text-secondary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11.5px;
+                                font-weight: sub.active ? 600 : 500;
+                                vertical-alignment: center;
+                            }
 
-                        Rectangle {
-                            x: 10px;
-                            y: parent.height - 2px;
-                            width: parent.width - 20px;
-                            height: 2px;
-                            border-radius: 1px;
-                            background: sub.active ? Theme.accent : transparent;
-                            animate background { duration: 100ms; }
-                        }
+                            sub-count := Text {
+                                visible: sub.count > 0;
+                                x: sub-label.preferred-width + 14px;
+                                y: 0;
+                                width: self.preferred-width;
+                                height: parent.height;
+                                text: "\{sub.count}";
+                                color: sub.active
+                                    ? Theme.accent-text.with-alpha(0.78)
+                                    : Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                font-weight: sub.active ? 600 : 500;
+                                vertical-alignment: center;
+                            }
 
-                        sub-touch := TouchArea {
-                            clicked => {
-                                root.nav-zone = 0;
-                                rows-flick.content-y = 0px;
-                                root.scope-selected(sub.key);
-                                search-input.focus();
+                            sub-touch := TouchArea {
+                                clicked => {
+                                    root.nav-zone = 0;
+                                    rows-flick.content-y = 0px;
+                                    root.scope-selected(sub.key);
+                                    search-input.focus();
+                                }
                             }
                         }
                     }
@@ -2129,9 +2193,11 @@ export component LauncherUi inherits Window {
             rows-container := Rectangle {
                 visible: root.show-results && !root.page-open && root.rows.length > 0;
                 x: 10px;
-                y: root.show-sub-scopes ? 118px : (root.show-scope-bars ? 88px : 84px);
+                y: root.show-sub-scopes ? 130px : (root.show-scope-bars ? 94px : 84px);
                 width: parent.width - 20px;
-                height: root.show-sub-scopes ? 294px : 336px;
+                height: root.show-sub-scopes
+                    ? 294px
+                    : (root.show-scope-bars ? 330px : 340px);
                 background: transparent;
                 clip: true;
 
@@ -2157,7 +2223,9 @@ export component LauncherUi inherits Window {
                             background: row.is-header
                                 ? transparent
                                 : row.selected
-                                    ? Theme.row-selected
+                                    ? (root.nav-zone == 3
+                                        ? Theme.row-selected
+                                        : Theme.row-selected.with-alpha(0.035))
                                     : touch.has-hover
                                         ? Theme.row-hover
                                         : transparent;
@@ -2262,14 +2330,36 @@ export component LauncherUi inherits Window {
                     page-size: rows-flick.height;
                     value <=> rows-flick.content-y;
                 }
+
+                Rectangle {
+                    visible: root.nav-zone == 3;
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: 10px;
+                    background: Theme.accent.with-alpha(0.032);
+                    border-width: 1px;
+                    border-color: Theme.accent.with-alpha(0.42);
+                    animate background { duration: 110ms; }
+                    animate border-color { duration: 110ms; }
+                }
             }
 
             // Empty results state
             if root.show-results && !root.page-open && root.rows.length == 0 : Rectangle {
                 x: 10px;
-                y: root.query-text.is-empty ? 88px : 94px;
+                y: root.show-sub-scopes
+                    ? 130px
+                    : (root.show-scope-bars
+                        ? 94px
+                        : (root.query-text.is-empty ? 88px : 94px));
                 width: parent.width - 20px;
-                height: parent.height - (root.query-text.is-empty ? 134px : 140px);
+                height: parent.height - (root.show-sub-scopes
+                    ? 172px
+                    : (root.show-scope-bars
+                        ? 136px
+                        : (root.query-text.is-empty ? 130px : 136px)));
                 background: transparent;
 
                 SearchGlyph {

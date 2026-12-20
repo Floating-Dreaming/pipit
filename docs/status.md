@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-**Pipit 0.3.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
+**Pipit 0.4.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
@@ -164,9 +164,25 @@
   - 资产：`Pipit-v0.3.0-windows-x64.zip`（8,833,214 bytes，SHA-256 `6d96ce1e6e45a19d8d4f43364a5c25cd811f9592149ca935a45a1e3fb377edaf`）、`pipit.exe`（16,760,832 bytes，SHA-256 `b6f5f1b82d3fd97e1ab7dbbf63f2b3208dff1cc20c45b26958ce9487814d34ea`）、`pipit-plugin-host.exe`（1,428,992 bytes，SHA-256 `9ab629d0a120ac1d4e8e4050f4eccc3f4decd3106058a37085983c059ee6c999`）与 `SHA256SUMS.txt`（内容与上述三项一致）。
   - Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.3.0
 
+- ADR-0027 搜索短词边界、关键词冲突聚合、设置页内 Tab 与液态玻璃（2026-12-20，**已构建并覆盖安装**）：
+  - `SearchText` 对 1–2 个 ASCII 字母数字查询只接受词首、词尾或词首字母序列，点号后的扩展名不参与主文件名的组合首字母；文件名使用路径主文件名加独立后缀关键词，进程 `.exe` 后缀不参与短词边界与组合首字母匹配。`pi` 不再命中 `mapping` 内部、`package.json` 的内容哈希噪声或进程说明中的 `PID`；`cl / ver / ge / cv` 可用，`ch` 不命中。
+  - 文件内容搜索复用同一规则，长行按重叠窗口扫描，短词预筛不再短路；每文件取最佳命中行，按匹配质量、文件名相关度、上下文与出现位置排序后再截断 50 条。
+  - 分类快捷前缀先按顶层分支聚合后再检测跨分支冲突，`nr` 与“内容”归入 `files:content`，父子分类不再误报；真实重叠时设置页显示暖色说明。
+  - “常规”新增“界面与启动 / 托盘与热键 / 空白页与建议 / 结果与排序”页内 Tab，“搜索”新增“分类管理 / 文件目录 / 启动策略 / 网页与直达”页内 Tab，切换自动回到顶部；“隐藏无结果的分类 Tab”迁至“常规 → 界面与启动”。
+  - 设置窗口加入动态渐变光晕、斜向高光与半透明玻璃卡片；动画仅在窗口可见且启用液态玻璃/磨砂时运行，浅色与深色预览均已目视复核。
+  - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（311 通过、0 失败）、release 构建与覆盖安装全部通过。
+  - release：`pipit.exe` 17,063,424 bytes（SHA-256 `E96540BF9F9EF5B2E47DFE39E5EECE542521702D419D2690FE9713E4C83E45F7`），`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `59FB1059E2B452AF0056D25DE21DA4C31A0BC917F1375E1F8A728D2F659AA5CD`）；源与 `%LOCALAPPDATA%\Programs\Pipit\` 安装产物哈希一致。`--hidden` 3 秒采样私有内存 26.59 MB（低于 35 MB 门限）、工作集 51.95 MB、句柄 356、活跃 worker 0。
+
+- ADR-0028 图标缓存版本隔离、旧缓存迁移与容量淘汰（2026-12-20，**已纳入 v0.4.0**）：
+  - 当前 48×48 图标保存在 `%LOCALAPPDATA%\Pipit\icons\v2`，旧目录不参与 320 项配额；只统计当前格式有效文件，满额淘汰最旧项，临时与无关文件不再阻塞写入。
+  - 首次读取可识别的无后缀、`-64.png` 与 `-48.png` 旧缓存时，将其规范化到 48×48 并写入 `v2`，不重新进入 Windows Shell；全新配置可创建多级缓存目录。
+  - 保留本机 320 个旧文件的实测：v0.3 隐藏态私有工作集 `23.30 MB`、总工作集 `51.57 MB`、句柄 `353`；v0.4 首次迁移为 `10.23 MB`、`36.59 MB`、`331`，再次启动为 `7.25 MB`、`25.82 MB`、`222`。显示主窗口再次启动为私有工作集 `11.48 MB`、总工作集 `34.79 MB`、句柄 `255`。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace --locked` 为 316 项通过、0 失败；release 构建、覆盖安装与安装产物哈希核对通过。
+  - 本机构建：`pipit.exe` 17,067,520 bytes（SHA-256 `dd2cd4f7db245220775585ef5457254fff65637f26ea8641032d36cb5332067a`），`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `5c387bc2865084de368884db7c08df72d0b39dd3874c5ad0b303e2e4031403b5`）。完整方法见 `docs/benchmarks/2026-12-20-pipit-v0.4.0-memory.md`。
+
 ## 已知边界
 
-- 图标提取缓存上限 256 个，复杂 UWP 或权限受限项会回退到字母/汉字图标。
+- 图标提取缓存上限 320 个，复杂 UWP 或权限受限项会回退到字母/汉字图标。
 - 文件索引不是完整 NTFS 索引；只覆盖常用目录与 `folders.txt` 中最多 32 个目录，超出预算的目录不会完整列出。
 - 窗口与进程列表在唤出时刷新，不进行后台轮询；因此已打开的列表只保证本次唤出时刻的状态。
 - 默认剪贴板历史仅内存保存；只有主动开启“加密保存”版本才会用当前用户 DPAPI 写入 `clipboard.dat`。

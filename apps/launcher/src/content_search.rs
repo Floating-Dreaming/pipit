@@ -24,6 +24,7 @@ pub struct ContentMatch {
     pub path: PathBuf,
     pub line_number: usize,
     pub snippet: String,
+    pub score: i32,
 }
 
 pub fn parse_content_query(query: &str) -> Option<&str> {
@@ -49,40 +50,38 @@ pub fn search_content(needle: &str, cancelled: &AtomicBool) -> Vec<ContentMatch>
     if needle.chars().count() < 2 {
         return Vec::new();
     }
-    let needle_lower = needle.to_lowercase();
+    let terms = normalized_terms(needle);
+    if terms.is_empty() {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
     let mut scanned_files = 0usize;
     for root in file_index::search_roots() {
-        search_directory(
-            &root,
-            0,
-            &needle_lower,
-            cancelled,
-            &mut scanned_files,
-            &mut hits,
-        );
-        if cancelled.load(Ordering::Relaxed)
-            || hits.len() >= MAX_HITS
-            || scanned_files >= MAX_SCANNED_FILES
-        {
+        search_directory(&root, 0, &terms, cancelled, &mut scanned_files, &mut hits);
+        if cancelled.load(Ordering::Relaxed) || scanned_files >= MAX_SCANNED_FILES {
             break;
         }
     }
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line_number.cmp(&right.line_number))
+    });
+    hits.truncate(MAX_HITS);
     hits
 }
 
 fn search_directory(
     dir: &Path,
     depth: usize,
-    needle_lower: &str,
+    terms: &[String],
     cancelled: &AtomicBool,
     scanned_files: &mut usize,
     hits: &mut Vec<ContentMatch>,
 ) {
-    if depth > MAX_DEPTH
-        || cancelled.load(Ordering::Relaxed)
-        || hits.len() >= MAX_HITS
-        || *scanned_files >= MAX_SCANNED_FILES
+    if depth > MAX_DEPTH || cancelled.load(Ordering::Relaxed) || *scanned_files >= MAX_SCANNED_FILES
     {
         return;
     }
@@ -91,10 +90,7 @@ fn search_directory(
         return;
     };
     for entry in entries.take(500).flatten() {
-        if cancelled.load(Ordering::Relaxed)
-            || hits.len() >= MAX_HITS
-            || *scanned_files >= MAX_SCANNED_FILES
-        {
+        if cancelled.load(Ordering::Relaxed) || *scanned_files >= MAX_SCANNED_FILES {
             return;
         }
         let file_name = entry.file_name();
@@ -110,14 +106,7 @@ fn search_directory(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            search_directory(
-                &path,
-                depth + 1,
-                needle_lower,
-                cancelled,
-                scanned_files,
-                hits,
-            );
+            search_directory(&path, depth + 1, terms, cancelled, scanned_files, hits);
             continue;
         }
         if !file_type.is_file() || !is_text_extension(&path) {
@@ -130,11 +119,12 @@ fn search_directory(
             continue;
         }
         *scanned_files += 1;
-        if let Some((line_number, snippet)) = find_in_file(&path, needle_lower) {
+        if let Some((line_number, snippet, line_score)) = find_in_file_scored(&path, terms) {
             let display_name = path.file_name().map_or_else(
                 || name_lossy.into_owned(),
                 |v| v.to_string_lossy().into_owned(),
             );
+            let filename_score = filename_match_score(&path, terms).unwrap_or(0);
             let id = (1_u64 << 62) | fnv1a64(path.to_string_lossy().to_lowercase().as_bytes());
             hits.push(ContentMatch {
                 id,
@@ -142,56 +132,173 @@ fn search_directory(
                 path,
                 line_number,
                 snippet,
+                score: line_score.saturating_add(filename_score),
             });
         }
     }
 }
 
+#[cfg(test)]
 fn find_in_file(path: &Path, needle_lower: &str) -> Option<(usize, String)> {
+    let terms = normalized_terms(needle_lower);
+    find_in_file_scored(path, &terms).map(|(line_number, snippet, _)| (line_number, snippet))
+}
+
+fn find_in_file_scored(path: &Path, terms: &[String]) -> Option<(usize, String, i32)> {
     let bytes = fs::read(path).ok()?;
     if bytes.iter().take(4_096).any(|b| *b == 0) {
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);
+    let mut best: Option<(usize, String, i32)> = None;
     for (index, line) in text.lines().enumerate() {
-        if line_matches(line, needle_lower) {
-            let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            let snippet = if compact.chars().count() > MAX_SNIPPET_CHARS {
-                let mut truncated = compact
-                    .chars()
-                    .take(MAX_SNIPPET_CHARS - 1)
-                    .collect::<String>();
-                truncated.push('…');
-                truncated
-            } else {
-                compact
-            };
-            return Some((index + 1, snippet));
-        }
-    }
-    None
-}
-
-fn line_matches(line: &str, needle: &str) -> bool {
-    let terms = needle
-        .split_whitespace()
-        .filter(|term| !term.is_empty())
-        .collect::<Vec<_>>();
-    if terms.is_empty() {
-        return false;
-    }
-    let lower = line.to_lowercase();
-    let mut indexed = None;
-    for term in terms {
-        if lower.contains(term) {
+        let Some(score) = line_match_score(line, terms) else {
+            continue;
+        };
+        let score = score.saturating_add(
+            i32::try_from(40usize.saturating_sub(index).min(10)).unwrap_or_default(),
+        );
+        if best
+            .as_ref()
+            .is_some_and(|(_, _, best_score)| *best_score >= score)
+        {
             continue;
         }
-        let search = indexed.get_or_insert_with(|| SearchText::from_text(line));
-        if !search.matches_term(term) {
-            return false;
+        best = Some((index + 1, compact_snippet(line), score));
+    }
+    best
+}
+
+#[cfg(test)]
+fn line_matches(line: &str, needle: &str) -> bool {
+    let terms = normalized_terms(needle);
+    line_match_score(line, &terms).is_some()
+}
+
+fn normalized_terms(needle: &str) -> Vec<String> {
+    needle
+        .split_whitespace()
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn compact_snippet(line: &str) -> String {
+    let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= MAX_SNIPPET_CHARS {
+        return compact;
+    }
+    let mut truncated = compact
+        .chars()
+        .take(MAX_SNIPPET_CHARS - 1)
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+fn line_match_score(line: &str, terms: &[String]) -> Option<i32> {
+    if terms.is_empty() {
+        return None;
+    }
+    if line.is_ascii() {
+        let lower = line.to_ascii_lowercase();
+        if terms
+            .iter()
+            .filter(|term| term.is_ascii() && term.chars().count() > 2)
+            .any(|term| !lower.contains(term))
+        {
+            return None;
         }
     }
-    true
+
+    let mut best: Option<i32> = None;
+    for window in indexed_windows(line) {
+        let Some(score) = indexed_window_match_score(window, terms) else {
+            continue;
+        };
+        let score = score.saturating_add(context_bonus(window, terms));
+        best = Some(best.map_or(score, |current| current.max(score)));
+    }
+    best
+}
+
+fn indexed_window_match_score(window: &str, terms: &[String]) -> Option<i32> {
+    let indexed = SearchText::from_text(window);
+    let mut total = 0i32;
+    for term in terms {
+        total = total.saturating_add(indexed.match_score(term)?);
+    }
+    Some(total)
+}
+
+fn context_bonus(window: &str, terms: &[String]) -> i32 {
+    let lower = window.to_lowercase();
+    let mut bonus = 0i32;
+    for term in terms {
+        if !term.is_ascii() {
+            continue;
+        }
+        let mut edge_score = 0i32;
+        for word in lower.split(|character: char| !character.is_ascii_alphanumeric()) {
+            let score = if word == term {
+                16
+            } else if word.starts_with(term) {
+                12
+            } else if word.ends_with(term) {
+                8
+            } else {
+                0
+            };
+            edge_score = edge_score.max(score);
+        }
+        bonus = bonus.saturating_add(edge_score);
+        bonus = bonus.saturating_add(
+            i32::try_from(lower.match_indices(term).take(4).count() * 2).unwrap_or_default(),
+        );
+        if let Some(position) = lower.find(term) {
+            bonus = bonus.saturating_add(
+                i32::try_from((24usize.saturating_sub(position.min(24))) / 6).unwrap_or_default(),
+            );
+        }
+    }
+    bonus
+}
+
+fn filename_match_score(path: &Path, terms: &[String]) -> Option<i32> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let indexed = SearchText::from_text(&stem);
+    let mut score = 40i32;
+    for term in terms {
+        score = score.saturating_add(indexed.match_score(term)? / 4);
+    }
+    Some(score)
+}
+
+fn indexed_windows(text: &str) -> Vec<&str> {
+    const WINDOW_CHARS: usize = 96;
+    const WINDOW_STEP_CHARS: usize = 48;
+
+    let boundaries = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect::<Vec<_>>();
+    let char_count = boundaries.len().saturating_sub(1);
+    if char_count <= WINDOW_CHARS {
+        return vec![text];
+    }
+
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let end = (start + WINDOW_CHARS).min(char_count);
+        windows.push(&text[boundaries[start]..boundaries[end]]);
+        if end == char_count {
+            break;
+        }
+        start += WINDOW_STEP_CHARS;
+    }
+    windows
 }
 
 fn is_text_extension(path: &Path) -> bool {
@@ -292,7 +399,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut scanned = 0;
         let mut hits = Vec::new();
-        search_directory(&dir, 0, "pipit", &cancel, &mut scanned, &mut hits);
+        let terms = vec!["pipit".to_owned()];
+        search_directory(&dir, 0, &terms, &cancel, &mut scanned, &mut hits);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "meeting.txt");
         assert_eq!(hits[0].line_number, 2);
@@ -312,5 +420,44 @@ mod tests {
         assert!(line_matches(line, "shipin"));
         assert!(line_matches(line, "cl wx"));
         assert!(!line_matches(line, "cl zz"));
+        assert!(line_matches("Clash Verge", "cv"));
+        assert!(line_matches("profile_info settings", "pi"));
+    }
+
+    #[test]
+    fn short_terms_do_not_match_arbitrary_positions_or_encoded_tokens() {
+        assert!(!line_matches("mapping configuration", "pi"));
+        assert!(!line_matches(
+            "\"integrity\": \"sha512-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\"",
+            "pi"
+        ));
+        assert!(line_matches("Pipit rocks", "pi"));
+        assert!(line_matches("pipeline configuration", "pi"));
+        assert!(line_matches("api endpoint", "pi"));
+    }
+
+    #[test]
+    fn best_content_matches_are_ranked_before_scan_order_is_truncated() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pipit-content-rank-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a-noise.txt"), "mapping configuration\n").unwrap();
+        fs::write(dir.join("z-pipit.txt"), "Pipit\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut scanned = 0;
+        let mut hits = Vec::new();
+        let terms = vec!["pi".to_owned()];
+        search_directory(&dir, 0, &terms, &cancel, &mut scanned, &mut hits);
+        hits.sort_by_key(|left| std::cmp::Reverse(left.score));
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "z-pipit.txt");
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

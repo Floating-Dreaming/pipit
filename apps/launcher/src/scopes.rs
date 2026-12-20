@@ -122,8 +122,6 @@ impl ScopeRegistry {
                     "文件夹",
                     "in",
                     "find",
-                    "nr",
-                    "内容",
                 ]),
                 placeholder: "按文件名、目录或文件内容搜索…".to_owned(),
                 icon_kind: "file".to_owned(),
@@ -235,7 +233,7 @@ impl ScopeRegistry {
                 id: "files:content".to_owned(),
                 label: "内容".to_owned(),
                 parent_id: Some("files".to_owned()),
-                keywords: vec_owned(&["content", "内容"]),
+                keywords: vec_owned(&["content", "nr", "内容"]),
                 placeholder: "搜索文本文件内容……".to_owned(),
                 icon_kind: "content".to_owned(),
                 icon_accent: 2,
@@ -340,11 +338,35 @@ impl ScopeRegistry {
     }
 
     pub fn keyword_conflicts(&self) -> Vec<KeywordConflict> {
+        let mut branches: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for scope in self.scopes.iter().filter(|scope| scope.id != "all") {
+            let branch_id = self
+                .active_ancestor_id(&scope.id)
+                .unwrap_or(scope.id.as_str())
+                .to_owned();
+            let branch_label = self
+                .get(&branch_id)
+                .map_or_else(|| scope.label.clone(), |branch| branch.label.clone());
+            let (_, keywords) = branches
+                .entry(branch_id)
+                .or_insert_with(|| (branch_label, Vec::new()));
+            for keyword in &scope.keywords {
+                let normalized = keyword.trim().to_lowercase();
+                if !normalized.is_empty() && !keywords.contains(&normalized) {
+                    keywords.push(normalized);
+                }
+            }
+        }
+
+        let mut entries = branches
+            .into_iter()
+            .map(|(id, (label, keywords))| (id, label, keywords))
+            .collect::<Vec<_>>();
+        entries.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
         detect_keyword_conflicts(
-            self.scopes
+            entries
                 .iter()
-                .filter(|s| s.id != "all")
-                .map(|s| (s.label.as_str(), s.keywords.as_slice())),
+                .map(|(_, label, keywords)| (label.as_str(), keywords.as_slice())),
         )
     }
 
@@ -895,7 +917,7 @@ value = codex:{query}
         assert_eq!(folders.effective_query, "喂养");
 
         let content = reg.parse_scoped_query("喂养 nr", "all");
-        assert_eq!(content.scope_id, "files");
+        assert_eq!(content.scope_id, "files:content");
         assert_eq!(content.effective_query, "喂养");
 
         let proc_q = reg.parse_scoped_query("喂养 jc", "all");
@@ -1251,6 +1273,22 @@ value = {setting.prefix} {query}
         assert_eq!(chips[1].key, "system");
         assert_eq!(chips[2].key, "files");
         assert_eq!(chips[3].key, "apps");
+    }
+
+    #[test]
+    fn default_scope_keywords_do_not_report_parent_child_false_conflicts() {
+        let reg = ScopeRegistry::default();
+        assert!(
+            reg.keyword_conflicts().is_empty(),
+            "parent and child scopes intentionally share one branch: {:?}",
+            reg.keyword_conflicts()
+        );
+
+        let content = reg.parse_scoped_query("内容 配置", "all");
+        assert_eq!(content.scope_id, "files:content");
+        assert_eq!(content.effective_query, "配置");
+        let shorthand = reg.parse_scoped_query("nr 配置", "all");
+        assert_eq!(shorthand.scope_id, "files:content");
     }
 
     #[test]

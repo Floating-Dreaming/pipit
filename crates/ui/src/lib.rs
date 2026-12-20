@@ -2727,6 +2727,24 @@ mod tests {
         store.model.row_data(index).unwrap().selected
     }
 
+    fn row(id: u64, title: &str, selected: bool) -> LauncherRow {
+        row_for(&item(id, title), selected, None)
+    }
+
+    fn scope_chip(key: &str, label: &str, count: i32, active: bool) -> SearchScopeChip {
+        SearchScopeChip {
+            key: key.into(),
+            label: label.into(),
+            count,
+            active,
+        }
+    }
+
+    fn dispatch_key(ui: &LauncherUi, key: slint::platform::Key) {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+    }
+
     #[test]
     fn replacing_rows_updates_the_model_and_keeps_u64_ids_exact() {
         let mut store = RowStore::new();
@@ -2912,8 +2930,10 @@ mod tests {
         ui.invoke_set_query_with_cursor("pi".into(), 1);
         assert_eq!(ui.get_query_cursor_byte_offset(), 1);
 
+        ui.set_nav_zone(3);
         ui.invoke_focus_search();
 
+        assert_eq!(ui.get_nav_zone(), 0);
         assert_eq!(ui.get_query_text().as_str(), "pi");
         assert_eq!(ui.get_query_cursor_byte_offset(), 1);
     }
@@ -2950,6 +2970,128 @@ mod tests {
         assert_eq!(ui.get_nav_zone(), 1);
         dispatch(slint::platform::Key::UpArrow);
         assert_eq!(ui.get_nav_zone(), 0);
+    }
+
+    #[test]
+    fn arrow_keys_walk_results_and_return_to_the_search_box() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let moved = Rc::new(RefCell::new(Vec::new()));
+        let moved_log = Rc::clone(&moved);
+        ui.on_move_selection(move |delta| moved_log.borrow_mut().push(delta));
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "all", "all", 2, true,
+        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            2,
+            true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![
+            row(1, "First", true),
+            row(2, "Second", false),
+        ])));
+        ui.set_selected_index(0);
+        ui.set_selection_at_first(true);
+        ui.invoke_set_query_with_cursor("wx".into(), 1);
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 3);
+        assert!(moved.borrow().is_empty());
+
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert!(moved.borrow().is_empty());
+        assert_eq!(ui.get_query_cursor_byte_offset(), 1);
+    }
+
+    #[test]
+    fn arrow_keys_move_inside_results_before_leaving_the_zone() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let moved = Rc::new(RefCell::new(Vec::new()));
+        let moved_log = Rc::clone(&moved);
+        let weak = ui.as_weak();
+        ui.on_move_selection(move |delta| {
+            moved_log.borrow_mut().push(delta);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_selection_at_first(true);
+            }
+        });
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "all", "all", 3, true,
+        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            3,
+            true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![
+            row(1, "First", false),
+            row(2, "Second", true),
+            row(3, "Third", false),
+        ])));
+        ui.set_selected_index(1);
+        ui.set_selection_at_first(false);
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 3);
+
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 3);
+        assert_eq!(moved.borrow().as_slice(), [-1]);
+
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+    }
+
+    #[test]
+    fn results_without_a_selected_index_return_to_the_scope_bar() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let moved = Rc::new(RefCell::new(Vec::new()));
+        let moved_log = Rc::clone(&moved);
+        ui.on_move_selection(move |delta| moved_log.borrow_mut().push(delta));
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "all", "all", 2, true,
+        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            2,
+            true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![
+            row(1, "First", false),
+            row(2, "Second", false),
+        ])));
+        ui.invoke_focus_search();
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 3);
+        ui.set_selected_index(-1);
+        ui.set_selection_at_first(false);
+
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+
+        assert_eq!(ui.get_nav_zone(), 2);
+        assert!(moved.borrow().is_empty());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::plugin_packages::{
     plugin_setting_defaults, plugin_visual,
 };
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
-use crate::search_text::SearchText;
+use crate::search_text::{SearchText, is_short_latin_term, short_latin_whole_word_matches};
 use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
 use crate::transform_tools;
 use crate::units;
@@ -1248,6 +1248,14 @@ impl Catalog {
         self.files = files
             .into_iter()
             .map(|file| {
+                let file_search_title = if file.is_directory {
+                    file.name.clone()
+                } else {
+                    file.path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.name.clone())
+                };
                 let mut keywords = vec![
                     "file".to_owned(),
                     "文件".to_owned(),
@@ -1270,7 +1278,7 @@ impl Catalog {
                         .map(|character| character.to_uppercase().collect::<String>())
                         .unwrap_or_else(|| "文".to_owned())
                 };
-                Command::new(
+                let mut command = Command::new(
                     LauncherItem {
                         id: file.id,
                         title: file.name,
@@ -1292,7 +1300,9 @@ impl Catalog {
                     Action::OpenPath(file.path),
                     keywords,
                     20,
-                )
+                );
+                command.title_search = SearchText::from_text(&file_search_title);
+                command
             })
             .collect();
     }
@@ -1308,6 +1318,14 @@ impl Catalog {
             .filter(|file| !known.contains(&file.id))
             .collect::<Vec<_>>();
         for file in additions {
+            let file_search_title = if file.is_directory {
+                file.name.clone()
+            } else {
+                file.path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.name.clone())
+            };
             let kind = if file.is_directory {
                 "文件夹"
             } else {
@@ -1330,7 +1348,7 @@ impl Catalog {
             if let Some(extension) = file.path.extension() {
                 keywords.push(extension.to_string_lossy().to_lowercase());
             }
-            self.files.push(Command::new(
+            let mut command = Command::new(
                 LauncherItem {
                     id: file.id,
                     title: file.name,
@@ -1352,7 +1370,9 @@ impl Catalog {
                 Action::OpenPath(file.path),
                 keywords,
                 20,
-            ));
+            );
+            command.title_search = SearchText::from_text(&file_search_title);
+            self.files.push(command);
         }
     }
 
@@ -1436,7 +1456,9 @@ impl Catalog {
             .into_iter()
             .take(300)
             .enumerate()
-            .map(|(index, process)| Command::new(
+            .map(|(index, process)| {
+                let process_search_name = Self::executable_search_stem(&process.name).to_owned();
+                let mut command = Command::new(
                 LauncherItem {
                     id: u64::MAX - 20_000 - index as u64,
                     title: process.name.clone(),
@@ -1464,12 +1486,27 @@ impl Catalog {
                     "kill".to_owned(),
                     "进程".to_owned(),
                     "结束".to_owned(),
-                    process.name.to_lowercase(),
+                    process_search_name.to_lowercase(),
                     process.pid.to_string(),
                 ],
                 18,
-            ))
+                );
+                command.title_search = SearchText::from_text(&process_search_name);
+                command
+            })
             .collect();
+    }
+
+    fn executable_search_stem(name: &str) -> &str {
+        if name.len() > 4
+            && name
+                .get(name.len() - 4..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+        {
+            &name[..name.len() - 4]
+        } else {
+            name
+        }
     }
 
     #[cfg(test)]
@@ -2401,7 +2438,8 @@ fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> 
             }
         }
         MatchPriorityRule::Substring
-            if command.title_lower.contains(term) && !command.title_lower.starts_with(term) =>
+            if text_matches_term(&command.title_lower, &command.title_search, term)
+                && !command.title_lower.starts_with(term) =>
         {
             Some(99 - command.title_lower.chars().count().min(60) as i32)
         }
@@ -2409,29 +2447,48 @@ fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> 
             if command
                 .keywords
                 .iter()
-                .any(|keyword| keyword.contains(term))
+                .zip(command.keyword_search.iter())
+                .any(|(keyword, indexed)| keyword_matches_term(keyword, indexed, term))
             {
                 Some(80)
-            } else if command
-                .keyword_search
-                .iter()
-                .any(|keyword| keyword.matches_term(term))
-            {
-                Some(60)
             } else {
                 None
             }
         }
         MatchPriorityRule::Context => {
-            if command.group_lower.contains(term) {
+            if context_matches_term(&command.item.group, &command.group_lower, term) {
                 Some(100)
-            } else if command.subtitle_lower.contains(term) {
+            } else if context_matches_term(&command.item.subtitle, &command.subtitle_lower, term) {
                 Some(60)
             } else {
                 None
             }
         }
         _ => None,
+    }
+}
+
+fn text_matches_term(text_lower: &str, indexed: &SearchText, term: &str) -> bool {
+    if is_short_latin_term(term) {
+        indexed.matches_short_latin_word_fragment(term)
+    } else {
+        text_lower.contains(term)
+    }
+}
+
+fn keyword_matches_term(text_lower: &str, indexed: &SearchText, term: &str) -> bool {
+    if is_short_latin_term(term) {
+        indexed.matches_term(term)
+    } else {
+        text_lower.contains(term)
+    }
+}
+
+fn context_matches_term(text: &str, text_lower: &str, term: &str) -> bool {
+    if is_short_latin_term(term) {
+        short_latin_whole_word_matches(text, term)
+    } else {
+        text_lower.contains(term)
     }
 }
 
@@ -4392,6 +4449,120 @@ title = Main Page
         assert_eq!(
             prefixed[0].secondary_actions[0].1,
             Action::CopyText("env=prod:api".into())
+        );
+    }
+
+    #[test]
+    fn file_extensions_are_separate_keywords_not_merged_with_the_stem() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![FileEntry {
+            id: 9203,
+            name: "package".into(),
+            path: PathBuf::from(r"C:\Projects\demo\package.json"),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        assert!(
+            catalog
+                .search("json")
+                .iter()
+                .any(|result| result.item.title == "package")
+        );
+        assert!(
+            catalog
+                .search("js")
+                .iter()
+                .any(|result| result.item.title == "package")
+        );
+        assert!(
+            catalog
+                .search("pi")
+                .iter()
+                .all(|result| result.item.title != "package")
+        );
+        assert!(
+            catalog
+                .search("pj")
+                .iter()
+                .all(|result| result.item.title != "package")
+        );
+    }
+
+    #[test]
+    fn displayed_file_extensions_do_not_create_cross_suffix_initials() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![FileEntry {
+            id: 9204,
+            name: "package.json".into(),
+            path: PathBuf::from(r"C:\Projects\demo\package.json"),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        assert!(
+            catalog
+                .search("json")
+                .iter()
+                .any(|result| result.item.title == "package.json")
+        );
+        assert!(
+            catalog
+                .search("js")
+                .iter()
+                .any(|result| result.item.title == "package.json")
+        );
+        assert!(
+            catalog
+                .search("pi")
+                .iter()
+                .all(|result| result.item.title != "package.json")
+        );
+        assert!(
+            catalog
+                .search("pj")
+                .iter()
+                .all(|result| result.item.title != "package.json")
+        );
+    }
+
+    #[test]
+    fn short_latin_terms_do_not_match_interior_title_noise_or_process_metadata() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: 9205,
+            name: "Mapping".into(),
+            path: PathBuf::from(r"C:\Apps\Mapping.exe"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+        catalog.set_processes(vec![
+            ProcessEntry {
+                pid: 4321,
+                name: "WUDFHost.exe".into(),
+            },
+            ProcessEntry {
+                pid: 8765,
+                name: "wslservice.exe".into(),
+            },
+        ]);
+
+        let results = catalog.search("pi");
+        assert!(results.iter().all(|result| result.item.title != "Mapping"));
+        assert!(results.iter().all(|result| result.item.group != "进程"));
+        assert!(
+            catalog
+                .search("ex")
+                .iter()
+                .all(|result| result.item.group != "进程")
+        );
+        assert!(
+            catalog
+                .search("wudf")
+                .iter()
+                .any(|result| result.item.title == "WUDFHost.exe")
         );
     }
 

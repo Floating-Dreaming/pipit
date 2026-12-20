@@ -13,6 +13,8 @@ use std::{
 
 const CACHE_MAX_FILES: usize = 320;
 const CACHE_MAX_BYTES: usize = 64 * 1024;
+const CACHE_DIRECTORY_ENTRY_SCAN_LIMIT: usize = CACHE_MAX_FILES * 4;
+const CACHE_SCHEMA_DIRECTORY: &str = "v2";
 const TARGET_ICON_SIDE: u32 = 48;
 const MAX_EXTRACTED_SIDE: u32 = 512;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -26,7 +28,10 @@ pub struct IconRaster {
     pub rgba: Vec<u8>,
 }
 
-/// Returns `%LOCALAPPDATA%\Pipit\icons` when the base directory is usable.
+/// Returns the current icon-cache namespace under `%LOCALAPPDATA%\Pipit\icons`.
+///
+/// Keeping each raster/schema generation in its own directory means legacy
+/// files cannot consume the current generation's entry budget.
 pub fn icon_cache_dir() -> Option<PathBuf> {
     let local_app_data = env::var_os("LOCALAPPDATA")?;
     if local_app_data.is_empty() {
@@ -36,11 +41,28 @@ pub fn icon_cache_dir() -> Option<PathBuf> {
     if !base.is_absolute() {
         return None;
     }
-    Some(base.join("Pipit").join("icons"))
+    Some(
+        base.join("Pipit")
+            .join("icons")
+            .join(CACHE_SCHEMA_DIRECTORY),
+    )
 }
 
 fn cache_file_name(key: u64) -> String {
     format!("{key:016x}-48.png")
+}
+
+fn cache_key_from_file_name(name: &str) -> Option<u64> {
+    let (key, suffix) = name.split_once('-')?;
+    if key.len() != 16
+        || suffix != "48.png"
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    u64::from_str_radix(key, 16).ok()
 }
 
 fn validate_raster(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
@@ -255,6 +277,9 @@ pub fn load_or_extract_icon(path: &Path, key: u64) -> Result<IconRaster, String>
     if let Ok(raster) = read_cached_icon(&cache_dir, key) {
         return Ok(raster);
     }
+    if let Ok(raster) = migrate_legacy_cached_icon(&cache_dir, key) {
+        return Ok(raster);
+    }
 
     let raster = extract_icon_raster(path)?;
     let _ = write_cached_icon(&cache_dir, key, &raster);
@@ -267,8 +292,12 @@ pub fn load_or_extract_icon(path: &Path, _key: u64) -> Result<IconRaster, String
 }
 
 fn read_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
+    read_named_cached_icon(cache_dir, &cache_file_name(key))
+}
+
+fn read_named_cached_icon(cache_dir: &Path, file_name: &str) -> Result<IconRaster, String> {
     let _dir = open_existing_cache_dir(cache_dir)?;
-    let metadata = fs::symlink_metadata(cache_dir.join(cache_file_name(key)))
+    let metadata = fs::symlink_metadata(cache_dir.join(file_name))
         .map_err(|_| "cached icon is unavailable".to_owned())?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err("cached icon is not a regular file".to_owned());
@@ -277,7 +306,7 @@ fn read_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
         return Err("cached icon exceeds size limit".to_owned());
     }
 
-    let file = open_cache_file_no_follow(cache_dir, key)?;
+    let file = open_cache_file_no_follow(cache_dir, file_name)?;
     let file_metadata = file
         .metadata()
         .map_err(|error| format!("failed to inspect cached icon: {error}"))?;
@@ -291,21 +320,43 @@ fn read_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
     decode_png_raster(&bytes)
 }
 
+fn migrate_legacy_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
+    let legacy_dir = cache_dir
+        .parent()
+        .ok_or_else(|| "current icon cache has no legacy parent directory".to_owned())?;
+    let candidates = [
+        format!("{key:016x}.png"),
+        format!("{key:016x}-64.png"),
+        cache_file_name(key),
+    ];
+    for candidate in candidates {
+        let Ok(legacy) = read_named_cached_icon(legacy_dir, &candidate) else {
+            continue;
+        };
+        let raster = normalize_raster(legacy)?;
+        let _ = write_cached_icon(cache_dir, key, &raster);
+        return Ok(raster);
+    }
+    Err("no legacy cached icon is available".to_owned())
+}
+
 fn write_cached_icon(cache_dir: &Path, key: u64, raster: &IconRaster) -> Result<(), String> {
     let _write_guard = CACHE_WRITE_LOCK
         .lock()
         .map_err(|_| "icon cache write lock is poisoned".to_owned())?;
     let bytes = encode_png_raster(raster)?;
     let _dir = open_or_create_cache_dir(cache_dir)?;
-    if cache_file_count(cache_dir)? >= CACHE_MAX_FILES {
-        return Err("icon cache file limit reached".to_owned());
-    }
 
     let target = cache_dir.join(cache_file_name(key));
-    if let Ok(metadata) = fs::symlink_metadata(&target)
-        && (!metadata.file_type().is_file() || metadata.file_type().is_symlink())
-    {
-        return Err("refusing to replace a non-regular cache entry".to_owned());
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err("refusing to replace a non-regular cache entry".to_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if cache_file_count(cache_dir)? >= CACHE_MAX_FILES {
+                evict_oldest_cache_entry(cache_dir)?;
+            }
+        }
+        Err(_) => return Err("failed to inspect icon cache entry".to_owned()),
     }
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -333,12 +384,15 @@ fn cache_file_count(directory: &Path) -> Result<usize, String> {
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("failed to enumerate icon cache: {error}"))?;
     let mut count = 0usize;
-    for entry in entries.take(CACHE_MAX_FILES + 1) {
+    for entry in entries.take(CACHE_DIRECTORY_ENTRY_SCAN_LIMIT) {
         let entry = entry.map_err(|error| format!("failed to inspect icon cache: {error}"))?;
         let file_type = entry
             .file_type()
             .map_err(|error| format!("failed to inspect icon cache entry: {error}"))?;
-        if file_type.is_file() && !file_type.is_symlink() {
+        if file_type.is_file()
+            && !file_type.is_symlink()
+            && cache_key_from_file_name(&entry.file_name().to_string_lossy()).is_some()
+        {
             count += 1;
             if count >= CACHE_MAX_FILES {
                 return Ok(count);
@@ -346,6 +400,41 @@ fn cache_file_count(directory: &Path) -> Result<usize, String> {
         }
     }
     Ok(count)
+}
+
+fn evict_oldest_cache_entry(directory: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("failed to enumerate icon cache for eviction: {error}"))?;
+    let mut oldest: Option<(std::time::SystemTime, u64, PathBuf)> = None;
+    for entry in entries.take(CACHE_DIRECTORY_ENTRY_SCAN_LIMIT) {
+        let entry =
+            entry.map_err(|error| format!("failed to inspect icon cache for eviction: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("failed to inspect icon cache entry for eviction: {error}"))?;
+        let Some(key) = cache_key_from_file_name(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let metadata = entry.metadata().map_err(|error| {
+            format!("failed to inspect icon cache entry metadata for eviction: {error}")
+        })?;
+        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let candidate = (modified, key, entry.path());
+        if oldest
+            .as_ref()
+            .is_none_or(|current| (candidate.0, candidate.1) < (current.0, current.1))
+        {
+            oldest = Some(candidate);
+        }
+    }
+
+    let Some((_, _, path)) = oldest else {
+        return Err("icon cache is full but has no removable entries".to_owned());
+    };
+    fs::remove_file(path).map_err(|error| format!("failed to evict icon cache entry: {error}"))
 }
 
 fn directory_is_safe(path: &Path, require_exists: bool) -> Result<(), String> {
@@ -374,21 +463,43 @@ fn open_existing_cache_dir(path: &Path) -> Result<fs::File, String> {
 }
 
 fn open_or_create_cache_dir(path: &Path) -> Result<fs::File, String> {
-    directory_is_safe(path, false)?;
-    if !path.exists() {
-        let parent = path
-            .parent()
-            .ok_or_else(|| "icon cache path has no parent".to_owned())?;
-        if !parent.exists() {
-            directory_is_safe(parent, false)?;
-            fs::create_dir(parent)
-                .map_err(|error| format!("failed to create icon cache parent: {error}"))?;
-        }
-        directory_is_safe(parent, true)?;
-        fs::create_dir(path).map_err(|error| format!("failed to create icon cache: {error}"))?;
-    }
+    ensure_cache_directory(path)?;
     directory_is_safe(path, true)?;
     open_directory_handle(path)
+}
+
+fn ensure_cache_directory(path: &Path) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+                break;
+            }
+            Ok(_) => return Err("icon cache ancestor is not a real directory".to_owned()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                directory_is_safe(cursor, false)?;
+                missing.push(cursor.to_path_buf());
+                cursor = cursor
+                    .parent()
+                    .ok_or_else(|| "icon cache path has no existing ancestor".to_owned())?;
+            }
+            Err(_) => return Err("icon cache ancestor is unavailable".to_owned()),
+        }
+    }
+
+    for directory in missing.iter().rev() {
+        match fs::create_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                directory_is_safe(directory, true)?;
+            }
+            Err(error) => {
+                return Err(format!("failed to create icon cache directory: {error}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -426,7 +537,7 @@ fn open_directory_handle(path: &Path) -> Result<fs::File, String> {
 }
 
 #[cfg(windows)]
-fn open_cache_file_no_follow(directory: &Path, key: u64) -> Result<fs::File, String> {
+fn open_cache_file_no_follow(directory: &Path, file_name: &str) -> Result<fs::File, String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
@@ -437,7 +548,7 @@ fn open_cache_file_no_follow(directory: &Path, key: u64) -> Result<fs::File, Str
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(directory.join(cache_file_name(key)))
+        .open(directory.join(file_name))
         .map_err(|error| format!("failed to open cached icon: {error}"))?;
     let metadata = handle
         .metadata()
@@ -449,8 +560,8 @@ fn open_cache_file_no_follow(directory: &Path, key: u64) -> Result<fs::File, Str
 }
 
 #[cfg(not(windows))]
-fn open_cache_file_no_follow(directory: &Path, key: u64) -> Result<fs::File, String> {
-    fs::File::open(directory.join(cache_file_name(key)))
+fn open_cache_file_no_follow(directory: &Path, file_name: &str) -> Result<fs::File, String> {
+    fs::File::open(directory.join(file_name))
         .map_err(|error| format!("failed to open cached icon: {error}"))
 }
 
@@ -478,11 +589,153 @@ fn open_new_temp_file(path: &Path) -> io::Result<fs::File> {
 mod tests {
     use super::*;
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(name: &str) -> Self {
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "pipit-icon-cache-{name}-{}-{sequence}",
+                process::id()
+            ));
+            fs::create_dir_all(&path).expect("create test cache directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn cache_names_are_fixed_width_lowercase_png_names() {
         assert_eq!(cache_file_name(0), "0000000000000000-48.png");
         assert_eq!(cache_file_name(0xabcd), "000000000000abcd-48.png");
         assert_eq!(cache_file_name(u64::MAX), "ffffffffffffffff-48.png");
+        assert_eq!(
+            cache_key_from_file_name(&cache_file_name(0xabcd)),
+            Some(0xabcd)
+        );
+        assert_eq!(cache_key_from_file_name("000000000000abcd.png"), None);
+        assert_eq!(cache_key_from_file_name("000000000000abcd-64.png"), None);
+    }
+
+    #[test]
+    fn legacy_root_files_do_not_consume_the_current_cache_budget() {
+        let root = TestDirectory::new("legacy-root");
+        for index in 0..CACHE_MAX_FILES {
+            let name = if index % 2 == 0 {
+                format!("{index:016x}.png")
+            } else {
+                format!("{index:016x}-64.png")
+            };
+            fs::write(root.path().join(name), b"legacy").expect("write legacy cache entry");
+        }
+        let current = root.path().join(CACHE_SCHEMA_DIRECTORY);
+        let raster = IconRaster {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        };
+
+        write_cached_icon(&current, 777, &raster).expect("write current-schema cache entry");
+
+        assert!(current.join(cache_file_name(777)).is_file());
+        assert_eq!(cache_file_count(&current).expect("count current cache"), 1);
+    }
+
+    #[test]
+    fn legacy_cached_icons_are_normalized_and_migrated_to_the_current_schema() {
+        let root = TestDirectory::new("legacy-migration");
+        let key = 0x1234;
+        let legacy = IconRaster {
+            width: 64,
+            height: 64,
+            rgba: vec![0x44; 64 * 64 * 4],
+        };
+        let legacy_png = encode_png_raster(&legacy).expect("encode legacy icon");
+        fs::write(root.path().join(format!("{key:016x}.png")), legacy_png)
+            .expect("write legacy icon");
+        let current = root.path().join(CACHE_SCHEMA_DIRECTORY);
+
+        let migrated =
+            migrate_legacy_cached_icon(&current, key).expect("migrate legacy icon cache entry");
+
+        assert_eq!((migrated.width, migrated.height), (48, 48));
+        assert_eq!(migrated.rgba.len(), 48 * 48 * 4);
+        assert_eq!(
+            read_cached_icon(&current, key).expect("read migrated icon"),
+            migrated
+        );
+    }
+
+    #[test]
+    fn nested_cache_directories_are_created_for_a_fresh_profile() {
+        let root = TestDirectory::new("fresh-profile");
+        let current = root
+            .path()
+            .join("Pipit")
+            .join("icons")
+            .join(CACHE_SCHEMA_DIRECTORY);
+        let raster = IconRaster {
+            width: 1,
+            height: 1,
+            rgba: vec![7, 8, 9, 255],
+        };
+
+        write_cached_icon(&current, 42, &raster).expect("create nested icon cache directories");
+
+        assert!(current.join(cache_file_name(42)).is_file());
+    }
+
+    #[test]
+    fn full_current_cache_evicts_an_old_entry_before_writing() {
+        let root = TestDirectory::new("eviction");
+        let current = root.path().join(CACHE_SCHEMA_DIRECTORY);
+        fs::create_dir_all(&current).expect("create current cache directory");
+        for key in 0..CACHE_MAX_FILES {
+            fs::write(current.join(cache_file_name(key as u64)), b"old").expect("fill cache entry");
+        }
+        let raster = IconRaster {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        };
+
+        write_cached_icon(&current, 9_999, &raster).expect("write after eviction");
+
+        assert!(current.join(cache_file_name(9_999)).is_file());
+        assert_eq!(
+            cache_file_count(&current).expect("count cache after eviction"),
+            CACHE_MAX_FILES
+        );
+    }
+
+    #[test]
+    fn unrelated_files_inside_the_schema_directory_do_not_block_writes() {
+        let root = TestDirectory::new("foreign-files");
+        let current = root.path().join(CACHE_SCHEMA_DIRECTORY);
+        fs::create_dir_all(&current).expect("create current cache directory");
+        for index in 0..400 {
+            fs::write(current.join(format!("unrelated-{index}.tmp")), b"temp")
+                .expect("write foreign file");
+        }
+        let raster = IconRaster {
+            width: 1,
+            height: 1,
+            rgba: vec![4, 5, 6, 255],
+        };
+
+        write_cached_icon(&current, 555, &raster).expect("write despite foreign files");
+
+        assert!(current.join(cache_file_name(555)).is_file());
     }
 
     #[test]

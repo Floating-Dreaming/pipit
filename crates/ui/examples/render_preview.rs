@@ -421,7 +421,7 @@ fn apply_named_theme(theme: &Theme<'_>, name: &str) {
     }
 }
 
-fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool) {
+fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32, light: bool) {
     let width = 780u32;
     let height = 576u32;
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -434,6 +434,11 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
     }
     window.set_size(PhysicalSize::new(width, height));
     ui.set_active_tab(tab);
+    if tab == 0 {
+        ui.set_general_section(section);
+    } else if tab == 2 {
+        ui.set_search_section(section);
+    }
     if let Some(sub) = subpage
         && tab == 3
     {
@@ -682,16 +687,29 @@ fn main() {
             .next()
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(0);
-        let next = args.next();
-        let (subpage, light) = match next.as_deref() {
-            Some("light") => (None, true),
-            _ => (next, args.next().is_some_and(|v| v == "light")),
-        };
-        render_settings(out, tab, subpage, light);
+        let mut subpage = None;
+        let mut section = 0;
+        let mut light = false;
+        for arg in args {
+            if arg == "light" {
+                light = true;
+            } else if let Some(value) = arg.strip_prefix("section=") {
+                section = value.parse::<i32>().unwrap_or(0);
+            } else {
+                subpage = Some(arg);
+            }
+        }
+        render_settings(out, tab, subpage, section, light);
         return;
     }
     let theme_arg = args.next().unwrap_or_default();
-    let scope_demo = theme_arg == "scope-demo" || args.next().is_some_and(|v| v == "scope-demo");
+    let extra_arg = args.next();
+    let scope_demo = theme_arg == "scope-demo" || extra_arg.as_deref() == Some("scope-demo");
+    let nav_zone = extra_arg
+        .as_deref()
+        .and_then(|value| value.parse::<i32>().ok())
+        .or_else(|| args.next().and_then(|value| value.parse::<i32>().ok()))
+        .unwrap_or(0);
     let tool_demo = query == "tool-demo" || query == "tool-demo-arg";
     let page_demo = matches!(
         query.as_str(),
@@ -829,6 +847,7 @@ fn main() {
         ui.set_actions_open(false);
     }
     ui.show().unwrap();
+    ui.set_nav_zone(nav_zone);
 
     let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * preview_height) as usize];
     let mut drawn = false;
