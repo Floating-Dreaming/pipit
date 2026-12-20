@@ -1,0 +1,17 @@
+[package]
+name = "pipit-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "UI-agnostic, platform-independent contracts and plugin manifest v3 for Pipit"
+
+[lib]
+name = "pipit_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+miniz_oxide.workspace = true
+
+[lints]
+workspace = true

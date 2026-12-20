@@ -14,381 +14,7 @@ use slint::{
 
 slint::include_modules!();
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IconImage {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Arc<[u8]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LauncherItem {
-    pub id: u64,
-    pub title: String,
-    pub subtitle: String,
-    pub description: String,
-    pub group: String,
-    pub icon_text: String,
-    pub icon_kind: String,
-    pub accent: u8,
-    pub shortcut: String,
-    pub icon: Option<IconImage>,
-    pub is_header: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UiAction {
-    pub title: String,
-    pub subtitle: String,
-    pub icon_text: String,
-    pub icon_kind: String,
-    pub accent: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageActionItem {
-    pub key: String,
-    pub label: String,
-    pub primary: bool,
-    pub danger: bool,
-    pub align_right: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageRowItem {
-    pub id: u64,
-    pub title: String,
-    pub subtitle: String,
-    pub icon_kind: String,
-    pub icon_text: String,
-    pub accent: u8,
-    pub selected: bool,
-    pub pinned: bool,
-    pub icon: Option<IconImage>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageDiffLineItem {
-    pub old_line: String,
-    pub new_line: String,
-    pub marker: String,
-    pub text: String,
-    pub tone: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct LauncherPage {
-    pub kind: String,
-    pub title: String,
-    pub subtitle: String,
-    pub input_a: String,
-    pub input_b: String,
-    pub output: String,
-    pub filter: String,
-    pub placeholder_a: String,
-    pub placeholder_b: String,
-    pub placeholder_filter: String,
-    pub status: String,
-    pub note: String,
-    pub primary_key: String,
-    pub output_is_error: bool,
-    pub actions: Vec<PageActionItem>,
-    pub rows: Vec<PageRowItem>,
-    pub diff_lines: Vec<PageDiffLineItem>,
-    pub diff_added: usize,
-    pub diff_removed: usize,
-    pub selected_row: i32,
-}
-
-impl Default for LauncherPage {
-    fn default() -> Self {
-        Self {
-            kind: String::new(),
-            title: String::new(),
-            subtitle: String::new(),
-            input_a: String::new(),
-            input_b: String::new(),
-            output: String::new(),
-            filter: String::new(),
-            placeholder_a: String::new(),
-            placeholder_b: String::new(),
-            placeholder_filter: String::new(),
-            status: String::new(),
-            note: String::new(),
-            primary_key: String::new(),
-            output_is_error: false,
-            actions: Vec::new(),
-            rows: Vec::new(),
-            diff_lines: Vec::new(),
-            diff_added: 0,
-            diff_removed: 0,
-            selected_row: -1,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContentHit {
-    pub id: u64,
-    pub name: String,
-    pub path: String,
-    pub line_number: usize,
-    pub snippet: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileHit {
-    pub id: u64,
-    pub name: String,
-    pub path: String,
-    pub group: String,
-    pub is_directory: bool,
-    pub is_app: bool,
-    pub icon: Option<IconImage>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowHit {
-    pub hwnd: isize,
-    pub title: String,
-    pub process_name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessHit {
-    pub pid: u32,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsSuggestionsState {
-    pub installed_apps: bool,
-    pub builtin_tools: bool,
-    pub system_commands: bool,
-    pub folders: bool,
-    pub pipit_commands: bool,
-    pub recent_files: bool,
-    pub clipboard: bool,
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsPluginItem {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub runtime: String,
-    pub keywords: String,
-    pub enabled: bool,
-    pub icon_kind: String,
-    pub icon_text: String,
-    pub accent: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsScopeItem {
-    pub id: String,
-    pub label: String,
-    pub source_label: String,
-    pub keywords: String,
-    pub pinned: bool,
-    pub hotkey: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsQuickLinkItem {
-    pub keyword: String,
-    pub title: String,
-    pub url_template: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UiThemePalette {
-    pub is_light: bool,
-    pub liquid_glass: bool,
-    pub frosted: bool,
-    pub shadow: bool,
-    pub panel_bg: u32,
-    pub panel_bg_bottom: u32,
-    pub sidebar_bg: u32,
-    pub header_bg: u32,
-    pub footer_bg: u32,
-    pub card_bg: u32,
-    pub card_hover: u32,
-    pub card_border: u32,
-    pub input_bg: u32,
-    pub input_border: u32,
-    pub row_selected: u32,
-    pub row_hover: u32,
-    pub pill_bg: u32,
-    pub pill_active_bg: u32,
-    pub pill_active_border: u32,
-    pub popup_bg: u32,
-    pub panel_border: u32,
-    pub divider: u32,
-    pub glass_rim_top: u32,
-    pub glass_rim_bottom: u32,
-    pub glass_sheen: u32,
-    pub shadow_color: u32,
-    pub text_primary: u32,
-    pub text_secondary: u32,
-    pub text_muted: u32,
-    pub accent: u32,
-    pub accent_hover: u32,
-    pub accent_text: u32,
-    pub accent_soft: u32,
-    pub danger_bg: u32,
-    pub danger_hover: u32,
-    pub danger_border: u32,
-    pub danger_text: u32,
-    pub success_text: u32,
-    pub warning_text: u32,
-    pub scrollbar_thumb: u32,
-    pub scrollbar_thumb_hover: u32,
-    pub panel_radius: f32,
-    pub row_radius: f32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchScopeChipItem {
-    pub key: String,
-    pub label: String,
-    pub count: usize,
-    pub active: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsThemeItem {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub source: String,
-    pub accent: u32,
-    pub preview_bg: u32,
-    pub is_light: bool,
-    pub active: bool,
-    pub icon_kind: String,
-    pub icon_text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsPluginSettingItem {
-    pub plugin_id: String,
-    pub key: String,
-    pub label: String,
-    pub value: String,
-    pub secret: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PerfPluginRowItem {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub calls: u64,
-    pub failures: u64,
-    pub avg_ms: f32,
-    pub total_ms: f32,
-    pub last_ms: f32,
-    pub status: String,
-    pub tripped: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PerfMonitorSnapshot {
-    pub private_ws_mb: f32,
-    pub working_set_mb: f32,
-    pub private_commit_mb: f32,
-    pub tree_ws_mb: f32,
-    pub cpu_percent: f32,
-    pub handles: u32,
-    pub uptime_text: String,
-    pub query_last_ms: f32,
-    pub query_avg_ms: f32,
-    pub query_p95_ms: f32,
-    pub total_queries: u64,
-    pub apps_count: usize,
-    pub files_count: usize,
-    pub folders_count: usize,
-    pub commands_count: usize,
-    pub plugin_commands_count: usize,
-    pub clipboard_count: usize,
-    pub plugins: Vec<PerfPluginRowItem>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsInstalledPluginItem {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub author: String,
-    pub description: String,
-    pub kind: String,
-    pub kind_label: String,
-    pub runtime: String,
-    pub commands_summary: String,
-    pub has_theme: bool,
-    pub enabled: bool,
-    pub icon_kind: String,
-    pub icon_text: String,
-    pub accent: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsWebSearchState {
-    pub enabled: bool,
-    pub show_in_results: bool,
-    pub edge_bing: bool,
-    pub google: bool,
-    pub baidu: bool,
-    pub github: bool,
-    pub wiki: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsSnapshot {
-    pub compact_mode: bool,
-    pub color_mode: String,
-    pub liquid_glass: bool,
-    pub frosted: bool,
-    pub shadow: bool,
-    pub active_theme: String,
-    pub themes: Vec<SettingsThemeItem>,
-    pub suggestions: SettingsSuggestionsState,
-    pub single_click_open: bool,
-    pub hide_on_focus_lost: bool,
-    pub preserve_session: bool,
-    pub builtin_extensions_count: usize,
-    pub wechat_focus_existing: bool,
-    pub qq_focus_existing: bool,
-    pub default_focus_existing: bool,
-    pub apps_enabled: bool,
-    pub files_enabled: bool,
-    pub web_search: SettingsWebSearchState,
-    pub current_hotkey: String,
-    pub mod_ctrl: bool,
-    pub mod_alt: bool,
-    pub mod_shift: bool,
-    pub mod_win: bool,
-    pub hotkey_key: String,
-    pub plugins: Vec<SettingsPluginItem>,
-    pub installed_plugins: Vec<SettingsInstalledPluginItem>,
-    pub plugin_settings: Vec<SettingsPluginSettingItem>,
-    pub clipboard_enabled: bool,
-    pub clipboard_persist: bool,
-    pub clipboard_page: bool,
-    pub transforms_enabled: bool,
-    pub calculator_enabled: bool,
-    pub units_enabled: bool,
-    pub windows_enabled: bool,
-    pub processes_enabled: bool,
-    pub system_enabled: bool,
-    pub system_settings_enabled: bool,
-    pub system_settings_plugin_id: String,
-    pub folders: Vec<String>,
-    pub scopes: Vec<SettingsScopeItem>,
-    pub quicklinks: Vec<SettingsQuickLinkItem>,
-}
+pub use pipit_protocol::view::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiEvent {
@@ -437,6 +63,12 @@ pub enum UiEvent {
     SettingsToggleLiquidGlass(bool),
     SettingsToggleFrosted(bool),
     SettingsToggleShadow(bool),
+    SettingsToggleAutoStart(bool),
+    SettingsToggleTrayItem {
+        id: String,
+        enabled: bool,
+    },
+    TrayQuickItemActivated(String),
     SettingsSelectTheme(String),
     SettingsSetLaunchBehavior {
         target: String,
@@ -469,7 +101,6 @@ pub enum UiEvent {
     SettingsPerfRefresh,
     SettingsPerfReset,
     SettingsPerfReleaseIdleCaches,
-    SettingsResetPluginBreaker(String),
     PerfMonitorTick,
     SettingsAddFolder(String),
     SettingsRemoveFolder(String),
@@ -477,6 +108,11 @@ pub enum UiEvent {
     SettingsToggleScopePinned {
         id: String,
         pinned: bool,
+    },
+    SettingsToggleHideEmptyTabs(bool),
+    SettingsMoveScope {
+        id: String,
+        delta: i32,
     },
     SettingsSetScopeHotkey {
         id: String,
@@ -488,6 +124,7 @@ pub enum UiEvent {
         url_template: String,
     },
     SettingsRemoveQuickLink(String),
+    SettingsClearSearchHistory,
     SettingsResetFrecency,
     SettingsOpenAbout,
     PageAction {
@@ -824,6 +461,7 @@ pub struct LauncherHandle {
     state: std::rc::Weak<LauncherState>,
     settings: std::rc::Weak<RefCell<Option<Rc<PipitSettings>>>>,
     about: std::rc::Weak<RefCell<Option<Rc<PipitAbout>>>>,
+    tray: std::rc::Weak<RefCell<Option<Rc<PipitTray>>>>,
     current_theme: std::rc::Weak<RefCell<Option<UiThemePalette>>>,
     last_settings_tab: std::rc::Weak<RefCell<i32>>,
 }
@@ -833,7 +471,7 @@ impl LauncherHandle {
         Some(LauncherWindow {
             ui: self.ui.upgrade()?,
             state: self.state.upgrade()?,
-            _tray: None,
+            tray: self.tray.upgrade()?,
             settings: self.settings.upgrade()?,
             about: self.about.upgrade()?,
             current_theme: self.current_theme.upgrade()?,
@@ -1042,7 +680,7 @@ struct UiOptions {
 pub struct LauncherWindow {
     ui: LauncherUi,
     state: Rc<LauncherState>,
-    _tray: Option<Rc<PipitTray>>,
+    tray: Rc<RefCell<Option<Rc<PipitTray>>>>,
     settings: Rc<RefCell<Option<Rc<PipitSettings>>>>,
     about: Rc<RefCell<Option<Rc<PipitAbout>>>>,
     current_theme: Rc<RefCell<Option<UiThemePalette>>>,
@@ -1411,6 +1049,12 @@ impl LauncherWindow {
             let tray = Rc::new(PipitTray::new()?);
             let show_weak = ui.as_weak();
             tray.on_show_requested(move || show_launcher_if_hidden(&show_weak));
+            let tray_quick_state = Rc::downgrade(&state);
+            tray.on_quick_item_activated(move |id| {
+                if let Some(state) = tray_quick_state.upgrade() {
+                    state.emit(UiEvent::TrayQuickItemActivated(id.to_string()));
+                }
+            });
             let tray_settings_state = Rc::downgrade(&state);
             tray.on_settings_requested(move || {
                 if let Some(state) = tray_settings_state.upgrade() {
@@ -1433,7 +1077,7 @@ impl LauncherWindow {
         let window = Self {
             ui,
             state,
-            _tray: tray,
+            tray: Rc::new(RefCell::new(tray)),
             settings,
             about,
             current_theme,
@@ -1462,6 +1106,30 @@ impl LauncherWindow {
         self.refresh_rows();
         self.refresh_selected_preview();
         sync_launcher_window_height(&self.ui);
+    }
+
+    pub fn set_tray_quick_items(&self, items: &[TrayQuickItem]) {
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            let rows: Vec<TrayQuickMenuItem> = items
+                .iter()
+                .filter(|item| item.enabled)
+                .map(|item| TrayQuickMenuItem {
+                    id: item.id.clone().into(),
+                    title: item.title.clone().into(),
+                })
+                .collect();
+            tray.set_quick_items(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    pub fn show_and_focus(&self) {
+        self.ui.set_focus_hide_armed(false);
+        if !self.ui.window().is_visible() {
+            let _ = self.ui.show();
+        }
+        center_and_activate(&self.ui);
+        self.ui.window().request_redraw();
+        schedule_center_and_activate(self.ui.as_weak());
     }
 
     pub fn set_status(&self, status: &str) {
@@ -1666,23 +1334,6 @@ impl LauncherWindow {
             )
             .into(),
         );
-        let rows: Vec<PerfPluginRow> = snapshot
-            .plugins
-            .into_iter()
-            .map(|p| PerfPluginRow {
-                id: p.id.into(),
-                name: p.name.into(),
-                kind: p.kind.into(),
-                calls: p.calls as i32,
-                failures: p.failures as i32,
-                avg_ms_text: format!("{:.2} ms", p.avg_ms).into(),
-                total_ms_text: format!("{:.1} ms", p.total_ms).into(),
-                last_ms_text: format!("{:.2} ms", p.last_ms).into(),
-                status: p.status.into(),
-                tripped: p.tripped,
-            })
-            .collect();
-        s.set_perf_plugins(ModelRc::new(VecModel::from(rows)));
         s.window().request_redraw();
     }
 
@@ -1773,7 +1424,7 @@ impl LauncherWindow {
         settings.set_active_tab(tab);
         settings.set_feedback_text(SharedString::default());
         settings.set_feedback_error(false);
-        set_perf_timer_active(&self.state, tab == 5);
+        set_perf_timer_active(&self.state, tab == 4);
         settings.show()?;
         let settings_weak = settings.as_weak();
         slint::Timer::single_shot(Duration::from_millis(1), move || {
@@ -1879,6 +1530,7 @@ impl LauncherWindow {
             state: Rc::downgrade(&self.state),
             settings: Rc::downgrade(&self.settings),
             about: Rc::downgrade(&self.about),
+            tray: Rc::downgrade(&self.tray),
             current_theme: Rc::downgrade(&self.current_theme),
             last_settings_tab: Rc::downgrade(&self.last_settings_tab),
         }
@@ -2577,7 +2229,7 @@ fn wire_settings_callbacks(
             *slot.borrow_mut() = tab;
         }
         if let Some(state) = tab_state.upgrade() {
-            set_perf_timer_active(&state, tab == 5);
+            set_perf_timer_active(&state, tab == 4);
         }
     });
 
@@ -2630,6 +2282,15 @@ fn wire_settings_callbacks(
     settings.on_toggle_shadow(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleShadow(enabled)
     }));
+    settings.on_toggle_auto_start(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleAutoStart(enabled)
+    }));
+    settings.on_toggle_tray_item(emit_event!(state, |id, enabled| {
+        UiEvent::SettingsToggleTrayItem {
+            id: id.to_string(),
+            enabled,
+        }
+    }));
     settings.on_select_theme(emit_event!(state, |id| {
         UiEvent::SettingsSelectTheme(id.to_string())
     }));
@@ -2666,26 +2327,23 @@ fn wire_settings_callbacks(
         if let Some(settings) = filter_weak.upgrade() {
             let needle = text.trim().to_lowercase();
             let hit = |hay: &str| needle.is_empty() || hay.contains(&needle);
+            settings.set_show_ext_apps(hit(
+                "应用搜索 apps app yy 微信 vscode 启动器 已安装应用",
+            ));
+            settings.set_show_ext_files(hit(
+                "文件搜索 files file wj folder wjj 文件夹 内容 content 目录 索引",
+            ));
+            settings.set_show_ext_web(hit(
+                "网页搜索 web wy google bing baidu github wiki 快捷链接 quicklink",
+            ));
+            settings.set_show_ext_devtools(hit(
+                "开发者工具 开发转换工具 计算与单位换算 devtools transforms calculator units calc kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc json diff 校验 格式化 转义 对比 km mi gb mb 温度 华氏 摄氏 算式 汇率 货币 currency exchange usd cny eur jpy gbp",
+            ));
             settings.set_show_ext_clipboard(hit(
                 "剪贴板历史 clipboard clip jqb jtb 剪切板 dpapi 加密",
             ));
-            settings.set_show_ext_transforms(hit(
-                "开发转换工具 transforms kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc json diff 校验 格式化 转义 对比",
-            ));
-            settings.set_show_ext_calc(hit(
-                "计算与单位换算 calculator units calc km mi gb mb 温度 华氏 摄氏 算式 汇率 货币 currency exchange usd cny eur jpy gbp",
-            ));
-            settings.set_show_ext_windows(hit(
-                "窗口管理 windows win maximize left right center 窗口 分屏 贴靠",
-            ));
-            settings.set_show_ext_processes(hit(
-                "进程管理 processes kill process 进程 结束",
-            ));
-            settings.set_show_ext_system(hit(
-                "系统与电源动作 system power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 设置",
-            ));
-            settings.set_show_ext_system_settings(hit(
-                "系统设置搜索 system settings sz 显示 声音 网络 蓝牙 隐私 更新 键盘 鼠标 设置",
+            settings.set_show_ext_system_tools(hit(
+                "系统工具 窗口管理 进程管理 系统设置搜索 系统与电源动作 windows win maximize left right center 窗口 分屏 贴靠 processes kill process 进程 结束 system settings power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 显示 声音 网络 蓝牙 隐私 更新 键盘 鼠标 设置",
             ));
         }
     });
@@ -2714,9 +2372,6 @@ fn wire_settings_callbacks(
     settings.on_perf_release_idle_caches(emit_event!(state, || {
         UiEvent::SettingsPerfReleaseIdleCaches
     }));
-    settings.on_reset_plugin_breaker(emit_event!(state, |id| {
-        UiEvent::SettingsResetPluginBreaker(id.to_string())
-    }));
     settings.on_add_folder(emit_event!(state, |path| {
         UiEvent::SettingsAddFolder(path.to_string())
     }));
@@ -2728,6 +2383,15 @@ fn wire_settings_callbacks(
         UiEvent::SettingsToggleScopePinned {
             id: id.to_string(),
             pinned,
+        }
+    }));
+    settings.on_toggle_hide_empty_tabs(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleHideEmptyTabs(enabled)
+    }));
+    settings.on_move_scope(emit_event!(state, |id, delta| {
+        UiEvent::SettingsMoveScope {
+            id: id.to_string(),
+            delta,
         }
     }));
     settings.on_set_scope_hotkey(emit_event!(state, |id, spec| {
@@ -2746,6 +2410,7 @@ fn wire_settings_callbacks(
     settings.on_remove_quicklink(emit_event!(state, |keyword| {
         UiEvent::SettingsRemoveQuickLink(keyword.to_string())
     }));
+    settings.on_clear_search_history(emit_event!(state, || UiEvent::SettingsClearSearchHistory));
     settings.on_reset_frecency(emit_event!(state, || UiEvent::SettingsResetFrecency));
     settings.on_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
 }
@@ -2785,7 +2450,22 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     settings.set_single_click_open(snapshot.single_click_open);
     settings.set_hide_on_focus_lost(snapshot.hide_on_focus_lost);
     settings.set_preserve_session(snapshot.preserve_session);
+    settings.set_auto_start(snapshot.auto_start);
+    let tray_rows: Vec<SettingsTrayRow> = snapshot
+        .tray_items
+        .into_iter()
+        .map(|item| SettingsTrayRow {
+            id: item.id.into(),
+            title: item.title.into(),
+            source: item.source.into(),
+            enabled: item.enabled,
+        })
+        .collect();
+    settings.set_tray_items(ModelRc::new(VecModel::from(tray_rows)));
+    settings.set_search_history_enabled(snapshot.search_history_enabled);
+    settings.set_search_history_count(snapshot.search_history_count as i32);
     settings.set_builtin_extensions_count(snapshot.builtin_extensions_count as i32);
+    settings.set_functional_plugins_count(snapshot.functional_plugins_count as i32);
     settings.set_apps_enabled(snapshot.apps_enabled);
     settings.set_files_enabled(snapshot.files_enabled);
     settings.set_wechat_focus_existing(snapshot.wechat_focus_existing);
@@ -2826,21 +2506,35 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     let installed_rows = snapshot
         .installed_plugins
         .into_iter()
-        .map(|plugin| SettingsInstalledPluginRow {
-            id: plugin.id.into(),
-            name: plugin.name.into(),
-            version: plugin.version.into(),
-            author: plugin.author.into(),
-            description: plugin.description.into(),
-            kind: plugin.kind.into(),
-            kind_label: plugin.kind_label.into(),
-            runtime: plugin.runtime.into(),
-            commands_summary: plugin.commands_summary.into(),
-            has_theme: plugin.has_theme,
-            enabled: plugin.enabled,
-            icon_kind: plugin.icon_kind.into(),
-            icon_text: plugin.icon_text.into(),
-            accent: i32::from(plugin.accent),
+        .map(|plugin| {
+            let (icon, has_icon) = plugin
+                .icon
+                .as_ref()
+                .map_or((slint::Image::default(), false), |img| {
+                    (icon_to_slint_image(img), true)
+                });
+            SettingsInstalledPluginRow {
+                id: plugin.id.into(),
+                name: plugin.name.into(),
+                version: plugin.version.into(),
+                author: plugin.author.into(),
+                description: plugin.description.into(),
+                kind: plugin.kind.into(),
+                kind_label: plugin.kind_label.into(),
+                runtime: plugin.runtime.into(),
+                host_api: plugin.host_api.into(),
+                permissions_summary: plugin.permissions_summary.into(),
+                commands_summary: plugin.commands_summary.into(),
+                scopes_summary: plugin.scopes_summary.into(),
+                pages_summary: plugin.pages_summary.into(),
+                has_theme: plugin.has_theme,
+                enabled: plugin.enabled,
+                icon_kind: plugin.icon_kind.into(),
+                icon_text: plugin.icon_text.into(),
+                accent: i32::from(plugin.accent),
+                icon,
+                has_icon,
+            }
         })
         .collect::<Vec<_>>();
     settings.set_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
@@ -2848,15 +2542,28 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     let plugin_setting_rows = snapshot
         .plugin_settings
         .into_iter()
-        .map(|s| SettingsPluginSettingRow {
-            plugin_id: s.plugin_id.into(),
-            key: s.key.into(),
-            label: s.label.into(),
-            value: s.value.into(),
-            secret: s.secret,
+        .map(|s| {
+            let options = s
+                .options
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>();
+            SettingsPluginSettingRow {
+                plugin_id: s.plugin_id.into(),
+                key: s.key.into(),
+                label: s.label.into(),
+                description: s.description.into(),
+                setting_type: s.setting_type.into(),
+                value: s.value.into(),
+                options: ModelRc::new(VecModel::from(options)),
+                placeholder: s.placeholder.into(),
+                secret: s.secret,
+                has_secret: s.has_secret,
+            }
         })
         .collect::<Vec<_>>();
     settings.set_plugin_settings(ModelRc::new(VecModel::from(plugin_setting_rows)));
+    settings.set_keyword_conflicts_summary(snapshot.keyword_conflicts_summary.into());
 
     settings.set_clipboard_enabled(snapshot.clipboard_enabled);
     settings.set_clipboard_persist(snapshot.clipboard_persist);
@@ -2877,6 +2584,7 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
         .collect::<Vec<_>>();
     settings.set_folders(ModelRc::new(VecModel::from(folder_rows)));
 
+    settings.set_hide_empty_tabs(snapshot.hide_empty_tabs);
     let scope_rows = snapshot
         .scopes
         .into_iter()
@@ -2885,6 +2593,8 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
             label: sc.label.into(),
             source_label: sc.source_label.into(),
             keywords: sc.keywords.into(),
+            icon_kind: sc.icon_kind.into(),
+            icon_accent: sc.icon_accent as i32,
             pinned: sc.pinned,
             hotkey: sc.hotkey.into(),
         })
@@ -3304,7 +3014,17 @@ mod tests {
                 single_click_open: true,
                 hide_on_focus_lost: false,
                 preserve_session: true,
-                builtin_extensions_count: 7,
+                auto_start: true,
+                tray_items: vec![TrayQuickItem {
+                    id: "builtin.clipboard".into(),
+                    title: "剪贴板历史".into(),
+                    source: "内置".into(),
+                    enabled: true,
+                }],
+                search_history_enabled: true,
+                search_history_count: 3,
+                builtin_extensions_count: 6,
+                functional_plugins_count: 1,
                 wechat_focus_existing: true,
                 qq_focus_existing: false,
                 default_focus_existing: true,
@@ -3345,12 +3065,17 @@ mod tests {
                     kind: "command".into(),
                     kind_label: "命令插件".into(),
                     runtime: "declarative".into(),
+                    host_api: "^1".into(),
+                    permissions_summary: "无额外权限".into(),
                     commands_summary: "Open Docs (rs)".into(),
+                    scopes_summary: String::new(),
+                    pages_summary: String::new(),
                     has_theme: false,
                     enabled: true,
                     icon_kind: "plugin".into(),
                     icon_text: "D".into(),
                     accent: 4,
+                    icon: None,
                 }],
                 plugin_settings: vec![],
                 clipboard_enabled: false,
@@ -3365,11 +3090,14 @@ mod tests {
                 system_settings_enabled: true,
                 system_settings_plugin_id: "builtin.system_settings.windows".into(),
                 folders: vec!["D:\\code".into()],
+                hide_empty_tabs: true,
                 scopes: vec![SettingsScopeItem {
                     id: "files".into(),
                     label: "文件".into(),
-                    source_label: "核心".into(),
+                    source_label: "内置".into(),
                     keywords: "file / wj / 文件".into(),
+                    icon_kind: "file".into(),
+                    icon_accent: 2,
                     pinned: true,
                     hotkey: "Alt+F".into(),
                 }],
@@ -3378,13 +3106,17 @@ mod tests {
                     title: "GitHub".into(),
                     url_template: "https://github.com/search?q={query}".into(),
                 }],
+                keyword_conflicts_summary: String::new(),
             },
         );
         assert_eq!(settings.get_suggestion_limit(), 8);
+        assert_eq!(settings.get_functional_plugins_count(), 1);
         assert_eq!(settings.get_current_hotkey().as_str(), "Ctrl+Shift+Space");
         assert_eq!(settings.get_plugins().row_count(), 1);
         assert_eq!(settings.get_installed_plugins().row_count(), 1);
         assert_eq!(settings.get_folders().row_count(), 1);
+        assert!(settings.get_hide_empty_tabs());
+        assert_eq!(settings.get_scopes().row_count(), 1);
         assert_eq!(settings.get_quicklinks().row_count(), 1);
     }
 

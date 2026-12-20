@@ -1,0 +1,148 @@
+PIPIT-PLUGIN-V3
+# Pipit v3 完整能力示例插件包
+# 演示：host_api / permissions / 类型化配置（含 DPAPI 加密 secret）/ 多辅助动作 / 两级作用域 / 声明式 List 与 Detail 页面
+# 校验：pipit plugin validate plugins/examples/dev-workbench.pipitpkg
+# 安装：pipit plugin install plugins/examples/dev-workbench.pipitpkg
+
+[plugin]
+id = com.pipit.example.dev-workbench
+name = 研发工作台 (v3 示例)
+version = 1.0.0
+author = Pipit Example
+description = 展示 .pipitpkg v3 的类型化配置、DPAPI 密钥、多动作与声明式页面能力
+icon = code
+kind = command
+runtime = declarative
+host_api = ^1
+
+[permissions]
+network = api.github.com
+secrets = true
+open = true
+
+[setting.env]
+label = 默认环境
+description = 控制命令模板与详情页默认展示的发布环境
+type = select
+options = dev, staging, prod
+default = staging
+
+[setting.org]
+label = GitHub 组织
+description = 用于拼接组织仓库与搜索链接
+type = string
+default = rust-lang
+placeholder = 例如 rust-lang
+
+[setting.auto_copy]
+label = 偏好复制命令
+description = 在自定义扩展逻辑中可供读取的布尔开关
+type = bool
+default = true
+
+[setting.api_token]
+label = API Token
+description = 使用当前用户 Windows DPAPI 加密保存，不会明文写入配置文件或回显到界面
+type = secret
+placeholder = 输入可选 Token（留空可忽略）
+
+[command.workbench]
+title = 打开研发工作台
+subtitle = 进入声明式清单页，查看常用链接与说明页
+keywords = workbench, wb, gzt, 工作台
+prefix = wb
+surfaces = suggest, scoped
+action = open_page
+value = home
+
+[command.workbench.action.copy-env]
+label = 复制当前环境标签
+action = copy_text
+value = env={setting.env} org={setting.org}
+
+[command.workbench.action.open-org]
+label = 打开 GitHub 组织主页
+action = open_url
+value = https://github.com/{setting.org}?tab=repositories&q={query}
+
+[scope.devwb]
+label = 研发台
+keywords = devwb, yft
+placeholder = 输入关键词检索研发工作台…
+pinned = false
+
+[scope.devwb-docs]
+label = 组织文档
+parent = devwb
+keywords = wbdoc
+placeholder = 搜索组织仓库…
+action = open_url
+value = https://github.com/search?q=org%3A{setting.org}+{query}
+
+[page.home]
+kind = list
+title = 研发工作台
+subtitle = 声明式列表页 · 支持筛选、回车执行与工具栏按钮
+placeholder = 筛选工作台条目…
+
+[tray.workbench]
+title = 打开研发工作台
+action = open_page
+value = home
+default_enabled = true
+
+[page.home.action.about]
+label = 查看环境说明
+primary = true
+action = open_page
+value = info
+
+[page.home.action.copy-tag]
+label = 复制发布标签
+action = copy_text
+value = release-{setting.env}-{date}
+
+[page.home.item.repos]
+title = 打开组织仓库列表
+subtitle = 跳转到 github.com/{setting.org}
+icon = web
+action = open_url
+value = https://github.com/{setting.org}
+
+[page.home.item.release]
+title = 复制今日发布标签
+subtitle = 自动展开 {setting.env} 与 {date}
+icon = code
+action = copy_text
+value = release-{setting.env}-{date}
+
+[page.home.item.uuid]
+title = 填充 UUID 生成工具
+subtitle = 复用宿主参数模式
+icon = convert
+action = fill_query
+value = uuid
+
+[page.home.item.detail]
+title = 查看工作台环境说明
+subtitle = 打开声明式详情页
+icon = about
+action = open_page
+value = info
+
+[page.info]
+kind = detail
+title = 工作台环境说明
+subtitle = 声明式详情页 · 自动注入类型化配置（不包含明文密钥）
+body = 当前环境：{setting.env}\nGitHub 组织：{setting.org}\n当前 UTC 日期：{date}\n\n说明：\n1. 所有敏感配置（如 API Token）仅存储在 DPAPI 加密的 secrets.dat 中，永远不会明文落盘或回显。\n2. 本页面完全由宿主声明式渲染，零 JS / 零 WebView，自动适配当前主题与对比度保护。
+
+[page.info.action.back]
+label = 返回清单
+primary = true
+action = open_page
+value = home
+
+[page.info.action.copy-org]
+label = 复制组织名
+action = copy_text
+value = {setting.org}

@@ -5,195 +5,52 @@
 //! application.
 
 pub mod apps;
+pub mod autostart;
 pub mod clipboard;
 pub mod clipboard_store;
+pub mod dpapi;
+pub mod http;
 pub mod icons;
 pub mod instance;
+pub mod notify;
 pub mod windows_shell;
 
-/// Virtual key supported by Pipit's configurable global hotkey.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HotkeyKey {
-    Space,
-    Backquote,
-    Letter(char),
-    Digit(char),
-    F(u8),
-}
+pub use autostart::{is_auto_start_enabled, set_auto_start_enabled};
+pub use http::send_http_request;
+pub use notify::show_notification;
+pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};
 
-impl HotkeyKey {
-    pub fn label(self) -> String {
-        match self {
-            Self::Space => "Space".to_owned(),
-            Self::Backquote => "`".to_owned(),
-            Self::Letter(ch) => ch.to_ascii_uppercase().to_string(),
-            Self::Digit(ch) => ch.to_string(),
-            Self::F(num) => format!("F{num}"),
-        }
-    }
-
-    pub fn parse(token: &str) -> Result<Self, String> {
-        let trimmed = token.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        match upper.as_str() {
-            "SPACE" => Ok(Self::Space),
-            "`" | "BACKQUOTE" | "GRAVE" | "TILDE" => Ok(Self::Backquote),
-            _ if upper.len() == 1 => {
-                let ch = upper.chars().next().unwrap_or_default();
-                if ch.is_ascii_uppercase() {
-                    Ok(Self::Letter(ch))
-                } else if ch.is_ascii_digit() {
-                    Ok(Self::Digit(ch))
-                } else {
-                    Err(format!("不支持的按键：{trimmed}"))
-                }
-            }
-            _ => {
-                if let Some(rest) = upper.strip_prefix('F')
-                    && let Ok(num) = rest.parse::<u8>()
-                    && (1..=12).contains(&num)
-                {
-                    return Ok(Self::F(num));
-                }
-                Err(format!("不支持的按键：{trimmed}"))
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn virtual_key(self) -> u32 {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_OEM_3, VK_SPACE};
-        match self {
-            Self::Space => u32::from(VK_SPACE),
-            Self::Backquote => u32::from(VK_OEM_3),
-            Self::Letter(ch) => u32::from(ch.to_ascii_uppercase() as u8),
-            Self::Digit(ch) => u32::from(ch as u8),
-            Self::F(num) => u32::from(VK_F1) + u32::from(num.saturating_sub(1)),
-        }
+#[cfg(windows)]
+fn hotkey_virtual_key(key: HotkeyKey) -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_OEM_3, VK_SPACE};
+    match key {
+        HotkeyKey::Space => u32::from(VK_SPACE),
+        HotkeyKey::Backquote => u32::from(VK_OEM_3),
+        HotkeyKey::Letter(ch) => u32::from(ch.to_ascii_uppercase() as u8),
+        HotkeyKey::Digit(ch) => u32::from(ch as u8),
+        HotkeyKey::F(num) => u32::from(VK_F1) + u32::from(num.saturating_sub(1)),
     }
 }
 
-/// Platform-independent specification for a global hotkey chord.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HotkeySpec {
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub win: bool,
-    pub key: HotkeyKey,
-}
-
-impl Default for HotkeySpec {
-    fn default() -> Self {
-        Self::default_alt_space()
+#[cfg(windows)]
+fn hotkey_modifiers(spec: HotkeySpec) -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    };
+    let mut flags = MOD_NOREPEAT;
+    if spec.alt {
+        flags |= MOD_ALT;
     }
-}
-
-impl HotkeySpec {
-    pub const fn default_alt_space() -> Self {
-        Self {
-            alt: true,
-            ctrl: false,
-            shift: false,
-            win: false,
-            key: HotkeyKey::Space,
-        }
+    if spec.ctrl {
+        flags |= MOD_CONTROL;
     }
-
-    pub const fn fallback_ctrl_alt_space() -> Self {
-        Self {
-            alt: true,
-            ctrl: true,
-            shift: false,
-            win: false,
-            key: HotkeyKey::Space,
-        }
+    if spec.shift {
+        flags |= MOD_SHIFT;
     }
-
-    pub fn is_valid(&self) -> bool {
-        self.alt || self.ctrl || self.shift || self.win
+    if spec.win {
+        flags |= MOD_WIN;
     }
-
-    pub fn label(&self) -> String {
-        let mut parts = Vec::with_capacity(5);
-        if self.ctrl {
-            parts.push("Ctrl".to_owned());
-        }
-        if self.alt {
-            parts.push("Alt".to_owned());
-        }
-        if self.shift {
-            parts.push("Shift".to_owned());
-        }
-        if self.win {
-            parts.push("Win".to_owned());
-        }
-        parts.push(self.key.label());
-        parts.join("+")
-    }
-
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut alt = false;
-        let mut ctrl = false;
-        let mut shift = false;
-        let mut win = false;
-        let mut key = None;
-
-        for raw in text.split('+') {
-            let token = raw.trim();
-            if token.is_empty() {
-                continue;
-            }
-            match token.to_ascii_uppercase().as_str() {
-                "CTRL" | "CONTROL" => ctrl = true,
-                "ALT" => alt = true,
-                "SHIFT" => shift = true,
-                "WIN" | "SUPER" | "META" => win = true,
-                _ => {
-                    if key.is_some() {
-                        return Err(format!("快捷键只能包含一个主键：{text}"));
-                    }
-                    key = Some(HotkeyKey::parse(token)?);
-                }
-            }
-        }
-
-        let Some(key) = key else {
-            return Err("请选择一个主键，例如 Space、Q、K 或 F8".to_owned());
-        };
-        let spec = Self {
-            alt,
-            ctrl,
-            shift,
-            win,
-            key,
-        };
-        if !spec.is_valid() {
-            return Err("快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned());
-        }
-        Ok(spec)
-    }
-
-    #[cfg(windows)]
-    fn modifiers(self) -> u32 {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-        };
-        let mut flags = MOD_NOREPEAT;
-        if self.alt {
-            flags |= MOD_ALT;
-        }
-        if self.ctrl {
-            flags |= MOD_CONTROL;
-        }
-        if self.shift {
-            flags |= MOD_SHIFT;
-        }
-        if self.win {
-            flags |= MOD_WIN;
-        }
-        flags
-    }
+    flags
 }
 
 #[cfg(windows)]
@@ -424,8 +281,14 @@ mod windows {
         // SAFETY: A null HWND associates the hotkey with the calling thread.
         // RegisterHotKey validates the ID, modifier flags, and virtual-key code;
         // all are passed by value.
-        let registered =
-            unsafe { RegisterHotKey(null_mut(), id, spec.modifiers(), spec.key.virtual_key()) };
+        let registered = unsafe {
+            RegisterHotKey(
+                null_mut(),
+                id,
+                super::hotkey_modifiers(spec),
+                super::hotkey_virtual_key(spec.key),
+            )
+        };
         if registered == 0 {
             Err(last_windows_error())
         } else {
@@ -913,25 +776,43 @@ mod windows {
         #[test]
         fn modifier_masks_and_virtual_keys_match_win32_constants() {
             let alt_space = HotkeySpec::default_alt_space();
-            assert_eq!(alt_space.modifiers(), MOD_ALT | MOD_NOREPEAT);
-            assert_eq!(alt_space.key.virtual_key(), u32::from(VK_SPACE));
+            assert_eq!(
+                super::super::hotkey_modifiers(alt_space),
+                MOD_ALT | MOD_NOREPEAT
+            );
+            assert_eq!(
+                super::super::hotkey_virtual_key(alt_space.key),
+                u32::from(VK_SPACE)
+            );
 
             let ctrl_alt_space = HotkeySpec::fallback_ctrl_alt_space();
             assert_eq!(
-                ctrl_alt_space.modifiers(),
+                super::super::hotkey_modifiers(ctrl_alt_space),
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
             );
 
             let custom = HotkeySpec::parse("ctrl + shift + win + F8").unwrap();
             assert_eq!(custom.label(), "Ctrl+Shift+Win+F8");
             assert_eq!(
-                custom.modifiers(),
+                super::super::hotkey_modifiers(custom),
                 MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
             );
-            assert_eq!(custom.key.virtual_key(), u32::from(VK_F8));
-            assert_eq!(HotkeyKey::Backquote.virtual_key(), u32::from(VK_OEM_3));
-            assert_eq!(HotkeyKey::Letter('k').virtual_key(), u32::from(b'K'));
-            assert_eq!(HotkeyKey::Digit('5').virtual_key(), u32::from(b'5'));
+            assert_eq!(
+                super::super::hotkey_virtual_key(custom.key),
+                u32::from(VK_F8)
+            );
+            assert_eq!(
+                super::super::hotkey_virtual_key(HotkeyKey::Backquote),
+                u32::from(VK_OEM_3)
+            );
+            assert_eq!(
+                super::super::hotkey_virtual_key(HotkeyKey::Letter('k')),
+                u32::from(b'K')
+            );
+            assert_eq!(
+                super::super::hotkey_virtual_key(HotkeyKey::Digit('5')),
+                u32::from(b'5')
+            );
         }
 
         #[test]

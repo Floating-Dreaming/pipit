@@ -2,10 +2,16 @@
 resolver = "3"
 members = [
     "apps/launcher",
-    "crates/processes",
+    "crates/capability-broker",
+    "crates/catalog",
     "crates/platform-windows",
+    "crates/plugin-supervisor",
+    "crates/processes",
+    "crates/protocol",
     "crates/system-settings",
     "crates/ui",
+    "sdk/rust",
+    "workers/plugin-host",
 ]
 default-members = ["apps/launcher"]
 
@@ -28,15 +34,18 @@ slint = { version = "=1.19.1", default-features = false, features = [
 slint-build = "=1.19.1"
 arboard = "=3.7.0"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
 pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
 raw-window-handle = "=0.6.2"
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate"] }
 winresource = "=0.1.34"
 windows-icons = "=0.4.0"
 windows-sys = { version = "=0.101.0", default-features = false, features = [
     "Win32_Graphics_Dwm",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_ToolHelp",

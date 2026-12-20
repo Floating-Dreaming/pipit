@@ -1,0 +1,591 @@
+//! Isolated out-of-process WASM plugin worker.
+//!
+//! Runs strictly one plugin instance per worker process, reading length-prefixed
+//! `WorkerRequest` frames from stdin and writing `WorkerResponse` frames to
+//! stdout. Enforces fuel limits (CPU), memory limits (16 MiB), and forwards
+//! every capability request to the host Capability Broker over stdio.
+
+use std::io::{self, BufReader, BufWriter};
+
+use pipit_protocol::rpc::{
+    DynamicActionOutcome, DynamicPluginItem, HostCapabilityCall, HostCapabilityResult,
+    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame,
+    write_frame,
+};
+use wasmi::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
+
+const MAX_GUEST_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const CALL_FUEL_BUDGET: u64 = 50_000_000;
+const MAX_HOST_CALLS_PER_INVOCATION: u32 = 32;
+
+struct WorkerState {
+    limits: StoreLimits,
+    next_call_id: u64,
+    calls_this_invocation: u32,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("pipit-plugin-host: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+
+    let Some(init_bytes) =
+        read_frame(&mut reader, MAX_INIT_FRAME_BYTES).map_err(|e| format!("read init: {e}"))?
+    else {
+        return Ok(());
+    };
+    let WorkerRequest::Init { wasm_bytes, .. } = WorkerRequest::decode(&init_bytes)? else {
+        return Err("expected Init as first message".to_owned());
+    };
+
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let module =
+        Module::new(&engine, &wasm_bytes).map_err(|e| format!("invalid WASM module: {e}"))?;
+
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(MAX_GUEST_MEMORY_BYTES)
+        .tables(4)
+        .instances(1)
+        .build();
+    let mut store = Store::new(
+        &engine,
+        WorkerState {
+            limits,
+            next_call_id: 1,
+            calls_this_invocation: 0,
+        },
+    );
+    store.limiter(|state| &mut state.limits);
+    store
+        .set_fuel(CALL_FUEL_BUDGET)
+        .map_err(|e| format!("set fuel: {e}"))?;
+
+    // Share stdio via raw handles guarded by single-threaded execution inside the host import.
+    let mut linker: Linker<WorkerState> = Linker::new(&engine);
+    linker
+        .func_wrap(
+            "pipit",
+            "host_call",
+            |mut caller: Caller<'_, WorkerState>, req_ptr: i32, req_len: i32| -> i64 {
+                if caller.data().calls_this_invocation >= MAX_HOST_CALLS_PER_INVOCATION {
+                    return write_host_result_to_guest(
+                        &mut caller,
+                        &HostCapabilityResult::Denied("单次调用宿主能力次数超过上限".to_owned()),
+                    );
+                }
+                caller.data_mut().calls_this_invocation += 1;
+
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return 0;
+                };
+                let req_bytes = match read_guest_bytes(&memory, &caller, req_ptr, req_len) {
+                    Ok(b) => b,
+                    Err(_) => return 0,
+                };
+                let call = match decode_guest_host_call(&req_bytes) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        return write_host_result_to_guest(
+                            &mut caller,
+                            &HostCapabilityResult::Failed(msg),
+                        );
+                    }
+                };
+                let call_id = caller.data().next_call_id;
+                caller.data_mut().next_call_id += 1;
+
+                let mut out = io::stdout().lock();
+                if write_frame(
+                    &mut out,
+                    &WorkerResponse::HostCall { call_id, call }.encode(),
+                )
+                .is_err()
+                {
+                    return 0;
+                }
+                drop(out);
+
+                let mut inp = io::stdin().lock();
+                let resp = match read_frame(&mut inp, MAX_RPC_FRAME_BYTES) {
+                    Ok(Some(frame)) => match WorkerRequest::decode(&frame) {
+                        Ok(WorkerRequest::HostResult { result, .. }) => result,
+                        _ => HostCapabilityResult::Failed("宿主返回了非预期响应".to_owned()),
+                    },
+                    _ => HostCapabilityResult::Failed("宿主能力通道断开".to_owned()),
+                };
+                drop(inp);
+
+                write_host_result_to_guest(&mut caller, &resp)
+            },
+        )
+        .map_err(|e| format!("link host_call: {e}"))?;
+
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| {
+            let _ = write_frame(
+                &mut writer,
+                &WorkerResponse::Error {
+                    generation: 0,
+                    code: "instantiate".to_owned(),
+                    message: e.to_string(),
+                }
+                .encode(),
+            );
+            format!("instantiate: {e}")
+        })?;
+
+    let memory = instance
+        .get_memory(&store, "memory")
+        .ok_or_else(|| "WASM module must export `memory`".to_owned())?;
+    let alloc_fn = instance
+        .get_typed_func::<i32, i32>(&store, "pipit_alloc")
+        .ok();
+    let query_fn = instance
+        .get_typed_func::<(i32, i32), i64>(&store, "pipit_query")
+        .ok();
+    let execute_fn = instance
+        .get_typed_func::<(i32, i32), i64>(&store, "pipit_execute")
+        .ok();
+
+    write_frame(&mut writer, &WorkerResponse::Ready.encode())
+        .map_err(|e| format!("write ready: {e}"))?;
+    drop(reader);
+    drop(writer);
+
+    loop {
+        let frame_opt = {
+            let mut inp = io::stdin().lock();
+            read_frame(&mut inp, MAX_RPC_FRAME_BYTES)
+        };
+        let Some(frame) = frame_opt.map_err(|e| format!("read request: {e}"))? else {
+            break;
+        };
+        let req = match WorkerRequest::decode(&frame) {
+            Ok(r) => r,
+            Err(err) => {
+                send_response(WorkerResponse::Error {
+                    generation: 0,
+                    code: "decode".to_owned(),
+                    message: err,
+                })?;
+                continue;
+            }
+        };
+
+        match req {
+            WorkerRequest::Shutdown => break,
+            WorkerRequest::Query {
+                generation,
+                scope_id,
+                query,
+                limit,
+            } => {
+                let (Some(alloc), Some(qfn)) = (&alloc_fn, &query_fn) else {
+                    send_response(WorkerResponse::QueryResult {
+                        generation,
+                        items: Vec::new(),
+                    })?;
+                    continue;
+                };
+                store.data_mut().calls_this_invocation = 0;
+                let _ = store.set_fuel(CALL_FUEL_BUDGET);
+                let payload = encode_query_payload(&scope_id, &query, limit);
+                let resp = match write_guest_bytes(&mut store, &memory, alloc, &payload) {
+                    Ok(ptr) => match qfn.call(&mut store, (ptr, payload.len() as i32)) {
+                        Ok(packed) => {
+                            decode_packed_query_result(&memory, &store, packed, generation)
+                        }
+                        Err(err) => WorkerResponse::Error {
+                            generation,
+                            code: "trap".to_owned(),
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(msg) => WorkerResponse::Error {
+                        generation,
+                        code: "alloc".to_owned(),
+                        message: msg,
+                    },
+                };
+                send_response(resp)?;
+            }
+            WorkerRequest::Execute {
+                generation,
+                command_id,
+                argument,
+            } => {
+                let (Some(alloc), Some(efn)) = (&alloc_fn, &execute_fn) else {
+                    send_response(WorkerResponse::Error {
+                        generation,
+                        code: "missing_export".to_owned(),
+                        message: "插件未导出 pipit_execute".to_owned(),
+                    })?;
+                    continue;
+                };
+                store.data_mut().calls_this_invocation = 0;
+                let _ = store.set_fuel(CALL_FUEL_BUDGET);
+                let payload = encode_execute_payload(&command_id, &argument);
+                let resp = match write_guest_bytes(&mut store, &memory, alloc, &payload) {
+                    Ok(ptr) => match efn.call(&mut store, (ptr, payload.len() as i32)) {
+                        Ok(packed) => {
+                            decode_packed_execute_result(&memory, &store, packed, generation)
+                        }
+                        Err(err) => WorkerResponse::Error {
+                            generation,
+                            code: "trap".to_owned(),
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(msg) => WorkerResponse::Error {
+                        generation,
+                        code: "alloc".to_owned(),
+                        message: msg,
+                    },
+                };
+                send_response(resp)?;
+            }
+            WorkerRequest::Init { .. } | WorkerRequest::HostResult { .. } => {
+                send_response(WorkerResponse::Error {
+                    generation: 0,
+                    code: "protocol".to_owned(),
+                    message: "unexpected message in worker loop".to_owned(),
+                })?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn send_response(resp: WorkerResponse) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    write_frame(&mut out, &resp.encode()).map_err(|e| format!("write response: {e}"))
+}
+
+fn read_guest_bytes(
+    memory: &Memory,
+    store: impl wasmi::AsContext,
+    ptr: i32,
+    len: i32,
+) -> Result<Vec<u8>, String> {
+    if ptr < 0 || len < 0 {
+        return Err("negative guest pointer or length".to_owned());
+    }
+    let len = len as usize;
+    if len > MAX_RPC_FRAME_BYTES {
+        return Err("guest payload too large".to_owned());
+    }
+    let mut buf = vec![0u8; len];
+    memory
+        .read(store, ptr as usize, &mut buf)
+        .map_err(|e| format!("memory read failed: {e}"))?;
+    Ok(buf)
+}
+
+fn write_guest_bytes(
+    store: &mut Store<WorkerState>,
+    memory: &Memory,
+    alloc: &wasmi::TypedFunc<i32, i32>,
+    bytes: &[u8],
+) -> Result<i32, String> {
+    let ptr = alloc
+        .call(&mut *store, bytes.len() as i32)
+        .map_err(|e| format!("pipit_alloc failed: {e}"))?;
+    if ptr < 0 {
+        return Err("pipit_alloc returned negative pointer".to_owned());
+    }
+    memory
+        .write(&mut *store, ptr as usize, bytes)
+        .map_err(|e| format!("memory write failed: {e}"))?;
+    Ok(ptr)
+}
+
+fn write_host_result_to_guest(
+    caller: &mut Caller<'_, WorkerState>,
+    result: &HostCapabilityResult,
+) -> i64 {
+    let encoded = encode_host_result(result);
+    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return 0;
+    };
+    let Some(alloc_ext) = caller.get_export("pipit_alloc").and_then(|e| e.into_func()) else {
+        return 0;
+    };
+    let Ok(alloc) = alloc_ext.typed::<i32, i32>(&mut *caller) else {
+        return 0;
+    };
+    let Ok(ptr) = alloc.call(&mut *caller, encoded.len() as i32) else {
+        return 0;
+    };
+    if ptr < 0 || memory.write(&mut *caller, ptr as usize, &encoded).is_err() {
+        return 0;
+    }
+    pack_ptr_len(ptr, encoded.len() as i32)
+}
+
+fn pack_ptr_len(ptr: i32, len: i32) -> i64 {
+    (((ptr as u32) as u64) << 32 | ((len as u32) as u64)) as i64
+}
+
+fn unpack_ptr_len(packed: i64) -> (i32, i32) {
+    let u = packed as u64;
+    ((u >> 32) as i32, (u & 0xFFFF_FFFF) as i32)
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, s: &Option<String>) {
+    match s {
+        Some(v) => {
+            buf.push(1);
+            push_str(buf, v);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn encode_query_payload(scope_id: &str, query: &str, limit: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_str(&mut b, scope_id);
+    push_str(&mut b, query);
+    b.extend_from_slice(&limit.to_le_bytes());
+    b
+}
+
+fn encode_execute_payload(command_id: &str, argument: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_str(&mut b, command_id);
+    push_str(&mut b, argument);
+    b
+}
+
+fn encode_host_result(res: &HostCapabilityResult) -> Vec<u8> {
+    let mut b = Vec::new();
+    match res {
+        HostCapabilityResult::OkValue(v) => {
+            b.push(1);
+            push_opt_str(&mut b, v);
+        }
+        HostCapabilityResult::HttpResponse { status, body } => {
+            b.push(2);
+            b.extend_from_slice(&status.to_le_bytes());
+            b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            b.extend_from_slice(body);
+        }
+        HostCapabilityResult::OkUnit => b.push(3),
+        HostCapabilityResult::Denied(msg) => {
+            b.push(4);
+            push_str(&mut b, msg);
+        }
+        HostCapabilityResult::Failed(msg) => {
+            b.push(5);
+            push_str(&mut b, msg);
+        }
+    }
+    b
+}
+
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| "truncated guest payload".to_owned())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        let n = self.u32()? as usize;
+        if n > max {
+            return Err("guest field exceeds limit".to_owned());
+        }
+        Ok(self.take(n)?.to_vec())
+    }
+
+    fn str(&mut self, max: usize) -> Result<String, String> {
+        let b = self.bytes(max)?;
+        String::from_utf8(b).map_err(|_| "guest string not UTF-8".to_owned())
+    }
+
+    fn opt_str(&mut self, max: usize) -> Result<Option<String>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str(max)?)),
+            _ => Err("invalid guest option tag".to_owned()),
+        }
+    }
+}
+
+fn decode_guest_host_call(bytes: &[u8]) -> Result<HostCapabilityCall, String> {
+    let mut r = WireReader::new(bytes);
+    match r.u8()? {
+        1 => Ok(HostCapabilityCall::GetSetting { key: r.str(64)? }),
+        2 => Ok(HostCapabilityCall::StorageGet { key: r.str(128)? }),
+        3 => Ok(HostCapabilityCall::StorageSet {
+            key: r.str(128)?,
+            value: r.str(8192)?,
+        }),
+        4 => Ok(HostCapabilityCall::StorageDelete { key: r.str(128)? }),
+        5 => Ok(HostCapabilityCall::HttpRequest {
+            method: r.str(16)?,
+            url: r.str(2048)?,
+            body: r.bytes(64 * 1024)?,
+        }),
+        6 => Ok(HostCapabilityCall::Notify {
+            title: r.str(256)?,
+            body: r.str(1024)?,
+        }),
+        7 => Ok(HostCapabilityCall::CopyText {
+            text: r.str(64 * 1024)?,
+        }),
+        other => Err(format!("unknown host_call tag: {other}")),
+    }
+}
+
+fn decode_packed_query_result(
+    memory: &Memory,
+    store: &Store<WorkerState>,
+    packed: i64,
+    generation: u64,
+) -> WorkerResponse {
+    if packed == 0 {
+        return WorkerResponse::QueryResult {
+            generation,
+            items: Vec::new(),
+        };
+    }
+    let (ptr, len) = unpack_ptr_len(packed);
+    let raw = match read_guest_bytes(memory, store, ptr, len) {
+        Ok(b) => b,
+        Err(msg) => {
+            return WorkerResponse::Error {
+                generation,
+                code: "read".to_owned(),
+                message: msg,
+            };
+        }
+    };
+    let mut r = WireReader::new(&raw);
+    let count = match r.u16() {
+        Ok(c) => usize::from(c).min(128),
+        Err(msg) => {
+            return WorkerResponse::Error {
+                generation,
+                code: "decode".to_owned(),
+                message: msg,
+            };
+        }
+    };
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item = (|| -> Result<DynamicPluginItem, String> {
+            Ok(DynamicPluginItem {
+                id: r.str(128)?,
+                title: r.str(256)?,
+                subtitle: r.str(512)?,
+                icon_kind: r.str(64)?,
+                action_kind: r.str(32)?,
+                action_value: r.str(4096)?,
+            })
+        })();
+        match item {
+            Ok(it) => items.push(it),
+            Err(msg) => {
+                return WorkerResponse::Error {
+                    generation,
+                    code: "decode".to_owned(),
+                    message: msg,
+                };
+            }
+        }
+    }
+    WorkerResponse::QueryResult { generation, items }
+}
+
+fn decode_packed_execute_result(
+    memory: &Memory,
+    store: &Store<WorkerState>,
+    packed: i64,
+    generation: u64,
+) -> WorkerResponse {
+    if packed == 0 {
+        return WorkerResponse::ExecuteResult {
+            generation,
+            outcome: DynamicActionOutcome::default(),
+        };
+    }
+    let (ptr, len) = unpack_ptr_len(packed);
+    let raw = match read_guest_bytes(memory, store, ptr, len) {
+        Ok(b) => b,
+        Err(msg) => {
+            return WorkerResponse::Error {
+                generation,
+                code: "read".to_owned(),
+                message: msg,
+            };
+        }
+    };
+    let mut r = WireReader::new(&raw);
+    let outcome = (|| -> Result<DynamicActionOutcome, String> {
+        Ok(DynamicActionOutcome {
+            status: r.str(512)?,
+            copy_text: r.opt_str(64 * 1024)?,
+            open_url: r.opt_str(4096)?,
+            notify_title: r.opt_str(256)?,
+            notify_body: r.opt_str(1024)?,
+        })
+    })();
+    match outcome {
+        Ok(o) => WorkerResponse::ExecuteResult {
+            generation,
+            outcome: o,
+        },
+        Err(msg) => WorkerResponse::Error {
+            generation,
+            code: "decode".to_owned(),
+            message: msg,
+        },
+    }
+}

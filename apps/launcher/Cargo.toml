@@ -14,8 +14,12 @@ path = "src/main.rs"
 arboard.workspace = true
 pinyin.workspace = true
 qrcode.workspace = true
+pipit-capability-broker = { path = "../../crates/capability-broker" }
+pipit-catalog = { path = "../../crates/catalog" }
 pipit-platform-windows = { path = "../../crates/platform-windows" }
+pipit-plugin-supervisor = { path = "../../crates/plugin-supervisor" }
 pipit-processes = { path = "../../crates/processes" }
+pipit-protocol = { path = "../../crates/protocol" }
 pipit-system-settings = { path = "../../crates/system-settings" }
 pipit-ui = { path = "../../crates/ui" }
 slint.workspace = true

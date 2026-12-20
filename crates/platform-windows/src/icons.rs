@@ -172,6 +172,36 @@ fn resize_square(source_side: u32, source: &[u8], target_side: u32) -> Result<Ic
     Ok(result)
 }
 
+/// Decodes a bounded plugin PNG asset (up to 128 KiB) and normalizes it to 48×48 RGBA.
+pub fn decode_and_normalize_png(bytes: &[u8]) -> Result<IconRaster, String> {
+    const MAX_PLUGIN_ICON_BYTES: usize = 128 * 1024;
+    if bytes.len() > MAX_PLUGIN_ICON_BYTES {
+        return Err(format!(
+            "plugin icon PNG exceeds the {MAX_PLUGIN_ICON_BYTES}-byte limit"
+        ));
+    }
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err("plugin icon is not a valid PNG".to_owned());
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    reader.set_format(image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_EXTRACTED_SIDE);
+    limits.max_image_height = Some(MAX_EXTRACTED_SIDE);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    reader.limits(limits);
+
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("failed to decode plugin icon PNG: {error}"))?;
+    let raster = decoded.to_rgba8();
+    normalize_raster(IconRaster {
+        width: raster.width(),
+        height: raster.height(),
+        rgba: raster.into_raw(),
+    })
+}
+
 fn is_complete_png(bytes: &[u8]) -> bool {
     bytes.len() <= CACHE_MAX_BYTES
         && bytes.starts_with(PNG_SIGNATURE)
@@ -547,5 +577,18 @@ mod tests {
         assert!(validate_icon_path(Path::new("")).is_err());
         assert!(validate_icon_path(Path::new(r"Z:\pipit-no-such-file.exe")).is_err());
         assert!(validate_icon_path(Path::new("C:\\bad\0path.exe")).is_err());
+    }
+
+    #[test]
+    fn decodes_and_normalizes_plugin_png_bytes() {
+        let source = IconRaster {
+            width: 64,
+            height: 64,
+            rgba: vec![0x33; 64 * 64 * 4],
+        };
+        let encoded = encode_png_raster(&source).expect("encode test png");
+        let normalized = decode_and_normalize_png(&encoded).expect("decode and normalize");
+        assert_eq!((normalized.width, normalized.height), (48, 48));
+        assert!(decode_and_normalize_png(b"not-a-png").is_err());
     }
 }

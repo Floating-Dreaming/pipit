@@ -21,7 +21,10 @@ pub struct Frecency {
 
 impl Frecency {
     pub fn load() -> Self {
-        let path = state_path();
+        Self::load_from(state_path())
+    }
+
+    pub fn load_from(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())

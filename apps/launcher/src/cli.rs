@@ -10,6 +10,8 @@ USAGE:
 PLUGIN SUBCOMMANDS:
     plugin validate <PATH>  Validate a .pipitpkg plugin package file
     plugin install <PATH>   Validate and install a .pipitpkg plugin package
+    plugin pack <DIR> [--out <PATH>]  Pack a plugin directory into .pipitpkg
+    plugin init <DIR> [--wasm]        Scaffold a new plugin directory
     plugin list             List installed third-party plugins
     plugin enable <ID>      Enable an installed plugin
     plugin disable <ID>     Disable an installed plugin
@@ -65,6 +67,8 @@ impl Default for Cli {
 pub enum PluginSubcommand {
     Validate(PathBuf),
     Install(PathBuf),
+    Pack { dir: PathBuf, out: Option<PathBuf> },
+    Init { dir: PathBuf, wasm: bool },
     List,
     Enable(String),
     Disable(String),
@@ -174,6 +178,40 @@ where
                 .next()
                 .ok_or_else(|| "`pipit plugin install` requires a .pipitpkg path".to_owned())?;
             PluginSubcommand::Install(PathBuf::from(path))
+        }
+        "pack" => {
+            let dir = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin pack` requires a directory path".to_owned())?;
+            let mut out = None;
+            while let Some(opt) = arguments.next() {
+                if opt == "--out" {
+                    out = Some(PathBuf::from(take_value(arguments, "--out")?));
+                } else {
+                    return Err(format!("unexpected argument for `plugin pack`: `{opt}`"));
+                }
+            }
+            return Ok(PluginSubcommand::Pack {
+                dir: PathBuf::from(dir),
+                out,
+            });
+        }
+        "init" => {
+            let dir = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin init` requires a directory path".to_owned())?;
+            let mut wasm = false;
+            for opt in arguments.by_ref() {
+                if opt == "--wasm" {
+                    wasm = true;
+                } else {
+                    return Err(format!("unexpected argument for `plugin init`: `{opt}`"));
+                }
+            }
+            return Ok(PluginSubcommand::Init {
+                dir: PathBuf::from(dir),
+                wasm,
+            });
         }
         "list" => PluginSubcommand::List,
         "enable" => {

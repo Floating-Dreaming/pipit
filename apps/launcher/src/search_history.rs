@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use pipit_ui::IconImage;
+use pipit_protocol::IconImage;
 
 /// 上限与 frecency 一致量级；超出后淘汰最久未用的。
 const MAX_ENTRIES: usize = 200;
@@ -201,6 +201,10 @@ impl SearchHistory {
         let mut cache = self.icon_cache.borrow_mut();
         cache.clear();
         cache.shrink_to_fit();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn clear(&mut self) {

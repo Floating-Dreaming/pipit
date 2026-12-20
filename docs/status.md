@@ -114,6 +114,39 @@
   - `launcher.slint` 升级为双栏行号 gutter + 符号列 + 代码列视图、顶部 `+N` / `-M` 统计徽章、空态引导与「清空」按钮。
   - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（261 通过：launcher 180、platform-windows 49、processes 8、system-settings 4、ui 20）、`cargo build --release -p pipit` 全部通过。
   - release：Pipit 0.1.0，15,889,920 bytes；SHA-256 `aed393b5e01290d09509855b131bdd96fd010571692b32f8b5a0b9f55b30c9dd`。
+- 架构分层解耦与插件系统 v3 升级（ADR-0022，2026-12-20）：
+  - 新增 `crates/protocol`（`#![forbid(unsafe_code)]`：共享视图模型、`HotkeySpec`、有界 ZIP 归档读取器、`.pipitpkg` v1/v2/v3 清单与冲突检测）和 `crates/catalog`（`#![forbid(unsafe_code)]`：`SearchText`、`Frecency`），切断 `commands`/`scopes`/`theme`/`search_history`/`settings` 对 UI 和 Windows 平台层的反向依赖。
+  - 抽取 `crates/platform-windows/src/dpapi.rs`，插件 `secret = true` 配置改为 DPAPI 加密存储（`plugin-data/<id>.secrets.dat`），彻底清除明文落盘并禁止向设置 UI 回显明文；新增内存级 `PluginSettingsCache`，消除热路径逐次读盘。
+  - 打通 `.pipitpkg` v3 核心可定制能力：`[permissions]` 与 `host_api` 展示、类型化配置表单（`string`/`secret`/`bool`/`select`/`number`/`path`）、多动作 `Ctrl+K`（`[command.<id>.action.<aid>]`）、声明式宿主 `list`/`detail` 页面（`[page.<id>]`）、两级无环作用域校验、关键词覆写与冲突横幅提示、两层语义主题槽位与 WCAG 对比度保护。
+  - 新增综合示例包 `plugins/examples/dev-workbench.pipitpkg`（v3），同步更新 `docs/plugin-package-spec.md` 与 `docs/decisions.md`（ADR-0022）。
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（278 通过：launcher 173、catalog 11、platform-windows 50、processes 8、protocol 12、system-settings 4、ui 20）、`cargo build --release -p pipit` 及 8 个示例 `.pipitpkg` `plugin validate` 全部通过。
+  - release：Pipit 0.1.0，16,284,672 bytes；SHA-256 `fec507768208c70f5b21a1252614bbb7659bf4c251e9804dca4ac7e1a0c2813c`（检测到旧版 `pipit.exe` PID 17720 正在运行，未强制终止覆盖安装）。
+- 搜索分类统一与设置信息架构重构（ADR-0023，2026-12-20）：
+  - 主搜索分类栏统一为 `全部 / 应用 / 文件 / 工具 / 系统 / 网页`（二级分类归并至父级：`文件` 下 `文件夹/文件内容`、`工具` 下 `剪贴板`、`系统` 下 `窗口/进程/系统设置/软件设置`），第三方插件命令归组至 `工具`（副标题保留 `插件 · <名>`），新增 `sub_scope_chips_with_overrides` 保证二级分类实时计数。
+  - 设置窗精简为 5 个清晰模块：`常规` / `外观`（含内置主题与 `.pipitpkg` 主题插件的安装、切换与卸载）/ `搜索` / `插件`（统一插件中心：合并内置能力与第三方 `command`/`hybrid` 功能插件，提供 `全部 / 内置 / 第三方` 筛选，徽标不计纯主题插件）/ `性能监控`（移除全 0 的分插件监控表，仅保留整体软件健康）。
+  - 消除重复设置项：全局唤起快捷键只保留在 `常规`，内置模块开关只保留在 `插件`，`搜索` 专注分类显示、文件索引目录、应用启动策略、网页搜索与快捷链接；`常规` 新增独立 `behavior.search_history` 开关、`清空搜索历史` 与 `重置排序学习` 分离。
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（277 通过：launcher 172、catalog 11、platform-windows 50、processes 8、protocol 12、system-settings 4、ui 20）、`cargo build --release -p pipit` 及新版设置 4 页离屏预览目视复核全部通过。
+  - release：Pipit 0.1.0，16,230,912 bytes；SHA-256 `9a4fd6f9cf313d0e6535faccf852e252110dcf4e814eec11462bc230311a0368`。
+  - 后续调整（未构建 release，待用户确认后再构建）：
+    - 将纯主题 `.pipitpkg` 插件（`kind == "theme"`）的安装/应用/卸载从「插件」移至「外观」，「插件」筛选改为 `全部 / 内置 / 第三方` 并新增 `functional_plugins_count` 修正侧边栏徽标数。
+    - 内置插件 UI 由 10 张卡片收口为 6 张（`应用搜索 / 文件搜索 / 网页搜索 / 开发者工具 / 剪贴板历史 / 系统工具`），底层保留独立子开关与跨平台 crate；`开发者工具` 与 `系统工具` 二级页集中管理各自子开关与触发词。
+    - 统一所有插件行（内置与第三方）为紧凑两行 `PluginCard`（`52px`），移除名称后的 `· 内置` 后缀，改用 `TagBadge` 标签胶囊（`内置` / `第三方` / `插件`），主题卡片标题同步采用 `TagBadge`。
+    - 修复 Slint `VerticalLayout` 对 `for` 循环中隐藏项累加幽灵间距的缺陷，并打磨插件详情页与类型化配置卡布局。
+- WASM 插件生态闭环、开机自启、可配置托盘/菜单栏快捷入口与性能/生命周期优化（ADR-0024，2026-12-20）：
+  - 新增 `crates/protocol/src/rpc.rs`、`crates/capability-broker`、`workers/plugin-host`（基于纯 Rust `wasmi = 2.0.6`，燃料与 16 MiB 内存限额）、`crates/plugin-supervisor`（懒启动、LRU、超时强杀、熔断、空闲 30s 回收）、`sdk/rust`、`wit/pipit-plugin.wit`、`docs/plugin-sdk-guide.md` 与独立模板 `plugins/examples/wasm-hello/`。
+  - 支持 ZIP 包 `assets/icon.png` 解码渲染（`48×48` RGBA，仅缓存已启用插件）、`plugin.wasm` 校验与安装、`notify` / `wasm_command` 动作及 `pipit plugin init / pack` CLI；动态 WASM 查询仅在用户显式激活该插件作用域时触发。
+  - 新增跨平台开机自启（Windows `HKCU\...\Run` + 清理遗留 Startup `.lnk`，macOS `LaunchAgents` plist）与可配置/插件可注入的任务栏托盘/菜单栏快捷入口（`[tray.<id>]` + 「设置 → 常规」开关）；示例包 `dev-workbench.pipitpkg` 已注入 `[tray.workbench]`。
+  - 性能与生命周期优化：`plugin_runtime.rs` 集中管控注册/停用/卸载（停用即杀 worker、释放图标与设置/密钥缓存、卸载清 KV）；设置快照读取内存缓存消除重复 DPAPI 解密；缓存主题键跳过冗余写入；空闲回收定时器按需启停。
+  - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（全部 11 个 crate 0 警告）、`cargo test --workspace`（289 通过：pipit 173、capability-broker 2、catalog 11、platform-windows 52、plugin-host E2E 2、plugin-sdk 1、processes 8、protocol 16、system-settings 4、ui 20）及 release 构建/覆盖安装全部通过。
+  - release：`pipit.exe` 16,611,328 bytes（SHA-256 `8db35e0e0469537831fb941919bf0357060f4513ed579381794377270ba1275c`）；`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `4c6f85a9be11d87135cc9b6e404c983356001ee1e420247b1dbaf6d41f90fcf5`）；已通过 `tools/install.ps1` 覆盖安装到 `%LOCALAPPDATA%\Programs\Pipit\`（哈希一致），并刷新安装 `dev-workbench.pipitpkg`（共 7 个插件启用）。
+  - `--hidden` 启动 3 秒采样：私有内存 `25.78 MB`（低于 `35 MB` 门限）、工作集 `50.71 MB`、句柄 `361`、活跃 `pipit-plugin-host` 子进程 `0`。
+- ADR-0025 搜索分类 Tab 统一与「设置 → 搜索」重构（2026-12-20，**已构建并覆盖安装**）：
+  - 主分类与 6 个内置插件 1:1 对齐（`all / apps / files / tools / clipboard / system / web`），文件合并文件名/文件夹/文件内容，系统工具合并窗口/进程/系统设置/Pipit 设置；忽略遗留子作用域 `scope.pinned.*`，`normalize_scope_id` 保留旧别名兼容。
+  - 新增 `search.hide_empty_tabs`（默认开启）自动隐藏 0 结果 Tab 与 `scope.order` 排序配置；`Tab` / `←` / `→` 仅在可见主分类间循环。
+  - 「设置 → 搜索」重做为统一 `52px` 图标卡片（`SemanticIcon` + `TagBadge` + `↑`/`↓` 排序 + 显隐开关），并移除 `refresh_current_view_cached` 中误拦截刷新的 `if !state.settings.search_history_enabled { return; }` 早退。
+  - 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（290 通过、0 失败）全部通过。
+  - release：`pipit.exe` `16,643,584` bytes（SHA-256 `0e3235736340dc78cf729ef6ae38b2a65af5eb2b4ebbfcce471174351c46ab5d`）；`pipit-plugin-host.exe` `1,428,480` bytes（SHA-256 `2088ad2bcf7c8c7e9e79ca377547a66939c3c9a47bb0b9c6a97bb44c6190a655`），已通过 `tools/install.ps1 -SkipBuild` 覆盖安装到 `%LOCALAPPDATA%\Programs\Pipit\`（源与目标哈希一致）。
+  - `--hidden` 启动 3 秒采样：私有内存 `25.9 MB`（低于 `35 MB` 门限）、工作集 `50.88 MB`、句柄 `361`、活跃 `pipit-plugin-host` 子进程 `0`。
 
 ## 已知边界
 

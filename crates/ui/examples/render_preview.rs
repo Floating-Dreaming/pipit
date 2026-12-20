@@ -7,10 +7,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use pipit_ui::{
-    LauncherAction, LauncherRow, LauncherUi, PageAction, PageDiffLine, PageRow, PerfPluginRow,
-    PipitSettings, SearchScopeChip, SettingsFolderRow, SettingsInstalledPluginRow,
-    SettingsPluginRow, SettingsPluginSettingRow, SettingsQuickLinkRow, SettingsScopeRow,
-    SettingsThemeRow, Theme,
+    LauncherAction, LauncherRow, LauncherUi, PageAction, PageDiffLine, PageRow, PipitSettings,
+    SearchScopeChip, SettingsFolderRow, SettingsInstalledPluginRow, SettingsPluginRow,
+    SettingsPluginSettingRow, SettingsQuickLinkRow, SettingsScopeRow, SettingsThemeRow, Theme,
 };
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -435,13 +434,19 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
     }
     window.set_size(PhysicalSize::new(width, height));
     ui.set_active_tab(tab);
-    if let Some(sub) = subpage {
-        if tab == 3 {
-            ui.set_selected_extension(sub.into());
-        } else if tab == 4 {
+    if let Some(sub) = subpage
+        && tab == 3
+    {
+        if sub.contains('.') {
             ui.set_selected_plugin_id(sub.into());
+        } else {
+            ui.set_selected_extension(sub.into());
         }
     }
+    ui.set_search_history_enabled(true);
+    ui.set_search_history_count(12);
+    ui.set_builtin_extensions_count(6);
+    ui.set_functional_plugins_count(1);
     ui.set_feedback_text(SharedString::from("已保存并生效"));
     ui.set_current_hotkey(SharedString::from("Alt+Space"));
     ui.set_themes(ModelRc::new(VecModel::from(vec![
@@ -492,13 +497,19 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             kind: "command".into(),
             kind_label: "命令插件".into(),
             runtime: "declarative".into(),
+            host_api: "^1".into(),
+            permissions_summary: "open".into(),
             commands_summary: "rs · Rust 标准库文档\ncr · Crates.io 搜索\n复制 Cargo 校验命令"
                 .into(),
+            scopes_summary: "".into(),
+            pages_summary: "".into(),
             has_theme: false,
             enabled: true,
             icon_kind: "code".into(),
             icon_text: "R".into(),
             accent: 4,
+            icon: slint::Image::default(),
+            has_icon: false,
         },
         SettingsInstalledPluginRow {
             id: "com.pipit.theme.nord-frost".into(),
@@ -509,12 +520,18 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             kind: "theme".into(),
             kind_label: "主题插件".into(),
             runtime: "declarative".into(),
+            host_api: "^1".into(),
+            permissions_summary: "无额外权限".into(),
             commands_summary: "".into(),
+            scopes_summary: "".into(),
+            pages_summary: "".into(),
             has_theme: true,
             enabled: true,
             icon_kind: "theme-nord".into(),
             icon_text: "北".into(),
             accent: 1,
+            icon: slint::Image::default(),
+            has_icon: false,
         },
     ])));
     ui.set_plugin_settings(ModelRc::new(VecModel::from(vec![
@@ -522,8 +539,17 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
             plugin_id: "com.pipit.example.devtools".into(),
             key: "channel".into(),
             label: "默认文档版本".into(),
+            description: "控制 Rust 文档链接使用的通道".into(),
+            setting_type: "select".into(),
             value: "stable".into(),
+            options: ModelRc::new(VecModel::from(vec![
+                "stable".into(),
+                "beta".into(),
+                "nightly".into(),
+            ])),
+            placeholder: "".into(),
             secret: false,
+            has_secret: false,
         },
     ])));
     ui.set_perf_private_ws("9.4 MB".into());
@@ -541,32 +567,6 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
     ui.set_perf_inventory(
         "应用 118 · 文件 1420 · 文件夹 236 · 命令 38 · 插件命令 3 · 剪贴板 4".into(),
     );
-    ui.set_perf_plugins(ModelRc::new(VecModel::from(vec![
-        PerfPluginRow {
-            id: "com.pipit.example.devtools".into(),
-            name: "Rust 开发速查".into(),
-            kind: "命令插件".into(),
-            calls: 12,
-            failures: 0,
-            avg_ms_text: "0.42 ms".into(),
-            total_ms_text: "5.04 ms".into(),
-            last_ms_text: "0.31 ms".into(),
-            status: "正常".into(),
-            tripped: false,
-        },
-        PerfPluginRow {
-            id: "com.pipit.theme.nord-frost".into(),
-            name: "北欧冰霜 Nord Frost".into(),
-            kind: "主题插件".into(),
-            calls: 0,
-            failures: 0,
-            avg_ms_text: "0.00 ms".into(),
-            total_ms_text: "0.0 ms".into(),
-            last_ms_text: "0.00 ms".into(),
-            status: "正常".into(),
-            tripped: false,
-        },
-    ])));
     ui.set_plugins(ModelRc::new(VecModel::from(vec![
         SettingsPluginRow {
             id: "builtin.apps".into(),
@@ -605,37 +605,46 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, light: bool)
     ui.set_folders(ModelRc::new(VecModel::from(vec![SettingsFolderRow {
         path: "D:\\code\\pipit".into(),
     }])));
+    ui.set_hide_empty_tabs(true);
     ui.set_scopes(ModelRc::new(VecModel::from(vec![
         SettingsScopeRow {
-            id: "all".into(),
-            label: "全部".into(),
-            source_label: "核心".into(),
-            keywords: "".into(),
+            id: "apps".into(),
+            label: "应用".into(),
+            source_label: "内置".into(),
+            keywords: "app / yy / 应用".into(),
+            icon_kind: "app".into(),
+            icon_accent: 0,
             pinned: true,
             hotkey: "".into(),
         },
         SettingsScopeRow {
             id: "files".into(),
             label: "文件".into(),
-            source_label: "核心".into(),
-            keywords: "file / wj / 文件".into(),
+            source_label: "内置".into(),
+            keywords: "file / wj / 文件 / 文件夹 / 内容".into(),
+            icon_kind: "file".into(),
+            icon_accent: 2,
             pinned: true,
             hotkey: "Alt+F".into(),
         },
         SettingsScopeRow {
-            id: "content".into(),
-            label: "文件内容".into(),
-            source_label: "核心".into(),
-            keywords: "in / find / nr / 内容".into(),
+            id: "tools".into(),
+            label: "开发者工具".into(),
+            source_label: "内置".into(),
+            keywords: "tool / dev / gj / 工具".into(),
+            icon_kind: "convert".into(),
+            icon_accent: 5,
             pinned: true,
-            hotkey: "Ctrl+Shift+F".into(),
+            hotkey: "".into(),
         },
         SettingsScopeRow {
-            id: "processes".into(),
-            label: "进程".into(),
-            source_label: "扩展".into(),
-            keywords: "kill / proc / jc / 进程".into(),
-            pinned: false,
+            id: "system".into(),
+            label: "系统工具".into(),
+            source_label: "内置".into(),
+            keywords: "sys / xt / 窗口 / 进程 / 设置".into(),
+            icon_kind: "system".into(),
+            icon_accent: 1,
+            pinned: true,
             hotkey: "".into(),
         },
     ])));

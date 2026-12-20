@@ -1,0 +1,391 @@
+//! UI-agnostic view models exchanged between core/catalog/launcher and UI shells.
+
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherItem {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub group: String,
+    pub icon_text: String,
+    pub icon_kind: String,
+    pub accent: u8,
+    pub shortcut: String,
+    pub icon: Option<IconImage>,
+    pub is_header: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiAction {
+    pub title: String,
+    pub subtitle: String,
+    pub icon_text: String,
+    pub icon_kind: String,
+    pub accent: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageActionItem {
+    pub key: String,
+    pub label: String,
+    pub primary: bool,
+    pub danger: bool,
+    pub align_right: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRowItem {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
+    pub selected: bool,
+    pub pinned: bool,
+    pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDiffLineItem {
+    pub old_line: String,
+    pub new_line: String,
+    pub marker: String,
+    pub text: String,
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherPage {
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub input_a: String,
+    pub input_b: String,
+    pub output: String,
+    pub filter: String,
+    pub placeholder_a: String,
+    pub placeholder_b: String,
+    pub placeholder_filter: String,
+    pub status: String,
+    pub note: String,
+    pub primary_key: String,
+    pub output_is_error: bool,
+    pub actions: Vec<PageActionItem>,
+    pub rows: Vec<PageRowItem>,
+    pub diff_lines: Vec<PageDiffLineItem>,
+    pub diff_added: usize,
+    pub diff_removed: usize,
+    pub selected_row: i32,
+}
+
+impl Default for LauncherPage {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+            input_a: String::new(),
+            input_b: String::new(),
+            output: String::new(),
+            filter: String::new(),
+            placeholder_a: String::new(),
+            placeholder_b: String::new(),
+            placeholder_filter: String::new(),
+            status: String::new(),
+            note: String::new(),
+            primary_key: String::new(),
+            output_is_error: false,
+            actions: Vec::new(),
+            rows: Vec::new(),
+            diff_lines: Vec::new(),
+            diff_added: 0,
+            diff_removed: 0,
+            selected_row: -1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentHit {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub line_number: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHit {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub group: String,
+    pub is_directory: bool,
+    pub is_app: bool,
+    pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowHit {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessHit {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSuggestionsState {
+    pub installed_apps: bool,
+    pub builtin_tools: bool,
+    pub system_commands: bool,
+    pub folders: bool,
+    pub pipit_commands: bool,
+    pub recent_files: bool,
+    pub clipboard: bool,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsPluginItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub runtime: String,
+    pub keywords: String,
+    pub enabled: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsScopeItem {
+    pub id: String,
+    pub label: String,
+    pub source_label: String,
+    pub keywords: String,
+    pub icon_kind: String,
+    pub icon_accent: u8,
+    pub pinned: bool,
+    pub hotkey: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsQuickLinkItem {
+    pub keyword: String,
+    pub title: String,
+    pub url_template: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiThemePalette {
+    pub is_light: bool,
+    pub liquid_glass: bool,
+    pub frosted: bool,
+    pub shadow: bool,
+    pub panel_bg: u32,
+    pub panel_bg_bottom: u32,
+    pub sidebar_bg: u32,
+    pub header_bg: u32,
+    pub footer_bg: u32,
+    pub card_bg: u32,
+    pub card_hover: u32,
+    pub card_border: u32,
+    pub input_bg: u32,
+    pub input_border: u32,
+    pub row_selected: u32,
+    pub row_hover: u32,
+    pub pill_bg: u32,
+    pub pill_active_bg: u32,
+    pub pill_active_border: u32,
+    pub popup_bg: u32,
+    pub panel_border: u32,
+    pub divider: u32,
+    pub glass_rim_top: u32,
+    pub glass_rim_bottom: u32,
+    pub glass_sheen: u32,
+    pub shadow_color: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_text: u32,
+    pub accent_soft: u32,
+    pub danger_bg: u32,
+    pub danger_hover: u32,
+    pub danger_border: u32,
+    pub danger_text: u32,
+    pub success_text: u32,
+    pub warning_text: u32,
+    pub scrollbar_thumb: u32,
+    pub scrollbar_thumb_hover: u32,
+    pub panel_radius: f32,
+    pub row_radius: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchScopeChipItem {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsThemeItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub accent: u32,
+    pub preview_bg: u32,
+    pub is_light: bool,
+    pub active: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsPluginSettingItem {
+    pub plugin_id: String,
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub setting_type: String,
+    pub value: String,
+    pub options: Vec<String>,
+    pub placeholder: String,
+    pub secret: bool,
+    pub has_secret: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfMonitorSnapshot {
+    pub private_ws_mb: f32,
+    pub working_set_mb: f32,
+    pub private_commit_mb: f32,
+    pub tree_ws_mb: f32,
+    pub cpu_percent: f32,
+    pub handles: u32,
+    pub uptime_text: String,
+    pub query_last_ms: f32,
+    pub query_avg_ms: f32,
+    pub query_p95_ms: f32,
+    pub total_queries: u64,
+    pub apps_count: usize,
+    pub files_count: usize,
+    pub folders_count: usize,
+    pub commands_count: usize,
+    pub plugin_commands_count: usize,
+    pub clipboard_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayQuickItem {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsInstalledPluginItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub kind: String,
+    pub kind_label: String,
+    pub runtime: String,
+    pub host_api: String,
+    pub permissions_summary: String,
+    pub commands_summary: String,
+    pub scopes_summary: String,
+    pub pages_summary: String,
+    pub has_theme: bool,
+    pub enabled: bool,
+    pub icon_kind: String,
+    pub icon_text: String,
+    pub accent: u8,
+    pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsWebSearchState {
+    pub enabled: bool,
+    pub show_in_results: bool,
+    pub edge_bing: bool,
+    pub google: bool,
+    pub baidu: bool,
+    pub github: bool,
+    pub wiki: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub compact_mode: bool,
+    pub color_mode: String,
+    pub liquid_glass: bool,
+    pub frosted: bool,
+    pub shadow: bool,
+    pub active_theme: String,
+    pub themes: Vec<SettingsThemeItem>,
+    pub suggestions: SettingsSuggestionsState,
+    pub single_click_open: bool,
+    pub hide_on_focus_lost: bool,
+    pub preserve_session: bool,
+    pub auto_start: bool,
+    pub tray_items: Vec<TrayQuickItem>,
+    pub search_history_enabled: bool,
+    pub search_history_count: usize,
+    pub builtin_extensions_count: usize,
+    pub functional_plugins_count: usize,
+    pub wechat_focus_existing: bool,
+    pub qq_focus_existing: bool,
+    pub default_focus_existing: bool,
+    pub apps_enabled: bool,
+    pub files_enabled: bool,
+    pub web_search: SettingsWebSearchState,
+    pub current_hotkey: String,
+    pub mod_ctrl: bool,
+    pub mod_alt: bool,
+    pub mod_shift: bool,
+    pub mod_win: bool,
+    pub hotkey_key: String,
+    pub plugins: Vec<SettingsPluginItem>,
+    pub installed_plugins: Vec<SettingsInstalledPluginItem>,
+    pub plugin_settings: Vec<SettingsPluginSettingItem>,
+    pub clipboard_enabled: bool,
+    pub clipboard_persist: bool,
+    pub clipboard_page: bool,
+    pub transforms_enabled: bool,
+    pub calculator_enabled: bool,
+    pub units_enabled: bool,
+    pub windows_enabled: bool,
+    pub processes_enabled: bool,
+    pub system_enabled: bool,
+    pub system_settings_enabled: bool,
+    pub system_settings_plugin_id: String,
+    pub folders: Vec<String>,
+    pub hide_empty_tabs: bool,
+    pub scopes: Vec<SettingsScopeItem>,
+    pub quicklinks: Vec<SettingsQuickLinkItem>,
+    pub keyword_conflicts_summary: String,
+}

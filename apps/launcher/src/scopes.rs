@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use pipit_ui::{LauncherItem, SearchScopeChipItem};
+use pipit_protocol::{LauncherItem, SearchScopeChipItem};
 
 use crate::commands::{Action, SearchResult};
 use crate::plugin_packages::{
-    InstalledPlugin, PluginActionSpec, expand_plugin_template, load_plugin_settings,
-    plugin_setting_defaults,
+    InstalledPlugin, KeywordConflict, PluginActionSpec, PluginSettingsCache,
+    detect_keyword_conflicts, expand_plugin_template, plugin_setting_defaults, plugin_visual,
 };
 use crate::settings::AppSettings;
 
@@ -22,8 +22,7 @@ pub enum ScopeSource {
 impl ScopeSource {
     pub fn display_label(&self) -> &'static str {
         match self {
-            Self::Core => "核心",
-            Self::BuiltinExtension => "扩展",
+            Self::Core | Self::BuiltinExtension => "内置",
             Self::Plugin(_) => "插件",
         }
     }
@@ -33,7 +32,6 @@ impl ScopeSource {
 pub enum ScopeProvider {
     All,
     Groups(&'static [&'static str]),
-    FileContent,
     PluginScoped {
         plugin_id: String,
         scope_id: String,
@@ -48,6 +46,8 @@ pub struct ScopeDescriptor {
     pub parent_id: Option<String>,
     pub keywords: Vec<String>,
     pub placeholder: String,
+    pub icon_kind: String,
+    pub icon_accent: u8,
     pub pinned: bool,
     pub source: ScopeSource,
     pub provider: ScopeProvider,
@@ -64,7 +64,7 @@ pub struct ResolvedQuery {
 pub struct ScopeRegistry {
     scopes: Vec<ScopeDescriptor>,
     index_by_id: HashMap<String, usize>,
-    plugin_setting_defaults: HashMap<String, HashMap<String, String>>,
+    plugin_settings_cache: PluginSettingsCache,
 }
 
 impl Default for ScopeRegistry {
@@ -75,6 +75,14 @@ impl Default for ScopeRegistry {
 
 impl ScopeRegistry {
     pub fn build(installed_plugins: &[InstalledPlugin], settings: &AppSettings) -> Self {
+        Self::build_with_cache(installed_plugins, settings, &HashMap::new())
+    }
+
+    pub fn build_with_cache(
+        installed_plugins: &[InstalledPlugin],
+        settings: &AppSettings,
+        settings_cache: &PluginSettingsCache,
+    ) -> Self {
         let mut scopes = vec![
             ScopeDescriptor {
                 id: "all".to_owned(),
@@ -82,6 +90,8 @@ impl ScopeRegistry {
                 parent_id: None,
                 keywords: Vec::new(),
                 placeholder: DEFAULT_PLACEHOLDER.to_owned(),
+                icon_kind: "search".to_owned(),
+                icon_accent: 0,
                 pinned: true,
                 source: ScopeSource::Core,
                 provider: ScopeProvider::All,
@@ -92,6 +102,8 @@ impl ScopeRegistry {
                 parent_id: None,
                 keywords: vec_owned(&["app", "yy", "应用"]),
                 placeholder: "搜索已安装应用…".to_owned(),
+                icon_kind: "app".to_owned(),
+                icon_accent: 0,
                 pinned: true,
                 source: ScopeSource::Core,
                 provider: ScopeProvider::Groups(&["应用"]),
@@ -100,72 +112,37 @@ impl ScopeRegistry {
                 id: "files".to_owned(),
                 label: "文件".to_owned(),
                 parent_id: None,
-                keywords: vec_owned(&["file", "wj", "文件"]),
-                placeholder: "按文件名搜索文件…".to_owned(),
-                pinned: true,
-                source: ScopeSource::Core,
-                provider: ScopeProvider::Groups(&["文件", "路径"]),
-            },
-            ScopeDescriptor {
-                id: "folders".to_owned(),
-                label: "文件夹".to_owned(),
-                parent_id: None,
-                keywords: vec_owned(&["folder", "dir", "wjj", "文件夹"]),
-                placeholder: "搜索文件夹…".to_owned(),
-                pinned: true,
-                source: ScopeSource::Core,
-                provider: ScopeProvider::Groups(&["文件夹"]),
-            },
-            ScopeDescriptor {
-                id: "content".to_owned(),
-                label: "文件内容".to_owned(),
-                parent_id: None,
-                keywords: vec_owned(&["in", "find", "nr", "内容"]),
-                placeholder: "按文本内容搜索本地文件…".to_owned(),
-                pinned: true,
-                source: ScopeSource::Core,
-                provider: ScopeProvider::FileContent,
-            },
-            ScopeDescriptor {
-                id: "commands".to_owned(),
-                label: "命令".to_owned(),
-                parent_id: None,
-                keywords: vec_owned(&["cmd", "ml", "命令"]),
-                placeholder: "搜索命令、计算、换算与系统动作…".to_owned(),
-                pinned: true,
-                source: ScopeSource::BuiltinExtension,
-                provider: ScopeProvider::Groups(&[
-                    "命令",
-                    "计算",
-                    "换算",
-                    "转换",
-                    "窗口",
-                    "窗口管理",
-                    "系统",
-                    "系统设置",
-                    "Pipit",
-                    "插件",
+                keywords: vec_owned(&[
+                    "file",
+                    "wj",
+                    "文件",
+                    "folder",
+                    "dir",
+                    "wjj",
+                    "文件夹",
+                    "in",
+                    "find",
+                    "nr",
+                    "内容",
                 ]),
+                placeholder: "按文件名、目录或文件内容搜索…".to_owned(),
+                icon_kind: "file".to_owned(),
+                icon_accent: 2,
+                pinned: true,
+                source: ScopeSource::Core,
+                provider: ScopeProvider::Groups(&["文件", "文件夹", "路径", "文件内容"]),
             },
             ScopeDescriptor {
-                id: "settings".to_owned(),
-                label: "系统设置".to_owned(),
+                id: "tools".to_owned(),
+                label: "开发者工具".to_owned(),
                 parent_id: None,
-                keywords: vec_owned(&["settings", "sz", "shezhi", "设置", "系统设置"]),
-                placeholder: "搜索系统设置页…".to_owned(),
-                pinned: false,
+                keywords: vec_owned(&["tool", "dev", "kfgj", "gj", "工具", "开发者工具"]),
+                placeholder: "搜索计算、换算、开发工具与插件命令…".to_owned(),
+                icon_kind: "convert".to_owned(),
+                icon_accent: 5,
+                pinned: true,
                 source: ScopeSource::BuiltinExtension,
-                provider: ScopeProvider::Groups(&["系统设置"]),
-            },
-            ScopeDescriptor {
-                id: "processes".to_owned(),
-                label: "进程".to_owned(),
-                parent_id: None,
-                keywords: vec_owned(&["kill", "proc", "jc", "进程"]),
-                placeholder: "搜索运行中进程…".to_owned(),
-                pinned: false,
-                source: ScopeSource::BuiltinExtension,
-                provider: ScopeProvider::Groups(&["进程"]),
+                provider: ScopeProvider::Groups(&["工具", "计算", "换算", "转换", "插件"]),
             },
             ScopeDescriptor {
                 id: "clipboard".to_owned(),
@@ -173,9 +150,48 @@ impl ScopeRegistry {
                 parent_id: None,
                 keywords: vec_owned(&["clip", "jqb", "jtb", "剪贴板", "剪切板"]),
                 placeholder: "搜索剪贴板历史…".to_owned(),
-                pinned: false,
+                icon_kind: "clipboard".to_owned(),
+                icon_accent: 4,
+                pinned: true,
                 source: ScopeSource::BuiltinExtension,
                 provider: ScopeProvider::Groups(&["剪贴板"]),
+            },
+            ScopeDescriptor {
+                id: "system".to_owned(),
+                label: "系统工具".to_owned(),
+                parent_id: None,
+                keywords: vec_owned(&[
+                    "sys",
+                    "xt",
+                    "win",
+                    "ck",
+                    "窗口",
+                    "kill",
+                    "proc",
+                    "jc",
+                    "进程",
+                    "settings",
+                    "sz",
+                    "shezhi",
+                    "系统设置",
+                    "pipit",
+                    "rjsz",
+                    "软件设置",
+                ]),
+                placeholder: "搜索系统设置、窗口、进程、电源与软件设置…".to_owned(),
+                icon_kind: "system".to_owned(),
+                icon_accent: 1,
+                pinned: true,
+                source: ScopeSource::BuiltinExtension,
+                provider: ScopeProvider::Groups(&[
+                    "系统",
+                    "系统设置",
+                    "窗口",
+                    "窗口管理",
+                    "进程",
+                    "命令",
+                    "Pipit",
+                ]),
             },
             ScopeDescriptor {
                 id: "web".to_owned(),
@@ -183,29 +199,26 @@ impl ScopeRegistry {
                 parent_id: None,
                 keywords: vec_owned(&["web", "wy", "网页"]),
                 placeholder: "输入关键词进行网页搜索或打开快捷链接…".to_owned(),
+                icon_kind: "web".to_owned(),
+                icon_accent: 5,
                 pinned: true,
                 source: ScopeSource::BuiltinExtension,
                 provider: ScopeProvider::Groups(&["网页", "快捷链接"]),
             },
-            ScopeDescriptor {
-                id: "pipit_settings".to_owned(),
-                label: "软件设置".to_owned(),
-                parent_id: None,
-                keywords: vec_owned(&["pipit", "rjsz", "软件设置", "pipit 设置"]),
-                placeholder: "搜索 Pipit 软件设置与内置管理项…".to_owned(),
-                pinned: true,
-                source: ScopeSource::BuiltinExtension,
-                provider: ScopeProvider::Groups(&["Pipit"]),
-            },
         ];
 
-        let mut plugin_defaults_by_id = HashMap::new();
+        let mut resolved_cache = HashMap::new();
         for installed in installed_plugins {
             if !installed.enabled {
                 continue;
             }
             let pkg = &installed.package;
-            plugin_defaults_by_id.insert(pkg.id.clone(), plugin_setting_defaults(pkg));
+            let (pkg_icon_kind, _, pkg_icon_accent) = plugin_visual(pkg);
+            let merged = settings_cache
+                .get(&pkg.id)
+                .cloned()
+                .unwrap_or_else(|| plugin_setting_defaults(pkg));
+            resolved_cache.insert(pkg.id.clone(), merged);
             for scope in &pkg.scopes {
                 if scopes.len() >= MAX_REGISTERED_SCOPES {
                     break;
@@ -223,6 +236,8 @@ impl ScopeRegistry {
                     parent_id,
                     keywords: scope.keywords.iter().map(|k| k.to_lowercase()).collect(),
                     placeholder,
+                    icon_kind: pkg_icon_kind.clone(),
+                    icon_accent: pkg_icon_accent,
                     pinned: scope.pinned,
                     source: ScopeSource::Plugin(pkg.id.clone()),
                     provider: ScopeProvider::PluginScoped {
@@ -237,9 +252,41 @@ impl ScopeRegistry {
         for scope in &mut scopes {
             if scope.id == "all" {
                 scope.pinned = true;
-            } else if let Some(&pinned) = settings.pinned_scopes.get(&scope.id) {
+            } else if scope.parent_id.is_none()
+                && let Some(&pinned) = settings.pinned_scopes.get(&scope.id)
+            {
+                // Ignore stale pinned overrides for child scopes so sub-scopes never leak to the primary bar.
                 scope.pinned = pinned;
             }
+            if let Some(custom_keywords) = settings.scope_keyword_overrides.get(&scope.id) {
+                scope.keywords = custom_keywords.clone();
+            }
+        }
+
+        // Apply custom tab ordering for top-level scopes while keeping "all" pinned at index 0.
+        if !settings.scope_order.is_empty() {
+            let mut all_scopes_head = Vec::new();
+            let mut primary_rest = Vec::new();
+            let mut children = Vec::new();
+            for scope in scopes {
+                if scope.id == "all" {
+                    all_scopes_head.push(scope);
+                } else if scope.parent_id.is_none() {
+                    primary_rest.push(scope);
+                } else {
+                    children.push(scope);
+                }
+            }
+            let order = &settings.scope_order;
+            primary_rest.sort_by_key(|scope| {
+                order
+                    .iter()
+                    .position(|id| id == &scope.id)
+                    .unwrap_or(usize::MAX)
+            });
+            all_scopes_head.extend(primary_rest);
+            all_scopes_head.extend(children);
+            scopes = all_scopes_head;
         }
 
         let mut index_by_id = HashMap::with_capacity(scopes.len());
@@ -250,12 +297,38 @@ impl ScopeRegistry {
         Self {
             scopes,
             index_by_id,
-            plugin_setting_defaults: plugin_defaults_by_id,
+            plugin_settings_cache: resolved_cache,
         }
     }
 
+    pub fn keyword_conflicts(&self) -> Vec<KeywordConflict> {
+        detect_keyword_conflicts(
+            self.scopes
+                .iter()
+                .filter(|s| s.id != "all")
+                .map(|s| (s.label.as_str(), s.keywords.as_slice())),
+        )
+    }
+
+    pub fn keyword_conflicts_summary(&self) -> String {
+        self.keyword_conflicts()
+            .into_iter()
+            .take(5)
+            .map(|c| format!("「{}」({})", c.keyword, c.owners.join(" / ")))
+            .collect::<Vec<_>>()
+            .join("；")
+    }
+
+    #[allow(dead_code)]
     pub fn all_scopes(&self) -> &[ScopeDescriptor] {
         &self.scopes
+    }
+
+    pub fn configurable_primary_scopes(&self) -> Vec<&ScopeDescriptor> {
+        self.scopes
+            .iter()
+            .filter(|s| s.parent_id.is_none() && s.id != "all")
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<&ScopeDescriptor> {
@@ -267,8 +340,14 @@ impl ScopeRegistry {
     }
 
     pub fn normalize_scope_id(&self, id: &str) -> String {
-        if self.contains(id) {
-            id.to_owned()
+        let mapped = match id {
+            "folders" | "content" => "files",
+            "windows" | "processes" | "settings" | "pipit_settings" => "system",
+            "commands" | "devtools" => "tools",
+            other => other,
+        };
+        if self.contains(mapped) {
+            mapped.to_owned()
         } else {
             "all".to_owned()
         }
@@ -349,7 +428,7 @@ impl ScopeRegistry {
         all_results: &[SearchResult],
         active_scope_id: &str,
     ) -> Vec<SearchScopeChipItem> {
-        self.primary_chips_with_overrides(all_results, active_scope_id, &[])
+        self.primary_chips_with_overrides(all_results, active_scope_id, &[], false)
     }
 
     pub fn primary_chips_with_overrides(
@@ -357,21 +436,19 @@ impl ScopeRegistry {
         all_results: &[SearchResult],
         active_scope_id: &str,
         count_overrides: &[(&str, usize)],
+        hide_empty: bool,
     ) -> Vec<SearchScopeChipItem> {
         let active = self.normalize_scope_id(active_scope_id);
         let active_ancestor = self.active_ancestor_id(&active).unwrap_or("all");
 
         let mut chips = Vec::new();
         for scope in &self.scopes {
-            let include = if scope.id == "all" {
-                true
-            } else if scope.parent_id.is_none() {
-                scope.pinned || scope.id == active || scope.id == active_ancestor
-            } else {
-                // Child scopes appear in primary bar when pinned by user
-                scope.pinned
-            };
-            if !include {
+            if scope.parent_id.is_some() {
+                continue;
+            }
+            let is_all = scope.id == "all";
+            let is_active = scope.id == active || scope.id == active_ancestor;
+            if !is_all && !scope.pinned && !is_active {
                 continue;
             }
             let count = count_overrides
@@ -381,25 +458,34 @@ impl ScopeRegistry {
                     || self.count_for_scope(all_results, &scope.id),
                     |(_, count)| *count,
                 );
+            if hide_empty && !is_all && !is_active && count == 0 {
+                continue;
+            }
             chips.push(SearchScopeChipItem {
                 key: scope.id.clone(),
                 label: scope.label.clone(),
                 count,
-                active: scope.id == active
-                    || (scope.parent_id.is_none()
-                        && scope.id == active_ancestor
-                        && !self
-                            .get(&active)
-                            .is_some_and(|s| s.pinned && s.parent_id.is_some())),
+                active: is_active,
             });
         }
         chips
     }
 
+    #[cfg(test)]
     pub fn sub_scope_chips(
         &self,
         all_results: &[SearchResult],
         active_scope_id: &str,
+    ) -> Vec<SearchScopeChipItem> {
+        self.sub_scope_chips_with_overrides(all_results, active_scope_id, &[], false)
+    }
+
+    pub fn sub_scope_chips_with_overrides(
+        &self,
+        all_results: &[SearchResult],
+        active_scope_id: &str,
+        count_overrides: &[(&str, usize)],
+        hide_empty: bool,
     ) -> Vec<SearchScopeChipItem> {
         let Some(active) = self.get(active_scope_id) else {
             return Vec::new();
@@ -415,7 +501,18 @@ impl ScopeRegistry {
         let Some(parent) = self.get(root_parent_id) else {
             return Vec::new();
         };
-        let children = self.children_of(root_parent_id);
+        let count_for = |id: &str| {
+            count_overrides
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map_or_else(|| self.count_for_scope(all_results, id), |(_, c)| *c)
+        };
+
+        let children: Vec<&ScopeDescriptor> = self
+            .children_of(root_parent_id)
+            .into_iter()
+            .filter(|child| !hide_empty || active_scope_id == child.id || count_for(&child.id) > 0)
+            .collect();
         if children.is_empty() {
             return Vec::new();
         }
@@ -424,25 +521,43 @@ impl ScopeRegistry {
         chips.push(SearchScopeChipItem {
             key: parent.id.clone(),
             label: format!("全部 {}", parent.label),
-            count: self.count_for_scope(all_results, &parent.id),
+            count: count_for(&parent.id),
             active: active_scope_id == parent.id,
         });
         for child in children {
             chips.push(SearchScopeChipItem {
                 key: child.id.clone(),
                 label: child.label.clone(),
-                count: self.count_for_scope(all_results, &child.id),
+                count: count_for(&child.id),
                 active: active_scope_id == child.id,
             });
         }
         chips
     }
 
+    pub fn cycle_visible_scope(
+        &self,
+        visible_ids: &[String],
+        current_id: &str,
+        delta: isize,
+    ) -> String {
+        if !visible_ids.is_empty() {
+            let pos = visible_ids
+                .iter()
+                .position(|k| k == current_id)
+                .unwrap_or(0) as isize;
+            let len = visible_ids.len() as isize;
+            let next = (pos + delta).rem_euclid(len) as usize;
+            return visible_ids[next].clone();
+        }
+        self.cycle_primary_scope(current_id, delta)
+    }
+
     pub fn cycle_primary_scope(&self, current_id: &str, delta: isize) -> String {
         let keys: Vec<&str> = self
             .scopes
             .iter()
-            .filter(|s| s.id == "all" || s.pinned || s.id == current_id)
+            .filter(|s| s.parent_id.is_none() && (s.id == "all" || s.pinned || s.id == current_id))
             .map(|s| s.id.as_str())
             .collect();
         if keys.is_empty() {
@@ -460,10 +575,6 @@ impl ScopeRegistry {
         };
         match &scope.provider {
             ScopeProvider::All => all_results.len(),
-            ScopeProvider::FileContent => all_results
-                .iter()
-                .filter(|r| r.item.group == "文件内容")
-                .count(),
             ScopeProvider::Groups(groups) => all_results
                 .iter()
                 .filter(|r| groups.contains(&r.item.group.as_str()))
@@ -504,11 +615,6 @@ impl ScopeRegistry {
         };
         match &scope.provider {
             ScopeProvider::All => all_results.to_vec(),
-            ScopeProvider::FileContent => all_results
-                .iter()
-                .filter(|r| r.item.group == "文件内容")
-                .cloned()
-                .collect(),
             ScopeProvider::Groups(groups) => all_results
                 .iter()
                 .filter(|r| groups.contains(&r.item.group.as_str()))
@@ -543,26 +649,35 @@ impl ScopeRegistry {
         } = &scope.provider
         {
             if let Some(action_spec) = action {
-                let mut settings = self
-                    .plugin_setting_defaults
-                    .get(plugin_id)
-                    .cloned()
-                    .unwrap_or_default();
-                settings.extend(load_plugin_settings(plugin_id));
+                let empty = HashMap::new();
+                let settings = self.plugin_settings_cache.get(plugin_id).unwrap_or(&empty);
                 let result_action =
                     match action_spec {
                         PluginActionSpec::OpenUrl(tpl) => Action::OpenUri(expand_plugin_template(
                             tpl,
                             effective_query,
-                            &settings,
+                            settings,
                             true,
                         )),
                         PluginActionSpec::CopyText(tpl) => Action::CopyText(
-                            expand_plugin_template(tpl, effective_query, &settings, false),
+                            expand_plugin_template(tpl, effective_query, settings, false),
                         ),
                         PluginActionSpec::FillQuery(tpl) => Action::FillQuery(
-                            expand_plugin_template(tpl, effective_query, &settings, false),
+                            expand_plugin_template(tpl, effective_query, settings, false),
                         ),
+                        PluginActionSpec::OpenPage(page_id) => Action::OpenPluginPage {
+                            plugin_id: plugin_id.clone(),
+                            page_id: page_id.clone(),
+                        },
+                        PluginActionSpec::Notify(text) => Action::Notify {
+                            title: scope.label.clone(),
+                            body: expand_plugin_template(text, effective_query, settings, false),
+                        },
+                        PluginActionSpec::WasmCommand(command_id) => Action::WasmCommand {
+                            plugin_id: plugin_id.clone(),
+                            command_id: command_id.clone(),
+                            argument: effective_query.to_owned(),
+                        },
                     };
                 let subtitle = if effective_query.is_empty() {
                     format!("作用域：{raw_id} · 输入关键词后执行")
@@ -590,6 +705,7 @@ impl ScopeRegistry {
                     action: result_action,
                     plugin_id: Some(plugin_id.clone()),
                     telemetry_id: None,
+                    secondary_actions: Vec::new(),
                 });
             }
 
@@ -686,15 +802,15 @@ value = codex:{query}
         assert!(prefix.inline_triggered);
 
         let folders = reg.parse_scoped_query("喂养 wjj", "all");
-        assert_eq!(folders.scope_id, "folders");
+        assert_eq!(folders.scope_id, "files");
         assert_eq!(folders.effective_query, "喂养");
 
         let content = reg.parse_scoped_query("喂养 nr", "all");
-        assert_eq!(content.scope_id, "content");
+        assert_eq!(content.scope_id, "files");
         assert_eq!(content.effective_query, "喂养");
 
         let proc_q = reg.parse_scoped_query("喂养 jc", "all");
-        assert_eq!(proc_q.scope_id, "processes");
+        assert_eq!(proc_q.scope_id, "system");
         assert_eq!(proc_q.effective_query, "喂养");
 
         let plain = reg.parse_scoped_query("系统 蓝牙", "all");
@@ -736,12 +852,19 @@ value = codex:{query}
                 .any(|c| c.key == "com.example.agent:opencode")
         );
 
+        // Child scopes never leak onto the primary tab bar, even if stale pinned_scopes contains them.
         let reg_pinned = agent_registry(true);
         let primary_pinned = reg_pinned.primary_chips(&[], "all");
         assert!(
-            primary_pinned
+            !primary_pinned
                 .iter()
                 .any(|c| c.key == "com.example.agent:opencode")
+        );
+
+        // When hide_empty is true, 0-count sub-scope chips are hidden.
+        assert!(
+            reg.sub_scope_chips_with_overrides(&[], "com.example.agent:agent", &[], true)
+                .is_empty()
         );
     }
 
@@ -793,15 +916,21 @@ value = {setting.prefix} {query}
     #[test]
     fn system_settings_scope_routes_keywords_and_filters_settings_group() {
         let reg = agent_registry(false);
-        assert!(reg.contains("settings"));
+        assert!(reg.contains("system"));
+        assert_eq!(reg.normalize_scope_id("settings"), "system");
+        assert_eq!(reg.normalize_scope_id("windows"), "system");
+        assert_eq!(reg.normalize_scope_id("processes"), "system");
+        assert_eq!(reg.normalize_scope_id("pipit_settings"), "system");
+        assert_eq!(reg.normalize_scope_id("folders"), "files");
+        assert_eq!(reg.normalize_scope_id("content"), "files");
 
         let prefix = reg.parse_scoped_query("sz 显示", "all");
-        assert_eq!(prefix.scope_id, "settings");
+        assert_eq!(prefix.scope_id, "system");
         assert_eq!(prefix.effective_query, "显示");
         assert!(prefix.inline_triggered);
 
         let suffix = reg.parse_scoped_query("显示 settings", "all");
-        assert_eq!(suffix.scope_id, "settings");
+        assert_eq!(suffix.scope_id, "system");
         assert_eq!(suffix.effective_query, "显示");
         assert!(suffix.inline_triggered);
 
@@ -822,6 +951,7 @@ value = {setting.prefix} {query}
             action: Action::OpenUri("ms-settings:display".into()),
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
         let web = SearchResult {
             item: LauncherItem {
@@ -840,38 +970,44 @@ value = {setting.prefix} {query}
             action: Action::OpenUri("https://example.com".into()),
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
 
-        let filtered = reg.filter_results(&[page, web], "settings");
+        let filtered = reg.filter_results(&[page, web], "system");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].item.group, "系统设置");
     }
 
     #[test]
-    fn software_settings_scope_is_pinned_after_web_and_filters_pipit_group() {
+    fn software_settings_routes_into_unified_system_scope() {
         let reg = agent_registry(false);
-        let scope = reg.get("pipit_settings").expect("software settings scope");
-        assert!(scope.pinned);
-        assert_eq!(scope.label, "软件设置");
-        assert_eq!(scope.provider, ScopeProvider::Groups(&["Pipit"]));
+        assert!(!reg.contains("pipit_settings"));
+        assert!(!reg.contains("folders"));
+        assert!(!reg.contains("content"));
+        assert!(!reg.contains("windows"));
+        assert!(!reg.contains("processes"));
 
         let chips = reg.primary_chips(&[], "all");
         let keys = chips
             .iter()
             .map(|chip| chip.key.as_str())
             .collect::<Vec<_>>();
-        let pipit_pos = keys
-            .iter()
-            .position(|key| *key == "pipit_settings")
-            .expect("software settings chip must be pinned");
-        let web_pos = keys.iter().position(|key| *key == "web").unwrap();
-        assert!(
-            pipit_pos > web_pos,
-            "software settings should be the last core tab"
+        assert_eq!(
+            &keys[..7],
+            &[
+                "all",
+                "apps",
+                "files",
+                "tools",
+                "clipboard",
+                "system",
+                "web"
+            ]
         );
+        assert!(reg.sub_scope_chips(&[], "system").is_empty());
 
         let prefix = reg.parse_scoped_query("rjsz 剪贴板", "all");
-        assert_eq!(prefix.scope_id, "pipit_settings");
+        assert_eq!(prefix.scope_id, "system");
         assert_eq!(prefix.effective_query, "剪贴板");
         assert!(prefix.inline_triggered);
 
@@ -892,6 +1028,7 @@ value = {setting.prefix} {query}
             action: Action::ClearClipboard,
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
         let app = SearchResult {
             item: LauncherItem {
@@ -910,14 +1047,15 @@ value = {setting.prefix} {query}
             action: Action::OpenPath(std::path::PathBuf::from(r"C:\Apps\Clipboard.lnk")),
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
-        let filtered = reg.filter_results(&[pipit, app], "pipit_settings");
+        let filtered = reg.filter_results(&[pipit, app], "system");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].item.group, "Pipit");
     }
 
     #[test]
-    fn primary_chips_with_overrides_preserve_other_tab_counts() {
+    fn primary_chips_with_overrides_preserve_other_tab_counts_and_hide_empty() {
         let reg = ScopeRegistry::build(&[], &AppSettings::default());
         let app = SearchResult {
             item: LauncherItem {
@@ -936,6 +1074,7 @@ value = {setting.prefix} {query}
             action: Action::OpenPath(std::path::PathBuf::from(r"C:\Apps\Code.lnk")),
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
         let file = SearchResult {
             item: LauncherItem {
@@ -954,18 +1093,92 @@ value = {setting.prefix} {query}
             action: Action::OpenPath(std::path::PathBuf::from(r"C:\code.rs")),
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         };
-        let base = vec![app, file];
+        let tool = SearchResult {
+            item: LauncherItem {
+                id: 3,
+                title: "研发工作台".into(),
+                subtitle: "插件 · dev-workbench".into(),
+                description: String::new(),
+                group: "工具".into(),
+                icon_text: String::new(),
+                icon_kind: "code".into(),
+                accent: 4,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            },
+            action: Action::CopyText("wb".into()),
+            plugin_id: Some("com.pipit.example.dev-workbench".into()),
+            telemetry_id: None,
+            secondary_actions: Vec::new(),
+        };
+        let base = vec![app, file, tool];
         let chips = reg.primary_chips_with_overrides(
             &base,
-            "processes",
-            &[("processes", 4), ("content", 7), ("clipboard", 2)],
+            "tools",
+            &[("files", 8), ("clipboard", 2)],
+            false,
         );
         let count_of = |key: &str| chips.iter().find(|c| c.key == key).map(|c| c.count);
-        assert_eq!(count_of("all"), Some(2));
+        assert_eq!(count_of("all"), Some(3));
         assert_eq!(count_of("apps"), Some(1));
-        assert_eq!(count_of("files"), Some(1));
-        assert_eq!(count_of("processes"), Some(4));
-        assert_eq!(count_of("content"), Some(7));
+        assert_eq!(count_of("files"), Some(8));
+        assert_eq!(count_of("tools"), Some(1));
+        assert_eq!(count_of("clipboard"), Some(2));
+        assert_eq!(count_of("system"), Some(0));
+        assert_eq!(count_of("web"), Some(0));
+
+        // With hide_empty = true, 0-count inactive tabs are omitted.
+        let hidden = reg.primary_chips_with_overrides(
+            &base,
+            "tools",
+            &[("files", 8), ("clipboard", 2)],
+            true,
+        );
+        let hidden_keys: Vec<&str> = hidden.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            hidden_keys,
+            vec!["all", "apps", "files", "tools", "clipboard"]
+        );
+    }
+
+    #[test]
+    fn scope_order_sorts_primary_scopes_and_keeps_all_first() {
+        let mut settings = AppSettings::default();
+        settings.scope_order = vec!["system".to_owned(), "files".to_owned(), "apps".to_owned()];
+        let reg = ScopeRegistry::build(&[], &settings);
+        let keys: Vec<&str> = reg
+            .configurable_primary_scopes()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["system", "files", "apps", "tools", "clipboard", "web"]
+        );
+        let chips = reg.primary_chips(&[], "all");
+        assert_eq!(chips[0].key, "all");
+        assert_eq!(chips[1].key, "system");
+        assert_eq!(chips[2].key, "files");
+        assert_eq!(chips[3].key, "apps");
+    }
+
+    #[test]
+    fn scope_keyword_overrides_and_conflict_detection_work() {
+        let mut settings = AppSettings::default();
+        settings.scope_keyword_overrides.insert(
+            "apps".to_owned(),
+            vec!["wj".to_owned(), "myapps".to_owned()],
+        );
+        let reg = ScopeRegistry::build(&[], &settings);
+        assert_eq!(reg.get("apps").unwrap().keywords, vec!["wj", "myapps"]);
+        let conflicts = reg.keyword_conflicts();
+        assert!(
+            conflicts.iter().any(|c| c.keyword == "wj"),
+            "overriding `apps` with `wj` should report a conflict with `files`"
+        );
+        assert!(reg.keyword_conflicts_summary().contains("wj"));
     }
 }

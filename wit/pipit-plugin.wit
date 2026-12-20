@@ -1,0 +1,66 @@
+package pipit:plugin@0.1.0;
+
+/// Canonical host capability interface mediated by `pipit-capability-broker`.
+/// Every call is checked against the plugin manifest's `[permissions]` section,
+/// SSRF rules, storage quotas, and notification rate limits.
+interface host {
+    record http-response {
+        status: u16,
+        body: list<u8>,
+    }
+
+    /// Reads a resolved plugin setting (including manifest defaults & DPAPI secrets).
+    get-setting: func(key: string) -> result<option<string>, string>;
+
+    /// Bounded per-plugin key-value storage (requires `storage = true`).
+    storage-get: func(key: string) -> result<option<string>, string>;
+    storage-set: func(key: string, value: string) -> result<_, string>;
+    storage-delete: func(key: string) -> result<_, string>;
+
+    /// Allowlisted HTTP/HTTPS request with SSRF blocking (requires `network = ...`).
+    http-request: func(method: string, url: string, body: list<u8>) -> result<http-response, string>;
+
+    /// Rate-limited desktop notification (requires `notify = true`).
+    notify: func(title: string, body: string) -> result<_, string>;
+
+    /// Copies text to the system clipboard (requires `clipboard_write = true`).
+    copy-text: func(text: string) -> result<_, string>;
+}
+
+interface types {
+    record query-request {
+        scope-id: string,
+        query: string,
+        limit: u16,
+    }
+
+    record query-item {
+        id: string,
+        title: string,
+        subtitle: string,
+        icon-kind: string,
+        action-kind: string,
+        action-value: string,
+    }
+
+    record action-request {
+        command-id: string,
+        argument: string,
+    }
+
+    record action-response {
+        status: string,
+        copy-text: option<string>,
+        open-url: option<string>,
+        notify-title: option<string>,
+        notify-body: option<string>,
+    }
+}
+
+world pipit-plugin {
+    import host;
+    use types.{query-request, query-item, action-request, action-response};
+
+    export query: func(req: query-request) -> list<query-item>;
+    export execute: func(req: action-request) -> action-response;
+}

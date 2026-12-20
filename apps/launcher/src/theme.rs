@@ -1,4 +1,4 @@
-use pipit_ui::UiThemePalette;
+use pipit_protocol::UiThemePalette;
 
 use crate::plugin_packages::{InstalledPlugin, PluginThemeSpec, ThemeBase};
 
@@ -263,6 +263,41 @@ fn derive_surfaces_from_panel(p: &mut UiThemePalette, base_bg: u32) {
     }
 }
 
+fn relative_luminance(argb: u32) -> f32 {
+    let channel = |shift: u32| {
+        let s = ((argb >> shift) & 0xFF) as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast_ratio(fg: u32, bg: u32) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Ensures foreground text stays readable against `bg` by nudging toward
+/// high-contrast ink when a custom theme supplies a low-contrast color.
+fn ensure_readable_contrast(fg: u32, bg: u32, is_light: bool, min_ratio: f32) -> u32 {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let anchor = if is_light { 0xFF0F_172A } else { 0xFFF8_FAFC };
+    for step in 1..=8 {
+        let candidate = blend_rgb(fg, anchor, (step as f32) / 8.0);
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+    }
+    anchor
+}
+
 fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: bool) {
     let min_alpha = if glass {
         MIN_READABLE_PANEL_ALPHA
@@ -288,7 +323,7 @@ fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: b
         p.accent_soft = with_alpha(c, if p.is_light { 0x14 } else { 0x20 });
         p.row_selected = with_alpha(c, if p.is_light { 0x16 } else { 0x26 });
     }
-    if let Some(hex) = &spec.panel_bg
+    if let Some(hex) = spec.surface.as_ref().or(spec.panel_bg.as_ref())
         && let Some(c) = parse_hex_argb(hex)
     {
         p.panel_bg = enforce_min_alpha(c, min_alpha);
@@ -315,7 +350,7 @@ fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: b
             c
         };
     }
-    if let Some(hex) = &spec.text_primary
+    if let Some(hex) = spec.text.as_ref().or(spec.text_primary.as_ref())
         && let Some(c) = parse_hex_argb(hex)
     {
         p.text_primary = c;
@@ -324,6 +359,24 @@ fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: b
         && let Some(c) = parse_hex_argb(hex)
     {
         p.text_secondary = c;
+    }
+    if let Some(hex) = &spec.danger
+        && let Some(c) = parse_hex_argb(hex)
+    {
+        p.danger_text = c;
+        p.danger_bg = with_alpha(c, if p.is_light { 0x16 } else { 0x22 });
+        p.danger_hover = with_alpha(c, if p.is_light { 0x26 } else { 0x36 });
+        p.danger_border = with_alpha(c, if p.is_light { 0x38 } else { 0x44 });
+    }
+    if let Some(hex) = &spec.success
+        && let Some(c) = parse_hex_argb(hex)
+    {
+        p.success_text = c;
+    }
+    if let Some(hex) = &spec.warning
+        && let Some(c) = parse_hex_argb(hex)
+    {
+        p.warning_text = c;
     }
     if let Some(hex) = &spec.border_color
         && let Some(c) = parse_hex_argb(hex)
@@ -340,6 +393,12 @@ fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: b
     if let Some(radius) = spec.panel_radius {
         p.panel_radius = f32::from(radius.clamp(10, 20));
     }
+    if let Some(radius) = spec.row_radius {
+        p.row_radius = f32::from(radius.clamp(4, 14));
+    }
+    // Contrast guard keeps custom themes legible regardless of user overrides.
+    p.text_primary = ensure_readable_contrast(p.text_primary, p.panel_bg, p.is_light, 4.5);
+    p.text_secondary = ensure_readable_contrast(p.text_secondary, p.panel_bg, p.is_light, 3.0);
 }
 
 pub fn resolve_theme(
@@ -574,6 +633,34 @@ mod tests {
         assert_eq!(p.accent, 0xFFE11D48);
         assert_eq!(p.panel_radius, 20.0);
         assert!((p.panel_bg >> 24) as u8 >= MIN_READABLE_PANEL_ALPHA);
+    }
+
+    #[test]
+    fn semantic_theme_v3_slots_and_contrast_guard_work() {
+        let pkg = parse_package(
+            "PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.semantic\nname = Semantic\nversion = 1.0.0\nkind = theme\n[theme]\nbase = dark\nsurface = #111318\ntext = #1A1D24\naccent = #22C55E\ndanger = #EF4444\nrow_radius = 10\n",
+        )
+        .unwrap();
+        let installed = vec![InstalledPlugin {
+            package: pkg,
+            enabled: true,
+        }];
+        let p = resolve_theme(
+            ColorMode::Dark,
+            false,
+            false,
+            false,
+            "com.test.semantic",
+            &installed,
+            false,
+        );
+        assert_eq!(p.accent, 0xFF22C55E);
+        assert_eq!(p.row_radius, 10.0);
+        assert_eq!(p.danger_text, 0xFFEF4444);
+        assert!(
+            contrast_ratio(p.text_primary, p.panel_bg) >= 4.5,
+            "contrast guard should lift unreadable low-contrast text"
+        );
     }
 
     #[test]

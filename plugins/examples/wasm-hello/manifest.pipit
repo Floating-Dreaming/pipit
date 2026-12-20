@@ -1,0 +1,35 @@
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.example.wasm-hello
+name = WASM Hello (示例)
+version = 1.0.0
+author = Pipit Example
+description = 使用 pipit-plugin-sdk 编译为 WASM Component 的最小动态插件示例
+icon = code
+runtime = wasm
+host_api = ^1
+
+[permissions]
+storage = true
+notify = true
+clipboard_write = true
+
+[command.greet]
+title = 运行 WASM 问候
+subtitle = 在独立沙箱进程中执行 greet 并发送系统通知
+keywords = wasm, hello, greet, wh
+action = wasm_command
+value = greet
+
+[scope.wasmhello]
+label = WASM 示例
+parent = tools
+keywords = wh, wasmhello
+placeholder = 输入名称体验动态 WASM 搜索…
+pinned = false
+
+[tray.hello]
+title = 运行 WASM 问候
+action = wasm_command
+value = greet
+default_enabled = false

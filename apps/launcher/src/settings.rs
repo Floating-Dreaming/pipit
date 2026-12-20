@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs, path::PathBuf};
 
-use pipit_platform_windows::HotkeySpec;
+use pipit_protocol::HotkeySpec;
 
 use crate::plugins::BuiltinPluginId;
 use crate::theme::ColorMode;
@@ -9,7 +9,10 @@ const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 pub const MIN_SUGGESTION_LIMIT: usize = 3;
 pub const MAX_SUGGESTION_LIMIT: usize = 20;
 pub const MAX_PINNED_SCOPE_OVERRIDES: usize = 64;
+pub const MAX_SCOPE_ORDER: usize = 64;
 pub const MAX_SCOPE_HOTKEYS: usize = 16;
+pub const MAX_SCOPE_KEYWORD_OVERRIDES: usize = 32;
+pub const MAX_TRAY_ITEM_OVERRIDES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -194,6 +197,8 @@ pub struct AppSettings {
     pub single_click_open: bool,
     pub hide_on_focus_lost: bool,
     pub preserve_session: bool,
+    pub search_history_enabled: bool,
+    pub hide_empty_tabs: bool,
     pub default_launch_behavior: LaunchBehavior,
     pub wechat_launch_behavior: LaunchBehavior,
     pub qq_launch_behavior: LaunchBehavior,
@@ -201,7 +206,10 @@ pub struct AppSettings {
     pub web_search: WebSearchSettings,
     pub plugins: PluginSettings,
     pub pinned_scopes: HashMap<String, bool>,
+    pub scope_order: Vec<String>,
     pub scope_hotkeys: HashMap<String, HotkeySpec>,
+    pub scope_keyword_overrides: HashMap<String, Vec<String>>,
+    pub tray_item_overrides: HashMap<String, bool>,
     path: Option<PathBuf>,
 }
 
@@ -218,6 +226,8 @@ impl Default for AppSettings {
             single_click_open: true,
             hide_on_focus_lost: true,
             preserve_session: true,
+            search_history_enabled: true,
+            hide_empty_tabs: true,
             default_launch_behavior: LaunchBehavior::FocusExisting,
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::FocusExisting,
@@ -225,7 +235,10 @@ impl Default for AppSettings {
             web_search: WebSearchSettings::default(),
             plugins: PluginSettings::default(),
             pinned_scopes: HashMap::new(),
+            scope_order: Vec::new(),
             scope_hotkeys: HashMap::new(),
+            scope_keyword_overrides: HashMap::new(),
+            tray_item_overrides: HashMap::new(),
             path: None,
         }
     }
@@ -342,6 +355,31 @@ pub fn parse(text: &str) -> AppSettings {
                     settings.preserve_session = flag;
                 }
             }
+            "behavior.search_history" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.search_history_enabled = flag;
+                }
+            }
+            "search.hide_empty_tabs" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.hide_empty_tabs = flag;
+                }
+            }
+            "scope.order" => {
+                let mut order = Vec::new();
+                for item in value.split(',').map(str::trim) {
+                    if is_valid_scope_key(item)
+                        && item != "all"
+                        && !order.iter().any(|existing: &String| existing == item)
+                    {
+                        order.push(item.to_owned());
+                        if order.len() >= MAX_SCOPE_ORDER {
+                            break;
+                        }
+                    }
+                }
+                settings.scope_order = order;
+            }
             "suggestions.installed_apps" => {
                 if let Some(flag) = parse_bool(value) {
                     settings.suggestions.installed_apps = flag;
@@ -442,6 +480,28 @@ pub fn parse(text: &str) -> AppSettings {
                     && spec.is_valid()
                 {
                     settings.scope_hotkeys.insert(scope_id.to_owned(), spec);
+                } else if let Some(scope_id) = key.strip_prefix("scope.keywords.")
+                    && is_valid_scope_key(scope_id)
+                    && settings.scope_keyword_overrides.len() < MAX_SCOPE_KEYWORD_OVERRIDES
+                {
+                    let list: Vec<String> = value
+                        .split(',')
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .take(16)
+                        .collect();
+                    settings
+                        .scope_keyword_overrides
+                        .insert(scope_id.to_owned(), list);
+                } else if let Some(tray_id) = key.strip_prefix("tray.item.")
+                    && !tray_id.is_empty()
+                    && tray_id.len() <= 128
+                    && settings.tray_item_overrides.len() < MAX_TRAY_ITEM_OVERRIDES
+                    && let Some(flag) = parse_bool(value)
+                {
+                    settings
+                        .tray_item_overrides
+                        .insert(tray_id.to_owned(), flag);
                 }
             }
         }
@@ -474,6 +534,11 @@ pub fn serialize(settings: &AppSettings) -> String {
             settings.hide_on_focus_lost
         ),
         format!("behavior.preserve_session={}", settings.preserve_session),
+        format!(
+            "behavior.search_history={}",
+            settings.search_history_enabled
+        ),
+        format!("search.hide_empty_tabs={}", settings.hide_empty_tabs),
         format!(
             "suggestions.installed_apps={}",
             settings.suggestions.installed_apps
@@ -572,12 +637,36 @@ pub fn serialize(settings: &AppSettings) -> String {
             settings.pinned_scopes[key]
         ));
     }
+    if !settings.scope_order.is_empty() {
+        let joined = settings
+            .scope_order
+            .iter()
+            .take(MAX_SCOPE_ORDER)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        lines.push(format!("scope.order={joined}"));
+    }
     let mut hotkey_keys: Vec<&String> = settings.scope_hotkeys.keys().collect();
     hotkey_keys.sort();
     for key in hotkey_keys.into_iter().take(MAX_SCOPE_HOTKEYS) {
         lines.push(format!(
             "scope_hotkey.{key}={}",
             settings.scope_hotkeys[key].label()
+        ));
+    }
+    let mut kw_keys: Vec<&String> = settings.scope_keyword_overrides.keys().collect();
+    kw_keys.sort();
+    for key in kw_keys.into_iter().take(MAX_SCOPE_KEYWORD_OVERRIDES) {
+        let joined = settings.scope_keyword_overrides[key].join(",");
+        lines.push(format!("scope.keywords.{key}={joined}"));
+    }
+    let mut tray_keys: Vec<&String> = settings.tray_item_overrides.keys().collect();
+    tray_keys.sort();
+    for key in tray_keys.into_iter().take(MAX_TRAY_ITEM_OVERRIDES) {
+        lines.push(format!(
+            "tray.item.{key}={}",
+            settings.tray_item_overrides[key]
         ));
     }
     lines.push(String::new());
@@ -647,10 +736,12 @@ mod tests {
                 clipboard_page: false,
                 ..Default::default()
             },
+            hide_empty_tabs: false,
             pinned_scopes: HashMap::from([
                 ("processes".to_owned(), true),
                 ("com.example.agent:opencode".to_owned(), true),
             ]),
+            scope_order: vec!["files".to_owned(), "apps".to_owned(), "system".to_owned()],
             scope_hotkeys: HashMap::from([
                 ("files".to_owned(), HotkeySpec::parse("Alt+F").unwrap()),
                 (

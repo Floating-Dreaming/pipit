@@ -9,10 +9,11 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $source = Join-Path $repo "target\release\pipit.exe"
+$workerSource = Join-Path $repo "target\release\pipit-plugin-host.exe"
 $installDirectory = Join-Path $env:LOCALAPPDATA "Programs\Pipit"
 
 if ($Uninstall) {
-    Get-Process pipit -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process pipit, pipit-plugin-host -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 250
     $shortcutPaths = @(
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Pipit.lnk"),
@@ -39,7 +40,7 @@ if ($Uninstall) {
 if (-not $SkipBuild) {
     Push-Location $repo
     try {
-        cargo build --release -p pipit
+        cargo build --release -p pipit -p pipit-plugin-host
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed"
         }
@@ -51,13 +52,18 @@ if (-not $SkipBuild) {
 if (-not (Test-Path -LiteralPath $source)) {
     throw "Release binary not found: $source"
 }
+if (-not (Test-Path -LiteralPath $workerSource)) {
+    throw "Release worker binary not found: $workerSource"
+}
 
 $target = Join-Path $installDirectory "pipit.exe"
+$workerTarget = Join-Path $installDirectory "pipit-plugin-host.exe"
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 
-Get-Process pipit -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process pipit, pipit-plugin-host -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 250
 Copy-Item -LiteralPath $source -Destination $target -Force
+Copy-Item -LiteralPath $workerSource -Destination $workerTarget -Force
 
 $shell = New-Object -ComObject WScript.Shell
 $programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"

@@ -6,20 +6,23 @@ mod content_search;
 mod demo_data;
 mod devtools;
 mod file_index;
-mod frecency;
+pub use pipit_catalog::frecency;
 mod ime_log;
 mod perf_monitor;
 mod plugin_packages;
+mod plugin_pages;
+mod plugin_runtime;
 mod plugins;
 mod qrcode_view;
 mod quicklinks;
 mod scopes;
 mod search_history;
-mod search_text;
+pub use pipit_catalog::search_text;
 mod session;
 mod settings;
 mod theme;
 mod transform_tools;
+mod tray_menu;
 mod units;
 mod windows_metrics;
 
@@ -78,6 +81,7 @@ struct AppState {
     full_results: Vec<SearchResult>,
     scope_registry: scopes::ScopeRegistry,
     active_scope_id: String,
+    visible_primary_scope_ids: Vec<String>,
     action_options: Vec<ActionOption>,
     query: String,
     active_tool: Option<ToolQueryContext>,
@@ -104,8 +108,13 @@ struct AppState {
     runtime_error: Option<String>,
     active_page: Option<ActivePage>,
     installed_plugins: Vec<plugin_packages::InstalledPlugin>,
+    plugin_settings_cache: plugin_packages::PluginSettingsCache,
+    plugin_runtime: plugin_runtime::PluginRuntimeManager,
+    last_theme_key: String,
+    idle_reap_timer: Option<Timer>,
     full_results_query: String,
     content_hit_count: usize,
+    content_hits: Vec<SearchResult>,
     last_file_refresh: Option<Instant>,
     file_refresh_in_flight: Arc<AtomicBool>,
     volatile_refresh_in_flight: Arc<AtomicBool>,
@@ -133,6 +142,18 @@ enum ActivePage {
     Windows {
         filter: String,
         selected: Option<u64>,
+        status: String,
+    },
+    PluginList {
+        plugin_id: String,
+        page_id: String,
+        filter: String,
+        selected: Option<u64>,
+        status: String,
+    },
+    PluginDetail {
+        plugin_id: String,
+        page_id: String,
         status: String,
     },
 }
@@ -299,6 +320,11 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     record_startup(&recorder, "component_created", main_started_at);
     record_memory(&recorder, "after_component_created")?;
 
+    let plugin_settings_cache = plugin_packages::build_settings_cache(&installed_plugins);
+    let mut plugin_runtime = plugin_runtime::PluginRuntimeManager::new();
+    plugin_runtime.reload(&installed_plugins);
+    let initial_tray_items = tray_menu::build_tray_quick_items(&settings, &installed_plugins);
+    view.set_tray_quick_items(&initial_tray_items);
     let (backend, mut rows, mut current_results, initial_status) = if demo_mode {
         let items = demo_data::generate(cli.items);
         let status = format!("{} 条演示结果 · 用于基准测试", items.len());
@@ -311,7 +337,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         let mut catalog = Catalog::new();
         catalog.set_clipboard_page_enabled(settings.plugins.clipboard_page);
-        catalog.set_installed_plugins(installed_plugins.clone());
+        catalog.set_installed_plugins_with_cache(installed_plugins.clone(), &plugin_settings_cache);
         let results = catalog.home_suggestions_with_settings(&frecency, &settings);
         let rows = rows_for_results(&results, "", settings.suggestions.limit);
         (
@@ -343,7 +369,11 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         .as_deref()
         .map(ImeCommitLog::create)
         .transpose()?;
-    let initial_scopes = scopes::ScopeRegistry::build(&installed_plugins, &settings);
+    let initial_scopes = scopes::ScopeRegistry::build_with_cache(
+        &installed_plugins,
+        &settings,
+        &plugin_settings_cache,
+    );
     let initial_query_key = initial_query.trim().to_owned();
     let state = Rc::new(RefCell::new(AppState {
         backend,
@@ -351,6 +381,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         full_results: current_results,
         scope_registry: initial_scopes,
         active_scope_id: "all".to_owned(),
+        visible_primary_scope_ids: Vec::new(),
         action_options: Vec::new(),
         query: initial_query,
         active_tool: None,
@@ -381,8 +412,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         runtime_error: None,
         active_page: None,
         installed_plugins,
+        plugin_settings_cache,
+        plugin_runtime,
+        last_theme_key: String::new(),
+        idle_reap_timer: None,
         full_results_query: initial_query_key,
         content_hit_count: 0,
+        content_hits: Vec::new(),
         last_file_refresh: None,
         file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -589,6 +625,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         let mut s = state.borrow_mut();
         s.hotkey_guard.take();
         s.scope_hotkeys_guard.take();
+        s.idle_reap_timer.take();
+        s.plugin_runtime.unload_all();
     }
 
     if let Some(recorder) = &recorder {
@@ -897,13 +935,14 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if !text.trim().is_empty() {
                 schedule_volatile_refresh_if_needed(&view, &mut state);
             }
-            let is_content = explicit_content.is_some() || resolved.scope_id == "content";
-            if is_content {
+            let is_explicit_content = explicit_content.is_some();
+            if is_explicit_content {
                 let needle = explicit_content.unwrap_or_else(|| resolved.effective_query.clone());
                 let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 state.content_cancel = Arc::clone(&cancel_flag);
                 state.content_hit_count = 0;
+                state.content_hits.clear();
                 if state.full_results_query != needle {
                     let (_, base_results) = search_backend_with_home(
                         &state.backend,
@@ -924,44 +963,28 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let count_overrides = scope_count_overrides(&state, &needle, None);
                 let primary_chips = state.scope_registry.primary_chips_with_overrides(
                     &state.full_results,
-                    "content",
+                    "files",
                     &count_overrides,
+                    state.settings.hide_empty_tabs,
                 );
-                let sub_chips = state
-                    .scope_registry
-                    .sub_scope_chips(&state.full_results, "content");
+                state.visible_primary_scope_ids =
+                    primary_chips.iter().map(|c| c.key.clone()).collect();
+                let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
+                    &state.full_results,
+                    "files",
+                    &count_overrides,
+                    state.settings.hide_empty_tabs,
+                );
                 let scope_placeholder = state
                     .scope_registry
-                    .get("content")
+                    .get("files")
                     .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
                     .to_owned();
-                let active_label =
-                    if state.active_scope_id == "content" || resolved.inline_triggered {
-                        "文件内容".to_owned()
-                    } else {
-                        String::new()
-                    };
+                let active_label = "文件".to_owned();
                 let too_short = needle.chars().count() < 2;
                 let files_handle = view.files_handle();
-                if !too_short {
-                    let needle_owned = needle.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("pipit-content-search".to_owned())
-                        .spawn(move || {
-                            let hits = content_search::search_content(&needle_owned, &cancel_flag)
-                                .into_iter()
-                                .map(|m| pipit_ui::ContentHit {
-                                    id: m.id,
-                                    name: m.name,
-                                    path: m.path.to_string_lossy().into_owned(),
-                                    line_number: m.line_number,
-                                    snippet: m.snippet,
-                                })
-                                .collect();
-                            if !cancel_flag.load(Ordering::Relaxed) {
-                                files_handle.report_content_hits(next_gen, hits);
-                            }
-                        });
+                if !too_short && state.settings.plugins.files {
+                    spawn_content_search_worker(files_handle, next_gen, cancel_flag, needle);
                 }
                 view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
                 view.set_rows(rows, selected_key);
@@ -982,6 +1005,22 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let selected_key = first_selectable_key(&rows);
             state.selected_key = selected_key;
             state.current_results = current_results;
+            if resolved.scope_id == "files"
+                && state.settings.plugins.files
+                && resolved.effective_query.chars().count() >= 2
+            {
+                let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                state.content_cancel = Arc::clone(&cancel_flag);
+                state.content_hit_count = 0;
+                state.content_hits.clear();
+                spawn_content_search_worker(
+                    view.files_handle(),
+                    next_gen,
+                    cancel_flag,
+                    resolved.effective_query.clone(),
+                );
+            }
             state
                 .perf
                 .record_query(duration_micros(query_started.elapsed()));
@@ -1027,50 +1066,18 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let (action, plugin_id, telemetry_id, tripped) = {
+            let action = {
                 let mut state = state.borrow_mut();
                 state.selected_key = Some(key);
-                let found = state
+                state
                     .current_results
                     .iter()
                     .find(|result| result.item.id == key)
-                    .map(|result| {
-                        (
-                            result.action.clone(),
-                            result.plugin_id.clone(),
-                            result.telemetry_id.clone(),
-                        )
-                    });
-                match found {
-                    Some((act, pid, tid)) => {
-                        let tripped = pid
-                            .as_deref()
-                            .is_some_and(|id| state.perf.is_plugin_tripped(id));
-                        (Some(act), pid, tid, tripped)
-                    }
-                    None => (None, None, None, false),
-                }
+                    .map(|result| result.action.clone())
             };
 
-            if tripped {
-                view.set_status("该插件已触发熔断保护 · 请在「性能监控」中重置后重试");
-                view.request_redraw();
-                return;
-            }
-
             if let Some(action) = action {
-                let started = Instant::now();
                 execute_action(action, &view, state, key);
-                let elapsed = duration_micros(started.elapsed());
-                // 第三方插件按 plugin_id 记；内置能力没有 plugin_id，
-                // 按 telemetry_id 归类，否则性能面板里它们永远是 0。
-                let telemetry_key = plugin_id.or(telemetry_id);
-                if let Some(id) = telemetry_key {
-                    state
-                        .borrow_mut()
-                        .perf
-                        .record_plugin_call(&id, elapsed, true);
-                }
             } else {
                 view.set_status("演示数据项 · 不执行真实动作");
                 view.request_redraw();
@@ -1127,21 +1134,30 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state_ref.active_scope_id = target.clone();
                 target
             };
-            if normalized == "content" {
-                let query = state.borrow().query.clone();
-                handle_ui_event(
-                    weak_view,
-                    state,
-                    UiEvent::QueryEdited {
-                        text: query,
-                        at: Instant::now(),
-                    },
-                );
-            } else {
-                state.borrow().content_cancel.store(true, Ordering::Relaxed);
-                let query = state.borrow().query.clone();
-                view.set_query(&query);
-                refresh_current_view_cached(&view, state, true);
+            state.borrow().content_cancel.store(true, Ordering::Relaxed);
+            let query = state.borrow().query.clone();
+            view.set_query(&query);
+            refresh_current_view_cached(&view, state, true);
+            if normalized == "files" && query.trim().chars().count() >= 2 {
+                let mut state_ref = state.borrow_mut();
+                if state_ref.settings.plugins.files {
+                    let needle = state_ref
+                        .scope_registry
+                        .parse_scoped_query(&query, "files")
+                        .effective_query;
+                    if needle.chars().count() >= 2 {
+                        let next_gen =
+                            state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        state_ref.content_cancel = Arc::clone(&cancel_flag);
+                        spawn_content_search_worker(
+                            view.files_handle(),
+                            next_gen,
+                            cancel_flag,
+                            needle,
+                        );
+                    }
+                }
             }
         }
         UiEvent::CycleScope(delta) => {
@@ -1151,25 +1167,37 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             dismiss_active_tool(&view, state);
             let next_scope = {
                 let mut state_ref = state.borrow_mut();
-                let next = state_ref
-                    .scope_registry
-                    .cycle_primary_scope(&state_ref.active_scope_id, delta as isize);
+                let next = state_ref.scope_registry.cycle_visible_scope(
+                    &state_ref.visible_primary_scope_ids,
+                    &state_ref.active_scope_id,
+                    delta as isize,
+                );
                 state_ref.active_scope_id = next.clone();
                 next
             };
-            if next_scope == "content" {
-                let query = state.borrow().query.clone();
-                handle_ui_event(
-                    weak_view,
-                    state,
-                    UiEvent::QueryEdited {
-                        text: query,
-                        at: Instant::now(),
-                    },
-                );
-            } else {
-                state.borrow().content_cancel.store(true, Ordering::Relaxed);
-                refresh_current_view_cached(&view, state, true);
+            state.borrow().content_cancel.store(true, Ordering::Relaxed);
+            refresh_current_view_cached(&view, state, true);
+            if next_scope == "files" {
+                let mut state_ref = state.borrow_mut();
+                let query = state_ref.query.clone();
+                if state_ref.settings.plugins.files {
+                    let needle = state_ref
+                        .scope_registry
+                        .parse_scoped_query(&query, "files")
+                        .effective_query;
+                    if needle.chars().count() >= 2 {
+                        let next_gen =
+                            state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        state_ref.content_cancel = Arc::clone(&cancel_flag);
+                        spawn_content_search_worker(
+                            view.files_handle(),
+                            next_gen,
+                            cancel_flag,
+                            needle,
+                        );
+                    }
+                }
             }
         }
         UiEvent::ToolTokenDismissed => {
@@ -1520,36 +1548,72 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let resolved = state_ref
                     .scope_registry
                     .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
-                if content_search::parse_content_query(&state_ref.query).is_none()
-                    && resolved.scope_id != "content"
-                {
+                let explicit_content =
+                    content_search::parse_content_query(&state_ref.query).map(str::to_owned);
+                let in_files_scope = resolved.scope_id == "files";
+                if explicit_content.is_none() && !in_files_scope {
                     return;
                 }
                 let hit_count = hits.len();
+                let content_results = hits
+                    .into_iter()
+                    .map(|hit| {
+                        let path_buf = PathBuf::from(&hit.path);
+                        SearchResult {
+                            item: LauncherItem {
+                                id: hit.id,
+                                title: hit.name,
+                                subtitle: format!("第 {} 行 · {}", hit.line_number, hit.snippet),
+                                description: format!("{}（第 {} 行）", hit.path, hit.line_number),
+                                group: "文件内容".to_owned(),
+                                icon_text: "文".to_owned(),
+                                icon_kind: "content".to_owned(),
+                                accent: 2,
+                                shortcut: "打开".to_owned(),
+                                icon: None,
+                                is_header: false,
+                            },
+                            action: Action::OpenPath(path_buf),
+                            plugin_id: None,
+                            telemetry_id: None,
+                            secondary_actions: Vec::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 state_ref.content_hit_count = hit_count;
-                let needle = content_search::parse_content_query(&state_ref.query)
-                    .map_or_else(|| resolved.effective_query.clone(), str::to_owned);
+                state_ref.content_hits = content_results.clone();
+                let needle = explicit_content
+                    .clone()
+                    .unwrap_or_else(|| resolved.effective_query.clone());
                 let count_overrides = scope_count_overrides(&state_ref, &needle, None);
                 let primary_chips = state_ref.scope_registry.primary_chips_with_overrides(
                     &state_ref.full_results,
-                    "content",
+                    "files",
                     &count_overrides,
+                    state_ref.settings.hide_empty_tabs,
                 );
-                let sub_chips = state_ref
-                    .scope_registry
-                    .sub_scope_chips(&state_ref.full_results, "content");
+                state_ref.visible_primary_scope_ids =
+                    primary_chips.iter().map(|c| c.key.clone()).collect();
+                let sub_chips = state_ref.scope_registry.sub_scope_chips_with_overrides(
+                    &state_ref.full_results,
+                    "files",
+                    &count_overrides,
+                    state_ref.settings.hide_empty_tabs,
+                );
                 let scope_placeholder = state_ref
                     .scope_registry
-                    .get("content")
+                    .get("files")
                     .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
                     .to_owned();
-                let active_label =
-                    if state_ref.active_scope_id == "content" || resolved.inline_triggered {
-                        "文件内容".to_owned()
-                    } else {
-                        String::new()
-                    };
-                if hits.is_empty() {
+                let active_label = if explicit_content.is_some()
+                    || state_ref.active_scope_id == "files"
+                    || resolved.inline_triggered
+                {
+                    "文件".to_owned()
+                } else {
+                    String::new()
+                };
+                if explicit_content.is_some() && content_results.is_empty() {
                     let item = LauncherItem {
                         id: u64::MAX - 61,
                         title: "未找到匹配的文本内容".to_owned(),
@@ -1558,7 +1622,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         group: "文件内容".to_owned(),
                         icon_text: "文".to_owned(),
                         icon_kind: "content".to_owned(),
-                        accent: 0,
+                        accent: 2,
                         shortcut: String::new(),
                         icon: None,
                         is_header: false,
@@ -1568,6 +1632,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         action: Action::OpenSearchFoldersFile,
                         plugin_id: None,
                         telemetry_id: None,
+                        secondary_actions: Vec::new(),
                     };
                     state_ref.current_results = vec![placeholder];
                     state_ref.selected_key = Some(item.id);
@@ -1581,44 +1646,29 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         scope_placeholder,
                     )
                 } else {
-                    let results = hits
-                        .into_iter()
-                        .map(|hit| {
-                            let path_buf = PathBuf::from(&hit.path);
-                            SearchResult {
-                                item: LauncherItem {
-                                    id: hit.id,
-                                    title: hit.name,
-                                    subtitle: format!(
-                                        "第 {} 行 · {}",
-                                        hit.line_number, hit.snippet
-                                    ),
-                                    description: format!(
-                                        "{}（第 {} 行）",
-                                        hit.path, hit.line_number
-                                    ),
-                                    group: "文件内容".to_owned(),
-                                    icon_text: "文".to_owned(),
-                                    icon_kind: "content".to_owned(),
-                                    accent: 0,
-                                    shortcut: "打开".to_owned(),
-                                    icon: None,
-                                    is_header: false,
-                                },
-                                action: Action::OpenPath(path_buf),
-                                plugin_id: None,
-                                telemetry_id: None,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let rows = rows_for_results(&results, &state_ref.query, 10);
+                    let merged = if explicit_content.is_some() {
+                        content_results
+                    } else {
+                        let mut combined = state_ref
+                            .scope_registry
+                            .filter_results(&state_ref.full_results, "files");
+                        combined.extend(content_results);
+                        combined
+                    };
+                    let rows = rows_for_results(&merged, &state_ref.query, 10);
                     let selected = first_selectable_key(&rows);
-                    state_ref.current_results = results;
+                    let merged_len = merged.len();
+                    state_ref.current_results = merged;
                     state_ref.selected_key = selected;
+                    let status = if explicit_content.is_some() {
+                        format!("文件内容搜索 · 找到 {hit_count} 个文件")
+                    } else {
+                        format!("文件搜索 · 共 {merged_len} 项（含 {hit_count} 个内容匹配）")
+                    };
                     (
                         rows,
                         selected,
-                        format!("文件内容搜索 · 找到 {hit_count} 个文件"),
+                        status,
                         primary_chips,
                         sub_chips,
                         active_label,
@@ -1636,6 +1686,10 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             state_ref.content_cancel.store(true, Ordering::Relaxed);
             state_ref.action_options.clear();
             state_ref.action_options.shrink_to_fit();
+            let _ = state_ref.plugin_runtime.reap_idle();
+            if state_ref.plugin_runtime.active_worker_count() == 0 {
+                state_ref.idle_reap_timer.take();
+            }
             let windows_page_open =
                 matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
             if session::should_clear_volatile_on_hide(windows_page_open)
@@ -1648,12 +1702,14 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state_ref.active_tool = None;
                 state_ref.query.clear();
                 state_ref.active_scope_id = "all".to_owned();
+                state_ref.visible_primary_scope_ids.clear();
                 state_ref.full_results.clear();
                 state_ref.full_results.shrink_to_fit();
                 state_ref.full_results_query.clear();
                 state_ref.current_results.clear();
                 state_ref.current_results.shrink_to_fit();
                 state_ref.content_hit_count = 0;
+                state_ref.content_hits.clear();
             }
         }
         UiEvent::LauncherShown => {
@@ -1679,6 +1735,8 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Some(ActivePage::Clipboard { .. }) => Some("clipboard"),
                     Some(ActivePage::Json { .. }) => Some("json"),
                     Some(ActivePage::Diff { .. }) => Some("diff"),
+                    Some(ActivePage::PluginList { .. }) => Some("plugin_list"),
+                    Some(ActivePage::PluginDetail { .. }) => Some("plugin_detail"),
                     None => None,
                 };
                 let now = Instant::now();
@@ -1830,6 +1888,22 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                             },
                         );
                     }
+                    "search_history" => {
+                        {
+                            let mut state_ref = state.borrow_mut();
+                            state_ref.settings.search_history_enabled = enabled;
+                            save_settings_with_feedback(
+                                &view,
+                                &state_ref.settings,
+                                if enabled {
+                                    "已开启搜索历史记录"
+                                } else {
+                                    "已暂停记录并隐藏搜索历史"
+                                },
+                            );
+                        }
+                        refresh_current_view(&view, state);
+                    }
                     _ => {}
                 }
                 view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -1925,8 +1999,53 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 view.update_settings(build_settings_snapshot(&state.borrow()));
             }
         }
+        UiEvent::SettingsToggleAutoStart(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                match pipit_platform_windows::set_auto_start_enabled(enabled) {
+                    Ok(()) => view.set_settings_feedback(
+                        if enabled {
+                            "已开启开机自动启动"
+                        } else {
+                            "已关闭开机自动启动"
+                        },
+                        false,
+                    ),
+                    Err(error) => view.set_settings_feedback(&error, true),
+                }
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsToggleTrayItem { id, enabled } => {
+            if let Some(view) = weak_view.upgrade() {
+                let tray_items = {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.tray_item_overrides.insert(id, enabled);
+                    save_settings_with_feedback(&view, &state_ref.settings, "托盘快捷入口已更新");
+                    tray_menu::build_tray_quick_items(
+                        &state_ref.settings,
+                        &state_ref.installed_plugins,
+                    )
+                };
+                view.set_tray_quick_items(&tray_items);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::TrayQuickItemActivated(id) => {
+            if let Some(view) = weak_view.upgrade() {
+                activate_tray_quick_item(&view, state, &id);
+            }
+        }
         UiEvent::SettingsSelectTheme(theme_id) => {
             if let Some(view) = weak_view.upgrade() {
+                let reenable_plugin = state
+                    .borrow()
+                    .installed_plugins
+                    .iter()
+                    .any(|p| p.package.id == theme_id && !p.enabled);
+                if reenable_plugin {
+                    let _ = plugin_packages::set_plugin_enabled(&theme_id, true);
+                    reload_installed_plugins(state);
+                }
                 {
                     let mut state_ref = state.borrow_mut();
                     state_ref.settings.active_theme = theme_id;
@@ -2093,15 +2212,21 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 match plugin_packages::install_package_file(std::path::Path::new(trimmed)) {
                     Ok(pkg) => {
                         reload_installed_plugins(state);
+                        sync_tray_items(&view, state);
                         view.clear_settings_inputs(false, false, true);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
-                        view.set_settings_feedback(
-                            &format!("已安装插件 {} v{}", pkg.name, pkg.version),
-                            false,
-                        );
+                        let feedback = if pkg.kind == plugin_packages::PluginKind::Theme {
+                            format!(
+                                "已安装主题插件 {} v{}，可在「外观」中切换",
+                                pkg.name, pkg.version
+                            )
+                        } else {
+                            format!("已安装插件 {} v{}", pkg.name, pkg.version)
+                        };
+                        view.set_settings_feedback(&feedback, false);
                     }
                     Err(error) => view.set_settings_feedback(&error, true),
                 }
@@ -2112,6 +2237,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 match plugin_packages::set_plugin_enabled(&id, enabled) {
                     Ok(()) => {
                         reload_installed_plugins(state);
+                        sync_tray_items(&view, state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
@@ -2135,12 +2261,14 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Ok(()) => {
                         {
                             let mut state_ref = state.borrow_mut();
+                            state_ref.plugin_runtime.unload_plugin(&id, true);
                             if state_ref.settings.active_theme == id {
                                 state_ref.settings.active_theme = "builtin.default".to_owned();
                                 let _ = state_ref.settings.save();
                             }
                         }
                         reload_installed_plugins(state);
+                        sync_tray_items(&view, state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
@@ -2157,9 +2285,23 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             value,
         } => {
             if let Some(view) = weak_view.upgrade() {
-                match plugin_packages::save_plugin_setting(&plugin_id, &key, &value) {
+                let package = state
+                    .borrow()
+                    .installed_plugins
+                    .iter()
+                    .find(|p| p.package.id == plugin_id)
+                    .map(|p| p.package.clone());
+                let Some(package) = package else {
+                    view.set_settings_feedback("未找到对应的已安装插件", true);
+                    return;
+                };
+                match plugin_packages::save_plugin_setting_for_package(&package, &key, &value) {
                     Ok(()) => {
                         reload_installed_plugins(state);
+                        state
+                            .borrow_mut()
+                            .plugin_runtime
+                            .refresh_secret_keys(&plugin_id);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
                         view.set_settings_feedback("插件配置已保存", false);
                     }
@@ -2184,13 +2326,6 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 release_idle_caches(state);
                 push_perf_snapshot(&view, state);
                 view.set_settings_feedback("已释放窗口/进程快照、历史图标与临时结果缓存", false);
-            }
-        }
-        UiEvent::SettingsResetPluginBreaker(id) => {
-            if let Some(view) = weak_view.upgrade() {
-                state.borrow_mut().perf.reset_plugin_breaker(&id);
-                push_perf_snapshot(&view, state);
-                view.set_settings_feedback("已重置插件熔断状态", false);
             }
         }
         UiEvent::SettingsAddFolder(path) => {
@@ -2233,15 +2368,69 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         &view,
                         &state_ref.settings,
                         if pinned {
-                            "已固定到快捷搜索栏"
+                            "已在搜索分类栏显示"
                         } else {
-                            "已从快捷搜索栏取消固定"
+                            "已从搜索分类栏隐藏"
                         },
                     );
                 }
                 let _ = rebuild_scopes_and_hotkeys(state, false);
                 refresh_current_view(&view, state);
                 view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsToggleHideEmptyTabs(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.hide_empty_tabs = enabled;
+                    save_settings_with_feedback(
+                        &view,
+                        &state_ref.settings,
+                        if enabled {
+                            "已开启自动隐藏无结果分类 Tab"
+                        } else {
+                            "已显示所有已启用分类 Tab"
+                        },
+                    );
+                }
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsMoveScope { id, delta } => {
+            if let Some(view) = weak_view.upgrade() {
+                let moved = {
+                    let mut state_ref = state.borrow_mut();
+                    let mut order: Vec<String> = state_ref
+                        .scope_registry
+                        .configurable_primary_scopes()
+                        .into_iter()
+                        .map(|s| s.id.clone())
+                        .collect();
+                    if let Some(pos) = order.iter().position(|existing| existing == &id) {
+                        let target = pos as isize + delta as isize;
+                        if target >= 0 && (target as usize) < order.len() {
+                            order.swap(pos, target as usize);
+                            state_ref.settings.scope_order = order;
+                            save_settings_with_feedback(
+                                &view,
+                                &state_ref.settings,
+                                "已更新分类 Tab 顺序",
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if moved {
+                    let _ = rebuild_scopes_and_hotkeys(state, false);
+                    refresh_current_view(&view, state);
+                    view.update_settings(build_settings_snapshot(&state.borrow()));
+                }
             }
         }
         UiEvent::SettingsSetScopeHotkey { id, spec } => {
@@ -2360,20 +2549,26 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 }
             }
         }
+        UiEvent::SettingsClearSearchHistory => {
+            if let Some(view) = weak_view.upgrade()
+                && pipit_platform_windows::confirm("Pipit", "确定清空所有已保存的搜索历史吗？")
+            {
+                state.borrow_mut().search_history.clear();
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+                view.set_settings_feedback("搜索历史已清空", false);
+            }
+        }
         UiEvent::SettingsResetFrecency => {
             if let Some(view) = weak_view.upgrade()
                 && pipit_platform_windows::confirm(
                     "Pipit",
-                    "确定清空所有使用频率记录和搜索历史吗？",
+                    "确定重置使用频率排序学习数据吗？（不会删除搜索历史）",
                 )
             {
-                {
-                    let mut state_ref = state.borrow_mut();
-                    state_ref.frecency.clear();
-                    state_ref.search_history.clear();
-                }
+                state.borrow_mut().frecency.clear();
                 refresh_current_view(&view, state);
-                view.set_settings_feedback("已重置常用度记录与搜索历史", false);
+                view.set_settings_feedback("已重置排序学习数据", false);
             }
         }
         UiEvent::SettingsOpenAbout => {
@@ -2470,6 +2665,7 @@ fn search_history_result(
         action: Action::FillSearchQuery(record.query.clone()),
         plugin_id: None,
         telemetry_id: None,
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -2516,7 +2712,7 @@ fn search_backend_with_home(
             };
             // 首页空查询时把历史查询前置：「建议」= 最常用，「最近」= 最近用过。
             // 回车填充该查询词到输入框，复用已有的 FillQuery 动作。
-            if is_home {
+            if is_home && settings.search_history_enabled {
                 let mut history = search_history_rows(search_history);
                 if !history.is_empty() {
                     history.extend(results);
@@ -2596,7 +2792,7 @@ fn rows_for_results_with_home(
 fn section_index_for_group(group: &str) -> usize {
     match group {
         "计算" | "换算" | "转换" => 0,
-        "开发工具" => 1,
+        "开发工具" | "工具" => 1,
         "应用" => 2,
         "插件" => 3,
         "文件夹" => 4,
@@ -2617,7 +2813,11 @@ fn rebuild_scopes_and_hotkeys(
 ) -> Vec<(String, String)> {
     let (bindings, activation, old_guard) = {
         let mut state_ref = state.borrow_mut();
-        let reg = scopes::ScopeRegistry::build(&state_ref.installed_plugins, &state_ref.settings);
+        let reg = scopes::ScopeRegistry::build_with_cache(
+            &state_ref.installed_plugins,
+            &state_ref.settings,
+            &state_ref.plugin_settings_cache,
+        );
         state_ref.active_scope_id = reg.normalize_scope_id(&state_ref.active_scope_id);
         let bindings = if reregister_hotkeys {
             let mut list = Vec::new();
@@ -2687,6 +2887,7 @@ fn content_search_placeholder(needle: &str) -> SearchResult {
         action: Action::OpenSearchFoldersFile,
         plugin_id: None,
         telemetry_id: None,
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -3025,7 +3226,16 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
             ActionKind::Primary(Action::CopyText(item.title.clone())),
         ));
     }
-    options.truncate(7);
+    for (label, sec_action) in &result.secondary_actions {
+        options.push(action_option(
+            label,
+            "插件辅助动作",
+            "插",
+            4,
+            ActionKind::Primary(sec_action.clone()),
+        ));
+    }
+    options.truncate(9);
     options
 }
 
@@ -3365,7 +3575,10 @@ fn set_page_status(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, message
         Some(ActivePage::Json { status, .. }) | Some(ActivePage::Diff { status, .. }) => {
             *status = message.to_owned();
         }
-        Some(ActivePage::Clipboard { status, .. }) | Some(ActivePage::Windows { status, .. }) => {
+        Some(ActivePage::Clipboard { status, .. })
+        | Some(ActivePage::Windows { status, .. })
+        | Some(ActivePage::PluginList { status, .. })
+        | Some(ActivePage::PluginDetail { status, .. }) => {
             *status = message.to_owned();
         }
         None => {}
@@ -3496,6 +3709,61 @@ fn refresh_page_dynamic(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
             }
             view.update_page_dynamic(&page);
         }
+        ActivePage::PluginList {
+            plugin_id,
+            page_id,
+            filter,
+            selected,
+            status,
+        } => {
+            let model = {
+                let state_ref = state.borrow();
+                plugin_pages::build_plugin_page_model(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    &filter,
+                    selected,
+                    (!status.trim().is_empty()).then_some(status.as_str()),
+                )
+            };
+            let Some((page, effective_selected)) = model else {
+                close_active_page(view, state);
+                return;
+            };
+            if let Some(ActivePage::PluginList {
+                selected: selection,
+                ..
+            }) = &mut state.borrow_mut().active_page
+            {
+                *selection = effective_selected;
+            }
+            view.update_page_dynamic(&page);
+        }
+        ActivePage::PluginDetail {
+            plugin_id,
+            page_id,
+            status,
+        } => {
+            let model = {
+                let state_ref = state.borrow();
+                plugin_pages::build_plugin_page_model(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    "",
+                    None,
+                    (!status.trim().is_empty()).then_some(status.as_str()),
+                )
+            };
+            let Some((page, _)) = model else {
+                close_active_page(view, state);
+                return;
+            };
+            view.update_page_dynamic(&page);
+        }
     }
 }
 
@@ -3506,6 +3774,26 @@ fn handle_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key:
         Some(ActivePage::Diff { .. }) => handle_diff_page_action(view, state, key),
         Some(ActivePage::Clipboard { .. }) => handle_clipboard_page_action(view, state, key),
         Some(ActivePage::Windows { .. }) => handle_windows_page_action(view, state, key),
+        Some(ActivePage::PluginList {
+            plugin_id, page_id, ..
+        })
+        | Some(ActivePage::PluginDetail {
+            plugin_id, page_id, ..
+        }) => {
+            let resolved = {
+                let state_ref = state.borrow();
+                plugin_pages::resolve_page_toolbar_action(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    key,
+                )
+            };
+            if let Some(action) = resolved {
+                execute_action(action, view, state, 0);
+            }
+        }
         None => {}
     }
 }
@@ -3938,6 +4226,12 @@ fn handle_page_filter_edited(view: &LauncherWindow, state: &Rc<RefCell<AppState>
                 filter,
                 selected,
                 status,
+            })
+            | Some(ActivePage::PluginList {
+                filter,
+                selected,
+                status,
+                ..
             }) => {
                 *filter = text.to_owned();
                 *selected = None;
@@ -4002,6 +4296,38 @@ fn handle_page_row_selected(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
                 refresh_page_dynamic(view, state);
             }
         }
+        ActivePage::PluginList {
+            plugin_id,
+            page_id,
+            filter,
+            selected,
+            ..
+        } => {
+            let id = {
+                let state_ref = state.borrow();
+                plugin_pages::build_plugin_page_model(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    &filter,
+                    selected,
+                    None,
+                )
+                .and_then(|(page, _)| page.rows.get(index).map(|row| row.id))
+            };
+            if let Some(id) = id {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    if let Some(ActivePage::PluginList { selected: slot, .. }) =
+                        &mut state_ref.active_page
+                    {
+                        *slot = Some(id);
+                    }
+                }
+                refresh_page_dynamic(view, state);
+            }
+        }
         _ => {}
     }
 }
@@ -4026,6 +4352,26 @@ fn handle_page_move_selection(view: &LauncherWindow, state: &Rc<RefCell<AppState
                 let (page, _) = windows_page_model(&state_ref, &filter, selected, None);
                 (page.rows, page.selected_row)
             }
+            ActivePage::PluginList {
+                plugin_id,
+                page_id,
+                filter,
+                selected,
+                ..
+            } => {
+                let Some((page, _)) = plugin_pages::build_plugin_page_model(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    &filter,
+                    selected,
+                    None,
+                ) else {
+                    return;
+                };
+                (page.rows, page.selected_row)
+            }
             _ => return,
         }
     };
@@ -4046,7 +4392,8 @@ fn handle_page_move_selection(view: &LauncherWindow, state: &Rc<RefCell<AppState
         let mut state_ref = state.borrow_mut();
         match &mut state_ref.active_page {
             Some(ActivePage::Clipboard { selected: slot, .. })
-            | Some(ActivePage::Windows { selected: slot, .. }) => *slot = Some(id),
+            | Some(ActivePage::Windows { selected: slot, .. })
+            | Some(ActivePage::PluginList { selected: slot, .. }) => *slot = Some(id),
             _ => return,
         }
     }
@@ -4110,6 +4457,39 @@ fn handle_page_row_activated(view: &LauncherWindow, state: &Rc<RefCell<AppState>
                 .spawn(move || {
                     let _ = pipit_platform_windows::focus_window(hwnd);
                 });
+        }
+        ActivePage::PluginList {
+            plugin_id,
+            page_id,
+            filter,
+            selected,
+            ..
+        } => {
+            let resolved = {
+                let state_ref = state.borrow();
+                plugin_pages::build_plugin_page_model(
+                    &state_ref.installed_plugins,
+                    &state_ref.plugin_settings_cache,
+                    &plugin_id,
+                    &page_id,
+                    &filter,
+                    selected,
+                    None,
+                )
+                .and_then(|(page, _)| page.rows.get(index).map(|row| row.id))
+                .and_then(|item_id| {
+                    plugin_pages::resolve_page_item_action(
+                        &state_ref.installed_plugins,
+                        &state_ref.plugin_settings_cache,
+                        &plugin_id,
+                        &page_id,
+                        item_id,
+                    )
+                })
+            };
+            if let Some(action) = resolved {
+                execute_action(action, view, state, 0);
+            }
         }
         _ => {}
     }
@@ -4317,6 +4697,20 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
         Action::OpenJsonTool => open_json_page(view, state, key),
         Action::OpenDiffTool => open_diff_page(view, state, key),
         Action::OpenWindowsPage => open_windows_page(view, state, key),
+        Action::OpenPluginPage { plugin_id, page_id } => {
+            open_plugin_page(view, state, &plugin_id, &page_id, key)
+        }
+        Action::Notify { title, body } => {
+            let _ = pipit_platform_windows::show_notification(&title, &body);
+            view.set_status("已发送通知");
+        }
+        Action::WasmCommand {
+            plugin_id,
+            command_id,
+            argument,
+        } => {
+            execute_wasm_plugin_command(view, state, &plugin_id, &command_id, &argument);
+        }
         Action::QuickLinkAdd {
             keyword,
             title,
@@ -4741,7 +5135,7 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
         Action::OpenMonitor => {
             let _ = view.hide_without_restore();
             let snapshot = build_settings_snapshot(&state.borrow());
-            if let Err(error) = view.show_settings_tab(snapshot, 5) {
+            if let Err(error) = view.show_settings_tab(snapshot, 4) {
                 show_action_error(view, format!("无法打开性能监控：{error}"));
             } else {
                 push_perf_snapshot(view, state);
@@ -4934,11 +5328,88 @@ fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
 
 fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
     let installed = plugin_packages::load_installed();
+    let cache = plugin_packages::build_settings_cache(&installed);
     let mut state_ref = state.borrow_mut();
     if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-        catalog.set_installed_plugins(installed.clone());
+        catalog.set_installed_plugins_with_cache(installed.clone(), &cache);
     }
+    let reg = scopes::ScopeRegistry::build_with_cache(&installed, &state_ref.settings, &cache);
+    state_ref.active_scope_id = reg.normalize_scope_id(&state_ref.active_scope_id);
+    state_ref.scope_registry = reg;
+    let should_close_page = match &state_ref.active_page {
+        Some(ActivePage::PluginList {
+            plugin_id, page_id, ..
+        })
+        | Some(ActivePage::PluginDetail {
+            plugin_id, page_id, ..
+        }) => plugin_pages::find_page(&installed, plugin_id, page_id).is_none(),
+        _ => false,
+    };
+    if should_close_page {
+        state_ref.active_page = None;
+    }
+    state_ref.plugin_runtime.reload(&installed);
+    state_ref.last_theme_key.clear();
     state_ref.installed_plugins = installed;
+    state_ref.plugin_settings_cache = cache;
+}
+
+fn open_plugin_page(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+    page_id: &str,
+    key: u64,
+) {
+    let model = {
+        let state_ref = state.borrow();
+        let (_, spec) =
+            match plugin_pages::find_page(&state_ref.installed_plugins, plugin_id, page_id) {
+                Some(pair) => pair,
+                None => {
+                    drop(state_ref);
+                    view.set_status("未找到对应的插件页面或插件已停用");
+                    return;
+                }
+            };
+        let is_list = spec.kind == plugin_packages::PluginPageKind::List;
+        let Some(built) = plugin_pages::build_plugin_page_model(
+            &state_ref.installed_plugins,
+            &state_ref.plugin_settings_cache,
+            plugin_id,
+            page_id,
+            "",
+            None,
+            None,
+        ) else {
+            drop(state_ref);
+            view.set_status("未找到对应的插件页面或插件已停用");
+            return;
+        };
+        (is_list, built)
+    };
+    let _ = key;
+    if key != 0 {
+        record_success(state, key);
+    }
+    let (is_list, (page, effective_selected)) = model;
+    state.borrow_mut().active_page = Some(if is_list {
+        ActivePage::PluginList {
+            plugin_id: plugin_id.to_owned(),
+            page_id: page_id.to_owned(),
+            filter: String::new(),
+            selected: effective_selected,
+            status: String::new(),
+        }
+    } else {
+        ActivePage::PluginDetail {
+            plugin_id: plugin_id.to_owned(),
+            page_id: page_id.to_owned(),
+            status: String::new(),
+        }
+    });
+    view.set_status(&page.status);
+    view.show_page(page);
 }
 
 fn release_idle_caches(state: &Rc<RefCell<AppState>>) {
@@ -5021,14 +5492,43 @@ fn schedule_volatile_refresh_if_needed(view: &LauncherWindow, state: &mut AppSta
     }
 }
 
+fn spawn_content_search_worker(
+    files_handle: pipit_ui::LauncherFilesHandle,
+    next_gen: u64,
+    cancel_flag: Arc<AtomicBool>,
+    needle: String,
+) {
+    let _ = std::thread::Builder::new()
+        .name("pipit-content-search".to_owned())
+        .spawn(move || {
+            let hits = content_search::search_content(&needle, &cancel_flag)
+                .into_iter()
+                .map(|m| pipit_ui::ContentHit {
+                    id: m.id,
+                    name: m.name,
+                    path: m.path.to_string_lossy().into_owned(),
+                    line_number: m.line_number,
+                    snippet: m.snippet,
+                })
+                .collect();
+            if !cancel_flag.load(Ordering::Relaxed) {
+                files_handle.report_content_hits(next_gen, hits);
+            }
+        });
+}
+
 fn scope_count_overrides(
     state: &AppState,
     effective_query: &str,
     scoped_override: Option<(&'static str, usize)>,
 ) -> Vec<(&'static str, usize)> {
-    let mut overrides = Vec::with_capacity(3);
+    let mut overrides = Vec::with_capacity(4);
     if state.content_hit_count > 0 {
-        overrides.push(("content", state.content_hit_count));
+        let base_files = state
+            .scope_registry
+            .count_for_scope(&state.full_results, "files");
+        overrides.push(("files", base_files + state.content_hit_count));
+        overrides.push(("all", state.full_results.len() + state.content_hit_count));
     }
     if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
         let needle = effective_query.trim().to_lowercase();
@@ -5079,6 +5579,8 @@ fn compute_scoped_view(
         state.full_results = all_results.clone();
         state.full_results_query.clear();
         state.content_hit_count = 0;
+        state.content_hits.clear();
+        state.visible_primary_scope_ids.clear();
         return (
             all_rows,
             all_results,
@@ -5110,6 +5612,7 @@ fn compute_scoped_view(
         );
         if state.full_results_query != base_query {
             state.content_hit_count = 0;
+            state.content_hits.clear();
         }
         state.full_results = all_results.clone();
         state.full_results_query = base_query.to_owned();
@@ -5128,18 +5631,11 @@ fn compute_scoped_view(
         );
         let count = results.len();
         (results, Some(("clipboard", count)))
-    } else if resolved.scope_id == "processes" {
-        let proc_query = format!("kill {}", resolved.effective_query);
-        let (_, results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            &proc_query,
-            false,
-        );
-        let count = results.len();
-        (results, Some(("processes", count)))
+    } else if resolved.scope_id == "files" && !state.content_hits.is_empty() {
+        let mut combined = state.scope_registry.filter_results(&base_results, "files");
+        combined.extend(state.content_hits.clone());
+        let count = combined.len();
+        (combined, Some(("files", count)))
     } else {
         (
             state
@@ -5157,15 +5653,100 @@ fn compute_scoped_view(
         filtered.push(res);
     }
 
+    // Dynamic WASM scoped search: NEVER called on global `"all"` keystrokes,
+    // only when the user explicitly activates a WASM plugin's own scope.
+    if resolved.scope_id != "all" {
+        let wasm_owner = state
+            .installed_plugins
+            .iter()
+            .find(|p| {
+                p.enabled
+                    && p.package.runtime == plugin_packages::PluginRuntime::Wasm
+                    && p.package.wasm_bytes.is_some()
+                    && p.package.scopes.iter().any(|sc| sc.id == resolved.scope_id)
+            })
+            .cloned();
+        if let Some(plugin) = wasm_owner {
+            let cache = state.plugin_settings_cache.clone();
+            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
+            if let Ok(dynamic_items) = state.plugin_runtime.query_wasm_scope(
+                &plugin,
+                &cache,
+                &resolved.scope_id,
+                &resolved.effective_query,
+                20,
+            ) {
+                for (idx, d) in dynamic_items.into_iter().enumerate() {
+                    let action = match d.action_kind.as_str() {
+                        "open_url" if pipit_protocol::plugin::is_safe_http_url(&d.action_value) => {
+                            Action::OpenUri(d.action_value)
+                        }
+                        "fill_query" => Action::FillQuery(d.action_value),
+                        "notify" => Action::Notify {
+                            title: plugin.package.name.clone(),
+                            body: d.action_value,
+                        },
+                        "wasm_command" => Action::WasmCommand {
+                            plugin_id: plugin.package.id.clone(),
+                            command_id: d.action_value,
+                            argument: resolved.effective_query.clone(),
+                        },
+                        _ => Action::CopyText(d.action_value),
+                    };
+                    filtered.push(SearchResult {
+                        item: LauncherItem {
+                            id: u64::MAX - 400 - idx as u64,
+                            title: d.title,
+                            subtitle: d.subtitle,
+                            description: String::new(),
+                            group: "工具".to_owned(),
+                            icon_text: plugin
+                                .package
+                                .name
+                                .chars()
+                                .next()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "W".to_owned()),
+                            icon_kind: d.icon_kind,
+                            accent: 4,
+                            shortcut: "Enter".to_owned(),
+                            is_header: false,
+                            icon: icon.clone(),
+                        },
+                        action,
+                        secondary_actions: Vec::new(),
+                        plugin_id: Some(plugin.package.id.clone()),
+                        telemetry_id: Some(plugin.package.id.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
+    for res in &mut filtered {
+        if res.item.icon.is_none()
+            && let Some(pid) = res.plugin_id.as_deref()
+            && let Some(icon) = state.plugin_runtime.icon_for(pid)
+        {
+            res.item.icon = Some(icon);
+        }
+    }
+
     let count_overrides = scope_count_overrides(state, base_query, scoped_override);
     let primary_chips = state.scope_registry.primary_chips_with_overrides(
         &base_results,
         &resolved.scope_id,
         &count_overrides,
+        state.settings.hide_empty_tabs,
     );
-    let sub_chips = state
-        .scope_registry
-        .sub_scope_chips(&base_results, &resolved.scope_id);
+    state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
+    let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
+        &base_results,
+        &resolved.scope_id,
+        &count_overrides,
+        state.settings.hide_empty_tabs,
+    );
     let scope_desc = state.scope_registry.get(&resolved.scope_id);
     let active_label = if resolved.scope_id != "all" {
         scope_desc.map_or_else(String::new, |s| s.label.clone())
@@ -5186,10 +5767,209 @@ fn compute_scoped_view(
     )
 }
 
+fn sync_tray_items(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let items = {
+        let s = state.borrow();
+        tray_menu::build_tray_quick_items(&s.settings, &s.installed_plugins)
+    };
+    view.set_tray_quick_items(&items);
+}
+
+fn ensure_idle_reap_timer(state: &Rc<RefCell<AppState>>) {
+    let need_timer = {
+        let s = state.borrow();
+        s.plugin_runtime.active_worker_count() > 0 && s.idle_reap_timer.is_none()
+    };
+    if !need_timer {
+        return;
+    }
+    let timer = Timer::default();
+    let weak_state = Rc::downgrade(state);
+    timer.start(TimerMode::Repeated, Duration::from_secs(30), move || {
+        if let Some(state) = weak_state.upgrade() {
+            let mut s = state.borrow_mut();
+            let _ = s.plugin_runtime.reap_idle();
+            if s.plugin_runtime.active_worker_count() == 0 {
+                s.idle_reap_timer.take();
+            }
+        }
+    });
+    state.borrow_mut().idle_reap_timer = Some(timer);
+}
+
+fn execute_wasm_plugin_command(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+    command_id: &str,
+    argument: &str,
+) {
+    let outcome = {
+        let mut s = state.borrow_mut();
+        let Some(plugin) = s
+            .installed_plugins
+            .iter()
+            .find(|p| p.enabled && p.package.id == plugin_id)
+            .cloned()
+        else {
+            drop(s);
+            view.set_status("未找到对应插件或插件已停用");
+            return;
+        };
+        let cache = s.plugin_settings_cache.clone();
+        s.plugin_runtime
+            .execute_wasm_command(&plugin, &cache, command_id, argument)
+    };
+    ensure_idle_reap_timer(state);
+    match outcome {
+        Ok(res) => {
+            if let Some(text) = res.copy_text
+                && let Ok(mut cb) = arboard::Clipboard::new()
+            {
+                let _ = cb.set_text(text);
+            }
+            if let Some(url) = res.open_url
+                && pipit_protocol::plugin::is_safe_http_url(&url)
+            {
+                let _ = pipit_platform_windows::shell_open(&url);
+            }
+            if res.notify_title.is_some() || res.notify_body.is_some() {
+                let _ = pipit_platform_windows::show_notification(
+                    res.notify_title.as_deref().unwrap_or("Pipit 插件"),
+                    res.notify_body.as_deref().unwrap_or(""),
+                );
+            }
+            let status = if res.status.is_empty() {
+                "WASM 插件命令已执行".to_owned()
+            } else {
+                res.status
+            };
+            view.set_status(&status);
+        }
+        Err(err) => {
+            view.set_status(&format!("插件执行失败：{err}"));
+        }
+    }
+}
+
+fn activate_tray_quick_item(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, id: &str) {
+    view.show_and_focus();
+    match id {
+        "builtin.clipboard" => {
+            let need_enable = state.borrow().clipboard_watcher.is_none();
+            if need_enable {
+                enable_clipboard(view, state, false, true);
+            }
+            open_clipboard_page(view, state, 0);
+        }
+        "builtin.json" => open_json_page(view, state, 0),
+        "builtin.diff" => open_diff_page(view, state, 0),
+        "builtin.windows" => open_windows_page(view, state, 0),
+        "builtin.settings" => {
+            view.set_query_with_cursor("settings ", "settings ".len());
+            handle_ui_event(
+                &view.downgrade(),
+                state,
+                UiEvent::QueryEdited {
+                    text: "settings ".to_owned(),
+                    at: Instant::now(),
+                },
+            );
+        }
+        other if other.starts_with("plugin:") => {
+            let rest = &other["plugin:".len()..];
+            let Some((plugin_id, tray_id)) = rest.split_once(':') else {
+                return;
+            };
+            let action = {
+                let s = state.borrow();
+                let Some(plugin) = s
+                    .installed_plugins
+                    .iter()
+                    .find(|p| p.enabled && p.package.id == plugin_id)
+                else {
+                    return;
+                };
+                let Some(spec) = plugin.package.tray_items.iter().find(|t| t.id == tray_id) else {
+                    return;
+                };
+                let settings_map = s
+                    .plugin_settings_cache
+                    .get(plugin_id)
+                    .cloned()
+                    .unwrap_or_default();
+                match &spec.action {
+                    pipit_protocol::plugin::PluginActionSpec::OpenUrl(tpl) => {
+                        Action::OpenUri(pipit_protocol::plugin::expand_plugin_template(
+                            tpl,
+                            "",
+                            &settings_map,
+                            true,
+                        ))
+                    }
+                    pipit_protocol::plugin::PluginActionSpec::CopyText(tpl) => {
+                        Action::CopyText(pipit_protocol::plugin::expand_plugin_template(
+                            tpl,
+                            "",
+                            &settings_map,
+                            false,
+                        ))
+                    }
+                    pipit_protocol::plugin::PluginActionSpec::FillQuery(tpl) => {
+                        Action::FillQuery(pipit_protocol::plugin::expand_plugin_template(
+                            tpl,
+                            "",
+                            &settings_map,
+                            false,
+                        ))
+                    }
+                    pipit_protocol::plugin::PluginActionSpec::OpenPage(page_id) => {
+                        Action::OpenPluginPage {
+                            plugin_id: plugin_id.to_owned(),
+                            page_id: page_id.clone(),
+                        }
+                    }
+                    pipit_protocol::plugin::PluginActionSpec::Notify(text) => Action::Notify {
+                        title: spec.title.clone(),
+                        body: pipit_protocol::plugin::expand_plugin_template(
+                            text,
+                            "",
+                            &settings_map,
+                            false,
+                        ),
+                    },
+                    pipit_protocol::plugin::PluginActionSpec::WasmCommand(cmd) => {
+                        Action::WasmCommand {
+                            plugin_id: plugin_id.to_owned(),
+                            command_id: cmd.clone(),
+                            argument: String::new(),
+                        }
+                    }
+                }
+            };
+            execute_action(action, view, state, 0);
+        }
+        _ => {}
+    }
+}
+
 fn apply_current_theme(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let sys_light = pipit_platform_windows::system_uses_light_theme();
     let palette = {
-        let state_ref = state.borrow();
+        let mut state_ref = state.borrow_mut();
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            state_ref.settings.color_mode.as_str(),
+            state_ref.settings.liquid_glass,
+            state_ref.settings.frosted,
+            state_ref.settings.shadow,
+            state_ref.settings.active_theme,
+            sys_light
+        );
+        if state_ref.last_theme_key == key {
+            return;
+        }
+        state_ref.last_theme_key = key;
         theme::resolve_theme(
             state_ref.settings.color_mode,
             state_ref.settings.liquid_glass,
@@ -5206,26 +5986,11 @@ fn apply_current_theme(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
 fn push_perf_snapshot(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let snapshot = {
         let mut state_ref = state.borrow_mut();
-        let mut plugin_meta: Vec<(String, String, String, bool)> = state_ref
-            .installed_plugins
-            .iter()
-            .map(|p| {
-                (
-                    p.package.id.clone(),
-                    p.package.name.clone(),
-                    p.package.kind.display_label().to_owned(),
-                    p.enabled,
-                )
-            })
-            .collect();
-        // 内置能力不是 `.pipitpkg` 包，不在 installed_plugins 里；
-        // 补上它们，否则面板里看不到任何内置能力的耗时。
-        plugin_meta.extend(commands::builtin_telemetry_meta());
         let counts = match &state_ref.backend {
             SearchBackend::Commands(catalog) => catalog.inventory_counts(),
             SearchBackend::Demo(items) => (items.len(), 0, 0, 0, 0, 0),
         };
-        state_ref.perf.capture_snapshot(counts, &plugin_meta)
+        state_ref.perf.capture_snapshot(counts)
     };
     view.update_perf_monitor(snapshot);
 }
@@ -5434,37 +6199,78 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         }
     }
     let mut plugin_settings = Vec::new();
-    let installed_plugins = raw_installed
+    let installed_plugins: Vec<_> = raw_installed
         .into_iter()
         .map(|installed| {
             let (icon_kind, icon_text, accent) = plugin_packages::plugin_visual(&installed.package);
             let pkg = installed.package;
-            let saved = plugin_packages::load_plugin_settings(&pkg.id);
+            let saved = state
+                .plugin_settings_cache
+                .get(&pkg.id)
+                .cloned()
+                .unwrap_or_else(|| plugin_packages::load_plugin_settings(&pkg.id));
+            let secret_keys = state
+                .plugin_runtime
+                .secret_keys
+                .get(&pkg.id)
+                .cloned()
+                .unwrap_or_else(|| plugin_packages::load_plugin_secret_keys(&pkg.id));
+            let icon = state.plugin_runtime.icon_for(&pkg.id);
             for spec in &pkg.settings {
-                let value = saved
-                    .get(&spec.key)
-                    .cloned()
-                    .unwrap_or_else(|| spec.default_value.clone());
+                let has_secret = spec.secret && secret_keys.contains(&spec.key);
+                // Never echo decrypted secret values back into the Settings UI model.
+                let value = if spec.secret {
+                    String::new()
+                } else {
+                    saved
+                        .get(&spec.key)
+                        .cloned()
+                        .unwrap_or_else(|| spec.default_value.clone())
+                };
                 plugin_settings.push(SettingsPluginSettingItem {
                     plugin_id: pkg.id.clone(),
                     key: spec.key.clone(),
                     label: spec.label.clone(),
+                    description: spec.description.clone(),
+                    setting_type: spec.setting_type.label().to_owned(),
                     value,
+                    options: spec.setting_type.options(),
+                    placeholder: spec.placeholder.clone(),
                     secret: spec.secret,
+                    has_secret,
                 });
             }
             let commands_summary = pkg
                 .commands
                 .iter()
                 .map(|c| {
-                    if let Some(p) = &c.prefix {
-                        format!("{p} · {} ({})", c.title, c.action.kind_label())
+                    let sec_note = if c.secondary_actions.is_empty() {
+                        String::new()
                     } else {
-                        format!("{} ({})", c.title, c.action.kind_label())
+                        format!(" +{} 动作", c.secondary_actions.len())
+                    };
+                    if let Some(p) = &c.prefix {
+                        format!("{p} · {} ({}){sec_note}", c.title, c.action.kind_label())
+                    } else {
+                        format!("{} ({}){sec_note}", c.title, c.action.kind_label())
                     }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let scopes_summary = pkg
+                .scopes
+                .iter()
+                .map(|s| s.label.clone())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let pages_summary = pkg
+                .pages
+                .iter()
+                .map(|p| format!("{} ({})", p.title, p.kind.label()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let host_api = pkg.host_api.unwrap_or_default();
+            let permissions_summary = pkg.permissions.summary();
             SettingsInstalledPluginItem {
                 id: pkg.id,
                 name: pkg.name,
@@ -5474,15 +6280,24 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 kind: pkg.kind.label().to_owned(),
                 kind_label: pkg.kind.display_label().to_owned(),
                 runtime: pkg.runtime.label().to_owned(),
+                host_api,
+                permissions_summary,
                 commands_summary,
+                scopes_summary,
+                pages_summary,
                 has_theme: pkg.theme.is_some(),
                 enabled: installed.enabled,
                 icon_kind,
                 icon_text,
                 accent,
+                icon,
             }
         })
         .collect();
+    let functional_plugins_count = installed_plugins
+        .iter()
+        .filter(|p| p.kind != "theme")
+        .count();
     let hotkey = state.settings.hotkey;
     SettingsSnapshot {
         compact_mode: state.settings.display_mode == DisplayMode::Compact,
@@ -5505,7 +6320,12 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         single_click_open: state.settings.single_click_open,
         hide_on_focus_lost: state.settings.hide_on_focus_lost,
         preserve_session: state.settings.preserve_session,
-        builtin_extensions_count: 7,
+        auto_start: pipit_platform_windows::is_auto_start_enabled(),
+        tray_items: tray_menu::build_tray_quick_items(&state.settings, &state.installed_plugins),
+        search_history_enabled: state.settings.search_history_enabled,
+        search_history_count: state.search_history.len(),
+        builtin_extensions_count: 6,
+        functional_plugins_count,
         wechat_focus_existing: state.settings.wechat_launch_behavior
             == LaunchBehavior::FocusExisting,
         qq_focus_existing: state.settings.qq_launch_behavior == LaunchBehavior::FocusExisting,
@@ -5544,19 +6364,18 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         system_settings_plugin_id: pipit_system_settings::active()
             .map_or_else(String::new, |spec| spec.id.to_owned()),
         folders: file_index::list_custom_folders(),
+        hide_empty_tabs: state.settings.hide_empty_tabs,
         scopes: state
             .scope_registry
-            .all_scopes()
-            .iter()
+            .configurable_primary_scopes()
+            .into_iter()
             .map(|sc| SettingsScopeItem {
                 id: sc.id.clone(),
-                label: if sc.parent_id.is_some() {
-                    format!("↳ {}", sc.label)
-                } else {
-                    sc.label.clone()
-                },
+                label: sc.label.clone(),
                 source_label: sc.source.display_label().to_owned(),
                 keywords: sc.keywords.join(" / "),
+                icon_kind: sc.icon_kind.clone(),
+                icon_accent: sc.icon_accent,
                 pinned: sc.pinned,
                 hotkey: state
                     .settings
@@ -5566,6 +6385,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             })
             .collect(),
         quicklinks,
+        keyword_conflicts_summary: state.scope_registry.keyword_conflicts_summary(),
     }
 }
 
@@ -5574,11 +6394,14 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
         PluginSubcommand::Validate(path) => {
             let (pkg, _) = plugin_packages::validate_package_file(&path)?;
             println!(
-                "VALID {} v{} ({}, {} commands)",
+                "VALID {} v{} ({}, {} commands, {} scopes, {} pages, permissions: {})",
                 pkg.id,
                 pkg.version,
                 pkg.runtime.label(),
-                pkg.commands.len()
+                pkg.commands.len(),
+                pkg.scopes.len(),
+                pkg.pages.len(),
+                pkg.permissions.summary()
             );
             Ok(())
         }
@@ -5590,6 +6413,26 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
                 pkg.name,
                 pkg.version,
                 pkg.commands.len()
+            );
+            Ok(())
+        }
+        PluginSubcommand::Pack { dir, out } => {
+            let (out_path, pkg) = plugin_packages::pack_plugin_directory(&dir, out.as_deref())?;
+            println!(
+                "PACKED {} -> {} (v{}, runtime={})",
+                pkg.id,
+                out_path.display(),
+                pkg.version,
+                pkg.runtime.label()
+            );
+            Ok(())
+        }
+        PluginSubcommand::Init { dir, wasm } => {
+            let manifest_path = plugin_packages::init_plugin_directory(&dir, wasm)?;
+            println!(
+                "INITIALIZED {} (runtime={})",
+                manifest_path.display(),
+                if wasm { "wasm" } else { "declarative" }
             );
             Ok(())
         }
@@ -5772,6 +6615,7 @@ fn toggle_plugin_setting(
     if close_page {
         view.close_page();
     }
+    sync_tray_items(view, state);
     if reload_files {
         start_file_index_refresh(view);
     }
@@ -5883,6 +6727,9 @@ fn record_success(state: &Rc<RefCell<AppState>>, key: u64) {
     state.frecency.record(key);
     // 只记成功执行过的查询：只输入没回车的不记，剪贴板类查询由
     // search_history::normalize 拦掉，避免把剪贴板内容写进磁盘。
+    if !state.settings.search_history_enabled {
+        return;
+    }
     let query = state.query.clone();
     let meta = state
         .current_results
@@ -6121,6 +6968,7 @@ mod tests {
             action,
             plugin_id: None,
             telemetry_id: None,
+            secondary_actions: Vec::new(),
         }
     }
 
@@ -6402,12 +7250,15 @@ mod tests {
         let (rows, results) =
             super::search_backend_with_home(&backend, &frecency, &history, &settings, "", false);
         let registry = crate::scopes::ScopeRegistry::default();
-        let filtered = registry.filter_results(&results, "pipit_settings");
+        let filtered = registry.filter_results(&results, "system");
+        let pipit_items: Vec<_> = filtered
+            .iter()
+            .filter(|result| result.item.group == "Pipit")
+            .collect();
 
-        assert!(!filtered.is_empty());
-        assert!(filtered.iter().all(|result| result.item.group == "Pipit"));
+        assert!(!pipit_items.is_empty());
         assert!(
-            filtered
+            pipit_items
                 .iter()
                 .any(|result| result.action == Action::OpenSettings)
         );

@@ -1,0 +1,17 @@
+[package]
+name = "pipit-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "UI-agnostic hot catalog search text (pinyin) and frecency ranking for Pipit"
+
+[lib]
+name = "pipit_catalog"
+path = "src/lib.rs"
+
+[dependencies]
+pinyin.workspace = true
+
+[lints]
+workspace = true

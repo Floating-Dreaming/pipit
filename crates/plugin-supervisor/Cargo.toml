@@ -1,0 +1,18 @@
+[package]
+name = "pipit-plugin-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Out-of-process WASM worker supervisor with idle exit and circuit breakers"
+
+[lib]
+name = "pipit_plugin_supervisor"
+path = "src/lib.rs"
+
+[dependencies]
+pipit-capability-broker = { path = "../capability-broker" }
+pipit-protocol = { path = "../protocol" }
+
+[lints]
+workspace = true

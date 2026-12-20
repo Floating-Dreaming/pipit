@@ -13,6 +13,7 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
+pipit-protocol = { path = "../protocol" }
 raw-window-handle.workspace = true
 slint.workspace = true
 

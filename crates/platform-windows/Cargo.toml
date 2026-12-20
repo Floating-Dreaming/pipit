@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 image.workspace = true
+pipit-protocol = { path = "../protocol" }
 
 [target.'cfg(windows)'.dependencies]
 windows-icons.workspace = true

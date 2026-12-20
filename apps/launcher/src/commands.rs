@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use pipit_ui::LauncherItem;
+use pipit_protocol::{IconImage, LauncherItem};
 
 use crate::calculator;
 use crate::frecency::Frecency;
 use crate::plugin_packages::{
-    InstalledPlugin, PluginActionSpec, expand_plugin_template, load_plugin_settings,
-    plugin_setting_defaults, plugin_settings_with_defaults, plugin_visual,
+    InstalledPlugin, PluginActionSpec, PluginSettingsCache, expand_plugin_template,
+    plugin_setting_defaults, plugin_visual,
 };
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
 use crate::search_text::SearchText;
@@ -82,6 +82,19 @@ pub enum Action {
     OpenJsonTool,
     OpenDiffTool,
     OpenWindowsPage,
+    OpenPluginPage {
+        plugin_id: String,
+        page_id: String,
+    },
+    Notify {
+        title: String,
+        body: String,
+    },
+    WasmCommand {
+        plugin_id: String,
+        command_id: String,
+        argument: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +122,7 @@ pub struct AppEntry {
     pub name: String,
     pub path: PathBuf,
     pub group: String,
-    pub icon: Option<pipit_ui::IconImage>,
+    pub icon: Option<IconImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +132,7 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub group: String,
     pub is_directory: bool,
-    pub icon: Option<pipit_ui::IconImage>,
+    pub icon: Option<IconImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,7 +141,10 @@ pub struct SearchResult {
     pub action: Action,
     pub plugin_id: Option<String>,
     /// 内置能力的遥测归类 ID；第三方插件用 `plugin_id`。
+    #[allow(dead_code)]
     pub telemetry_id: Option<String>,
+    /// 插件声明的辅助动作列表（`Ctrl+K` 面板展示）。
+    pub secondary_actions: Vec<(String, Action)>,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +156,7 @@ struct Command {
     /// 第三方插件用 `plugin_id`，内置能力不在 `.pipitpkg` 列表里，
     /// 没有这个字段的话性能面板永远看不到它们的耗时。
     telemetry_id: Option<String>,
+    secondary_actions: Vec<(String, Action)>,
     keywords: Vec<String>,
     title_search: SearchText,
     keyword_search: Vec<SearchText>,
@@ -169,6 +186,7 @@ impl Command {
             action,
             plugin_id: None,
             telemetry_id,
+            secondary_actions: Vec::new(),
             keywords,
             title_search,
             keyword_search,
@@ -190,8 +208,7 @@ pub struct Catalog {
     processes: Vec<Command>,
     plugin_commands: Vec<Command>,
     plugin_prefixes: Vec<PluginPrefixEntry>,
-    plugin_setting_defaults:
-        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    plugin_settings_cache: PluginSettingsCache,
     clipboard_enabled: bool,
     clipboard_page_enabled: bool,
     clipboard_entries: Vec<ClipboardEntry>,
@@ -208,6 +225,7 @@ struct PluginPrefixEntry {
     title: String,
     subtitle: String,
     action: PluginActionSpec,
+    secondary_actions: Vec<(String, PluginActionSpec)>,
     icon_kind: String,
     icon_text: String,
     accent: u8,
@@ -974,7 +992,7 @@ impl Catalog {
             processes: Vec::new(),
             plugin_commands: Vec::new(),
             plugin_prefixes: Vec::new(),
-            plugin_setting_defaults: std::collections::HashMap::new(),
+            plugin_settings_cache: std::collections::HashMap::new(),
             clipboard_enabled: false,
             clipboard_page_enabled: true,
             clipboard_entries: Vec::new(),
@@ -1020,10 +1038,19 @@ impl Catalog {
         )
     }
 
+    #[cfg(test)]
     pub fn set_installed_plugins(&mut self, plugins: Vec<InstalledPlugin>) {
+        self.set_installed_plugins_with_cache(plugins, &std::collections::HashMap::new());
+    }
+
+    pub fn set_installed_plugins_with_cache(
+        &mut self,
+        plugins: Vec<InstalledPlugin>,
+        cache: &PluginSettingsCache,
+    ) {
         self.plugin_commands.clear();
         self.plugin_prefixes.clear();
-        self.plugin_setting_defaults.clear();
+        self.plugin_settings_cache.clear();
         let mut next_id = u64::MAX - 50_000;
         for installed in plugins {
             if !installed.enabled {
@@ -1033,15 +1060,26 @@ impl Catalog {
             let plugin_id = package.id.clone();
             let plugin_name = package.name.clone();
             let (plugin_icon_kind, plugin_icon_text, plugin_accent) = plugin_visual(&package);
-            let defaults = plugin_setting_defaults(&package);
-            let plugin_settings =
-                plugin_settings_with_defaults(&package, load_plugin_settings(&plugin_id));
-            self.plugin_setting_defaults
-                .insert(plugin_id.clone(), defaults);
+            let plugin_settings = cache
+                .get(&plugin_id)
+                .cloned()
+                .unwrap_or_else(|| plugin_setting_defaults(&package));
+            self.plugin_settings_cache
+                .insert(plugin_id.clone(), plugin_settings.clone());
             for cmd in package.commands {
                 next_id = next_id.saturating_sub(1);
                 let id = next_id;
-                let action = plugin_action_to_action(&cmd.action, "", &plugin_settings);
+                let action = plugin_action_to_action(&plugin_id, &cmd.action, "", &plugin_settings);
+                let secondary_actions = cmd
+                    .secondary_actions
+                    .iter()
+                    .map(|sec| {
+                        (
+                            sec.label.clone(),
+                            plugin_action_to_action(&plugin_id, &sec.action, "", &plugin_settings),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let mut keywords = cmd.keywords;
                 keywords.push(plugin_name.clone());
                 keywords.push("plugin".to_owned());
@@ -1056,6 +1094,11 @@ impl Catalog {
                         title: cmd.title.clone(),
                         subtitle: cmd.subtitle.clone(),
                         action: cmd.action.clone(),
+                        secondary_actions: cmd
+                            .secondary_actions
+                            .iter()
+                            .map(|sec| (sec.label.clone(), sec.action.clone()))
+                            .collect(),
                         icon_kind: plugin_icon_kind.clone(),
                         icon_text: plugin_icon_text.clone(),
                         accent: plugin_accent,
@@ -1075,7 +1118,7 @@ impl Catalog {
                             "来自已安装插件包「{}」({} v{})。",
                             plugin_name, package.id, package.version
                         ),
-                        group: "插件".to_owned(),
+                        group: "工具".to_owned(),
                         icon_text: plugin_icon_text.clone(),
                         icon_kind: plugin_icon_kind.clone(),
                         accent: plugin_accent,
@@ -1088,6 +1131,7 @@ impl Catalog {
                     36,
                 );
                 built.plugin_id = Some(plugin_id.clone());
+                built.secondary_actions = secondary_actions;
                 self.plugin_commands.push(built);
             }
         }
@@ -1464,6 +1508,7 @@ impl Catalog {
                 action: Action::CopyText(output),
                 plugin_id: None,
                 telemetry_id: Some("builtin.transforms".to_owned()),
+                secondary_actions: Vec::new(),
             }];
         }
         if settings.plugins.calculator
@@ -1487,6 +1532,7 @@ impl Catalog {
                 action: Action::CopyText(calculation.value),
                 plugin_id: None,
                 telemetry_id: Some("builtin.calculator".to_owned()),
+                secondary_actions: Vec::new(),
             }];
         }
         if settings.plugins.units
@@ -1512,6 +1558,7 @@ impl Catalog {
                 action: Action::CopyText(conversion.output),
                 plugin_id: None,
                 telemetry_id: Some("builtin.units".to_owned()),
+                secondary_actions: Vec::new(),
             }];
         }
 
@@ -1559,6 +1606,7 @@ impl Catalog {
                             action: command.action.clone(),
                             plugin_id: command.plugin_id.clone(),
                             telemetry_id: command.telemetry_id.clone(),
+                            secondary_actions: command.secondary_actions.clone(),
                         },
                     )
                 })
@@ -1647,6 +1695,7 @@ impl Catalog {
                         action: command.action.clone(),
                         plugin_id: command.plugin_id.clone(),
                         telemetry_id: command.telemetry_id.clone(),
+                        secondary_actions: command.secondary_actions.clone(),
                     },
                 ))
             })
@@ -1744,6 +1793,7 @@ impl Catalog {
                         action: app.action.clone(),
                         plugin_id: None,
                         telemetry_id: app.telemetry_id.clone(),
+                        secondary_actions: Vec::new(),
                     },
                 ));
             }
@@ -1773,6 +1823,7 @@ impl Catalog {
                     action: command.action.clone(),
                     plugin_id: command.plugin_id.clone(),
                     telemetry_id: command.telemetry_id.clone(),
+                    secondary_actions: command.secondary_actions.clone(),
                 },
             ));
         }
@@ -1791,6 +1842,7 @@ impl Catalog {
                         action: file.action.clone(),
                         plugin_id: None,
                         telemetry_id: file.telemetry_id.clone(),
+                        secondary_actions: Vec::new(),
                     },
                 ));
             }
@@ -1835,6 +1887,7 @@ impl Catalog {
                     action: command.action.clone(),
                     plugin_id: command.plugin_id.clone(),
                     telemetry_id: command.telemetry_id.clone(),
+                    secondary_actions: command.secondary_actions.clone(),
                 },
             ));
         };
@@ -1968,24 +2021,33 @@ impl Catalog {
             .iter()
             .filter(|entry| entry.prefix == prefix_lower)
             .map(|entry| {
-                let mut plugin_settings = self
-                    .plugin_setting_defaults
+                let empty = std::collections::HashMap::new();
+                let plugin_settings = self
+                    .plugin_settings_cache
                     .get(&entry.plugin_id)
-                    .cloned()
-                    .unwrap_or_default();
-                plugin_settings.extend(load_plugin_settings(&entry.plugin_id));
+                    .unwrap_or(&empty);
                 let subtitle = if entry.subtitle.is_empty() {
                     format!("插件 · {} · 参数: {arg}", entry.plugin_name)
                 } else {
                     format!("{} · 参数: {arg}", entry.subtitle)
                 };
+                let secondary_actions = entry
+                    .secondary_actions
+                    .iter()
+                    .map(|(label, spec)| {
+                        (
+                            label.clone(),
+                            plugin_action_to_action(&entry.plugin_id, spec, arg, plugin_settings),
+                        )
+                    })
+                    .collect();
                 SearchResult {
                     item: LauncherItem {
                         id: entry.id,
                         title: format!("{} · {arg}", entry.title),
                         subtitle,
                         description: format!("来自已安装插件「{}」。", entry.plugin_name),
-                        group: "插件".to_owned(),
+                        group: "工具".to_owned(),
                         icon_text: entry.icon_text.clone(),
                         icon_kind: entry.icon_kind.clone(),
                         accent: entry.accent,
@@ -1993,9 +2055,15 @@ impl Catalog {
                         icon: None,
                         is_header: false,
                     },
-                    action: plugin_action_to_action(&entry.action, arg, &plugin_settings),
+                    action: plugin_action_to_action(
+                        &entry.plugin_id,
+                        &entry.action,
+                        arg,
+                        plugin_settings,
+                    ),
                     plugin_id: Some(entry.plugin_id.clone()),
                     telemetry_id: None,
+                    secondary_actions,
                 }
             })
             .collect();
@@ -2054,6 +2122,7 @@ impl Catalog {
                 action: command.action.clone(),
                 plugin_id: command.plugin_id.clone(),
                 telemetry_id: Some("builtin.clipboard".to_owned()),
+                secondary_actions: Vec::new(),
             })
     }
 
@@ -2142,6 +2211,7 @@ impl Catalog {
                         action: command.action.clone(),
                         plugin_id: None,
                         telemetry_id: command.telemetry_id.clone(),
+                        secondary_actions: Vec::new(),
                     },
                 ))
             })
@@ -2193,6 +2263,7 @@ impl Catalog {
                     action: Action::OpenQuickLinksFile,
                     plugin_id: None,
                     telemetry_id: Some("builtin.web".to_owned()),
+                    secondary_actions: Vec::new(),
                 }]
             }),
             LinkCommand::Add {
@@ -2220,6 +2291,7 @@ impl Catalog {
                 },
                 plugin_id: None,
                 telemetry_id: Some("builtin.web".to_owned()),
+                secondary_actions: Vec::new(),
             }]),
             LinkCommand::Remove(keyword) => {
                 let exists = self
@@ -2245,6 +2317,7 @@ impl Catalog {
                         action: Action::QuickLinkRemove(keyword),
                         plugin_id: None,
                         telemetry_id: Some("builtin.web".to_owned()),
+                        secondary_actions: Vec::new(),
                     }]
                 })
             }
@@ -2283,6 +2356,7 @@ impl Catalog {
                     .map_or(Action::ConfirmQuit, |_| Action::OpenQuickLinksFile),
                 plugin_id: None,
                 telemetry_id: Some("builtin.web".to_owned()),
+                secondary_actions: Vec::new(),
             }))
             .collect()
     }
@@ -2314,6 +2388,7 @@ fn about_result() -> SearchResult {
         action: Action::ShowAbout,
         plugin_id: None,
         telemetry_id: Some("builtin.pipit".to_owned()),
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -2344,6 +2419,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
             action: Action::OpenUri(trimmed.to_owned()),
             plugin_id: None,
             telemetry_id: Some("builtin.web".to_owned()),
+            secondary_actions: Vec::new(),
         });
     }
 
@@ -2370,6 +2446,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
             action: Action::OpenPath(path.to_path_buf()),
             plugin_id: None,
             telemetry_id: Some("builtin.files".to_owned()),
+            secondary_actions: Vec::new(),
         });
     }
 
@@ -2399,7 +2476,12 @@ fn is_low_value_home_app(name: &str, group: &str) -> bool {
 fn rank_adjust(result: &SearchResult) -> i64 {
     match &result.action {
         Action::OpenClipboardPage => 120,
-        Action::OpenJsonTool | Action::OpenDiffTool | Action::OpenWindowsPage => 100,
+        Action::OpenJsonTool
+        | Action::OpenDiffTool
+        | Action::OpenWindowsPage
+        | Action::OpenPluginPage { .. }
+        | Action::Notify { .. }
+        | Action::WasmCommand { .. } => 100,
         Action::OpenSettings | Action::OpenMonitor | Action::ShowAbout => -140,
         Action::OpenPath(path) => {
             if path.extension().is_some_and(|extension| {
@@ -2551,6 +2633,7 @@ fn quicklink_result(link: &QuickLink, argument: &str, index: usize) -> SearchRes
         action: Action::OpenUri(quicklinks::expand_template(&link.url_template, argument)),
         plugin_id: None,
         telemetry_id: Some("builtin.web".to_owned()),
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -2586,6 +2669,7 @@ fn clipboard_result(entry: &ClipboardEntry, index: usize, pinned: bool) -> Searc
         action: Action::CopyClipboardEntry(entry.sequence),
         plugin_id: None,
         telemetry_id: Some("builtin.clipboard".to_owned()),
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -2715,6 +2799,7 @@ fn fill_query_hint_result(prefix: &str) -> SearchResult {
         action: Action::FillQuery(prefix.to_owned()),
         plugin_id: None,
         telemetry_id: Some("builtin.transforms".to_owned()),
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -2745,10 +2830,12 @@ fn web_search_result_with_id(
         action: Action::OpenUri(format!("{base_url}{encoded}")),
         plugin_id: None,
         telemetry_id: Some("builtin.web".to_owned()),
+        secondary_actions: Vec::new(),
     }
 }
 
 fn plugin_action_to_action(
+    plugin_id: &str,
     spec: &PluginActionSpec,
     argument: &str,
     settings: &std::collections::HashMap<String, String>,
@@ -2763,6 +2850,19 @@ fn plugin_action_to_action(
         PluginActionSpec::FillQuery(prefix) => {
             Action::FillQuery(expand_plugin_template(prefix, argument, settings, false))
         }
+        PluginActionSpec::OpenPage(page_id) => Action::OpenPluginPage {
+            plugin_id: plugin_id.to_owned(),
+            page_id: page_id.clone(),
+        },
+        PluginActionSpec::Notify(text) => Action::Notify {
+            title: String::new(),
+            body: expand_plugin_template(text, argument, settings, false),
+        },
+        PluginActionSpec::WasmCommand(command_id) => Action::WasmCommand {
+            plugin_id: plugin_id.to_owned(),
+            command_id: command_id.clone(),
+            argument: argument.to_owned(),
+        },
     }
 }
 
@@ -2887,30 +2987,6 @@ fn telemetry_id_for_group(group: &str) -> Option<String> {
     Some(id.to_owned())
 }
 
-/// 内置能力的遥测行：(id, 显示名, kind, enabled)。
-///
-/// 与 `telemetry_id_for_group` 保持一致，用于性能面板列出内置能力。
-pub fn builtin_telemetry_meta() -> Vec<(String, String, String, bool)> {
-    [
-        ("builtin.apps", "应用搜索"),
-        ("builtin.files", "文件搜索"),
-        ("builtin.folders", "文件夹"),
-        ("builtin.content", "文件内容搜索"),
-        ("builtin.calculator", "计算器"),
-        ("builtin.units", "单位换算"),
-        ("builtin.transforms", "转换工具"),
-        ("builtin.web", "网页与快捷链接"),
-        ("builtin.clipboard", "剪贴板历史"),
-        ("builtin.windows", "窗口管理"),
-        ("builtin.processes", "进程管理"),
-        ("builtin.system", "系统与电源"),
-        ("builtin.pipit", "Pipit 命令"),
-    ]
-    .into_iter()
-    .map(|(id, name)| (id.to_owned(), name.to_owned(), "内置".to_owned(), true))
-    .collect()
-}
-
 fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
     match action {
         Action::OpenSettings => "settings",
@@ -2920,6 +2996,9 @@ fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
         Action::OpenJsonTool => "json",
         Action::OpenDiffTool => "diff",
         Action::OpenWindowsPage => "window",
+        Action::OpenPluginPage { .. } => "plugin",
+        Action::Notify { .. } => "bell",
+        Action::WasmCommand { .. } => "code",
         Action::RefreshFileIndex | Action::OpenSearchFoldersFile => "folder",
         Action::OpenDataFolder => "folder",
         Action::OpenQuickLinksFile => "link",
@@ -2960,7 +3039,7 @@ fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
             "快捷链接" => "link",
             "网页" => "web",
             "应用" => "app",
-            "开发工具" => "convert",
+            "开发工具" | "工具" => "convert",
             "插件" => "command",
             _ => "command",
         },
@@ -3772,7 +3851,11 @@ mod tests {
         }]);
 
         let by_kw = catalog.search("rust");
-        assert!(by_kw.iter().any(|r| r.item.group == "插件"));
+        assert!(
+            by_kw
+                .iter()
+                .any(|r| r.item.group == "工具" && r.plugin_id.is_some())
+        );
 
         let by_prefix = catalog.search("rs vec");
         assert_eq!(by_prefix.len(), 1);
@@ -3886,6 +3969,7 @@ mod tests {
         let mut settings = std::collections::HashMap::new();
         settings.insert("org".to_owned(), "pipit".to_owned());
         let action = plugin_action_to_action(
+            "com.test.org",
             &PluginActionSpec::FillQuery("{setting.org} search {query}".into()),
             "abc",
             &settings,
@@ -3893,6 +3977,7 @@ mod tests {
         assert_eq!(action, Action::FillQuery("pipit search abc".into()));
 
         let empty_arg = plugin_action_to_action(
+            "com.test.org",
             &PluginActionSpec::FillQuery("{setting.org} {query}".into()),
             "",
             &settings,
@@ -4166,5 +4251,77 @@ value = ok
         catalog.clear_apps();
         let (apps, files, folders, _, _, _) = catalog.inventory_counts();
         assert_eq!((apps, files, folders), (0, 0, 0));
+    }
+
+    #[test]
+    fn plugin_secondary_actions_and_open_page_use_cached_settings() {
+        use crate::plugin_packages::{InstalledPlugin, parse_package};
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.test.wb
+name = WB
+version = 1.0.0
+[setting.env]
+label = Env
+type = select
+options = dev, prod
+default = dev
+[command.open]
+title = Workbench
+keywords = wb
+prefix = wb
+action = open_page
+value = main
+[command.open.action.copy-env]
+label = Copy Env
+action = copy_text
+value = env={setting.env}:{query}
+[page.main]
+kind = list
+title = Main Page
+",
+        )
+        .unwrap();
+        let mut cache = std::collections::HashMap::new();
+        let mut plugin_cfg = std::collections::HashMap::new();
+        plugin_cfg.insert("env".to_owned(), "prod".to_owned());
+        cache.insert("com.test.wb".to_owned(), plugin_cfg);
+
+        let mut catalog = Catalog::new();
+        catalog.set_installed_plugins_with_cache(
+            vec![InstalledPlugin {
+                package: pkg,
+                enabled: true,
+            }],
+            &cache,
+        );
+
+        let found = catalog.search("Workbench");
+        let cmd = found
+            .iter()
+            .find(|r| r.plugin_id.as_deref() == Some("com.test.wb"))
+            .expect("plugin command found");
+        assert_eq!(
+            cmd.action,
+            Action::OpenPluginPage {
+                plugin_id: "com.test.wb".into(),
+                page_id: "main".into(),
+            }
+        );
+        assert_eq!(cmd.secondary_actions.len(), 1);
+        assert_eq!(cmd.secondary_actions[0].0, "Copy Env");
+        assert_eq!(
+            cmd.secondary_actions[0].1,
+            Action::CopyText("env=prod:".into())
+        );
+
+        let prefixed = catalog.search("wb api");
+        assert_eq!(prefixed.len(), 1);
+        assert_eq!(
+            prefixed[0].secondary_actions[0].1,
+            Action::CopyText("env=prod:api".into())
+        );
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "pipit-plugin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Isolated out-of-process WebAssembly worker for Pipit plugins"
+
+[[bin]]
+name = "pipit-plugin-host"
+path = "src/main.rs"
+
+[dependencies]
+pipit-protocol = { path = "../../crates/protocol" }
+wasmi.workspace = true
+
+[dev-dependencies]
+pipit-capability-broker = { path = "../../crates/capability-broker" }
+pipit-plugin-supervisor = { path = "../../crates/plugin-supervisor" }
+
+[lints]
+workspace = true

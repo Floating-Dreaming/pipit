@@ -1,147 +1,29 @@
+//! Host-side `.pipitpkg` storage, DPAPI secret vault, and settings cache.
+//!
+//! Pure manifest parsing, ZIP archive reading, template expansion, and keyword
+//! conflict detection live in `pipit_protocol`.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PACKAGE_EXTENSION: &str = "pipitpkg";
-pub const MAGIC_HEADER_V1: &str = "PIPIT-PLUGIN-V1";
-pub const MAGIC_HEADER_V2: &str = "PIPIT-PLUGIN-V2";
-pub const MAX_PACKAGE_BYTES: usize = 256 * 1024;
-pub const MAX_INSTALLED_PLUGINS: usize = 64;
-pub const MAX_COMMANDS_PER_PLUGIN: usize = 64;
-pub const MAX_SCOPES_PER_PLUGIN: usize = 16;
-pub const MAX_KEYWORDS_PER_COMMAND: usize = 16;
-pub const MAX_SETTINGS_PER_PLUGIN: usize = 16;
+use pipit_platform_windows::dpapi;
+pub use pipit_protocol::archive::*;
+pub use pipit_protocol::plugin::*;
 
 const INSTALLED_DIR_NAME: &str = "installed-plugins";
 const PLUGIN_DATA_DIR_NAME: &str = "plugin-data";
 const STATE_FILE_NAME: &str = "state.conf";
 const MAX_STATE_BYTES: usize = 64 * 1024;
 const MAX_PLUGIN_SETTINGS_BYTES: usize = 32 * 1024;
+const MAX_SECRETS_FILE_BYTES: usize = 64 * 1024;
+const SECRETS_MAGIC: &[u8; 8] = b"PIPITS01";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginRuntime {
-    Declarative,
-}
+/// In-memory cache of resolved plugin settings (`plugin_id -> key -> value`),
+/// combining manifest defaults, non-secret `.conf`, and DPAPI-decrypted secrets.
+pub type PluginSettingsCache = HashMap<String, HashMap<String, String>>;
 
-impl PluginRuntime {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Declarative => "declarative",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginKind {
-    Command,
-    Theme,
-    Hybrid,
-}
-
-impl PluginKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Command => "command",
-            Self::Theme => "theme",
-            Self::Hybrid => "hybrid",
-        }
-    }
-
-    pub fn display_label(self) -> &'static str {
-        match self {
-            Self::Command => "命令插件",
-            Self::Theme => "主题插件",
-            Self::Hybrid => "复合插件",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeBase {
-    Dark,
-    Light,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginThemeSpec {
-    pub base: ThemeBase,
-    pub accent: Option<String>,
-    pub panel_bg: Option<String>,
-    pub panel_bg_bottom: Option<String>,
-    pub sidebar_bg: Option<String>,
-    pub card_bg: Option<String>,
-    pub text_primary: Option<String>,
-    pub text_secondary: Option<String>,
-    pub border_color: Option<String>,
-    pub glass_tint: Option<String>,
-    pub liquid_glass: Option<bool>,
-    pub panel_radius: Option<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginSettingSpec {
-    pub key: String,
-    pub label: String,
-    pub default_value: String,
-    pub secret: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PluginActionSpec {
-    OpenUrl(String),
-    CopyText(String),
-    FillQuery(String),
-}
-
-impl PluginActionSpec {
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::OpenUrl(_) => "open_url",
-            Self::CopyText(_) => "copy_text",
-            Self::FillQuery(_) => "fill_query",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginCommandSpec {
-    pub id: String,
-    pub title: String,
-    pub subtitle: String,
-    pub keywords: Vec<String>,
-    pub prefix: Option<String>,
-    pub action: PluginActionSpec,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginScopeSpec {
-    pub id: String,
-    pub label: String,
-    pub parent: Option<String>,
-    pub keywords: Vec<String>,
-    pub placeholder: String,
-    pub pinned: bool,
-    pub action: Option<PluginActionSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginPackage {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub author: String,
-    pub description: String,
-    pub icon: Option<String>,
-    pub kind: PluginKind,
-    pub runtime: PluginRuntime,
-    pub theme: Option<PluginThemeSpec>,
-    pub settings: Vec<PluginSettingSpec>,
-    pub commands: Vec<PluginCommandSpec>,
-    pub scopes: Vec<PluginScopeSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstalledPlugin {
     pub package: PluginPackage,
     pub enabled: bool,
@@ -164,716 +46,10 @@ pub fn package_file_path(id: &str) -> Option<PathBuf> {
     Some(installed_plugins_dir()?.join(format!("{id}.{PACKAGE_EXTENSION}")))
 }
 
-pub fn is_valid_plugin_id(id: &str) -> bool {
-    let len = id.len();
-    if !(3..=64).contains(&len) {
-        return false;
-    }
-    if id.starts_with("builtin.") || id.contains("..") {
-        return false;
-    }
-    let bytes = id.as_bytes();
-    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'-' | b'_'))
-}
-
-fn is_valid_command_id(id: &str) -> bool {
-    let len = id.len();
-    if !(1..=48).contains(&len) {
-        return false;
-    }
-    id.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn is_valid_setting_key(key: &str) -> bool {
-    let len = key.len();
-    if !(1..=32).contains(&len) {
-        return false;
-    }
-    key.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-pub fn is_valid_hex_color(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix('#') else {
-        return false;
-    };
-    (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_safe_http_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && url.len() <= 2048
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
 fn has_valid_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(PACKAGE_EXTENSION))
-}
-
-fn parse_bool_strict(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn unescape_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
-    if content.len() > MAX_PACKAGE_BYTES {
-        return Err(format!(
-            "插件包体积超过上限 ({} > {} 字节)",
-            content.len(),
-            MAX_PACKAGE_BYTES
-        ));
-    }
-
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let mut lines = content.lines();
-    let first_non_empty = lines
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| "插件包内容为空".to_string())?;
-    let header = first_non_empty.trim();
-    if header != MAGIC_HEADER_V1 && header != MAGIC_HEADER_V2 {
-        return Err(format!(
-            "插件包格式头无效，期望 `{MAGIC_HEADER_V2}` 或 `{MAGIC_HEADER_V1}`，实际 `{header}`"
-        ));
-    }
-
-    let mut id = None;
-    let mut name = None;
-    let mut version = None;
-    let mut author = String::new();
-    let mut description = String::new();
-    let mut icon: Option<String> = None;
-    let mut explicit_kind: Option<PluginKind> = None;
-    let mut runtime = PluginRuntime::Declarative;
-
-    #[derive(Default)]
-    struct RawTheme {
-        base: Option<ThemeBase>,
-        accent: Option<String>,
-        panel_bg: Option<String>,
-        panel_bg_bottom: Option<String>,
-        sidebar_bg: Option<String>,
-        card_bg: Option<String>,
-        text_primary: Option<String>,
-        text_secondary: Option<String>,
-        border_color: Option<String>,
-        glass_tint: Option<String>,
-        liquid_glass: Option<bool>,
-        panel_radius: Option<u8>,
-    }
-
-    struct RawCommand {
-        id: String,
-        title: Option<String>,
-        subtitle: String,
-        keywords: Vec<String>,
-        prefix: Option<String>,
-        action_kind: Option<String>,
-        action_value: Option<String>,
-    }
-
-    struct RawSetting {
-        key: String,
-        label: Option<String>,
-        default_value: String,
-        secret: bool,
-    }
-
-    struct RawScope {
-        id: String,
-        label: Option<String>,
-        parent: Option<String>,
-        keywords: Vec<String>,
-        placeholder: String,
-        pinned: bool,
-        action_kind: Option<String>,
-        action_value: Option<String>,
-    }
-
-    enum Section {
-        Plugin,
-        Theme,
-        Command(RawCommand),
-        Setting(RawSetting),
-        Scope(RawScope),
-    }
-
-    let mut raw_theme: Option<RawTheme> = None;
-    let mut raw_commands: Vec<RawCommand> = Vec::new();
-    let mut raw_settings: Vec<RawSetting> = Vec::new();
-    let mut raw_scopes: Vec<RawScope> = Vec::new();
-    let mut section = Section::Plugin;
-
-    let flush_section = |sec: Section,
-                         cmds: &mut Vec<RawCommand>,
-                         sets: &mut Vec<RawSetting>,
-                         scopes: &mut Vec<RawScope>| match sec {
-        Section::Command(cmd) => cmds.push(cmd),
-        Section::Setting(s) => sets.push(s),
-        Section::Scope(sc) => scopes.push(sc),
-        Section::Plugin | Section::Theme => {}
-    };
-
-    for (idx, raw_line) in lines.enumerate() {
-        let line_no = idx + 2;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[plugin]" {
-            flush_section(
-                section,
-                &mut raw_commands,
-                &mut raw_settings,
-                &mut raw_scopes,
-            );
-            section = Section::Plugin;
-            continue;
-        }
-        if line == "[theme]" {
-            flush_section(
-                section,
-                &mut raw_commands,
-                &mut raw_settings,
-                &mut raw_scopes,
-            );
-            if raw_theme.is_none() {
-                raw_theme = Some(RawTheme::default());
-            }
-            section = Section::Theme;
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("[command.")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            flush_section(
-                section,
-                &mut raw_commands,
-                &mut raw_settings,
-                &mut raw_scopes,
-            );
-            let cmd_id = rest.trim();
-            if !is_valid_command_id(cmd_id) {
-                return Err(format!("第 {line_no} 行: 命令 ID `{cmd_id}` 非法"));
-            }
-            if raw_commands.len() >= MAX_COMMANDS_PER_PLUGIN {
-                return Err(format!("插件命令数量超过上限 ({MAX_COMMANDS_PER_PLUGIN})"));
-            }
-            section = Section::Command(RawCommand {
-                id: cmd_id.to_string(),
-                title: None,
-                subtitle: String::new(),
-                keywords: Vec::new(),
-                prefix: None,
-                action_kind: None,
-                action_value: None,
-            });
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("[scope.")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            flush_section(
-                section,
-                &mut raw_commands,
-                &mut raw_settings,
-                &mut raw_scopes,
-            );
-            let scope_id = rest.trim();
-            if !is_valid_command_id(scope_id) {
-                return Err(format!("第 {line_no} 行: 作用域 ID `{scope_id}` 非法"));
-            }
-            if raw_scopes.len() >= MAX_SCOPES_PER_PLUGIN {
-                return Err(format!("插件作用域数量超过上限 ({MAX_SCOPES_PER_PLUGIN})"));
-            }
-            section = Section::Scope(RawScope {
-                id: scope_id.to_string(),
-                label: None,
-                parent: None,
-                keywords: Vec::new(),
-                placeholder: String::new(),
-                pinned: false,
-                action_kind: None,
-                action_value: None,
-            });
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("[setting.")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            flush_section(
-                section,
-                &mut raw_commands,
-                &mut raw_settings,
-                &mut raw_scopes,
-            );
-            let key = rest.trim();
-            if !is_valid_setting_key(key) {
-                return Err(format!("第 {line_no} 行: 配置键 `{key}` 非法"));
-            }
-            if raw_settings.len() >= MAX_SETTINGS_PER_PLUGIN {
-                return Err(format!(
-                    "插件配置项数量超过上限 ({MAX_SETTINGS_PER_PLUGIN})"
-                ));
-            }
-            section = Section::Setting(RawSetting {
-                key: key.to_string(),
-                label: None,
-                default_value: String::new(),
-                secret: false,
-            });
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            return Err(format!("第 {line_no} 行: 不支持的节 `{line}`"));
-        }
-
-        let Some((key, val)) = line.split_once('=') else {
-            return Err(format!("第 {line_no} 行: 缺少 `=` 分隔符"));
-        };
-        let key = key.trim();
-        let val = val.trim();
-
-        match &mut section {
-            Section::Plugin => match key {
-                "id" => id = Some(val.to_string()),
-                "name" => name = Some(unescape_value(val)),
-                "version" => version = Some(val.to_string()),
-                "author" => author = unescape_value(val),
-                "description" => description = unescape_value(val),
-                "icon" => {
-                    if !is_valid_icon_token(val) {
-                        return Err(format!(
-                            "第 {line_no} 行: `icon` 仅允许 1-24 位小写字母、数字或连字符"
-                        ));
-                    }
-                    icon = Some(val.to_ascii_lowercase());
-                }
-                "kind" => match val.to_ascii_lowercase().as_str() {
-                    "command" => explicit_kind = Some(PluginKind::Command),
-                    "theme" => explicit_kind = Some(PluginKind::Theme),
-                    "hybrid" => explicit_kind = Some(PluginKind::Hybrid),
-                    other => {
-                        return Err(format!(
-                            "第 {line_no} 行: 不支持的 kind `{other}`（仅允许 command / theme / hybrid）"
-                        ));
-                    }
-                },
-                "runtime" => match val.to_ascii_lowercase().as_str() {
-                    "declarative" => runtime = PluginRuntime::Declarative,
-                    "wasm" => {
-                        return Err(
-                            "暂不支持 `runtime = wasm`（待独立 plugin-host Wasmtime 工作进程上线后启用）；当前请使用 `runtime = declarative`".to_string()
-                        );
-                    }
-                    other => {
-                        return Err(format!(
-                            "第 {line_no} 行: 不支持的 runtime `{other}`（仅支持 declarative）"
-                        ));
-                    }
-                },
-                other => {
-                    return Err(format!("第 {line_no} 行: 未知插件字段 `{other}`"));
-                }
-            },
-            Section::Theme => {
-                let theme = raw_theme.as_mut().expect("theme section initialized");
-                let parse_hex = |field: &str, v: &str| -> Result<String, String> {
-                    if !is_valid_hex_color(v) {
-                        return Err(format!(
-                            "第 {line_no} 行: `{field}` 颜色 `{v}` 非法（需 #RRGGBB 或 #RRGGBBAA）"
-                        ));
-                    }
-                    Ok(v.to_string())
-                };
-                match key {
-                    "base" => match val.to_ascii_lowercase().as_str() {
-                        "dark" => theme.base = Some(ThemeBase::Dark),
-                        "light" => theme.base = Some(ThemeBase::Light),
-                        other => {
-                            return Err(format!(
-                                "第 {line_no} 行: `base` 仅允许 dark 或 light，实际 `{other}`"
-                            ));
-                        }
-                    },
-                    "accent" => theme.accent = Some(parse_hex("accent", val)?),
-                    "panel_bg" => theme.panel_bg = Some(parse_hex("panel_bg", val)?),
-                    "panel_bg_bottom" => {
-                        theme.panel_bg_bottom = Some(parse_hex("panel_bg_bottom", val)?)
-                    }
-                    "sidebar_bg" => theme.sidebar_bg = Some(parse_hex("sidebar_bg", val)?),
-                    "card_bg" => theme.card_bg = Some(parse_hex("card_bg", val)?),
-                    "text_primary" => theme.text_primary = Some(parse_hex("text_primary", val)?),
-                    "text_secondary" => {
-                        theme.text_secondary = Some(parse_hex("text_secondary", val)?)
-                    }
-                    "border_color" => theme.border_color = Some(parse_hex("border_color", val)?),
-                    "glass_tint" => theme.glass_tint = Some(parse_hex("glass_tint", val)?),
-                    "liquid_glass" => {
-                        theme.liquid_glass = Some(parse_bool_strict(val).ok_or_else(|| {
-                            format!("第 {line_no} 行: `liquid_glass` 需为 true 或 false")
-                        })?);
-                    }
-                    "panel_radius" => {
-                        let r = val.parse::<u8>().map_err(|_| {
-                            format!("第 {line_no} 行: `panel_radius` 需为 10-24 的整数")
-                        })?;
-                        theme.panel_radius = Some(r.clamp(10, 24));
-                    }
-                    other => {
-                        return Err(format!("第 {line_no} 行: 未知主题字段 `{other}`"));
-                    }
-                }
-            }
-            Section::Command(cmd) => match key {
-                "title" => cmd.title = Some(unescape_value(val)),
-                "subtitle" => cmd.subtitle = unescape_value(val),
-                "keywords" => {
-                    let list: Vec<String> = val
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if list.len() > MAX_KEYWORDS_PER_COMMAND {
-                        return Err(format!(
-                            "第 {line_no} 行: keywords 数量超过上限 ({MAX_KEYWORDS_PER_COMMAND})"
-                        ));
-                    }
-                    cmd.keywords = list;
-                }
-                "prefix" => {
-                    let p = val.trim().to_ascii_lowercase();
-                    if !p.is_empty() {
-                        if p.len() > 16
-                            || !p
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                        {
-                            return Err(format!(
-                                "第 {line_no} 行: prefix `{p}` 仅允许 1-16 位小写字母或数字"
-                            ));
-                        }
-                        cmd.prefix = Some(p);
-                    }
-                }
-                "action" => {
-                    let kind = val.to_ascii_lowercase();
-                    match kind.as_str() {
-                        "open_url" | "copy_text" | "fill_query" => cmd.action_kind = Some(kind),
-                        other => {
-                            return Err(format!(
-                                "第 {line_no} 行: 不安全的 action 类型 `{other}`（仅允许 open_url / copy_text / fill_query）"
-                            ));
-                        }
-                    }
-                }
-                "value" => cmd.action_value = Some(unescape_value(val)),
-                other => {
-                    return Err(format!("第 {line_no} 行: 未知命令字段 `{other}`"));
-                }
-            },
-            Section::Setting(s) => match key {
-                "label" => s.label = Some(unescape_value(val)),
-                "default" => s.default_value = unescape_value(val),
-                "secret" => {
-                    s.secret = parse_bool_strict(val)
-                        .ok_or_else(|| format!("第 {line_no} 行: `secret` 需为 true 或 false"))?;
-                }
-                other => {
-                    return Err(format!("第 {line_no} 行: 未知配置字段 `{other}`"));
-                }
-            },
-            Section::Scope(sc) => match key {
-                "label" => sc.label = Some(unescape_value(val)),
-                "parent" => {
-                    let parent = val.trim();
-                    if !parent.is_empty() {
-                        if !is_valid_command_id(parent) {
-                            return Err(format!(
-                                "第 {line_no} 行: scope `parent` ID `{parent}` 非法"
-                            ));
-                        }
-                        sc.parent = Some(parent.to_string());
-                    }
-                }
-                "keywords" => {
-                    let list: Vec<String> = val
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if list.len() > MAX_KEYWORDS_PER_COMMAND {
-                        return Err(format!(
-                            "第 {line_no} 行: keywords 数量超过上限 ({MAX_KEYWORDS_PER_COMMAND})"
-                        ));
-                    }
-                    sc.keywords = list;
-                }
-                "placeholder" => {
-                    let p = unescape_value(val);
-                    if p.chars().count() > 80 {
-                        return Err(format!(
-                            "第 {line_no} 行: scope `placeholder` 不能超过 80 字符"
-                        ));
-                    }
-                    sc.placeholder = p;
-                }
-                "pinned" => {
-                    sc.pinned = parse_bool_strict(val)
-                        .ok_or_else(|| format!("第 {line_no} 行: `pinned` 需为 true 或 false"))?;
-                }
-                "action" => {
-                    let kind = val.to_ascii_lowercase();
-                    match kind.as_str() {
-                        "open_url" | "copy_text" | "fill_query" => sc.action_kind = Some(kind),
-                        other => {
-                            return Err(format!(
-                                "第 {line_no} 行: 不安全的 action 类型 `{other}`（仅允许 open_url / copy_text / fill_query）"
-                            ));
-                        }
-                    }
-                }
-                "value" => sc.action_value = Some(unescape_value(val)),
-                other => {
-                    return Err(format!("第 {line_no} 行: 未知作用域字段 `{other}`"));
-                }
-            },
-        }
-    }
-
-    flush_section(
-        section,
-        &mut raw_commands,
-        &mut raw_settings,
-        &mut raw_scopes,
-    );
-
-    let id = id.ok_or_else(|| "缺少必填字段 `id`".to_string())?;
-    if !is_valid_plugin_id(&id) {
-        return Err(format!(
-            "插件 ID `{id}` 非法（需 3-64 位小写字母/数字/`.`/`-`/`_`，不能以 `builtin.` 开头或包含 `..`）"
-        ));
-    }
-
-    let name = name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少必填字段 `name`".to_string())?;
-    if name.chars().count() > 64 {
-        return Err("插件 `name` 长度不能超过 64 个字符".to_string());
-    }
-
-    let version = version
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少必填字段 `version`".to_string())?;
-    if version.len() > 32
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return Err(format!("插件版本 `{version}` 格式非法"));
-    }
-
-    let theme = raw_theme.map(|t| PluginThemeSpec {
-        base: t.base.unwrap_or(ThemeBase::Dark),
-        accent: t.accent,
-        panel_bg: t.panel_bg,
-        panel_bg_bottom: t.panel_bg_bottom,
-        sidebar_bg: t.sidebar_bg,
-        card_bg: t.card_bg,
-        text_primary: t.text_primary,
-        text_secondary: t.text_secondary,
-        border_color: t.border_color,
-        glass_tint: t.glass_tint,
-        liquid_glass: t.liquid_glass,
-        panel_radius: t.panel_radius,
-    });
-
-    let has_features = !raw_commands.is_empty() || !raw_scopes.is_empty();
-    let inferred_kind = match (theme.is_some(), has_features) {
-        (true, true) => PluginKind::Hybrid,
-        (true, false) => PluginKind::Theme,
-        (false, _) => PluginKind::Command,
-    };
-    let kind = explicit_kind.unwrap_or(inferred_kind);
-
-    match kind {
-        PluginKind::Theme => {
-            if theme.is_none() {
-                return Err("`kind = theme` 插件包必须定义 `[theme]` 节".to_string());
-            }
-        }
-        PluginKind::Command => {
-            if !has_features {
-                return Err("插件包至少需要定义一个 `[command.<id>]` 或 `[scope.<id>]`".to_string());
-            }
-        }
-        PluginKind::Hybrid => {
-            if theme.is_none() || !has_features {
-                return Err(
-                    "`kind = hybrid` 插件包必须同时定义 `[theme]` 和至少一个 `[command.<id>]` / `[scope.<id>]`"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    let mut seen_setting_keys = HashSet::new();
-    let mut settings = Vec::with_capacity(raw_settings.len());
-    for raw in raw_settings {
-        if !seen_setting_keys.insert(raw.key.clone()) {
-            return Err(format!("存在重复的配置键 `{}`", raw.key));
-        }
-        let label = raw
-            .label
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| raw.key.clone());
-        settings.push(PluginSettingSpec {
-            key: raw.key,
-            label,
-            default_value: raw.default_value,
-            secret: raw.secret,
-        });
-    }
-
-    let mut seen_cmd_ids = HashSet::new();
-    let mut commands = Vec::with_capacity(raw_commands.len());
-    for raw in raw_commands {
-        if !seen_cmd_ids.insert(raw.id.clone()) {
-            return Err(format!("存在重复的命令 ID `{}`", raw.id));
-        }
-        let title = raw
-            .title
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("命令 `{}` 缺少 `title`", raw.id))?;
-        let action_kind = raw
-            .action_kind
-            .ok_or_else(|| format!("命令 `{}` 缺少 `action`", raw.id))?;
-        let action_value = raw
-            .action_value
-            .ok_or_else(|| format!("命令 `{}` 缺少 `value`", raw.id))?;
-        if action_value.trim().is_empty() {
-            return Err(format!("命令 `{}` 的 `value` 不能为空", raw.id));
-        }
-
-        let action = validate_action(&raw.id, "命令", &action_kind, action_value)?;
-
-        commands.push(PluginCommandSpec {
-            id: raw.id,
-            title,
-            subtitle: raw.subtitle,
-            keywords: raw.keywords,
-            prefix: raw.prefix,
-            action,
-        });
-    }
-
-    let mut seen_scope_ids = HashSet::new();
-    let mut scopes = Vec::with_capacity(raw_scopes.len());
-    for raw in &raw_scopes {
-        if !seen_scope_ids.insert(raw.id.clone()) {
-            return Err(format!("存在重复的作用域 ID `{}`", raw.id));
-        }
-    }
-    for raw in raw_scopes {
-        let label = raw
-            .label
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("作用域 `{}` 缺少 `label`", raw.id))?;
-        if label.chars().count() > 32 {
-            return Err(format!("作用域 `{}` 的 `label` 不能超过 32 个字符", raw.id));
-        }
-        if let Some(ref parent) = raw.parent {
-            if parent == &raw.id {
-                return Err(format!("作用域 `{}` 的 `parent` 不能指向自身", raw.id));
-            }
-            if !seen_scope_ids.contains(parent) {
-                return Err(format!(
-                    "作用域 `{}` 引用了不存在的父作用域 `{parent}`",
-                    raw.id
-                ));
-            }
-        }
-        let action = match (raw.action_kind, raw.action_value) {
-            (None, None) => None,
-            (Some(kind), Some(value)) => {
-                if value.trim().is_empty() {
-                    return Err(format!("作用域 `{}` 的 `value` 不能为空", raw.id));
-                }
-                Some(validate_action(&raw.id, "作用域", &kind, value)?)
-            }
-            _ => {
-                return Err(format!(
-                    "作用域 `{}` 的 `action` 和 `value` 必须同时提供",
-                    raw.id
-                ));
-            }
-        };
-        scopes.push(PluginScopeSpec {
-            id: raw.id,
-            label,
-            parent: raw.parent,
-            keywords: raw.keywords,
-            placeholder: raw.placeholder,
-            pinned: raw.pinned,
-            action,
-        });
-    }
-
-    Ok(PluginPackage {
-        id,
-        name,
-        version,
-        author,
-        description,
-        icon,
-        kind,
-        runtime,
-        theme,
-        settings,
-        commands,
-        scopes,
-    })
 }
 
 pub fn plugin_visual(package: &PluginPackage) -> (String, String, u8) {
@@ -904,102 +80,6 @@ pub fn plugin_visual(package: &PluginPackage) -> (String, String, u8) {
     (kind, fallback, accent)
 }
 
-fn is_valid_icon_token(value: &str) -> bool {
-    (1..=24).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-fn validate_action(
-    item_id: &str,
-    item_kind: &str,
-    action_kind: &str,
-    action_value: String,
-) -> Result<PluginActionSpec, String> {
-    match action_kind {
-        "open_url" => {
-            if !is_safe_http_url(&action_value) {
-                return Err(format!(
-                    "{item_kind} `{item_id}` 的 `open_url` 仅允许 http:// 或 https:// 链接"
-                ));
-            }
-            Ok(PluginActionSpec::OpenUrl(action_value))
-        }
-        "copy_text" => {
-            if action_value.len() > 4096 {
-                return Err(format!(
-                    "{item_kind} `{item_id}` 的 `copy_text` 超过 4096 字节"
-                ));
-            }
-            Ok(PluginActionSpec::CopyText(action_value))
-        }
-        "fill_query" => {
-            if action_value.len() > 128 {
-                return Err(format!(
-                    "{item_kind} `{item_id}` 的 `fill_query` 超过 128 字节"
-                ));
-            }
-            Ok(PluginActionSpec::FillQuery(action_value))
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub fn expand_plugin_template(
-    template: &str,
-    query: &str,
-    settings: &HashMap<String, String>,
-    url_encode_query: bool,
-) -> String {
-    let mut out = if url_encode_query {
-        crate::quicklinks::expand_template(template, query)
-    } else {
-        template.replace("{query}", query)
-    };
-    if out.contains("{uuid}") {
-        out = out.replace("{uuid}", &crate::transform_tools::generate_uuid_v4());
-    }
-    if out.contains("{date}") || out.contains("{time}") {
-        let (date, time) = current_utc_date_time();
-        out = out.replace("{date}", &date).replace("{time}", &time);
-    }
-    if out.contains("{setting.") {
-        for (k, v) in settings {
-            let token = format!("{{setting.{k}}}");
-            if out.contains(&token) {
-                out = out.replace(&token, v);
-            }
-        }
-    }
-    out
-}
-
-fn current_utc_date_time() -> (String, String) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (
-        format!("{year:04}-{m:02}-{d:02}"),
-        format!("{hour:02}:{minute:02}:{second:02}"),
-    )
-}
-
 /// 插件包声明的设置默认值。
 pub fn plugin_setting_defaults(package: &PluginPackage) -> HashMap<String, String> {
     package
@@ -1010,6 +90,7 @@ pub fn plugin_setting_defaults(package: &PluginPackage) -> HashMap<String, Strin
 }
 
 /// 已保存配置覆盖插件声明的默认值，缺失键回落到默认值。
+#[cfg(test)]
 pub fn plugin_settings_with_defaults(
     package: &PluginPackage,
     saved: HashMap<String, String>,
@@ -1026,8 +107,11 @@ pub fn load_plugin_settings(id: &str) -> HashMap<String, String> {
     let Some(dir) = plugin_data_dir() else {
         return HashMap::new();
     };
-    let path = dir.join(format!("{id}.conf"));
-    let Ok(meta) = fs::metadata(&path) else {
+    load_plain_conf(&dir.join(format!("{id}.conf")))
+}
+
+fn load_plain_conf(path: &Path) -> HashMap<String, String> {
+    let Ok(meta) = fs::metadata(path) else {
         return HashMap::new();
     };
     if meta.len() > MAX_PLUGIN_SETTINGS_BYTES as u64 {
@@ -1048,21 +132,7 @@ pub fn load_plugin_settings(id: &str) -> HashMap<String, String> {
     map
 }
 
-pub fn save_plugin_setting(id: &str, key: &str, value: &str) -> Result<(), String> {
-    if !is_valid_plugin_id(id) {
-        return Err(format!("插件 ID `{id}` 非法"));
-    }
-    if !is_valid_setting_key(key) {
-        return Err(format!("配置键 `{key}` 非法"));
-    }
-    if value.len() > 2048 {
-        return Err("配置值超过 2048 字节".to_string());
-    }
-    let dir = plugin_data_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建插件配置目录失败: {e}"))?;
-    let mut map = load_plugin_settings(id);
-    map.insert(key.to_owned(), value.to_owned());
-
+fn save_plain_conf(path: &Path, map: &HashMap<String, String>) -> Result<(), String> {
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort();
     let mut out = String::new();
@@ -1076,17 +146,204 @@ pub fn save_plugin_setting(id: &str, key: &str, value: &str) -> Result<(), Strin
         out.push_str(&escaped);
         out.push('\n');
     }
-    let target = dir.join(format!("{id}.conf"));
-    let tmp = dir.join(format!("{id}.conf.tmp"));
+    let tmp = path.with_extension("conf.tmp");
     fs::write(&tmp, out).map_err(|e| format!("写入插件配置失败: {e}"))?;
-    if fs::rename(&tmp, &target).is_err() {
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target).map_err(|e| format!("提交插件配置失败: {e}"))?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| format!("提交插件配置失败: {e}"))?;
     }
     Ok(())
 }
 
-pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, String), String> {
+fn secrets_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.secrets.dat"))
+}
+
+fn encode_secrets_payload(map: &HashMap<String, String>) -> Vec<u8> {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    for key in keys {
+        let val = &map[key];
+        let kb = key.as_bytes();
+        let vb = val.as_bytes();
+        out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+        out.extend_from_slice(kb);
+        out.extend_from_slice(vb);
+    }
+    out
+}
+
+fn decode_secrets_payload(plaintext: &[u8]) -> Option<HashMap<String, String>> {
+    if plaintext.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes(plaintext[0..4].try_into().ok()?) as usize;
+    if count > MAX_SETTINGS_PER_PLUGIN * 2 {
+        return None;
+    }
+    let mut cursor = 4usize;
+    let mut map = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let klen = u32::from_le_bytes(
+            plaintext
+                .get(cursor..cursor.checked_add(4)?)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        cursor += 4;
+        let vlen = u32::from_le_bytes(
+            plaintext
+                .get(cursor..cursor.checked_add(4)?)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        cursor += 4;
+        if klen > 64 || vlen > 2048 {
+            return None;
+        }
+        let key = std::str::from_utf8(plaintext.get(cursor..cursor.checked_add(klen)?)?)
+            .ok()?
+            .to_owned();
+        cursor += klen;
+        let val = std::str::from_utf8(plaintext.get(cursor..cursor.checked_add(vlen)?)?)
+            .ok()?
+            .to_owned();
+        cursor += vlen;
+        if is_valid_setting_key(&key) {
+            map.insert(key, val);
+        }
+    }
+    Some(map)
+}
+
+fn load_secrets_file(path: &Path) -> HashMap<String, String> {
+    let Ok(meta) = fs::metadata(path) else {
+        return HashMap::new();
+    };
+    if meta.len() > MAX_SECRETS_FILE_BYTES as u64 {
+        return HashMap::new();
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return HashMap::new();
+    };
+    if bytes.len() <= SECRETS_MAGIC.len() || &bytes[..SECRETS_MAGIC.len()] != SECRETS_MAGIC {
+        return HashMap::new();
+    }
+    let Some(plaintext) = dpapi::unprotect_bytes(&bytes[SECRETS_MAGIC.len()..]) else {
+        return HashMap::new();
+    };
+    decode_secrets_payload(&plaintext).unwrap_or_default()
+}
+
+fn save_secrets_file(path: &Path, map: &HashMap<String, String>) -> Result<(), String> {
+    if map.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("删除插件密钥文件失败: {e}")),
+        }
+    }
+    let plaintext = encode_secrets_payload(map);
+    let protected = dpapi::protect_bytes(&plaintext)?;
+    let mut blob = Vec::with_capacity(SECRETS_MAGIC.len() + protected.len());
+    blob.extend_from_slice(SECRETS_MAGIC);
+    blob.extend_from_slice(&protected);
+    let tmp = path.with_extension("secrets.tmp");
+    fs::write(&tmp, blob).map_err(|e| format!("写入加密插件密钥失败: {e}"))?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| format!("提交加密插件密钥失败: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn load_plugin_secret_keys(id: &str) -> HashSet<String> {
+    if !is_valid_plugin_id(id) {
+        return HashSet::new();
+    }
+    let Some(dir) = plugin_data_dir() else {
+        return HashSet::new();
+    };
+    load_secrets_file(&secrets_path(&dir, id))
+        .into_keys()
+        .collect()
+}
+
+pub fn load_plugin_settings_for_package(package: &PluginPackage) -> HashMap<String, String> {
+    let mut merged = plugin_setting_defaults(package);
+    if !is_valid_plugin_id(&package.id) {
+        return merged;
+    }
+    let Some(dir) = plugin_data_dir() else {
+        return merged;
+    };
+    merged.extend(load_plain_conf(&dir.join(format!("{}.conf", package.id))));
+    merged.extend(load_secrets_file(&secrets_path(&dir, &package.id)));
+    merged
+}
+
+pub fn build_settings_cache(installed: &[InstalledPlugin]) -> PluginSettingsCache {
+    let mut cache = HashMap::with_capacity(installed.len());
+    for plugin in installed {
+        if plugin.enabled {
+            cache.insert(
+                plugin.package.id.clone(),
+                load_plugin_settings_for_package(&plugin.package),
+            );
+        }
+    }
+    cache
+}
+
+pub fn save_plugin_setting_for_package(
+    package: &PluginPackage,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if !is_valid_plugin_id(&package.id) {
+        return Err(format!("插件 ID `{}` 非法", package.id));
+    }
+    if !is_valid_setting_key(key) {
+        return Err(format!("配置键 `{key}` 非法"));
+    }
+    let spec = package
+        .settings
+        .iter()
+        .find(|s| s.key == key)
+        .ok_or_else(|| format!("插件 `{}` 未声明配置项 `{key}`", package.id))?;
+    let normalized = validate_setting_value(spec, value)?;
+
+    let dir = plugin_data_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建插件配置目录失败: {e}"))?;
+    let conf_path = dir.join(format!("{}.conf", package.id));
+    let sec_path = secrets_path(&dir, &package.id);
+
+    if spec.secret {
+        let mut secrets = load_secrets_file(&sec_path);
+        if normalized.is_empty() {
+            secrets.remove(key);
+        } else {
+            secrets.insert(key.to_owned(), normalized);
+        }
+        save_secrets_file(&sec_path, &secrets)?;
+
+        // Scrub any legacy plaintext copy of this secret from `.conf`.
+        let mut plain = load_plain_conf(&conf_path);
+        if plain.remove(key).is_some() {
+            save_plain_conf(&conf_path, &plain)?;
+        }
+    } else {
+        let mut plain = load_plain_conf(&conf_path);
+        plain.insert(key.to_owned(), normalized);
+        save_plain_conf(&conf_path, &plain)?;
+    }
+    Ok(())
+}
+
+pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, Vec<u8>), String> {
     if !has_valid_extension(path) {
         return Err(format!(
             "仅支持 `.{PACKAGE_EXTENSION}` 插件包文件，收到: {}",
@@ -1097,16 +354,16 @@ pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, String), Str
     if !meta.is_file() {
         return Err(format!("路径不是文件: {}", path.display()));
     }
-    if meta.len() > MAX_PACKAGE_BYTES as u64 {
+    if meta.len() > MAX_ARCHIVE_BYTES as u64 {
         return Err(format!(
             "插件包体积超过上限 ({} > {} 字节)",
             meta.len(),
-            MAX_PACKAGE_BYTES
+            MAX_ARCHIVE_BYTES
         ));
     }
-    let content = fs::read_to_string(path).map_err(|e| format!("插件包必须为 UTF-8 文本: {e}"))?;
-    let package = parse_package(&content)?;
-    Ok((package, content))
+    let bytes = fs::read(path).map_err(|e| format!("无法读取插件包内容: {e}"))?;
+    let bundle = parse_package_bytes(&bytes)?;
+    Ok((bundle.package, bytes))
 }
 
 fn load_disabled_set() -> HashSet<String> {
@@ -1129,14 +386,14 @@ fn load_disabled_set() -> HashSet<String> {
         if let Some((id, state)) = trimmed.split_once('=')
             && state.trim() == "disabled"
         {
-            disabled.insert(id.trim().to_string());
+            disabled.insert(id.trim().to_owned());
         }
     }
     disabled
 }
 
 fn save_disabled_set(disabled: &HashSet<String>) -> Result<(), String> {
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_string())?;
+    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
     let mut ids: Vec<&String> = disabled.iter().collect();
     ids.sort();
@@ -1176,6 +433,9 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
         let Ok((pkg, _)) = validate_package_file(&path) else {
             continue;
         };
+        if pkg.runtime == PluginRuntime::Wasm {
+            continue;
+        }
         let enabled = !disabled.contains(&pkg.id);
         plugins.push(InstalledPlugin {
             package: pkg,
@@ -1188,8 +448,14 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
 }
 
 pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
-    let (pkg, raw) = validate_package_file(path)?;
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_string())?;
+    let (pkg, raw_bytes) = validate_package_file(path)?;
+    if pkg.runtime == PluginRuntime::Wasm && pkg.wasm_bytes.is_none() {
+        return Err(
+            "`runtime = wasm` 插件必须以 ZIP `.pipitpkg` 打包并包含有效的 `plugin.wasm`（可用 `pipit plugin pack <dir>` 生成）"
+                .to_owned(),
+        );
+    }
+    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
 
     let target = dir.join(format!("{}.{PACKAGE_EXTENSION}", pkg.id));
@@ -1207,7 +473,7 @@ pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
     }
 
     let tmp = dir.join(format!("{}.{PACKAGE_EXTENSION}.tmp", pkg.id));
-    fs::write(&tmp, raw.as_bytes()).map_err(|e| format!("写入插件包失败: {e}"))?;
+    fs::write(&tmp, &raw_bytes).map_err(|e| format!("写入插件包失败: {e}"))?;
     if target.exists() {
         let _ = fs::remove_file(&target);
     }
@@ -1233,8 +499,138 @@ pub fn uninstall_package(id: &str) -> Result<(), String> {
     }
     if let Some(dir) = plugin_data_dir() {
         let _ = fs::remove_file(dir.join(format!("{id}.conf")));
+        let _ = fs::remove_file(secrets_path(&dir, id));
+        pipit_capability_broker::purge_plugin_storage(&dir, id);
     }
     Ok(())
+}
+
+/// Packs a plugin directory (`manifest.pipit` + optional `assets/icon.png` + optional `plugin.wasm`)
+/// into a validated `.pipitpkg` ZIP archive.
+pub fn pack_plugin_directory(
+    dir: &Path,
+    out_path: Option<&Path>,
+) -> Result<(PathBuf, PluginPackage), String> {
+    if !dir.is_dir() {
+        return Err(format!("目录不存在: `{}`", dir.display()));
+    }
+    let manifest_path = ["manifest.pipit", "manifest.txt", "manifest.ini"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            "目录缺少清单文件（manifest.pipit / manifest.txt / manifest.ini）".to_owned()
+        })?;
+    let manifest_bytes = fs::read(&manifest_path).map_err(|e| format!("读取清单文件失败: {e}"))?;
+
+    let icon_bytes = ["assets/icon.png", "icon.png"]
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file())
+        .map(fs::read)
+        .transpose()
+        .map_err(|e| format!("读取图标文件失败: {e}"))?;
+
+    let wasm_path = dir.join("plugin.wasm");
+    let wasm_bytes = if wasm_path.is_file() {
+        Some(fs::read(&wasm_path).map_err(|e| format!("读取 plugin.wasm 失败: {e}"))?)
+    } else {
+        None
+    };
+
+    let mut entries: Vec<(&str, &[u8])> = vec![("manifest.pipit", &manifest_bytes)];
+    if let Some(ref icon) = icon_bytes {
+        entries.push(("assets/icon.png", icon));
+    }
+    if let Some(ref wasm) = wasm_bytes {
+        entries.push(("plugin.wasm", wasm));
+    }
+    let archive = create_stored_zip(&entries);
+    let bundle = parse_package_bytes(&archive)?;
+
+    let target = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join(format!("{}.{PACKAGE_EXTENSION}", bundle.package.id)));
+    fs::write(&target, &archive).map_err(|e| format!("写入插件包失败: {e}"))?;
+    Ok((target, bundle.package))
+}
+
+/// Scaffolds a minimal standalone plugin directory ready for `pipit plugin pack`.
+pub fn init_plugin_directory(dir: &Path, wasm: bool) -> Result<PathBuf, String> {
+    if dir.exists() {
+        return Err(format!("目标目录已存在: `{}`", dir.display()));
+    }
+    fs::create_dir_all(dir.join("assets")).map_err(|e| format!("创建插件目录失败: {e}"))?;
+    let folder_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("my-plugin")
+        .to_ascii_lowercase()
+        .replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+            "-",
+        );
+    let plugin_id = format!("com.example.{folder_name}");
+    let manifest = if wasm {
+        format!(
+            "PIPIT-PLUGIN-V3\n\
+[plugin]\n\
+id = {plugin_id}\n\
+name = {folder_name}\n\
+version = 0.1.0\n\
+author = Your Name\n\
+description = Isolated WASM plugin for Pipit\n\
+icon = code\n\
+runtime = wasm\n\
+host_api = ^1\n\
+\n\
+[permissions]\n\
+storage = true\n\
+notify = true\n\
+\n\
+[command.run]\n\
+title = Run {folder_name}\n\
+subtitle = Execute in isolated WASM worker\n\
+keywords = {folder_name}, run\n\
+action = wasm_command\n\
+value = run\n\
+\n\
+[tray.open]\n\
+title = Run {folder_name}\n\
+action = wasm_command\n\
+value = run\n\
+default_enabled = false\n"
+        )
+    } else {
+        format!(
+            "PIPIT-PLUGIN-V3\n\
+[plugin]\n\
+id = {plugin_id}\n\
+name = {folder_name}\n\
+version = 0.1.0\n\
+author = Your Name\n\
+description = Declarative plugin for Pipit\n\
+icon = plugin\n\
+runtime = declarative\n\
+host_api = ^1\n\
+\n\
+[command.hello]\n\
+title = Hello {folder_name}\n\
+subtitle = Copy greeting text\n\
+keywords = {folder_name}, hello\n\
+action = copy_text\n\
+value = Hello from {folder_name}!\n\
+\n\
+[tray.hello]\n\
+title = Hello {folder_name}\n\
+action = copy_text\n\
+value = Hello from {folder_name}!\n\
+default_enabled = false\n"
+        )
+    };
+    let manifest_path = dir.join("manifest.pipit");
+    fs::write(&manifest_path, manifest).map_err(|e| format!("写入清单模板失败: {e}"))?;
+    Ok(manifest_path)
 }
 
 pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
@@ -1246,7 +642,7 @@ pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
     if enabled {
         disabled.remove(id);
     } else {
-        disabled.insert(id.to_string());
+        disabled.insert(id.to_owned());
     }
     save_disabled_set(&disabled)
 }
@@ -1345,6 +741,33 @@ value = https://github.com/{setting.repo}/issues?q={query}
     }
 
     #[test]
+    fn secrets_payload_round_trips_binary_framing() {
+        let mut map = HashMap::new();
+        map.insert("api_key".to_owned(), "ghp_super_secret".to_owned());
+        map.insert("region".to_owned(), "cn-east".to_owned());
+        let encoded = encode_secrets_payload(&map);
+        let decoded = decode_secrets_payload(&encoded).expect("valid framing");
+        assert_eq!(decoded, map);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secrets_file_encrypts_with_dpapi_and_never_stores_plaintext() {
+        let path = std::env::temp_dir().join(format!(
+            "pipit-plugin-secret-test-{}.secrets.dat",
+            std::process::id()
+        ));
+        let mut map = HashMap::new();
+        map.insert("token".to_owned(), "top-secret-token-xyz".to_owned());
+        save_secrets_file(&path, &map).expect("save encrypted secrets");
+        let raw = fs::read(&path).expect("read encrypted secrets");
+        assert!(raw.starts_with(SECRETS_MAGIC));
+        assert!(!raw.windows(20).any(|w| w == b"top-secret-token-xyz"));
+        assert_eq!(load_secrets_file(&path), map);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn rejects_invalid_hex_color_in_theme() {
         let bad = "\
 PIPIT-PLUGIN-V2
@@ -1414,7 +837,7 @@ value = {setting.prefix} {query}
     #[test]
     fn rejects_bad_header() {
         let err = parse_package("[plugin]\nid = com.a.b\n").unwrap_err();
-        assert!(err.contains(MAGIC_HEADER_V2));
+        assert!(err.contains(MAGIC_HEADER_V3));
     }
 
     #[test]
@@ -1457,23 +880,6 @@ action = run_shell
 value = whoami
 ";
         assert!(parse_package(unsafe_action).is_err());
-    }
-
-    #[test]
-    fn rejects_wasm_runtime_until_host_ready() {
-        let pkg = "\
-PIPIT-PLUGIN-V1
-id = com.example.wasm
-name = FutureWasm
-version = 0.1.0
-runtime = wasm
-[command.a]
-title = A
-action = copy_text
-value = hi
-";
-        let err = parse_package(pkg).unwrap_err();
-        assert!(err.contains("wasm"));
     }
 
     #[test]

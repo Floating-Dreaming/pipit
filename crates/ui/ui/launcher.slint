@@ -3,7 +3,6 @@ import { SemanticIcon } from "icons.slint";
 import { FloatingScrollbar } from "scrollbar.slint";
 import { Theme } from "theme.slint";
 import {
-    PerfPluginRow,
     PipitSettings,
     SettingsFolderRow,
     SettingsInstalledPluginRow,
@@ -12,10 +11,10 @@ import {
     SettingsQuickLinkRow,
     SettingsScopeRow,
     SettingsThemeRow,
+    SettingsTrayRow,
 } from "settings.slint";
 
 export {
-    PerfPluginRow,
     PipitSettings,
     SettingsFolderRow,
     SettingsInstalledPluginRow,
@@ -24,6 +23,7 @@ export {
     SettingsQuickLinkRow,
     SettingsScopeRow,
     SettingsThemeRow,
+    SettingsTrayRow,
     Theme,
 }
 
@@ -431,7 +431,7 @@ export component LauncherUi inherits Window {
                     root.page-close-requested();
                     return accept;
                 }
-                if (root.page-kind == "clipboard" || root.page-kind == "windows") {
+                if (root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list") {
                     if (event.text == Key.DownArrow) {
                         root.page-move-selection(1);
                         return accept;
@@ -1617,9 +1617,13 @@ export component LauncherUi inherits Window {
 
                 // List page filter
                 Rectangle {
-                    visible: root.page-kind == "clipboard" || root.page-kind == "windows";
+                    visible: root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list";
                     x: 16px;
-                    y: root.page-kind == "clipboard" ? 64px : 104px;
+                    y: root.page-kind == "clipboard"
+                        ? 64px
+                        : root.page-kind == "plugin_list"
+                            ? (root.page-actions.length > 0 ? 104px : 64px)
+                            : 104px;
                     width: 308px;
                     height: 34px;
                     border-radius: 9px;
@@ -1666,11 +1670,19 @@ export component LauncherUi inherits Window {
 
                 // Clipboard / window list
                 Rectangle {
-                    visible: root.page-kind == "clipboard" || root.page-kind == "windows";
+                    visible: root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list";
                     x: 16px;
-                    y: root.page-kind == "clipboard" ? 108px : 148px;
+                    y: root.page-kind == "clipboard"
+                        ? 108px
+                        : root.page-kind == "plugin_list"
+                            ? (root.page-actions.length > 0 ? 148px : 108px)
+                            : 148px;
                     width: parent.width - 32px;
-                    height: root.page-kind == "clipboard" ? parent.height - 122px : parent.height - 162px;
+                    height: root.page-kind == "clipboard"
+                        ? parent.height - 122px
+                        : root.page-kind == "plugin_list"
+                            ? (root.page-actions.length > 0 ? parent.height - 162px : parent.height - 122px)
+                            : parent.height - 162px;
                     border-radius: 10px;
                     background: Theme.card-bg;
                     border-width: 1px;
@@ -1800,12 +1812,49 @@ export component LauncherUi inherits Window {
                         height: parent.height;
                         text: root.page-kind == "windows"
                             ? "当前没有可管理的窗口"
-                            : "暂无剪贴板记录 · 复制文本后会自动出现在这里";
+                            : root.page-kind == "plugin_list"
+                                ? "没有匹配的条目"
+                                : "暂无剪贴板记录 · 复制文本后会自动出现在这里";
                         color: Theme.text-muted;
                         font-family: "Microsoft YaHei UI";
                         font-size: 11.5px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                    }
+                }
+
+                // Declarative Plugin Detail Page
+                Rectangle {
+                    visible: root.page-kind == "plugin_detail";
+                    x: 16px;
+                    y: root.page-actions.length > 0 ? 104px : 64px;
+                    width: parent.width - 32px;
+                    height: root.page-actions.length > 0 ? parent.height - 120px : parent.height - 80px;
+                    border-radius: 10px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+
+                    plugin-detail-flick := Flickable {
+                        x: 14px;
+                        y: 12px;
+                        width: parent.width - 28px;
+                        height: parent.height - 24px;
+                        content-width: self.width;
+                        content-height: detail-text.preferred-height + 16px;
+                        content-y: 0px;
+
+                        detail-text := Text {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            text: root.page-output.is-empty ? "（此页面暂无正文内容）" : root.page-output;
+                            color: root.page-output-is-error ? Theme.danger-text : Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
@@ -2331,7 +2380,7 @@ export component LauncherUi inherits Window {
                     Hint { x: 118px; y: 0; key-label: "Esc"; action-label: "返回"; }
                 }
 
-                if root.page-open && (root.page-kind == "clipboard" || root.page-kind == "windows") : Rectangle {
+                if root.page-open && (root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list") : Rectangle {
                     x: parent.width - 252px;
                     y: 9px;
                     width: 238px;
@@ -2381,11 +2430,19 @@ export component LauncherUi inherits Window {
     }
 }
 
+export struct TrayQuickMenuItem {
+    id: string,
+    title: string,
+}
+
 export component PipitTray inherits SystemTrayIcon {
     icon: @image-url("../assets/pipit-tray.svg");
     tooltip: "Pipit";
 
+    in property <[TrayQuickMenuItem]> quick-items;
+
     callback show-requested();
+    callback quick-item-activated(id: string);
     callback settings-requested();
     callback about-requested();
     callback quit-requested();
@@ -2398,6 +2455,17 @@ export component PipitTray inherits SystemTrayIcon {
             }
         }
 
+        if root.quick-items.length > 0 : MenuSeparator {}
+
+        for item in root.quick-items : MenuItem {
+            title: item.title;
+            activated => {
+                root.quick-item-activated(item.id);
+            }
+        }
+
+        MenuSeparator {}
+
         MenuItem {
             title: "设置…";
             activated => {
@@ -2406,18 +2474,18 @@ export component PipitTray inherits SystemTrayIcon {
         }
 
         MenuItem {
-            title: "退出 Pipit";
+            title: "关于 Pipit";
             activated => {
-                root.quit-requested();
+                root.about-requested();
             }
         }
 
         MenuSeparator {}
 
         MenuItem {
-            title: "关于 Pipit";
+            title: "退出 Pipit";
             activated => {
-                root.about-requested();
+                root.quit-requested();
             }
         }
     }
