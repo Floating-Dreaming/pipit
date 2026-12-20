@@ -9,33 +9,60 @@ const MIN_PARTIAL_SYLLABLE_CHARS: usize = 3;
 pub struct SearchText {
     full: String,
     initials: String,
+    word_initials: String,
+    pinyin_full: String,
+    pinyin_initials: String,
     syllables: Vec<String>,
+    pinyin_syllables: Vec<String>,
 }
 
 impl SearchText {
     pub fn from_text(text: &str) -> Self {
         let mut full = String::new();
         let mut initials = String::new();
+        let mut word_initials = String::new();
+        let mut pinyin_full = String::new();
+        let mut pinyin_initials = String::new();
         let mut syllables = Vec::new();
+        let mut pinyin_syllables = Vec::new();
+        let mut word_start = true;
+        let mut previous_was_lowercase = false;
         for character in text.chars().take(MAX_FOLDED_CHARS) {
             if let Some(pinyin) = character.to_pinyin() {
                 let plain = pinyin.plain();
                 full.push_str(plain);
                 syllables.push(plain.to_owned());
+                pinyin_full.push_str(plain);
+                pinyin_syllables.push(plain.to_owned());
                 if let Some(first) = plain.chars().next() {
                     initials.push(first);
+                    pinyin_initials.push(first);
+                    word_initials.push(first);
                 }
+                word_start = true;
+                previous_was_lowercase = false;
             } else {
                 let lower = character.to_lowercase().next().unwrap_or(character);
                 full.push(lower);
                 syllables.push(lower.to_string());
                 initials.push(lower);
+                if character.is_alphabetic()
+                    && (word_start || (character.is_uppercase() && previous_was_lowercase))
+                {
+                    word_initials.push(lower);
+                }
+                word_start = !character.is_alphanumeric();
+                previous_was_lowercase = character.is_lowercase();
             }
         }
         Self {
             full,
             initials,
+            word_initials,
+            pinyin_full,
+            pinyin_initials,
             syllables,
+            pinyin_syllables,
         }
     }
 
@@ -45,6 +72,22 @@ impl SearchText {
 
     pub fn initials(&self) -> &str {
         &self.initials
+    }
+
+    pub fn word_initials(&self) -> &str {
+        &self.word_initials
+    }
+
+    pub fn pinyin_full(&self) -> &str {
+        &self.pinyin_full
+    }
+
+    pub fn pinyin_initials(&self) -> &str {
+        &self.pinyin_initials
+    }
+
+    pub fn has_pinyin(&self) -> bool {
+        !self.pinyin_syllables.is_empty()
     }
 
     /// 全拼匹配：查询必须从音节边界开始。
@@ -63,18 +106,26 @@ impl SearchText {
     }
 
     fn syllable_run(&self, term: &str, anchored: bool) -> bool {
-        if term.is_empty() || self.syllables.is_empty() {
+        Self::syllable_run_in(&self.syllables, term, anchored)
+    }
+
+    pub fn pinyin_starts_with(&self, term: &str) -> bool {
+        Self::syllable_run_in(&self.pinyin_syllables, term, true)
+    }
+
+    pub fn pinyin_contains(&self, term: &str) -> bool {
+        Self::syllable_run_in(&self.pinyin_syllables, term, false)
+    }
+
+    fn syllable_run_in(syllables: &[String], term: &str, anchored: bool) -> bool {
+        if term.is_empty() || syllables.is_empty() {
             return false;
         }
-        let last_start = if anchored {
-            0
-        } else {
-            self.syllables.len() - 1
-        };
+        let last_start = if anchored { 0 } else { syllables.len() - 1 };
         for start in 0..=last_start {
             let mut rest = term;
             let mut full_matched = 0usize;
-            for syllable in &self.syllables[start..] {
+            for syllable in &syllables[start..] {
                 if rest == *syllable {
                     return true;
                 }
@@ -100,7 +151,9 @@ impl SearchText {
     }
 
     pub fn matches_term(&self, term: &str) -> bool {
-        self.full_contains(term) || self.initials.contains(term)
+        self.full_contains(term)
+            || self.initials.contains(term)
+            || self.word_initials.contains(term)
     }
 }
 
@@ -194,5 +247,29 @@ mod tests {
         let text = SearchText::from_text("Python 3.14 Online Documentation");
         assert!(!text.matches_term("clip"));
         assert!(!text.matches_term("clp"));
+    }
+
+    #[test]
+    fn latin_words_support_contiguous_fragments_and_word_initials() {
+        let text = SearchText::from_text("Clash Verge");
+        assert_eq!(text.word_initials(), "cv");
+        for query in ["cl", "ver", "ge", "cv"] {
+            assert!(text.matches_term(query), "{query} should match");
+        }
+        for query in ["ch", "vc", "lver"] {
+            assert!(!text.matches_term(query), "{query} should not match");
+        }
+    }
+
+    #[test]
+    fn camel_case_and_mixed_names_have_bounded_word_initials() {
+        assert_eq!(SearchText::from_text("PowerToys").word_initials(), "pt");
+        assert_eq!(
+            SearchText::from_text("Clash Verge 2026").word_initials(),
+            "cv"
+        );
+        let mixed = SearchText::from_text("Visual Studio 微信");
+        assert_eq!(mixed.word_initials(), "vswx");
+        assert!(mixed.matches_term("vswx"));
     }
 }

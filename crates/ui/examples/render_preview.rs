@@ -721,25 +721,25 @@ fn main() {
         ui.set_query_text(SharedString::from(query.as_str()));
     }
     if scope_demo {
-        ui.set_active_scope_label("OpenCode".into());
-        ui.set_search_placeholder("搜索 OpenCode 会话…".into());
+        ui.set_active_scope_label("文件 › 名称".into());
+        ui.set_search_placeholder("按文件或文件夹名称搜索……".into());
         ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
             SearchScopeChip {
-                key: "agent".into(),
-                label: "全部 Agent 会话".into(),
-                count: 14,
+                key: "files:folders".into(),
+                label: "文件夹".into(),
+                count: 3,
                 active: false,
             },
             SearchScopeChip {
-                key: "opencode".into(),
-                label: "OpenCode".into(),
-                count: 8,
+                key: "files:names".into(),
+                label: "名称".into(),
+                count: 5,
                 active: true,
             },
             SearchScopeChip {
-                key: "codex".into(),
-                label: "Codex".into(),
-                count: 6,
+                key: "files:content".into(),
+                label: "内容".into(),
+                count: 7,
                 active: false,
             },
         ])));
@@ -748,47 +748,36 @@ fn main() {
         apply_page_preview(&ui, &query);
     }
     if !query.is_empty() && !tool_demo {
+        let active_key = if scope_demo { "files" } else { "all" };
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             SearchScopeChip {
                 key: "all".into(),
                 label: "全部".into(),
-                count: 10,
-                active: true,
+                count: 20,
+                active: active_key == "all",
             },
             SearchScopeChip {
                 key: "apps".into(),
                 label: "应用".into(),
-                count: 5,
+                count: 1,
                 active: false,
             },
             SearchScopeChip {
                 key: "files".into(),
                 label: "文件".into(),
+                count: 15,
+                active: active_key == "files",
+            },
+            SearchScopeChip {
+                key: "system".into(),
+                label: "系统工具".into(),
                 count: 2,
-                active: false,
-            },
-            SearchScopeChip {
-                key: "folders".into(),
-                label: "文件夹".into(),
-                count: 1,
-                active: false,
-            },
-            SearchScopeChip {
-                key: "content".into(),
-                label: "内容".into(),
-                count: 0,
-                active: false,
-            },
-            SearchScopeChip {
-                key: "commands".into(),
-                label: "命令".into(),
-                count: 1,
                 active: false,
             },
             SearchScopeChip {
                 key: "web".into(),
                 label: "网页".into(),
-                count: 1,
+                count: 2,
                 active: false,
             },
         ])));

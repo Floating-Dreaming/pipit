@@ -290,7 +290,7 @@ export component LauncherUi inherits Window {
     in-out property <bool> suppress-focus-hide: false;
     in-out property <bool> hide-on-focus-lost: true;
     in-out property <bool> preserve-session: true;
-    in-out property <bool> tab-nav-active: false;
+    in-out property <int> nav-zone: 0;
     in property <bool> single-click-open: true;
     in property <bool> compact-mode: false;
     property <bool> scope-active: !root.active-scope-label.is-empty;
@@ -299,6 +299,7 @@ export component LauncherUi inherits Window {
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
     in property <int> selected-index: -1;
+    in-out property <bool> selection-at-first: true;
     in property <length> selected-offset-y: 0px;
     in property <int> selected-action: -1;
     in property <bool> actions-open: false;
@@ -342,6 +343,7 @@ export component LauncherUi inherits Window {
     callback move-selection(delta: int);
     callback scope-selected(key: string);
     callback cycle-scope(delta: int);
+    callback cycle-primary-scope(delta: int);
     callback try-horizontal-scope-switch(delta: int) -> bool;
     callback tool-token-dismissed();
     callback escape-pressed();
@@ -376,14 +378,14 @@ export component LauncherUi inherits Window {
 
     public function set-query-with-cursor(text: string, byte-offset: int) {
         root.query-text = text;
-        root.tab-nav-active = false;
+        root.nav-zone = 0;
         search-box.scroll-x = 0px;
         search-input.set-selection-offsets(byte-offset, byte-offset);
         search-input.focus();
     }
 
     public function select-query-range(start-byte: int, end-byte: int) {
-        root.tab-nav-active = false;
+        root.nav-zone = 0;
         search-box.scroll-x = 0px;
         search-input.set-selection-offsets(start-byte, end-byte);
         search-input.focus();
@@ -399,6 +401,100 @@ export component LauncherUi inherits Window {
         } else {
             page-filter.focus-input();
         }
+    }
+
+    public function normalize-nav-zone() {
+        if (root.nav-zone == 1 && !root.show-scope-bars) {
+            root.nav-zone = 0;
+        } else if (root.nav-zone == 2 && !root.show-sub-scopes) {
+            root.nav-zone = root.show-scope-bars ? 1 : 0;
+        } else if (root.nav-zone == 3 && (!root.show-results || root.rows.length == 0)) {
+            root.nav-zone = 0;
+        }
+    }
+
+    public function cycle-primary-tab(delta: int) {
+        if (root.show-scope-bars) {
+            root.nav-zone = 1;
+            root.cycle-primary-scope(delta);
+        }
+    }
+
+    public function handle-horizontal-arrow(delta: int, from-input: bool) -> bool {
+        root.normalize-nav-zone();
+        if (!root.show-scope-bars) {
+            return false;
+        }
+        if (root.nav-zone == 2) {
+            root.cycle-scope(delta);
+            return true;
+        }
+        if (root.nav-zone == 1) {
+            root.cycle-primary-scope(delta);
+            return true;
+        }
+        if (root.nav-zone == 0 && from-input && root.try-horizontal-scope-switch(delta)) {
+            root.nav-zone = root.show-sub-scopes ? 2 : 1;
+            return true;
+        }
+        return false;
+    }
+
+    public function handle-vertical-arrow(delta: int) -> bool {
+        root.normalize-nav-zone();
+        if (delta < 0) {
+            if (root.nav-zone == 3) {
+                if (root.selection-at-first || root.rows.length == 0) {
+                    if (root.show-sub-scopes) {
+                        root.nav-zone = 2;
+                    } else if (root.show-scope-bars) {
+                        root.nav-zone = 1;
+                    } else {
+                        root.nav-zone = 0;
+                    }
+                } else {
+                    root.move-selection(-1);
+                }
+                return true;
+            }
+            if (root.nav-zone == 2) {
+                root.nav-zone = root.show-scope-bars ? 1 : 0;
+                return true;
+            }
+            if (root.nav-zone == 1) {
+                root.nav-zone = 0;
+                return true;
+            }
+            return false;
+        }
+        if (root.nav-zone == 0) {
+            if (root.show-scope-bars) {
+                root.nav-zone = root.show-sub-scopes ? 2 : 1;
+                return true;
+            }
+            if (root.show-results && root.rows.length > 0) {
+                root.nav-zone = 3;
+                root.move-selection(1);
+                return true;
+            }
+            return false;
+        }
+        if (root.nav-zone == 1) {
+            if (root.show-sub-scopes) {
+                root.nav-zone = 2;
+            } else if (root.show-results && root.rows.length > 0) {
+                root.nav-zone = 3;
+            }
+            return true;
+        }
+        if (root.nav-zone == 2) {
+            if (root.show-results && root.rows.length > 0) {
+                root.nav-zone = 3;
+            }
+            return true;
+        }
+        root.move-selection(1);
+        return true;
     }
 
     public function scroll-page-row(index: int) {
@@ -479,49 +575,53 @@ export component LauncherUi inherits Window {
                 return accept;
             }
             if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
-                root.tab-nav-active = true;
-                root.cycle-scope(event.modifiers.shift ? -1 : 1);
+                root.cycle-primary-tab(event.modifiers.shift ? -1 : 1);
                 return accept;
             }
-            if (root.show-scope-bars && !root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
-                if (event.modifiers.alt || root.tab-nav-active) {
-                    root.tab-nav-active = true;
-                    root.cycle-scope(-1);
+            if (!root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
+                if (event.modifiers.alt && root.show-scope-bars) {
+                    root.cycle-primary-tab(-1);
                     return accept;
                 }
-                if (root.try-horizontal-scope-switch(-1)) {
-                    root.tab-nav-active = true;
+                if (root.handle-horizontal-arrow(-1, true)) {
                     return accept;
                 }
+                return reject;
             }
-            if (root.show-scope-bars && !root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
-                if (event.modifiers.alt || root.tab-nav-active) {
-                    root.tab-nav-active = true;
-                    root.cycle-scope(1);
+            if (!root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
+                if (event.modifiers.alt && root.show-scope-bars) {
+                    root.cycle-primary-tab(1);
                     return accept;
                 }
-                if (root.try-horizontal-scope-switch(1)) {
-                    root.tab-nav-active = true;
+                if (root.handle-horizontal-arrow(1, true)) {
                     return accept;
                 }
+                return reject;
             }
             if (event.text == Key.Return && event.modifiers.control) {
+                root.nav-zone = 0;
                 root.row-secondary-activated();
                 return accept;
             }
             if (event.text == Key.Return) {
+                root.nav-zone = 0;
                 root.row-activated();
                 return accept;
             }
             if (event.text == Key.DownArrow) {
-                root.move-selection(1);
-                return accept;
+                if (root.handle-vertical-arrow(1)) {
+                    return accept;
+                }
+                return reject;
             }
             if (event.text == Key.UpArrow) {
-                root.move-selection(-1);
-                return accept;
+                if (root.handle-vertical-arrow(-1)) {
+                    return accept;
+                }
+                return reject;
             }
             if (event.text == Key.Escape) {
+                root.nav-zone = 0;
                 root.escape-pressed();
                 return accept;
             }
@@ -785,12 +885,13 @@ export component LauncherUi inherits Window {
                             text <=> root.query-text;
 
                             edited => {
-                                root.tab-nav-active = false;
+                                root.nav-zone = 0;
                                 rows-flick.content-y = 0px;
                                 root.query-edited(root.compose-query(search-input.text));
                             }
 
                             accepted => {
+                                root.nav-zone = 0;
                                 root.row-activated();
                             }
 
@@ -823,7 +924,7 @@ export component LauncherUi inherits Window {
                                     return accept;
                                 }
                                 if (event.text == Key.Backspace || event.text == Key.Delete) {
-                                    root.tab-nav-active = false;
+                                    root.nav-zone = 0;
                                 }
                                 if (event.text == Key.Backspace && root.query-text.is-empty) {
                                     if (root.tool-token-active) {
@@ -831,57 +932,60 @@ export component LauncherUi inherits Window {
                                         return accept;
                                     }
                                     if (root.scope-active) {
+                                        root.nav-zone = 0;
                                         rows-flick.content-y = 0px;
                                         root.scope-selected("all");
                                         return accept;
                                     }
                                 }
                                 if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
-                                    root.tab-nav-active = true;
-                                    root.cycle-scope(event.modifiers.shift ? -1 : 1);
+                                    root.cycle-primary-tab(event.modifiers.shift ? -1 : 1);
                                     return accept;
                                 }
-                                if (root.show-scope-bars && !root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
-                                    if (event.modifiers.alt || root.tab-nav-active) {
-                                        root.tab-nav-active = true;
-                                        root.cycle-scope(-1);
+                                if (!root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                    if (event.modifiers.alt && root.show-scope-bars) {
+                                        root.cycle-primary-tab(-1);
                                         return accept;
                                     }
-                                    if (root.try-horizontal-scope-switch(-1)) {
-                                        root.tab-nav-active = true;
+                                    if (root.handle-horizontal-arrow(-1, true)) {
                                         return accept;
                                     }
                                     return reject;
                                 }
-                                if (root.show-scope-bars && !root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
-                                    if (event.modifiers.alt || root.tab-nav-active) {
-                                        root.tab-nav-active = true;
-                                        root.cycle-scope(1);
+                                if (!root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                    if (event.modifiers.alt && root.show-scope-bars) {
+                                        root.cycle-primary-tab(1);
                                         return accept;
                                     }
-                                    if (root.try-horizontal-scope-switch(1)) {
-                                        root.tab-nav-active = true;
+                                    if (root.handle-horizontal-arrow(1, true)) {
                                         return accept;
                                     }
                                     return reject;
                                 }
                                 if (event.text == Key.Return && event.modifiers.control) {
+                                    root.nav-zone = 0;
                                     root.row-secondary-activated();
                                     return accept;
                                 }
                                 if (event.text == Key.Return) {
+                                    root.nav-zone = 0;
                                     root.row-activated();
                                     return accept;
                                 }
                                 if (event.text == Key.DownArrow) {
-                                    root.move-selection(1);
-                                    return accept;
+                                    if (root.handle-vertical-arrow(1)) {
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
                                 if (event.text == Key.UpArrow) {
-                                    root.move-selection(-1);
-                                    return accept;
+                                    if (root.handle-vertical-arrow(-1)) {
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
                                 if (event.text == Key.Escape) {
+                                    root.nav-zone = 0;
                                     root.escape-pressed();
                                     return accept;
                                 }
@@ -889,6 +993,7 @@ export component LauncherUi inherits Window {
                             }
 
                             cursor-position-changed(cursor-position) => {
+                                root.nav-zone = 0;
                                 if (cursor-position.x + search-box.scroll-x < 0px) {
                                     search-box.scroll-x = -cursor-position.x;
                                 } else if (
@@ -914,7 +1019,7 @@ export component LauncherUi inherits Window {
 
                     clear-touch := TouchArea {
                         clicked => {
-                            root.tab-nav-active = false;
+                            root.nav-zone = 0;
                             root.query-text = "";
                             search-box.scroll-x = 0px;
                             rows-flick.content-y = 0px;
@@ -1921,7 +2026,7 @@ export component LauncherUi inherits Window {
                             ? Theme.pill-active-bg
                             : (chip-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
                         border-width: chip.active ? 1px : 0px;
-                        border-color: Theme.pill-active-border;
+                        border-color: root.nav-zone == 1 ? Theme.accent : Theme.pill-active-border;
 
                         animate background { duration: 100ms; }
 
@@ -1939,6 +2044,7 @@ export component LauncherUi inherits Window {
 
                         chip-touch := TouchArea {
                             clicked => {
+                                root.nav-zone = 0;
                                 rows-flick.content-y = 0px;
                                 root.scope-selected(chip.key);
                                 search-input.focus();
@@ -1948,55 +2054,68 @@ export component LauncherUi inherits Window {
                 }
             }
 
-            // Two-level Sub-Scope Bar (shown when an active scope has parent/child siblings)
-            if root.show-sub-scopes : Rectangle {
+            // Secondary scope tabs: quiet text tabs with an accent underline
+            if root.show-sub-scopes : Flickable {
                 x: 16px;
-                y: 90px;
+                y: 87px;
                 width: parent.width - 32px;
-                height: 26px;
-                background: transparent;
-                clip: true;
+                height: 31px;
+                interactive: true;
+                content-width: max(self.width, sub-chips-row.preferred-width);
+                content-height: self.height;
 
-                HorizontalLayout {
-                    spacing: 5px;
+                sub-chips-row := HorizontalLayout {
+                    x: 0;
+                    y: 0;
+                    spacing: 2px;
                     alignment: start;
 
-                    Text {
-                        width: 24px;
-                        height: 22px;
-                        text: "↳";
-                        color: Theme.text-muted;
-                        font-family: "Segoe UI";
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
                     for sub in root.sub-scope-chips : Rectangle {
-                        width: sub-text.preferred-width + 16px;
-                        height: 22px;
-                        border-radius: 7px;
-                        background: sub.active
-                            ? Theme.accent
-                            : (sub-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
-                        border-width: 0px;
+                        width: sub-text.preferred-width + 22px;
+                        height: 31px;
+                        background: transparent;
 
-                        animate background { duration: 90ms; }
+                        Rectangle {
+                            x: 0;
+                            y: 4px;
+                            width: parent.width;
+                            height: 24px;
+                            border-radius: 7px;
+                            background: sub-touch.has-hover && !sub.active
+                                ? Theme.card-hover
+                                : transparent;
+                            animate background { duration: 90ms; }
+                        }
 
                         sub-text := Text {
+                            x: 0;
+                            y: -1px;
+                            width: parent.width;
+                            height: parent.height;
                             text: sub.count > 0
                                 ? sub.label + " " + sub.count
                                 : sub.label;
-                            color: sub.active ? #ffffff : Theme.text-secondary;
+                            color: sub.active ? Theme.accent-text : Theme.text-secondary;
                             font-family: "Microsoft YaHei UI";
-                            font-size: 10px;
-                            font-weight: sub.active ? 600 : 400;
+                            font-size: 11px;
+                            font-weight: sub.active ? 600 : 500;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
 
+                        Rectangle {
+                            x: 10px;
+                            y: parent.height - 2px;
+                            width: parent.width - 20px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: sub.active ? Theme.accent : transparent;
+                            animate background { duration: 100ms; }
+                        }
+
                         sub-touch := TouchArea {
                             clicked => {
+                                root.nav-zone = 0;
                                 rows-flick.content-y = 0px;
                                 root.scope-selected(sub.key);
                                 search-input.focus();
@@ -2060,6 +2179,7 @@ export component LauncherUi inherits Window {
                             touch := TouchArea {
                                 enabled: !row.is-header;
                                 clicked => {
+                                    root.nav-zone = 0;
                                     root.row-selected(index);
                                     if (root.single-click-open) {
                                         root.row-activated();
@@ -2070,6 +2190,7 @@ export component LauncherUi inherits Window {
 
                                 double-clicked => {
                                     if (!root.single-click-open) {
+                                        root.nav-zone = 0;
                                         root.row-selected(index);
                                         root.row-activated();
                                     }
@@ -2525,7 +2646,7 @@ export component PipitAbout inherits Window {
             y: 52px;
             width: parent.width - 56px;
             height: 20px;
-            text: "轻快一步，即刻抵达。 · v0.2.0";
+            text: "轻快一步，即刻抵达。 · v0.3.0";
             color: #6b6e78;
             font-family: "Microsoft YaHei UI";
             font-size: 12px;

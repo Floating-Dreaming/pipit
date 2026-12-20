@@ -10,11 +10,14 @@ use crate::plugin_packages::{
 };
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
 use crate::search_text::SearchText;
-use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT};
+use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
 use crate::transform_tools;
 use crate::units;
 
 const MAX_RESULTS: usize = 200;
+const RULE_TIER: i32 = 100_000;
+const WINDOW_DEMOTION: i32 = RULE_TIER * 6;
+const PROCESS_DEMOTION: i32 = RULE_TIER * 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowLayout {
@@ -170,7 +173,11 @@ impl Command {
     fn new(item: LauncherItem, action: Action, keywords: Vec<String>, priority: u8) -> Self {
         let title_search = SearchText::from_text(&item.title);
         let title_lower = item.title.to_lowercase();
-        let subtitle_lower = item.subtitle.to_lowercase();
+        let subtitle_lower = if matches!(&action, Action::TerminateProcess { .. }) {
+            String::new()
+        } else {
+            item.subtitle.to_lowercase()
+        };
         let group_lower = item.group.to_lowercase();
         let telemetry_id = telemetry_id_for_group(&item.group);
         let keywords = keywords
@@ -1244,7 +1251,6 @@ impl Catalog {
                 let mut keywords = vec![
                     "file".to_owned(),
                     "文件".to_owned(),
-                    file.name.to_lowercase(),
                     file.group.to_lowercase(),
                 ];
                 if let Some(extension) = file.path.extension() {
@@ -1319,7 +1325,6 @@ impl Catalog {
             let mut keywords = vec![
                 "file".to_owned(),
                 "文件".to_owned(),
-                file.name.to_lowercase(),
                 file.group.to_lowercase(),
             ];
             if let Some(extension) = file.path.extension() {
@@ -1635,57 +1640,16 @@ impl Catalog {
                     || !matches!(command.action, Action::FillQuery(_))
             })
             .filter_map(|command| {
-                let title = &command.title_lower;
-                let subtitle = &command.subtitle_lower;
-                let group = &command.group_lower;
-
                 let mut score =
                     i32::from(command.priority) + frecency.search_boost(command.item.id);
                 for term in &terms {
-                    let term_score = if title == term {
-                        1_000
-                    } else if title.starts_with(term) {
-                        600
-                    } else if title.contains(term) {
-                        320
-                    } else if command
-                        .keywords
-                        .iter()
-                        .any(|keyword| keyword.eq_ignore_ascii_case(term))
-                    {
-                        1_500
-                    } else if command
-                        .keywords
-                        .iter()
-                        .any(|keyword| keyword.contains(term))
-                    {
-                        320
-                    } else if group.contains(term) {
-                        100
-                    } else if subtitle.contains(term) {
-                        70
-                    } else if command.title_search.initials() == term {
-                        900
-                    } else if command.title_search.initials().starts_with(term) {
-                        650
-                    } else if command.title_search.full() == term {
-                        850
-                    } else if command.title_search.full_starts_with(term) {
-                        600
-                    } else if command.title_search.initials().contains(term) {
-                        420
-                    } else if command.title_search.full_contains(term) {
-                        300
-                    } else if command
-                        .keyword_search
-                        .iter()
-                        .any(|keyword| keyword.matches_term(term))
-                    {
-                        140
-                    } else {
-                        return None;
-                    };
+                    let term_score = match_priority_score(command, term, &settings.match_priority)?;
                     score += term_score;
+                }
+                if matches!(command.action, Action::FocusWindow(_)) {
+                    score -= WINDOW_DEMOTION;
+                } else if matches!(command.action, Action::TerminateProcess { .. }) {
+                    score -= PROCESS_DEMOTION;
                 }
 
                 Some((
@@ -2367,6 +2331,107 @@ impl Catalog {
             .iter()
             .find(|link| link.keyword.eq_ignore_ascii_case(word))
             .map(|link| quicklink_result(link, argument, 0))
+    }
+}
+
+fn match_priority_score(
+    command: &Command,
+    term: &str,
+    priority: &[MatchPriorityRule],
+) -> Option<i32> {
+    let count = priority.len() as i32;
+    for (position, rule) in priority.iter().enumerate() {
+        if let Some(detail) = match_rule_detail(command, *rule, term) {
+            return Some(
+                (count - position as i32)
+                    .saturating_mul(RULE_TIER)
+                    .saturating_add(detail),
+            );
+        }
+    }
+    None
+}
+
+fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> Option<i32> {
+    match rule {
+        MatchPriorityRule::Exact => (command.title_lower == term).then_some(100),
+        MatchPriorityRule::KeywordExact => command
+            .keywords
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(term))
+            .then_some(120),
+        MatchPriorityRule::PinyinFull if command.title_search.has_pinyin() => {
+            if command.title_search.pinyin_full() == term {
+                Some(100)
+            } else if command.title_search.pinyin_starts_with(term) {
+                Some(80)
+            } else if command.title_search.pinyin_contains(term) {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        MatchPriorityRule::PinyinInitials if command.title_search.has_pinyin() => {
+            let initials = command.title_search.pinyin_initials();
+            if initials == term {
+                Some(100)
+            } else if initials.starts_with(term) {
+                Some(80)
+            } else if initials.contains(term) {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        MatchPriorityRule::Prefix
+            if command.title_lower.starts_with(term) && command.title_lower != term =>
+        {
+            Some(99 - command.title_lower.chars().count().min(60) as i32)
+        }
+        MatchPriorityRule::WordInitials => {
+            let initials = command.title_search.word_initials();
+            if initials == term {
+                Some(100)
+            } else if initials.starts_with(term) {
+                Some(80)
+            } else if initials.contains(term) {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        MatchPriorityRule::Substring
+            if command.title_lower.contains(term) && !command.title_lower.starts_with(term) =>
+        {
+            Some(99 - command.title_lower.chars().count().min(60) as i32)
+        }
+        MatchPriorityRule::Keyword => {
+            if command
+                .keywords
+                .iter()
+                .any(|keyword| keyword.contains(term))
+            {
+                Some(80)
+            } else if command
+                .keyword_search
+                .iter()
+                .any(|keyword| keyword.matches_term(term))
+            {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        MatchPriorityRule::Context => {
+            if command.group_lower.contains(term) {
+                Some(100)
+            } else if command.subtitle_lower.contains(term) {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3069,7 +3134,7 @@ mod tests {
         QuickLink, WindowEntry, plugin_action_to_action,
     };
     use crate::frecency::Frecency;
-    use crate::settings::AppSettings;
+    use crate::settings::{AppSettings, MatchPriorityRule};
 
     #[test]
     fn empty_query_lists_real_commands_with_quit_last() {
@@ -3486,6 +3551,11 @@ mod tests {
             by_pid.iter().any(|result| {
                 result.item.group == "进程" && result.item.title == "notepad.exe"
             })
+        );
+        let pid_label = catalog.search("pi");
+        assert!(
+            pid_label.iter().all(|result| result.item.group != "进程"),
+            "the display label `PID` must not make every process match `pi`: {pid_label:?}"
         );
     }
 
@@ -4322,6 +4392,115 @@ title = Main Page
         assert_eq!(
             prefixed[0].secondary_actions[0].1,
             Action::CopyText("env=prod:api".into())
+        );
+    }
+
+    #[test]
+    fn name_prefix_outranks_word_initials_and_priority_order_is_configurable() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: 9201,
+            name: "Pipit".into(),
+            path: PathBuf::from(r"C:\Apps\Pipit.exe"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+        catalog.set_files(vec![FileEntry {
+            id: 9202,
+            name: "profile_info.txt".into(),
+            path: PathBuf::from(r"C:\Users\Test\profile_info.txt"),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        let results = catalog.search("pi");
+        let pipit = results
+            .iter()
+            .position(|result| result.item.title == "Pipit")
+            .expect("pipit app should match");
+        let profile = results
+            .iter()
+            .position(|result| result.item.title.starts_with("profile_info"))
+            .expect("profile_info file should match");
+        assert!(
+            pipit < profile,
+            "name prefix should outrank word initials: {results:?}"
+        );
+
+        let mut settings = AppSettings::default();
+        settings.match_priority = vec![
+            MatchPriorityRule::WordInitials,
+            MatchPriorityRule::Prefix,
+            MatchPriorityRule::Exact,
+            MatchPriorityRule::KeywordExact,
+            MatchPriorityRule::PinyinFull,
+            MatchPriorityRule::PinyinInitials,
+            MatchPriorityRule::Substring,
+            MatchPriorityRule::Keyword,
+            MatchPriorityRule::Context,
+        ];
+        let reordered = catalog.search_with_settings("pi", &Frecency::default(), &settings);
+        let pipit = reordered
+            .iter()
+            .position(|result| result.item.title == "Pipit")
+            .expect("pipit app should still match");
+        let profile = reordered
+            .iter()
+            .position(|result| result.item.title.starts_with("profile_info"))
+            .expect("profile_info file should still match");
+        assert!(
+            profile < pipit,
+            "word initials should outrank name prefix after reordering: {reordered:?}"
+        );
+    }
+
+    #[test]
+    fn multi_word_latin_apps_use_fragments_and_word_initials_only() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![
+            AppEntry {
+                id: 9101,
+                name: "Clash Verge".into(),
+                path: PathBuf::from(r"C:\Apps\Clash Verge.exe"),
+                group: "Start Menu".into(),
+                icon: None,
+            },
+            AppEntry {
+                id: 9102,
+                name: "微信".into(),
+                path: PathBuf::from(r"C:\Apps\WeChat.exe"),
+                group: "Start Menu".into(),
+                icon: None,
+            },
+        ]);
+
+        for query in ["cl", "ver", "ge", "cv"] {
+            assert!(
+                catalog
+                    .search(query)
+                    .iter()
+                    .any(|result| result.item.title == "Clash Verge"),
+                "{query} should find Clash Verge"
+            );
+        }
+        assert!(
+            catalog
+                .search("ch")
+                .iter()
+                .all(|result| result.item.title != "Clash Verge")
+        );
+        assert!(
+            catalog
+                .search("wechat")
+                .iter()
+                .all(|result| result.item.title != "微信")
+        );
+        assert!(
+            catalog
+                .search("wx")
+                .iter()
+                .any(|result| result.item.title == "微信")
         );
     }
 }

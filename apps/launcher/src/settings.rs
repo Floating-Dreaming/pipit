@@ -8,11 +8,98 @@ use crate::theme::ColorMode;
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 pub const MIN_SUGGESTION_LIMIT: usize = 3;
 pub const MAX_SUGGESTION_LIMIT: usize = 20;
+pub const MIN_RESULT_LIMIT: usize = 10;
+pub const MAX_RESULT_LIMIT: usize = 50;
+pub const MIN_SECTION_LIMIT: usize = 3;
+pub const MAX_SECTION_LIMIT: usize = 10;
 pub const MAX_PINNED_SCOPE_OVERRIDES: usize = 64;
 pub const MAX_SCOPE_ORDER: usize = 64;
 pub const MAX_SCOPE_HOTKEYS: usize = 16;
 pub const MAX_SCOPE_KEYWORD_OVERRIDES: usize = 32;
 pub const MAX_TRAY_ITEM_OVERRIDES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MatchPriorityRule {
+    Exact,
+    KeywordExact,
+    PinyinFull,
+    PinyinInitials,
+    Prefix,
+    WordInitials,
+    Substring,
+    Keyword,
+    Context,
+}
+
+pub const MATCH_PRIORITY_RULES: [MatchPriorityRule; 9] = [
+    MatchPriorityRule::Exact,
+    MatchPriorityRule::KeywordExact,
+    MatchPriorityRule::PinyinFull,
+    MatchPriorityRule::PinyinInitials,
+    MatchPriorityRule::Prefix,
+    MatchPriorityRule::WordInitials,
+    MatchPriorityRule::Substring,
+    MatchPriorityRule::Keyword,
+    MatchPriorityRule::Context,
+];
+
+impl MatchPriorityRule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::KeywordExact => "keyword_exact",
+            Self::PinyinFull => "pinyin_full",
+            Self::PinyinInitials => "pinyin_initials",
+            Self::Prefix => "prefix",
+            Self::WordInitials => "word_initials",
+            Self::Substring => "substring",
+            Self::Keyword => "keyword",
+            Self::Context => "context",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("exact_keyword") {
+            return Some(Self::KeywordExact);
+        }
+        MATCH_PRIORITY_RULES
+            .into_iter()
+            .find(|rule| rule.as_str().eq_ignore_ascii_case(value))
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "完全匹配",
+            Self::KeywordExact => "精确关键词",
+            Self::PinyinFull => "完整拼音",
+            Self::PinyinInitials => "拼音首字母",
+            Self::Prefix => "名称前缀",
+            Self::WordInitials => "分词首字母",
+            Self::Substring => "名称包含",
+            Self::Keyword => "关键词",
+            Self::Context => "分类与说明",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Exact => "名称与查询完全一致",
+            Self::KeywordExact => "别名、扩展名与查询完全一致",
+            Self::PinyinFull => "中文名称按完整拼音匹配，如 weixin",
+            Self::PinyinInitials => "中文名称按拼音首字母匹配，如 wx",
+            Self::Prefix => "名称从查询开头开始，名称越短越靠前",
+            Self::WordInitials => "英文多词首字母，如 Clash Verge → cv",
+            Self::Substring => "名称任意位置包含查询片段",
+            Self::Keyword => "别名、扩展名和命令关键词",
+            Self::Context => "副标题和结果分类等辅助信息",
+        }
+    }
+}
+
+pub fn default_match_priority() -> Vec<MatchPriorityRule> {
+    MATCH_PRIORITY_RULES.to_vec()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -83,6 +170,21 @@ impl Default for SuggestionSettings {
             recent_files: false,
             clipboard: false,
             limit: 10,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchResultSettings {
+    pub limit: usize,
+    pub section_limit: usize,
+}
+
+impl Default for SearchResultSettings {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            section_limit: 5,
         }
     }
 }
@@ -203,6 +305,8 @@ pub struct AppSettings {
     pub wechat_launch_behavior: LaunchBehavior,
     pub qq_launch_behavior: LaunchBehavior,
     pub suggestions: SuggestionSettings,
+    pub results: SearchResultSettings,
+    pub match_priority: Vec<MatchPriorityRule>,
     pub web_search: WebSearchSettings,
     pub plugins: PluginSettings,
     pub pinned_scopes: HashMap<String, bool>,
@@ -232,6 +336,8 @@ impl Default for AppSettings {
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::FocusExisting,
             suggestions: SuggestionSettings::default(),
+            results: SearchResultSettings::default(),
+            match_priority: default_match_priority(),
             web_search: WebSearchSettings::default(),
             plugins: PluginSettings::default(),
             pinned_scopes: HashMap::new(),
@@ -365,6 +471,20 @@ pub fn parse(text: &str) -> AppSettings {
                     settings.hide_empty_tabs = flag;
                 }
             }
+            "search.priority" => {
+                let mut priority = Vec::new();
+                for rule in value.split(',').filter_map(MatchPriorityRule::parse) {
+                    if !priority.contains(&rule) {
+                        priority.push(rule);
+                    }
+                }
+                for rule in MATCH_PRIORITY_RULES {
+                    if !priority.contains(&rule) {
+                        priority.push(rule);
+                    }
+                }
+                settings.match_priority = priority;
+            }
             "scope.order" => {
                 let mut order = Vec::new();
                 for item in value.split(',').map(str::trim) {
@@ -419,6 +539,17 @@ pub fn parse(text: &str) -> AppSettings {
                 if let Ok(limit) = value.parse::<usize>() {
                     settings.suggestions.limit =
                         limit.clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT);
+                }
+            }
+            "results.limit" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    settings.results.limit = limit.clamp(MIN_RESULT_LIMIT, MAX_RESULT_LIMIT);
+                }
+            }
+            "results.section_limit" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    settings.results.section_limit =
+                        limit.clamp(MIN_SECTION_LIMIT, MAX_SECTION_LIMIT);
                 }
             }
             "web.show_in_results" => {
@@ -540,6 +671,15 @@ pub fn serialize(settings: &AppSettings) -> String {
         ),
         format!("search.hide_empty_tabs={}", settings.hide_empty_tabs),
         format!(
+            "search.priority={}",
+            settings
+                .match_priority
+                .iter()
+                .map(|rule| rule.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        format!(
             "suggestions.installed_apps={}",
             settings.suggestions.installed_apps
         ),
@@ -567,6 +707,20 @@ pub fn serialize(settings: &AppSettings) -> String {
                 .suggestions
                 .limit
                 .clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT)
+        ),
+        format!(
+            "results.limit={}",
+            settings
+                .results
+                .limit
+                .clamp(MIN_RESULT_LIMIT, MAX_RESULT_LIMIT)
+        ),
+        format!(
+            "results.section_limit={}",
+            settings
+                .results
+                .section_limit
+                .clamp(MIN_SECTION_LIMIT, MAX_SECTION_LIMIT)
         ),
         format!(
             "web.show_in_results={}",
@@ -721,6 +875,10 @@ mod tests {
                 limit: 15,
                 ..Default::default()
             },
+            results: SearchResultSettings {
+                limit: 20,
+                section_limit: 8,
+            },
             web_search: WebSearchSettings {
                 show_in_results: false,
                 edge_bing: true,
@@ -758,12 +916,14 @@ mod tests {
     }
 
     #[test]
-    fn ignores_malformed_lines_and_clamps_suggestion_limit() {
+    fn ignores_malformed_lines_and_clamps_result_limits() {
         let parsed = parse(
-            "# comment\ninvalid line\nhotkey=Space\nsuggestions.limit=999\nplugin.unknown=false\nplugin.builtin.units=false\nsuggestions.folders=off\n",
+            "# comment\ninvalid line\nhotkey=Space\nsuggestions.limit=999\nresults.limit=999\nresults.section_limit=1\nplugin.unknown=false\nplugin.builtin.units=false\nsuggestions.folders=off\n",
         );
         assert_eq!(parsed.hotkey, HotkeySpec::default_alt_space());
         assert_eq!(parsed.suggestions.limit, MAX_SUGGESTION_LIMIT);
+        assert_eq!(parsed.results.limit, MAX_RESULT_LIMIT);
+        assert_eq!(parsed.results.section_limit, MIN_SECTION_LIMIT);
         assert!(!parsed.plugins.units);
         assert!(!parsed.suggestions.folders);
         assert!(parsed.single_click_open);
@@ -785,5 +945,25 @@ mod tests {
         );
         let decoded = parse(&encoded);
         assert!(!decoded.plugins.system_settings);
+    }
+
+    #[test]
+    fn search_priority_order_round_trips_and_fills_missing_rules() {
+        let parsed = parse("search.priority=word_initials, prefix,word_initials,unknown,exact\n");
+        assert_eq!(parsed.match_priority[0], MatchPriorityRule::WordInitials);
+        assert_eq!(parsed.match_priority[1], MatchPriorityRule::Prefix);
+        assert_eq!(parsed.match_priority[2], MatchPriorityRule::Exact);
+        assert_eq!(parsed.match_priority.len(), MATCH_PRIORITY_RULES.len());
+        assert!(
+            parsed
+                .match_priority
+                .contains(&MatchPriorityRule::KeywordExact)
+        );
+
+        let encoded = serialize(&parsed);
+        assert!(encoded.contains(
+            "search.priority=word_initials,prefix,exact,keyword_exact,pinyin_full,pinyin_initials,substring,keyword,context"
+        ));
+        assert_eq!(parse(&encoded).match_priority, parsed.match_priority);
     }
 }

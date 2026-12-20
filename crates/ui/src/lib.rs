@@ -27,6 +27,7 @@ pub enum UiEvent {
     RowSecondaryActivated(u64),
     ScopeSelected(String),
     CycleScope(i32),
+    CyclePrimaryScope(i32),
     ToolTokenDismissed,
     EscapePressed,
     ActionsRequested,
@@ -54,6 +55,8 @@ pub enum UiEvent {
         enabled: bool,
     },
     SettingsSetSuggestionLimit(usize),
+    SettingsSetResultLimit(usize),
+    SettingsSetSectionLimit(usize),
     SettingsToggleBehavior {
         key: String,
         enabled: bool,
@@ -111,6 +114,10 @@ pub enum UiEvent {
     },
     SettingsToggleHideEmptyTabs(bool),
     SettingsMoveScope {
+        id: String,
+        delta: i32,
+    },
+    SettingsMoveMatchPriority {
         id: String,
         delta: i32,
     },
@@ -936,6 +943,13 @@ impl LauncherWindow {
             }
         });
 
+        let cycle_primary_scope_state = Rc::downgrade(&state);
+        ui.on_cycle_primary_scope(move |delta| {
+            if let Some(state) = cycle_primary_scope_state.upgrade() {
+                state.emit(UiEvent::CyclePrimaryScope(delta));
+            }
+        });
+
         let horiz_scope_ui = ui.as_weak();
         let horiz_scope_state = Rc::downgrade(&state);
         ui.on_try_horizontal_scope_switch(move |delta| {
@@ -1138,6 +1152,10 @@ impl LauncherWindow {
 
     pub fn set_query(&self, query: &str) {
         self.set_query_with_cursor(query, query.len());
+    }
+
+    pub fn focus_search(&self) {
+        self.ui.invoke_focus_search();
     }
 
     pub fn set_query_with_cursor(&self, query: &str, byte_offset: usize) {
@@ -2261,6 +2279,12 @@ fn wire_settings_callbacks(
     settings.on_set_suggestion_limit(emit_event!(state, |limit| {
         UiEvent::SettingsSetSuggestionLimit(limit.max(1) as usize)
     }));
+    settings.on_set_result_limit(emit_event!(state, |limit| {
+        UiEvent::SettingsSetResultLimit(limit.max(1) as usize)
+    }));
+    settings.on_set_section_limit(emit_event!(state, |limit| {
+        UiEvent::SettingsSetSectionLimit(limit.max(1) as usize)
+    }));
     settings.on_toggle_behavior(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleBehavior {
             key: key.to_string(),
@@ -2394,6 +2418,12 @@ fn wire_settings_callbacks(
             delta,
         }
     }));
+    settings.on_move_match_priority(emit_event!(state, |id, delta| {
+        UiEvent::SettingsMoveMatchPriority {
+            id: id.to_string(),
+            delta,
+        }
+    }));
     settings.on_set_scope_hotkey(emit_event!(state, |id, spec| {
         UiEvent::SettingsSetScopeHotkey {
             id: id.to_string(),
@@ -2447,6 +2477,8 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     settings.set_suggest_files(snapshot.suggestions.recent_files);
     settings.set_suggest_clipboard(snapshot.suggestions.clipboard);
     settings.set_suggestion_limit(snapshot.suggestions.limit as i32);
+    settings.set_result_limit(snapshot.result_limit as i32);
+    settings.set_section_limit(snapshot.section_limit as i32);
     settings.set_single_click_open(snapshot.single_click_open);
     settings.set_hide_on_focus_lost(snapshot.hide_on_focus_lost);
     settings.set_preserve_session(snapshot.preserve_session);
@@ -2601,6 +2633,17 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
         .collect::<Vec<_>>();
     settings.set_scopes(ModelRc::new(VecModel::from(scope_rows)));
 
+    let priority_rows = snapshot
+        .match_priority
+        .into_iter()
+        .map(|priority| SettingsPriorityRow {
+            id: priority.id.into(),
+            label: priority.label.into(),
+            description: priority.description.into(),
+        })
+        .collect::<Vec<_>>();
+    settings.set_match_priority(ModelRc::new(VecModel::from(priority_rows)));
+
     let quicklink_rows = snapshot
         .quicklinks
         .into_iter()
@@ -2614,16 +2657,19 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
 }
 
 fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
-    let (selected, selected_index, offset_y) = {
+    let (selected, selected_index, offset_y, selection_at_first) = {
         let rows = state.rows.borrow();
+        let first_selectable = rows.items.iter().position(|item| !item.is_header);
         (
             rows.selected_item().cloned(),
             rows.selected_index.map_or(-1, |index| index as i32),
             rows.selected_offset_y(),
+            rows.selected_index.is_some() && rows.selected_index == first_selectable,
         )
     };
     ui.set_selected_index(selected_index);
     ui.set_selected_offset_y(offset_y);
+    ui.set_selection_at_first(selection_at_first);
     if let Some(selected) = selected {
         ui.set_has_selection(true);
         ui.set_selected_title(selected.title.into());
@@ -2859,6 +2905,54 @@ mod tests {
     }
 
     #[test]
+    fn refocusing_the_search_box_does_not_reset_the_cursor() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.invoke_set_query_with_cursor("pi".into(), 1);
+        assert_eq!(ui.get_query_cursor_byte_offset(), 1);
+
+        ui.invoke_focus_search();
+
+        assert_eq!(ui.get_query_text().as_str(), "pi");
+        assert_eq!(ui.get_query_cursor_byte_offset(), 1);
+    }
+
+    #[test]
+    fn arrow_keys_walk_input_scope_tabs_and_back() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![SearchScopeChip {
+            key: "all".into(),
+            label: "all".into(),
+            count: 3,
+            active: true,
+        }])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![SearchScopeChip {
+            key: "files:folders".into(),
+            label: "folders".into(),
+            count: 1,
+            active: true,
+        }])));
+        ui.invoke_focus_search();
+        assert_eq!(ui.get_nav_zone(), 0);
+
+        let dispatch = |key: slint::platform::Key| {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+        };
+
+        dispatch(slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+        dispatch(slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch(slint::platform::Key::UpArrow);
+        assert_eq!(ui.get_nav_zone(), 0);
+    }
+
+    #[test]
     fn backspace_on_empty_tool_argument_requests_token_dismissal() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
@@ -3011,6 +3105,9 @@ mod tests {
                     clipboard: false,
                     limit: 8,
                 },
+                result_limit: 20,
+                section_limit: 5,
+                match_priority: vec![],
                 single_click_open: true,
                 hide_on_focus_lost: false,
                 preserve_session: true,
@@ -3110,6 +3207,8 @@ mod tests {
             },
         );
         assert_eq!(settings.get_suggestion_limit(), 8);
+        assert_eq!(settings.get_result_limit(), 20);
+        assert_eq!(settings.get_section_limit(), 5);
         assert_eq!(settings.get_functional_plugins_count(), 1);
         assert_eq!(settings.get_current_hotkey().as_str(), "Ctrl+Shift+Space");
         assert_eq!(settings.get_plugins().row_count(), 1);

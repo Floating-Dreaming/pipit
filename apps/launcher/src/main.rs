@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod benchmark;
 mod calculator;
 mod cli;
@@ -28,6 +30,7 @@ mod windows_metrics;
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     env,
     error::Error,
     path::{Path, PathBuf},
@@ -53,8 +56,9 @@ use pipit_platform_windows::{GlobalHotkey, GlobalHotkeySet, HotkeySpec};
 use pipit_ui::{
     LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
     PageActionItem, PageDiffLineItem, PageRowItem, SettingsInstalledPluginItem, SettingsPluginItem,
-    SettingsPluginSettingItem, SettingsQuickLinkItem, SettingsScopeItem, SettingsSnapshot,
-    SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState, UiAction, UiEvent,
+    SettingsPluginSettingItem, SettingsPriorityItem, SettingsQuickLinkItem, SettingsScopeItem,
+    SettingsSnapshot, SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState,
+    UiAction, UiEvent,
 };
 use plugins::{BuiltinPluginId, builtin_plugins};
 use quicklinks::QuickLink;
@@ -82,6 +86,8 @@ struct AppState {
     scope_registry: scopes::ScopeRegistry,
     active_scope_id: String,
     visible_primary_scope_ids: Vec<String>,
+    visible_sub_scope_ids: Vec<String>,
+    more_scopes: HashMap<u64, String>,
     action_options: Vec<ActionOption>,
     query: String,
     active_tool: Option<ToolQueryContext>,
@@ -382,6 +388,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         scope_registry: initial_scopes,
         active_scope_id: "all".to_owned(),
         visible_primary_scope_ids: Vec::new(),
+        visible_sub_scope_ids: Vec::new(),
+        more_scopes: HashMap::new(),
         action_options: Vec::new(),
         query: initial_query,
         active_tool: None,
@@ -960,10 +968,11 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let selected_key = Some(placeholder.item.id);
                 state.selected_key = selected_key;
                 state.current_results = vec![placeholder];
+                state.more_scopes.clear();
                 let count_overrides = scope_count_overrides(&state, &needle, None);
                 let primary_chips = state.scope_registry.primary_chips_with_overrides(
                     &state.full_results,
-                    "files",
+                    "files:content",
                     &count_overrides,
                     state.settings.hide_empty_tabs,
                 );
@@ -971,16 +980,17 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     primary_chips.iter().map(|c| c.key.clone()).collect();
                 let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
                     &state.full_results,
-                    "files",
+                    "files:content",
                     &count_overrides,
                     state.settings.hide_empty_tabs,
                 );
+                state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
                 let scope_placeholder = state
                     .scope_registry
-                    .get("files")
+                    .get("files:content")
                     .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
                     .to_owned();
-                let active_label = "文件".to_owned();
+                let active_label = state.scope_registry.display_label("files:content");
                 let too_short = needle.chars().count() < 2;
                 let files_handle = view.files_handle();
                 if !too_short && state.settings.plugins.files {
@@ -1005,7 +1015,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let selected_key = first_selectable_key(&rows);
             state.selected_key = selected_key;
             state.current_results = current_results;
-            if resolved.scope_id == "files"
+            if scope_needs_content_scan(&resolved.scope_id)
                 && state.settings.plugins.files
                 && resolved.effective_query.chars().count() >= 2
             {
@@ -1066,9 +1076,17 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let action = {
+            let browse_target = {
                 let mut state = state.borrow_mut();
                 state.selected_key = Some(key);
+                state.more_scopes.get(&key).cloned()
+            };
+            if let Some(scope_key) = browse_target {
+                select_scope(&view, state, &scope_key);
+                return;
+            }
+            let action = {
+                let state = state.borrow();
                 state
                     .current_results
                     .iter()
@@ -1120,85 +1138,19 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            dismiss_active_tool(&view, state);
-            let normalized = {
-                let mut state_ref = state.borrow_mut();
-                let target = state_ref.scope_registry.normalize_scope_id(&scope_key);
-                // If an inline keyword triggered a scope and user clicked a chip, strip the keyword.
-                let resolved = state_ref
-                    .scope_registry
-                    .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
-                if resolved.inline_triggered {
-                    state_ref.query = resolved.effective_query;
-                }
-                state_ref.active_scope_id = target.clone();
-                target
-            };
-            state.borrow().content_cancel.store(true, Ordering::Relaxed);
-            let query = state.borrow().query.clone();
-            view.set_query(&query);
-            refresh_current_view_cached(&view, state, true);
-            if normalized == "files" && query.trim().chars().count() >= 2 {
-                let mut state_ref = state.borrow_mut();
-                if state_ref.settings.plugins.files {
-                    let needle = state_ref
-                        .scope_registry
-                        .parse_scoped_query(&query, "files")
-                        .effective_query;
-                    if needle.chars().count() >= 2 {
-                        let next_gen =
-                            state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        state_ref.content_cancel = Arc::clone(&cancel_flag);
-                        spawn_content_search_worker(
-                            view.files_handle(),
-                            next_gen,
-                            cancel_flag,
-                            needle,
-                        );
-                    }
-                }
-            }
+            select_scope(&view, state, &scope_key);
         }
         UiEvent::CycleScope(delta) => {
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            dismiss_active_tool(&view, state);
-            let next_scope = {
-                let mut state_ref = state.borrow_mut();
-                let next = state_ref.scope_registry.cycle_visible_scope(
-                    &state_ref.visible_primary_scope_ids,
-                    &state_ref.active_scope_id,
-                    delta as isize,
-                );
-                state_ref.active_scope_id = next.clone();
-                next
+            cycle_visible_scope(&view, state, false, delta);
+        }
+        UiEvent::CyclePrimaryScope(delta) => {
+            let Some(view) = weak_view.upgrade() else {
+                return;
             };
-            state.borrow().content_cancel.store(true, Ordering::Relaxed);
-            refresh_current_view_cached(&view, state, true);
-            if next_scope == "files" {
-                let mut state_ref = state.borrow_mut();
-                let query = state_ref.query.clone();
-                if state_ref.settings.plugins.files {
-                    let needle = state_ref
-                        .scope_registry
-                        .parse_scoped_query(&query, "files")
-                        .effective_query;
-                    if needle.chars().count() >= 2 {
-                        let next_gen =
-                            state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        state_ref.content_cancel = Arc::clone(&cancel_flag);
-                        spawn_content_search_worker(
-                            view.files_handle(),
-                            next_gen,
-                            cancel_flag,
-                            needle,
-                        );
-                    }
-                }
-            }
+            cycle_visible_scope(&view, state, true, delta);
         }
         UiEvent::ToolTokenDismissed => {
             let Some(view) = weak_view.upgrade() else {
@@ -1550,10 +1502,15 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
                 let explicit_content =
                     content_search::parse_content_query(&state_ref.query).map(str::to_owned);
-                let in_files_scope = resolved.scope_id == "files";
+                let in_files_scope = scope_needs_content_scan(&resolved.scope_id);
                 if explicit_content.is_none() && !in_files_scope {
                     return;
                 }
+                let active_scope_id = if explicit_content.is_some() {
+                    "files:content"
+                } else {
+                    resolved.scope_id.as_str()
+                };
                 let hit_count = hits.len();
                 let content_results = hits
                     .into_iter()
@@ -1585,10 +1542,12 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let needle = explicit_content
                     .clone()
                     .unwrap_or_else(|| resolved.effective_query.clone());
-                let count_overrides = scope_count_overrides(&state_ref, &needle, None);
+                let scoped_override = (active_scope_id == "files:content")
+                    .then_some(("files:content", content_results.len()));
+                let count_overrides = scope_count_overrides(&state_ref, &needle, scoped_override);
                 let primary_chips = state_ref.scope_registry.primary_chips_with_overrides(
                     &state_ref.full_results,
-                    "files",
+                    active_scope_id,
                     &count_overrides,
                     state_ref.settings.hide_empty_tabs,
                 );
@@ -1596,20 +1555,18 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     primary_chips.iter().map(|c| c.key.clone()).collect();
                 let sub_chips = state_ref.scope_registry.sub_scope_chips_with_overrides(
                     &state_ref.full_results,
-                    "files",
+                    active_scope_id,
                     &count_overrides,
                     state_ref.settings.hide_empty_tabs,
                 );
+                state_ref.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
                 let scope_placeholder = state_ref
                     .scope_registry
-                    .get("files")
+                    .get(active_scope_id)
                     .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
                     .to_owned();
-                let active_label = if explicit_content.is_some()
-                    || state_ref.active_scope_id == "files"
-                    || resolved.inline_triggered
-                {
-                    "文件".to_owned()
+                let active_label = if explicit_content.is_some() || active_scope_id != "all" {
+                    state_ref.scope_registry.display_label(active_scope_id)
                 } else {
                     String::new()
                 };
@@ -1635,6 +1592,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         secondary_actions: Vec::new(),
                     };
                     state_ref.current_results = vec![placeholder];
+                    state_ref.more_scopes.clear();
                     state_ref.selected_key = Some(item.id);
                     (
                         vec![item],
@@ -1646,19 +1604,27 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         scope_placeholder,
                     )
                 } else {
-                    let merged = if explicit_content.is_some() {
-                        content_results
-                    } else {
-                        let mut combined = state_ref
-                            .scope_registry
-                            .filter_results(&state_ref.full_results, "files");
-                        combined.extend(content_results);
-                        combined
-                    };
-                    let rows = rows_for_results(&merged, &state_ref.query, 10);
+                    let mut merged =
+                        if explicit_content.is_some() || active_scope_id == "files:content" {
+                            content_results
+                        } else {
+                            let mut combined = state_ref
+                                .scope_registry
+                                .filter_results(&state_ref.full_results, "files");
+                            combined.extend(content_results);
+                            combined
+                        };
+                    merged.truncate(state_ref.settings.results.limit);
+                    let (rows, more_scopes) = rows_for_search_results(
+                        &merged,
+                        &state_ref.settings,
+                        &state_ref.scope_registry,
+                        active_scope_id,
+                    );
                     let selected = first_selectable_key(&rows);
                     let merged_len = merged.len();
                     state_ref.current_results = merged;
+                    state_ref.more_scopes = more_scopes;
                     state_ref.selected_key = selected;
                     let status = if explicit_content.is_some() {
                         format!("文件内容搜索 · 找到 {hit_count} 个文件")
@@ -1703,6 +1669,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state_ref.query.clear();
                 state_ref.active_scope_id = "all".to_owned();
                 state_ref.visible_primary_scope_ids.clear();
+                state_ref.visible_sub_scope_ids.clear();
                 state_ref.full_results.clear();
                 state_ref.full_results.shrink_to_fit();
                 state_ref.full_results_query.clear();
@@ -1846,6 +1813,30 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         settings::MAX_SUGGESTION_LIMIT,
                     );
                     save_settings_with_feedback(&view, &state_ref.settings, "建议数量已更新");
+                }
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsSetResultLimit(limit) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.results.limit =
+                        limit.clamp(settings::MIN_RESULT_LIMIT, settings::MAX_RESULT_LIMIT);
+                    save_settings_with_feedback(&view, &state_ref.settings, "搜索结果数量已更新");
+                }
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
+        UiEvent::SettingsSetSectionLimit(limit) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.results.section_limit =
+                        limit.clamp(settings::MIN_SECTION_LIMIT, settings::MAX_SECTION_LIMIT);
+                    save_settings_with_feedback(&view, &state_ref.settings, "分类预览数量已更新");
                 }
                 refresh_current_view(&view, state);
                 view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -2433,6 +2424,32 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 }
             }
         }
+        UiEvent::SettingsMoveMatchPriority { id, delta } => {
+            if let Some(view) = weak_view.upgrade() {
+                let moved = {
+                    let mut state_ref = state.borrow_mut();
+                    let priority = &mut state_ref.settings.match_priority;
+                    let Some(position) = priority
+                        .iter()
+                        .position(|rule| rule.as_str().eq_ignore_ascii_case(&id))
+                    else {
+                        return;
+                    };
+                    let target = position as isize + delta as isize;
+                    if target < 0 || target as usize >= priority.len() || delta == 0 {
+                        false
+                    } else {
+                        priority.swap(position, target as usize);
+                        save_settings_with_feedback(&view, &state_ref.settings, "匹配优先级已调整");
+                        true
+                    }
+                };
+                if moved {
+                    refresh_current_view(&view, state);
+                    view.update_settings(build_settings_snapshot(&state.borrow()));
+                }
+            }
+        }
         UiEvent::SettingsSetScopeHotkey { id, spec } => {
             if let Some(view) = weak_view.upgrade() {
                 let trimmed = spec.trim();
@@ -2787,6 +2804,97 @@ fn rows_for_results_with_home(
         rows.extend(items);
     }
     rows
+}
+
+fn rows_for_search_results(
+    results: &[SearchResult],
+    settings: &AppSettings,
+    registry: &scopes::ScopeRegistry,
+    active_scope_id: &str,
+) -> (Vec<LauncherItem>, HashMap<u64, String>) {
+    let grouped = rows_for_results_with_home(results, settings.suggestions.limit, false);
+    let preview_limit = settings.results.section_limit;
+    let hide_section_headers = !results.is_empty()
+        && registry.get(active_scope_id).is_some_and(|scope| {
+            scope.parent_id.is_some() && registry.children_of(active_scope_id).is_empty()
+        })
+        && results
+            .iter()
+            .all(|result| registry.scope_for_group(&result.item.group) == Some(active_scope_id));
+    let mut rows = Vec::with_capacity(grouped.len() + 4);
+    let mut more_scopes = HashMap::new();
+    let mut index = 0usize;
+    let mut more_index = 0u64;
+    while index < grouped.len() {
+        if !grouped[index].is_header {
+            rows.push(grouped[index].clone());
+            index += 1;
+            continue;
+        }
+        let mut header = grouped[index].clone();
+        index += 1;
+        let section_start = index;
+        while index < grouped.len() && !grouped[index].is_header {
+            index += 1;
+        }
+        let items = &grouped[section_start..index];
+        if items
+            .iter()
+            .any(|item| item.group == "文件" || item.group == "路径")
+        {
+            header.title = if active_scope_id.starts_with("files") {
+                "名称".to_owned()
+            } else {
+                "文件名称".to_owned()
+            };
+        } else if items.iter().any(|item| item.group == "文件内容") {
+            header.title = if active_scope_id.starts_with("files") {
+                "内容".to_owned()
+            } else {
+                "文件内容".to_owned()
+            };
+        }
+        let target_scope = items
+            .iter()
+            .find_map(|item| registry.scope_for_group(&item.group))
+            .map(str::to_owned);
+        let should_preview = target_scope
+            .as_deref()
+            .is_some_and(|target| target != active_scope_id);
+        let shown = if should_preview {
+            items.len().min(preview_limit)
+        } else {
+            items.len()
+        };
+        if !hide_section_headers {
+            rows.push(header);
+        }
+        rows.extend(items.iter().take(shown).cloned());
+        if shown < items.len()
+            && let Some(target) = target_scope
+        {
+            let id = u64::MAX - 100_000 - more_index;
+            more_index += 1;
+            rows.push(LauncherItem {
+                id,
+                title: "查看全部".to_owned(),
+                subtitle: String::new(),
+                description: format!(
+                    "进入 {} 查看这一类的全部结果",
+                    registry.display_label(&target)
+                ),
+                group: registry.display_label(&target),
+                icon_text: "›".to_owned(),
+                icon_kind: "search".to_owned(),
+                accent: 4,
+                shortcut: "Enter".to_owned(),
+                icon: None,
+                is_header: false,
+            });
+            more_scopes.insert(id, target);
+        }
+    }
+    (rows, more_scopes)
 }
 
 fn section_index_for_group(group: &str) -> usize {
@@ -5528,6 +5636,7 @@ fn scope_count_overrides(
             .scope_registry
             .count_for_scope(&state.full_results, "files");
         overrides.push(("files", base_files + state.content_hit_count));
+        overrides.push(("files:content", state.content_hit_count));
         overrides.push(("all", state.full_results.len() + state.content_hit_count));
     }
     if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
@@ -5578,9 +5687,11 @@ fn compute_scoped_view(
         );
         state.full_results = all_results.clone();
         state.full_results_query.clear();
+        state.more_scopes.clear();
         state.content_hit_count = 0;
         state.content_hits.clear();
         state.visible_primary_scope_ids.clear();
+        state.visible_sub_scope_ids.clear();
         return (
             all_rows,
             all_results,
@@ -5631,11 +5742,20 @@ fn compute_scoped_view(
         );
         let count = results.len();
         (results, Some(("clipboard", count)))
-    } else if resolved.scope_id == "files" && !state.content_hits.is_empty() {
-        let mut combined = state.scope_registry.filter_results(&base_results, "files");
+    } else if resolved.scope_id == "files" || resolved.scope_id == "files:content" {
+        let mut combined = if resolved.scope_id == "files:content" {
+            Vec::new()
+        } else {
+            state.scope_registry.filter_results(&base_results, "files")
+        };
         combined.extend(state.content_hits.clone());
         let count = combined.len();
-        (combined, Some(("files", count)))
+        let scope_id = if resolved.scope_id == "files:content" {
+            "files:content"
+        } else {
+            "files"
+        };
+        (combined, Some((scope_id, count)))
     } else {
         (
             state
@@ -5747,16 +5867,24 @@ fn compute_scoped_view(
         &count_overrides,
         state.settings.hide_empty_tabs,
     );
+    state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
     let scope_desc = state.scope_registry.get(&resolved.scope_id);
     let active_label = if resolved.scope_id != "all" {
-        scope_desc.map_or_else(String::new, |s| s.label.clone())
+        state.scope_registry.display_label(&resolved.scope_id)
     } else {
         String::new()
     };
     let scope_placeholder = scope_desc
         .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
         .to_owned();
-    let rows = rows_for_results_with_home(&filtered, state.settings.suggestions.limit, false);
+    filtered.truncate(state.settings.results.limit);
+    let (rows, more_scopes) = rows_for_search_results(
+        &filtered,
+        &state.settings,
+        &state.scope_registry,
+        &resolved.scope_id,
+    );
+    state.more_scopes = more_scopes;
     (
         rows,
         filtered,
@@ -5993,6 +6121,98 @@ fn push_perf_snapshot(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
         state_ref.perf.capture_snapshot(counts)
     };
     view.update_perf_monitor(snapshot);
+}
+
+fn cycle_visible_scope(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    primary_only: bool,
+    delta: i32,
+) {
+    if delta == 0 {
+        return;
+    }
+    dismiss_active_tool(view, state);
+    let next_scope = {
+        let state_ref = state.borrow();
+        let visible_ids = if primary_only || state_ref.visible_sub_scope_ids.is_empty() {
+            &state_ref.visible_primary_scope_ids
+        } else {
+            &state_ref.visible_sub_scope_ids
+        };
+        state_ref.scope_registry.cycle_visible_scope(
+            visible_ids,
+            &state_ref.active_scope_id,
+            delta as isize,
+        )
+    };
+    {
+        let mut state_ref = state.borrow_mut();
+        state_ref.active_scope_id = next_scope.clone();
+        state_ref.content_cancel.store(true, Ordering::Relaxed);
+    }
+    refresh_current_view_cached(view, state, true);
+    ensure_content_scan_for_scope(view, state, &next_scope);
+}
+
+fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, scope_key: &str) {
+    dismiss_active_tool(view, state);
+    let (normalized, replaced_query, needle) = {
+        let mut state_ref = state.borrow_mut();
+        let target = state_ref.scope_registry.normalize_scope_id(scope_key);
+        let resolved = state_ref
+            .scope_registry
+            .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
+        let replaced_query = resolved.inline_triggered;
+        if replaced_query {
+            state_ref.query = resolved.effective_query;
+            state_ref.content_cancel.store(true, Ordering::Relaxed);
+            state_ref.content_hit_count = 0;
+            state_ref.content_hits.clear();
+        }
+        state_ref.active_scope_id = target.clone();
+        let needle = state_ref.query.trim().to_owned();
+        (target, replaced_query, needle)
+    };
+    if replaced_query {
+        view.set_query(&needle);
+    } else {
+        view.focus_search();
+    }
+    refresh_current_view_cached(view, state, true);
+    ensure_content_scan_for_scope(view, state, &normalized);
+}
+
+fn ensure_content_scan_for_scope(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    scope_id: &str,
+) {
+    if !scope_needs_content_scan(scope_id) {
+        return;
+    }
+    let needle = {
+        let state_ref = state.borrow();
+        if !state_ref.settings.plugins.files || !state_ref.content_hits.is_empty() {
+            return;
+        }
+        state_ref
+            .scope_registry
+            .parse_scoped_query(&state_ref.query, scope_id)
+            .effective_query
+    };
+    if needle.chars().count() < 2 {
+        return;
+    }
+    let mut state_ref = state.borrow_mut();
+    let next_gen = state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state_ref.content_cancel = Arc::clone(&cancel_flag);
+    spawn_content_search_worker(view.files_handle(), next_gen, cancel_flag, needle);
+}
+
+fn scope_needs_content_scan(scope_id: &str) -> bool {
+    scope_id == "files" || scope_id == "files:content"
 }
 
 fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
@@ -6317,6 +6537,18 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             clipboard: state.settings.suggestions.clipboard,
             limit: state.settings.suggestions.limit,
         },
+        result_limit: state.settings.results.limit,
+        section_limit: state.settings.results.section_limit,
+        match_priority: state
+            .settings
+            .match_priority
+            .iter()
+            .map(|rule| SettingsPriorityItem {
+                id: rule.as_str().to_owned(),
+                label: rule.label().to_owned(),
+                description: rule.description().to_owned(),
+            })
+            .collect(),
         single_click_open: state.settings.single_click_open,
         hide_on_focus_lost: state.settings.hide_on_focus_lost,
         preserve_session: state.settings.preserve_session,
@@ -7239,6 +7471,58 @@ mod tests {
         assert_eq!(rows[header_index].title, "软件设置");
         assert_eq!(rows.len() - header_index - 1, 1);
         assert_eq!(rows[header_index + 1].title, "Pipit 设置");
+    }
+
+    #[test]
+    fn grouped_results_preview_each_file_section_and_add_navigation_rows() {
+        let mut results = Vec::new();
+        for (id, group, prefix) in [
+            (100u64, "文件夹", "folder"),
+            (200u64, "文件", "name"),
+            (300u64, "应用", "app"),
+        ] {
+            let count = if group == "应用" { 4 } else { 7 };
+            for index in 0..count {
+                let mut result = result(Action::Launch("demo.exe"), &format!("{prefix}-{index}"));
+                result.item.id = id + index as u64;
+                result.item.group = group.to_owned();
+                results.push(result);
+            }
+        }
+        let mut settings = crate::settings::AppSettings::default();
+        settings.results.section_limit = 3;
+        let registry = crate::scopes::ScopeRegistry::default();
+        let (rows, more) = super::rows_for_search_results(&results, &settings, &registry, "all");
+
+        assert_eq!(more.len(), 3);
+        assert!(more.values().any(|scope| scope == "files:folders"));
+        assert!(more.values().any(|scope| scope == "files:names"));
+        assert!(more.values().any(|scope| scope == "apps"));
+        let more_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| more.contains_key(&row.id))
+            .collect();
+        assert_eq!(more_rows.len(), 3);
+        assert!(
+            more_rows
+                .iter()
+                .all(|row| row.title.starts_with("查看全部"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.is_header && row.title == "文件名称")
+        );
+
+        let focused: Vec<_> = results
+            .iter()
+            .filter(|result| result.item.group == "文件")
+            .cloned()
+            .collect();
+        let (rows, more) =
+            super::rows_for_search_results(&focused, &settings, &registry, "files:names");
+        assert!(more.is_empty());
+        assert_eq!(rows.iter().filter(|row| !row.is_header).count(), 7);
+        assert!(rows.iter().all(|row| !row.is_header));
     }
 
     #[test]

@@ -4,6 +4,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use pipit_catalog::SearchText;
+
 use crate::file_index;
 
 const MAX_DEPTH: usize = 5;
@@ -152,7 +154,7 @@ fn find_in_file(path: &Path, needle_lower: &str) -> Option<(usize, String)> {
     }
     let text = String::from_utf8_lossy(&bytes);
     for (index, line) in text.lines().enumerate() {
-        if line.to_lowercase().contains(needle_lower) {
+        if line_matches(line, needle_lower) {
             let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
             let snippet = if compact.chars().count() > MAX_SNIPPET_CHARS {
                 let mut truncated = compact
@@ -168,6 +170,28 @@ fn find_in_file(path: &Path, needle_lower: &str) -> Option<(usize, String)> {
         }
     }
     None
+}
+
+fn line_matches(line: &str, needle: &str) -> bool {
+    let terms = needle
+        .split_whitespace()
+        .filter(|term| !term.is_empty())
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    let mut indexed = None;
+    for term in terms {
+        if lower.contains(term) {
+            continue;
+        }
+        let search = indexed.get_or_insert_with(|| SearchText::from_text(line));
+        if !search.matches_term(term) {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_text_extension(path: &Path) -> bool {
@@ -227,7 +251,9 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{find_in_file, is_text_extension, parse_content_query, search_directory};
+    use super::{
+        find_in_file, is_text_extension, line_matches, parse_content_query, search_directory,
+    };
 
     #[test]
     fn parses_content_search_prefixes() {
@@ -272,5 +298,19 @@ mod tests {
         assert_eq!(hits[0].line_number, 2);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn content_matching_uses_the_same_name_rules() {
+        let line = "Clash Verge 会记录微信视频的调试信息";
+        assert!(line_matches(line, "cl"));
+        assert!(line_matches(line, "ver"));
+        assert!(line_matches(line, "cv"));
+        assert!(!line_matches(line, "ch"));
+        assert!(line_matches(line, "weixin"));
+        assert!(line_matches(line, "wx"));
+        assert!(line_matches(line, "shipin"));
+        assert!(line_matches(line, "cl wx"));
+        assert!(!line_matches(line, "cl zz"));
     }
 }

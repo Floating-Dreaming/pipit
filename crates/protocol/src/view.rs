@@ -186,6 +186,13 @@ pub struct SettingsScopeItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsPriorityItem {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsQuickLinkItem {
     pub keyword: String,
     pub title: String,
@@ -348,6 +355,9 @@ pub struct SettingsSnapshot {
     pub active_theme: String,
     pub themes: Vec<SettingsThemeItem>,
     pub suggestions: SettingsSuggestionsState,
+    pub result_limit: usize,
+    pub section_limit: usize,
+    pub match_priority: Vec<SettingsPriorityItem>,
     pub single_click_open: bool,
     pub hide_on_focus_lost: bool,
     pub preserve_session: bool,

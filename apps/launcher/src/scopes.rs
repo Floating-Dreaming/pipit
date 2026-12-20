@@ -206,6 +206,44 @@ impl ScopeRegistry {
                 provider: ScopeProvider::Groups(&["网页", "快捷链接"]),
             },
         ];
+        scopes.extend([
+            ScopeDescriptor {
+                id: "files:folders".to_owned(),
+                label: "文件夹".to_owned(),
+                parent_id: Some("files".to_owned()),
+                keywords: vec_owned(&["folders", "folder-name"]),
+                placeholder: "按文件夹名称搜索……".to_owned(),
+                icon_kind: "folder".to_owned(),
+                icon_accent: 2,
+                pinned: false,
+                source: ScopeSource::Core,
+                provider: ScopeProvider::Groups(&["文件夹"]),
+            },
+            ScopeDescriptor {
+                id: "files:names".to_owned(),
+                label: "名称".to_owned(),
+                parent_id: Some("files".to_owned()),
+                keywords: vec_owned(&["filename", "name", "名称"]),
+                placeholder: "按文件或文件夹名称搜索……".to_owned(),
+                icon_kind: "file".to_owned(),
+                icon_accent: 2,
+                pinned: false,
+                source: ScopeSource::Core,
+                provider: ScopeProvider::Groups(&["文件", "路径"]),
+            },
+            ScopeDescriptor {
+                id: "files:content".to_owned(),
+                label: "内容".to_owned(),
+                parent_id: Some("files".to_owned()),
+                keywords: vec_owned(&["content", "内容"]),
+                placeholder: "搜索文本文件内容……".to_owned(),
+                icon_kind: "content".to_owned(),
+                icon_accent: 2,
+                pinned: false,
+                source: ScopeSource::Core,
+                provider: ScopeProvider::Groups(&["文件内容"]),
+            },
+        ]);
 
         let mut resolved_cache = HashMap::new();
         for installed in installed_plugins {
@@ -341,7 +379,8 @@ impl ScopeRegistry {
 
     pub fn normalize_scope_id(&self, id: &str) -> String {
         let mapped = match id {
-            "folders" | "content" => "files",
+            "folders" => "files:folders",
+            "content" => "files:content",
             "windows" | "processes" | "settings" | "pipit_settings" => "system",
             "commands" | "devtools" => "tools",
             other => other,
@@ -414,12 +453,59 @@ impl ScopeRegistry {
     }
 
     pub fn active_ancestor_id<'a>(&'a self, active_scope_id: &'a str) -> Option<&'a str> {
-        let scope = self.get(active_scope_id)?;
-        if let Some(ref parent) = scope.parent_id {
-            Some(parent.as_str())
-        } else {
-            Some(scope.id.as_str())
+        let mut current = self.get(active_scope_id)?;
+        for _ in 0..8 {
+            let Some(parent_id) = current.parent_id.as_deref() else {
+                return Some(current.id.as_str());
+            };
+            let Some(parent) = self.get(parent_id) else {
+                break;
+            };
+            current = parent;
         }
+        Some(current.id.as_str())
+    }
+
+    pub fn display_label(&self, scope_id: &str) -> String {
+        let Some(scope) = self.get(scope_id) else {
+            return String::new();
+        };
+        let mut labels = vec![scope.label.clone()];
+        let mut parent_id = scope.parent_id.as_deref();
+        for _ in 0..3 {
+            let Some(parent) = parent_id.and_then(|id| self.get(id)) else {
+                break;
+            };
+            labels.push(parent.label.clone());
+            parent_id = parent.parent_id.as_deref();
+        }
+        labels.reverse();
+        labels.join(" › ")
+    }
+
+    pub fn scope_for_group(&self, group: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.id != "all")
+            .filter(|scope| match &scope.provider {
+                ScopeProvider::Groups(groups) => groups.contains(&group),
+                _ => false,
+            })
+            .max_by_key(|scope| self.scope_depth(scope))
+            .map(|scope| scope.id.as_str())
+    }
+
+    fn scope_depth(&self, scope: &ScopeDescriptor) -> usize {
+        let mut depth = 0usize;
+        let mut parent_id = scope.parent_id.as_deref();
+        for _ in 0..8 {
+            let Some(parent) = parent_id.and_then(|id| self.get(id)) else {
+                break;
+            };
+            depth += 1;
+            parent_id = parent.parent_id.as_deref();
+        }
+        depth
     }
 
     #[cfg(test)]
@@ -498,9 +584,9 @@ impl ScopeRegistry {
             return Vec::new();
         };
 
-        let Some(parent) = self.get(root_parent_id) else {
+        if self.get(root_parent_id).is_none() {
             return Vec::new();
-        };
+        }
         let count_for = |id: &str| {
             count_overrides
                 .iter()
@@ -517,13 +603,7 @@ impl ScopeRegistry {
             return Vec::new();
         }
 
-        let mut chips = Vec::with_capacity(children.len() + 1);
-        chips.push(SearchScopeChipItem {
-            key: parent.id.clone(),
-            label: format!("全部 {}", parent.label),
-            count: count_for(&parent.id),
-            active: active_scope_id == parent.id,
-        });
+        let mut chips = Vec::with_capacity(children.len());
         for child in children {
             chips.push(SearchScopeChipItem {
                 key: child.id.clone(),
@@ -542,12 +622,20 @@ impl ScopeRegistry {
         delta: isize,
     ) -> String {
         if !visible_ids.is_empty() {
-            let pos = visible_ids
+            let current_pos = visible_ids
                 .iter()
                 .position(|k| k == current_id)
-                .unwrap_or(0) as isize;
+                .or_else(|| {
+                    self.active_ancestor_id(current_id)
+                        .and_then(|ancestor| visible_ids.iter().position(|key| key == ancestor))
+                });
+            let base = match current_pos {
+                Some(pos) => pos as isize,
+                None if delta < 0 => 0,
+                None => -1,
+            };
             let len = visible_ids.len() as isize;
-            let next = (pos + delta).rem_euclid(len) as usize;
+            let next = (base + delta).rem_euclid(len) as usize;
             return visible_ids[next].clone();
         }
         self.cycle_primary_scope(current_id, delta)
@@ -563,7 +651,8 @@ impl ScopeRegistry {
         if keys.is_empty() {
             return "all".to_owned();
         }
-        let pos = keys.iter().position(|&k| k == current_id).unwrap_or(0) as isize;
+        let current_key = self.active_ancestor_id(current_id).unwrap_or(current_id);
+        let pos = keys.iter().position(|&key| key == current_key).unwrap_or(0) as isize;
         let len = keys.len() as isize;
         let next = (pos + delta).rem_euclid(len) as usize;
         keys[next].to_owned()
@@ -834,16 +923,15 @@ value = codex:{query}
         assert!(reg.sub_scope_chips(&[], "apps").is_empty());
 
         let parent_subs = reg.sub_scope_chips(&[], "com.example.agent:agent");
-        assert_eq!(parent_subs.len(), 3);
-        assert_eq!(parent_subs[0].label, "全部 Agent 会话");
-        assert!(parent_subs[0].active);
-        assert_eq!(parent_subs[1].label, "OpenCode");
-        assert_eq!(parent_subs[2].label, "Codex");
+        assert_eq!(parent_subs.len(), 2);
+        assert_eq!(parent_subs[0].label, "OpenCode");
+        assert_eq!(parent_subs[1].label, "Codex");
+        assert!(parent_subs.iter().all(|chip| !chip.active));
 
         let child_subs = reg.sub_scope_chips(&[], "com.example.agent:opencode");
-        assert_eq!(child_subs.len(), 3);
-        assert!(!child_subs[0].active);
-        assert!(child_subs[1].active);
+        assert_eq!(child_subs.len(), 2);
+        assert!(child_subs[0].active);
+        assert!(!child_subs[1].active);
 
         let primary_unpinned = reg.primary_chips(&[], "all");
         assert!(
@@ -921,8 +1009,8 @@ value = {setting.prefix} {query}
         assert_eq!(reg.normalize_scope_id("windows"), "system");
         assert_eq!(reg.normalize_scope_id("processes"), "system");
         assert_eq!(reg.normalize_scope_id("pipit_settings"), "system");
-        assert_eq!(reg.normalize_scope_id("folders"), "files");
-        assert_eq!(reg.normalize_scope_id("content"), "files");
+        assert_eq!(reg.normalize_scope_id("folders"), "files:folders");
+        assert_eq!(reg.normalize_scope_id("content"), "files:content");
 
         let prefix = reg.parse_scoped_query("sz 显示", "all");
         assert_eq!(prefix.scope_id, "system");
@@ -1180,5 +1268,55 @@ value = {setting.prefix} {query}
             "overriding `apps` with `wj` should report a conflict with `files`"
         );
         assert!(reg.keyword_conflicts_summary().contains("wj"));
+    }
+
+    #[test]
+    fn visible_scope_cycle_wraps_and_resolves_parent_scope() {
+        let reg = ScopeRegistry::build(&[], &AppSettings::default());
+        let files_children: Vec<String> = reg
+            .sub_scope_chips(&[], "files")
+            .into_iter()
+            .map(|chip| chip.key)
+            .collect();
+        assert_eq!(
+            reg.cycle_visible_scope(&files_children, "files:names", 1),
+            "files:content"
+        );
+        assert_eq!(
+            reg.cycle_visible_scope(&files_children, "files:names", -1),
+            "files:folders"
+        );
+        assert_eq!(
+            reg.cycle_visible_scope(&files_children, "files", 1),
+            "files:folders"
+        );
+        assert_eq!(
+            reg.cycle_visible_scope(&files_children, "files:content", 1),
+            "files:folders"
+        );
+        assert_eq!(
+            reg.cycle_visible_scope(&files_children, "files", -1),
+            "files:content"
+        );
+    }
+
+    #[test]
+    fn file_children_have_clear_breadcrumbs_and_group_routes() {
+        let reg = ScopeRegistry::build(&[], &AppSettings::default());
+        let chips = reg.sub_scope_chips(&[], "files");
+        let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
+        assert_eq!(keys, vec!["files:folders", "files:names", "files:content"]);
+        let labels: Vec<&str> = chips.iter().map(|chip| chip.label.as_str()).collect();
+        assert_eq!(labels, vec!["文件夹", "名称", "内容"]);
+
+        assert_eq!(reg.display_label("files"), "文件");
+        assert_eq!(reg.display_label("files:folders"), "文件 › 文件夹");
+        assert_eq!(reg.display_label("files:names"), "文件 › 名称");
+        assert_eq!(reg.display_label("files:content"), "文件 › 内容");
+
+        assert_eq!(reg.scope_for_group("文件夹"), Some("files:folders"));
+        assert_eq!(reg.scope_for_group("文件"), Some("files:names"));
+        assert_eq!(reg.scope_for_group("路径"), Some("files:names"));
+        assert_eq!(reg.scope_for_group("文件内容"), Some("files:content"));
     }
 }
