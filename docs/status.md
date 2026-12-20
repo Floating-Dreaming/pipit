@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-**Pipit 0.2.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
+**Pipit 0.3.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
@@ -151,6 +151,16 @@
   - 工作区版本升至 `0.2.0`；GitHub Actions `Release package` run #5 在 `v0.2.0` 标签上完成格式检查、clippy、290 项测试、release 构建与发布，正式 Release 已发布。
   - 资产：`Pipit-v0.2.0-windows-x64.zip`（8,794,816 bytes，SHA-256 `abff50d5fa85d79bb3173dba2238b9dcb512d9c67e691a6fde513cd35cd0169f`）、`pipit.exe`（16,648,704 bytes，SHA-256 `0643ee2e743d465967c8189dbe58a173fdc32ce01d882746c76a39c11cd63e4b`）、`pipit-plugin-host.exe`（1,428,992 bytes，SHA-256 `438b9e14c04c553d0bffe186ea351eaff744fc7ef4e9b369f9bcf8090820dc8a`）与 `SHA256SUMS.txt`；zip 内同时包含 README、第三方声明、5 份许可证与插件规范/开发指南。
   - Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.2.0
+
+- ADR-0026 搜索排序、文件二级分类、结果预览与方向键四区导航（2026-12-20，**已构建并覆盖安装**）：
+  - 名称匹配规则拆分为可配置的 9 级优先序（`search.priority`，设置页支持上下移动）；严格分档排序修正 `profile_info` 排在 `pipit` 之前的问题；进程 `PID` 说明不再参与匹配；窗口与进程结果继续降档在可启动匹配之后。
+  - 拉丁名称支持连续片段与多词首字母（`Clash Verge` → `cl`/`ver`/`ge`/`cv`，不支持 `ch`）；中文名称支持全拼与拼音首字母，不匹配英文别名；文件内容搜索复用同一规则。
+  - 文件作用域拆分为 `文件夹 / 名称 / 内容` 三级路径（`文件 › 名称`）；移除二级分类“全部”胶囊并重做为轻量文字 Tab 加 accent 下划线；超出每类预览条数时显示“查看全部”行，点击或回车进入该分类查看全部结果并隐藏重复标题。
+  - 新增 `results.limit`（10/20/50，默认 50）与 `results.section_limit`（3/5/8/10，默认 5）；`suggestions.limit` 仅用于首页历史与建议。
+  - 方向键新增四区导航（输入框 / 一级分类 / 二级分类 / 结果）：`↓` 从输入框进入分类，`↑/↓` 往返并可从结果第一项回到输入框；`←/→` 在当前层级切换分类，`Tab`/`Shift+Tab` 切换一级分类；切换分类不再重写查询文本，保持光标位置。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（301 通过、0 失败）与 `cargo build --release -p pipit -p pipit-plugin-host` 全部通过。
+  - 本地 release：`pipit.exe` 16,755,712 bytes（SHA-256 `9e8f5a07d9e0703ee88aba8a78daf30dd1a8ba7ff6763582513c9124350709c6`）；`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `59fb1059e2b452af0056d25de21da4c31a0bc917f1375e1f8a728d2f659aa5cd`）；已通过 `tools/install.ps1 -SkipBuild -NoLaunch` 覆盖安装并核验哈希；`--hidden` 启动 3 秒采样私有内存 `26.00 MB`（低于 `35 MB` 门限）、工作集 `51.34 MB`。离屏预览目视复核二级分类文字 Tab 与下划线样式通过。
+  - release：v0.3.0 已打标签并由 GitHub Actions `Release package` 构建发布（资产哈希见下方记录）。
 
 ## 已知边界
 
