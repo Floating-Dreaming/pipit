@@ -160,7 +160,9 @@
   - 方向键新增四区导航（输入框 / 一级分类 / 二级分类 / 结果）：`↓` 从输入框进入分类，`↑/↓` 往返并可从结果第一项回到输入框；`←/→` 在当前层级切换分类，`Tab`/`Shift+Tab` 切换一级分类；切换分类不再重写查询文本，保持光标位置。
   - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --workspace`（301 通过、0 失败）与 `cargo build --release -p pipit -p pipit-plugin-host` 全部通过。
   - 本地 release：`pipit.exe` 16,755,712 bytes（SHA-256 `9e8f5a07d9e0703ee88aba8a78daf30dd1a8ba7ff6763582513c9124350709c6`）；`pipit-plugin-host.exe` 1,428,480 bytes（SHA-256 `59fb1059e2b452af0056d25de21da4c31a0bc917f1375e1f8a728d2f659aa5cd`）；已通过 `tools/install.ps1 -SkipBuild -NoLaunch` 覆盖安装并核验哈希；`--hidden` 启动 3 秒采样私有内存 `26.00 MB`（低于 `35 MB` 门限）、工作集 `51.34 MB`。离屏预览目视复核二级分类文字 Tab 与下划线样式通过。
-  - release：v0.3.0 已打标签并由 GitHub Actions `Release package` 构建发布（资产哈希见下方记录）。
+  - v0.3.0 GitHub Release 发布（2026-12-20）：GitHub Actions `Release package` 在 `v0.3.0` 标签上完成格式检查、clippy、301 项测试、release 构建与发布，正式 Release 已发布。
+  - 资产：`Pipit-v0.3.0-windows-x64.zip`（8,833,214 bytes，SHA-256 `6d96ce1e6e45a19d8d4f43364a5c25cd811f9592149ca935a45a1e3fb377edaf`）、`pipit.exe`（16,760,832 bytes，SHA-256 `b6f5f1b82d3fd97e1ab7dbbf63f2b3208dff1cc20c45b26958ce9487814d34ea`）、`pipit-plugin-host.exe`（1,428,992 bytes，SHA-256 `9ab629d0a120ac1d4e8e4050f4eccc3f4decd3106058a37085983c059ee6c999`）与 `SHA256SUMS.txt`（内容与上述三项一致）。
+  - Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.3.0
 
 ## 已知边界
 
