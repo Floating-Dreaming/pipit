@@ -25,7 +25,7 @@
 
 ## 当前阶段
 
-**Pipit 0.5.0 Windows x64 发布构建已完成：原生插件协议、首方插件独立包与 Agent 会话搜索已通过本地构建、测试和隔离安装验收，正在发布 GitHub Release。**
+**Pipit 0.5.0 已于 2026-12-22 发布到 GitHub Release（Windows x64，三个首方插件包）；`main` 上另有尚未发布的 macOS Apple Silicon 实验性支持、跨平台打包与 IDE 项目插件改动。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
@@ -35,7 +35,7 @@
 
 ## 本地 macOS ARM64 构建
 
-macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 Xcode 和 Rust 1.100.1 的 aarch64-apple-darwin 工具链。仓库根目录执行 `tools/build-macos.sh`，脚本优先选择 `target/toolchain/bin`，其次使用 rustup 的 stable 或 PATH 中的 Rust。输出为 `dist/Pipit.app` 和同目录的 ZIP，两个可执行文件均位于 `Contents/MacOS`。签名仅用于本机，未公证。
+macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 Xcode 和 Rust 1.100.1 的 aarch64-apple-darwin 工具链。仓库根目录执行 `tools/build-macos.sh`，脚本优先选择 `target/toolchain/bin`，其次沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 的 default/active 工具链（CI 安装并设为默认的 1.100.1，不再强制 stable）。输出为 `dist/Pipit.app` 和同目录的 ZIP，两个可执行文件均位于 `Contents/MacOS`。签名仅用于本机，未公证。
 
 双击打开，使用 Option + 空格呼出或隐藏。快捷键冲突时默认尝试 Control + Option + 空格，也可从菜单栏打开。Esc 隐藏，菜单栏可退出。Mac 上默认关闭失焦隐藏，以免启动时短暂的焦点切换导致窗口立即隐藏，可在设置中启用。搜索常用目录时可能出现 macOS 文件访问提示。可用 `~/Library/Application Support/Pipit/folders.txt` 添加搜索目录。
 
@@ -44,6 +44,7 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 剪贴板历史默认关闭，在「设置 → 插件 → 剪贴板历史」启用。只记录开启之后的新文本，最多 100 条、总计 512 KiB。默认退出清空。选择加密保存时，密钥保存在登录钥匙串，密文位于用户数据目录的 `clipboard.dat`。输入 `clip` 检索。
 - 输入「窗口管理」进入布局页。未授权时可以切换应用。分屏前先将应用放在固定位置，在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Pipit，再重新打开窗口页。已用独立测试窗口核对左右半屏、左上、右上、居中、最大化、还原。原生最小化与辅助功能按钮在本机的测试窗口都未使窗口最小化，暂未验证成功。
 - 应用图标通过 NSWorkspace 读取。应用扫描时为前 512 项生成图标，超出限制或无法读取时回退文字。文件选择、确认框、系统主题和进程指标已有本地实现。原生包只选择匹配当前 Rust target 的执行文件，不能运行 Windows 的 `plugin.exe`；电源命令及插件 HTTP 仍不支持。
+- 插件 `process_spawn` 在 macOS 可用：程序名先经插件权限白名单，再按 PATH/常见目录与 `/Applications`、`~/Applications` 的 `.app` 解析；带路径参数的 `.app` 启动走 `/usr/bin/open -a <bundle> <path...>`（`-` 开头 flag 经 `--args` 传），无参数桌面模式优先 `.app`，终端模式经 `osascript` 在 Terminal 中执行。macOS 真机与 CI 运行验证仍待完成。
 - 打包需要 Xcode 的 Swift 编译器。原生自测使用独立粘贴板与临时内存密钥，无需读取通用剪贴板或用户钥匙串。执行 `swiftc crates/platform-macos/swift/*.swift tools/test-macos.swift -o target/mac-checks && target/mac-checks`。
 
 下文记录上游 Windows 状态。
@@ -247,6 +248,11 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-22 审查修复（FIX-01，`d7dd34c`、`9e15f58`、`fab4b0d`、`1603b2f`，main 已合入，未发布）：
+  - `tools/build-macos.sh` 不再强制 `RUSTUP_TOOLCHAIN=stable`，沿用已设置的工具链或 rustup default/active（CI 为 1.100.1）。
+  - macOS 插件 `process_spawn` 补齐：`crates/platform-macos/src/plugin_launch.rs` 解析 PATH/常见目录与 `/Applications`、`~/Applications` 的 `.app`（含 `IntelliJ IDEA*.app` 有界扫描）；`.app` 项目路径以 `open -a <bundle> <path...>` 文档语义打开、flag 走 `--args`；无参数桌面启动优先 `.app`；终端模式经 `osascript` 在 Terminal 执行。Windows 行为不变。
+  - 发布边界：`docs/release-notes/v0.5.0.md` 恢复为已发布 tag 原文；post-v0.5.0 说明另存 `docs/release-notes/unreleased.md`；`release.yml` 去掉 `v0.5.0` 默认 tag；README 的 v0.5.0 段不再包含未发布的 macOS/ide-projects。
+  - 验证（Windows 主机，Rust 1.100.1）：`cargo fmt --all -- --check`、workspace Clippy、`cargo test --workspace --locked`（389 项）、`aarch64-apple-darwin` workspace Clippy 通过；`git diff v0.5.0 -- docs/release-notes/v0.5.0.md` 为空。真实 macOS 运行与 `macos-package.yml` 全流程仍待验证。
 - 2026-12-22 双平台安装包与 macOS CI：
   - 新增 `scripts/validate-first-party-plugins.sh`，在隔离 HOME 下执行四个原生包的 validate、install、smoke 和 uninstall；macOS 构建脚本在生成应用包前调用该验证。
   - `.github/workflows/macos-package.yml` 使用 `macos-latest` arm64 runner 产出并上传 macOS 包；签名仍为 `codesign -s -`，不满足 Gatekeeper 分发公证。
