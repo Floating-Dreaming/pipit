@@ -1,4 +1,4 @@
-//! Opt-in clipboard text monitoring via Win32 messages or NSPasteboard.changeCount.
+//! Opt-in clipboard text monitoring via Win32 messages.
 //!
 //! This module never writes to the clipboard and never logs or persists its
 //! contents. Applications must opt in before starting a watcher.
@@ -9,9 +9,6 @@ pub struct ClipboardText {
     pub sequence: u64,
     pub text: String,
 }
-
-#[cfg(target_os = "macos")]
-pub use crate::macos::{ClipboardWatcher, start};
 
 #[cfg(windows)]
 const CF_UNICODETEXT_FORMAT: u32 = 13;
@@ -577,7 +574,7 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{ClipboardWatcher, start};
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 mod stub {
     use super::ClipboardText;
 
@@ -592,7 +589,7 @@ mod stub {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub use stub::{ClipboardWatcher, start};
 
 #[cfg(test)]

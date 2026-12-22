@@ -1,0 +1,47 @@
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.ide-projects
+name = IDE 项目
+version = 0.1.0
+author = Pipit
+description = 搜索 VS Code 与 IntelliJ IDEA 的最近项目；回车打开，已打开时切换到对应窗口。
+icon = code
+runtime = native
+host_api = ^1
+
+[permissions]
+filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains
+process_spawn = code, code-insiders, codium, idea, idea64
+window_control = list, focus
+
+[setting.vscode_program]
+label = VS Code 启动命令
+description = 未找到已打开窗口时用于启动项目的命令。
+type = select
+options = code, code-insiders, codium
+default = code
+
+[setting.idea_program]
+label = IntelliJ IDEA 启动命令
+description = 未找到已打开窗口时用于启动项目的命令；Toolbox 安装需启用命令行启动器。
+type = select
+options = idea, idea64
+default = idea
+
+[scope.ide-projects]
+label = IDE 项目
+keywords = ide, ide projects, project, projects, vscode, idea, intellij, 项目, 工程, xm, gc
+pinned = true
+placeholder = 搜索 VS Code / IntelliJ IDEA 项目，回车打开或切换窗口
+
+[scope.vscode]
+label = VS Code
+parent = ide-projects
+keywords = vscode, vs code, code, vsc
+placeholder = 搜索 VS Code 最近项目
+
+[scope.idea]
+label = IntelliJ IDEA
+parent = ide-projects
+keywords = idea, intellij, ij
+placeholder = 搜索 IntelliJ IDEA 最近项目

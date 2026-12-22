@@ -1,10 +1,5 @@
-//! File icon extraction via Windows Shell or macOS NSWorkspace.
+//! File icon extraction via Windows Shell.
 
-use std::{
-    env,
-    io::Cursor,
-    path::{Path, PathBuf},
-};
 #[cfg(any(windows, test))]
 use std::{
     fs,
@@ -15,6 +10,10 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
+};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
 };
 
 #[cfg(any(windows, test))]
@@ -44,19 +43,7 @@ pub struct IconRaster {
 /// Keeping each raster/schema generation in its own directory means legacy
 /// files cannot consume the current generation's entry budget.
 pub fn icon_cache_dir() -> Option<PathBuf> {
-    let local_app_data = env::var_os("LOCALAPPDATA")?;
-    if local_app_data.is_empty() {
-        return None;
-    }
-    let base = PathBuf::from(local_app_data);
-    if !base.is_absolute() {
-        return None;
-    }
-    Some(
-        base.join("Pipit")
-            .join("icons")
-            .join(CACHE_SCHEMA_DIRECTORY),
-    )
+    pipit_platform_api::paths::current().map(|paths| paths.icon_cache_dir(CACHE_SCHEMA_DIRECTORY))
 }
 
 #[cfg(any(windows, test))]
@@ -280,9 +267,7 @@ pub fn extract_icon_raster(path: &Path) -> Result<IconRaster, String> {
     normalize_raster(raster)
 }
 
-#[cfg(target_os = "macos")]
-pub use crate::macos::extract_icon_raster;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub fn extract_icon_raster(_path: &Path) -> Result<IconRaster, String> {
     Err("icon extraction is only available on Windows".to_owned())
 }
@@ -617,6 +602,7 @@ fn open_new_temp_file(path: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     struct TestDirectory(PathBuf);
 

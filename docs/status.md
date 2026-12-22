@@ -1,10 +1,31 @@
 # 项目状态
 
+## 平台边界重构（已完成）
+
+- 新增 `pipit-platform-api` 与 `pipit-platform`。启动器和 UI 已不再直接依赖 `pipit-platform-windows`；配置、数据、缓存及插件目录统一经平台路径服务解析。
+- 平台入口增加运行期能力状态，热点键等动作在调用前检查当前适配器能力；Linux 适配器对未实现能力返回明确错误，不再复用 Windows 占位成功值。
+- 已移除固定 Windows 主机三元组的仓库级工具链文件；Windows 发布作业显式选择 GNU 工具链，macOS/Linux 使用本机工具链。
+- macOS 的 AppKit、Accessibility、Keychain、Carbon 热键与 LaunchAgent 实现已迁入 `pipit-platform-macos`，Swift 桥接也随 crate 迁移；Windows 适配器不再包含 macOS 源码或目标分支。
+- `pipit-platform` 在 Windows 目标只引入 `pipit-platform-windows`，在 macOS 目标只引入 `pipit-platform-macos`；Linux 仍使用显式未实现适配器。启动器和 UI 无需因平台选择增加条件编译。
+- 验证（Windows 主机）：`cargo fmt --all -- --check`、workspace Clippy、workspace 378 项测试、macOS `aarch64-apple-darwin` 目标检查与定向 Clippy 均通过；依赖树已确认两个目标不会同时引入对方的适配器。Swift 原生链接与真机运行由 macOS 打包工作流执行。
+
+## 原生插件多目标协议（已完成）
+
+- `runtime = native` 包改用 `native/<target-triple>/plugin[.exe]`，同一包最多携带 8 个原生目标；宿主按自身 Rust target 自动选择。旧根目录 `plugin.exe` 继续作为 Windows x86-64 legacy 包兼容。
+- 归档按目标平台校验 PE、Mach-O 或 ELF 文件头；macOS 与 Linux 在释放 worker 后设置可执行权限。macOS 安装入口不再无条件拒绝原生插件，四个第一方插件业务源码无需修改。
+- 验证（Windows 主机）：`cargo test --workspace`（378 项）、workspace Clippy、macOS `aarch64-apple-darwin` 的协议、启动器及四个第一方插件定向检查、Linux `x86_64-unknown-linux-gnu` 平台测试编译通过。真实 Mach-O worker 的构建、打包和运行由 macOS 打包工作流执行；产物仍为临时签名，未公证。
+
+## 双平台打包与 CI（已接入）
+
+- `tools/build-macos.sh` 同时构建启动器、WASM 宿主和四个第一方原生插件，按 `native/<target-triple>/` 打包 `.pipitpkg`，在隔离 profile 中安装并查询，再把插件包、文档和校验和装入 macOS ZIP 与 `Pipit.app/Contents/Resources`。
+- `.github/workflows/macos-package.yml` 在 `macos-15` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、插件包和 `SHA256SUMS.txt` 作为 Actions artifact。它不会自动覆盖 GitHub Release 资产。
+- IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
+
 更新时间：2026-12-22
 
 ## 当前阶段
 
-**Pipit 0.5.0 Windows x64 已发布：原生插件协议、首方插件独立包与 Agent 会话搜索已通过 CI 构建、测试、隔离安装验收并上传 GitHub Release。**
+**Pipit 0.5.0 Windows x64 发布构建已完成：原生插件协议、首方插件独立包与 Agent 会话搜索已通过本地构建、测试和隔离安装验收，正在发布 GitHub Release。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
@@ -22,8 +43,8 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 
 - 剪贴板历史默认关闭，在「设置 → 插件 → 剪贴板历史」启用。只记录开启之后的新文本，最多 100 条、总计 512 KiB。默认退出清空。选择加密保存时，密钥保存在登录钥匙串，密文位于用户数据目录的 `clipboard.dat`。输入 `clip` 检索。
 - 输入「窗口管理」进入布局页。未授权时可以切换应用。分屏前先将应用放在固定位置，在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Pipit，再重新打开窗口页。已用独立测试窗口核对左右半屏、左上、右上、居中、最大化、还原。原生最小化与辅助功能按钮在本机的测试窗口都未使窗口最小化，暂未验证成功。
-- 应用图标通过 NSWorkspace 读取。应用扫描时为前 512 项生成图标，超出限制或无法读取时回退文字。文件选择、确认框、系统主题和进程指标已有本地实现。不支持 Windows 原生插件包、电源命令及插件 HTTP。
-- 打包需要 Xcode 的 Swift 编译器。原生自测使用独立粘贴板与临时内存密钥，无需读取通用剪贴板或用户钥匙串。执行 `swiftc crates/platform-windows/macos/*.swift tools/test-macos.swift -o target/mac-checks && target/mac-checks`。
+- 应用图标通过 NSWorkspace 读取。应用扫描时为前 512 项生成图标，超出限制或无法读取时回退文字。文件选择、确认框、系统主题和进程指标已有本地实现。原生包只选择匹配当前 Rust target 的执行文件，不能运行 Windows 的 `plugin.exe`；电源命令及插件 HTTP 仍不支持。
+- 打包需要 Xcode 的 Swift 编译器。原生自测使用独立粘贴板与临时内存密钥，无需读取通用剪贴板或用户钥匙串。执行 `swiftc crates/platform-macos/swift/*.swift tools/test-macos.swift -o target/mac-checks && target/mac-checks`。
 
 下文记录上游 Windows 状态。
 
@@ -226,6 +247,19 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-22 双平台安装包与 macOS CI：
+  - 新增 `scripts/validate-first-party-plugins.sh`，在隔离 HOME 下执行四个原生包的 validate、install、smoke 和 uninstall；macOS 构建脚本在生成应用包前调用该验证。
+  - `.github/workflows/macos-package.yml` 使用 `macos-15` arm64 runner 产出并上传 macOS 包；签名仍为 `codesign -s -`，不满足 Gatekeeper 分发公证。
+- 2026-12-22 原生插件多目标包（ADR-0033）：
+  - `runtime = native` 包改用 `native/<target-triple>/plugin[.exe]`，宿主按当前目标自动选择；旧根目录 `plugin.exe` 仍作为 Windows x86-64 legacy 包兼容。
+  - macOS/Linux 释放 worker 后设置可执行权限；四个第一方插件业务源码未改，均通过 `aarch64-apple-darwin` 编译检查。
+  - 验证通过：`cargo test --workspace`（378 项）、workspace Clippy、macOS 目标定向检查与 Linux 平台测试编译。真实 Mach-O worker 的打包、签名、公证和运行仍需在 Mac 主机验收。
+- 2026-12-22 IDE 项目外挂插件（`com.pipit.ide-projects` 0.1.0）：
+  - 独立原生 worker 读取 VS Code / VS Code Insiders / VSCodium 的 `storage.json` 与 JetBrains 的 `recentProjects.xml` / `recentProjectDirectories.xml`，提供统一 `ide-projects` 及 `vscode` / `idea` 子 scope；不执行全盘扫描。
+  - 回车动作先枚举可见窗口，按 IDE 进程与项目标题匹配并聚焦已有窗口；未命中时通过宿主能力启动 `code` / `idea` 等已声明命令。所有路径解析、进程启动和窗口控制均经过现有能力边界。
+  - 打包产物：`artifacts/plugin-packages/com.pipit.ide-projects.pipitpkg`（485,579 bytes，SHA-256 `6b5c711153d1a530177771644abf9bd8c993467562fba73a7e1a60d5b873cf81`）。
+  - 验证通过：插件 11 项单元测试、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（366 项）及 `scripts/validate-first-party-plugins.ps1`（四包隔离 validate / install / smoke / uninstall）。窗口聚焦与未命中启动使用 fake host 覆盖；未按 Enter 启动或聚焦真实 IDE 窗口，也未在真实 IntelliJ IDEA 最近项目数据上验收。
+  - 边界：只会发现 IDE 本地最近项目状态，不扫描任意未打开过的目录；IDEA 启动依赖可用的 `idea` / `idea64` 启动器。窗口聚焦依赖 IDE 标题包含项目名，自定义标题隐藏项目名时退回 IDE 自身单实例打开行为。
 - 2026-12-20 至 2026-12-22 插件协议 v3 与首方独立包验证（ADR-0029，未发布）：
   - 原生 Rust worker 已接入统一 SDK 与进程监督器，归档 `runtime = native` 要求 `plugin.exe`；宿主按内容摘要释放 worker，支持运行中同 ID 升级并清理旧版本。
   - 能力面新增有界文件根读取、结构化进程启动、窗口控制、进程控制、电源/清空回收站/系统设置；宿主保留目标 guard、设置 URI 校验和二次确认。进程名称还支持 Windows `App Paths`，桌面应用不要求手工暴露完整路径。

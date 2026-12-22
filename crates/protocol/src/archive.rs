@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 
+use crate::native::{MAX_NATIVE_TARGETS, NativeExecutable, NativeTarget};
+
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ARCHIVE_ENTRIES: usize = 64;
@@ -17,6 +19,7 @@ pub const MAX_NATIVE_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_TOTAL_UNCOMPRESSED: usize = 8 * 1024 * 1024;
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 pub const NATIVE_ENTRY_NAME: &str = "plugin.exe";
+pub const NATIVE_ENTRY_PREFIX: &str = "native/";
 
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -31,7 +34,7 @@ pub struct ExtractedArchive {
     pub icon_png: Option<Vec<u8>>,
     pub wasm_bytes: Option<Vec<u8>>,
     pub has_wasm_module: bool,
-    pub native_bytes: Option<Vec<u8>>,
+    pub native_executables: Vec<NativeExecutable>,
     pub has_native_executable: bool,
 }
 
@@ -76,8 +79,8 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
     let mut icon_png: Option<Vec<u8>> = None;
     let mut wasm_bytes: Option<Vec<u8>> = None;
     let mut has_wasm_module = false;
-    let mut native_bytes: Option<Vec<u8>> = None;
-    let mut has_native_executable = false;
+    let mut native_executables = Vec::new();
+    let mut native_targets = HashSet::new();
 
     for _ in 0..entry_count {
         if cursor.checked_add(46).is_none_or(|end| end > cd_end) {
@@ -134,7 +137,20 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
         );
         let is_icon = matches!(canonical.as_str(), "assets/icon.png" | "icon.png");
         let is_wasm = canonical == "plugin.wasm";
-        let is_native = canonical == NATIVE_ENTRY_NAME;
+        let native_target = if canonical == NATIVE_ENTRY_NAME {
+            Some(NativeTarget::WindowsX86_64Legacy)
+        } else if canonical.starts_with(NATIVE_ENTRY_PREFIX) {
+            Some(
+                NativeTarget::parse_archive_entry(&canonical).ok_or_else(|| {
+                    format!(
+                        "ZIP native entry `{name}` must use native/<target-triple>/plugin[.exe]"
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        let is_native = native_target.is_some();
 
         if !is_manifest && !is_icon && !is_wasm && !is_native {
             continue;
@@ -182,15 +198,22 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
             }
             has_wasm_module = true;
             wasm_bytes = Some(data);
-        } else if is_native {
-            if data.len() < 2 || &data[..2] != b"MZ" {
-                return Err(
-                    "ZIP entry `plugin.exe` is not a Windows executable (missing MZ header)"
-                        .to_owned(),
-                );
+        } else if let Some(target) = native_target {
+            target.validate_executable(&data)?;
+            if !native_targets.insert(target) {
+                return Err(format!(
+                    "ZIP archive contains duplicate native target `{target}`"
+                ));
             }
-            has_native_executable = true;
-            native_bytes = Some(data);
+            if native_executables.len() >= MAX_NATIVE_TARGETS {
+                return Err(format!(
+                    "ZIP archive contains more than {MAX_NATIVE_TARGETS} native targets"
+                ));
+            }
+            native_executables.push(NativeExecutable {
+                target,
+                bytes: data,
+            });
         }
     }
 
@@ -198,12 +221,13 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
         "ZIP 插件归档缺少根目录清单（manifest.pipit / manifest.txt / manifest.ini）".to_owned()
     })?;
 
+    let has_native_executable = !native_executables.is_empty();
     Ok(ExtractedArchive {
         manifest_text,
         icon_png,
         wasm_bytes,
         has_wasm_module,
-        native_bytes,
+        native_executables,
         has_native_executable,
     })
 }
@@ -415,6 +439,61 @@ mod tests {
         ]);
         let err = read_package_archive(&zip).expect_err("must reject invalid wasm header");
         assert!(err.contains("plugin.wasm"));
+    }
+
+    #[test]
+    fn reads_target_specific_native_entries() {
+        let zip = create_stored_zip(&[
+            (
+                "manifest.pipit",
+                b"PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.native\n",
+            ),
+            (
+                "native/aarch64-apple-darwin/plugin",
+                b"\xcf\xfa\xed\xfe\0\0\0\0",
+            ),
+            ("native/x86_64-unknown-linux-gnu/plugin", b"\x7fELF\0\0\0\0"),
+        ]);
+        let extracted = read_package_archive(&zip).expect("valid native archive");
+        assert!(extracted.has_native_executable);
+        assert_eq!(extracted.native_executables.len(), 2);
+        assert!(
+            extracted
+                .native_executables
+                .iter()
+                .any(|native| { native.target == NativeTarget::MacosAarch64 })
+        );
+        assert!(
+            extracted
+                .native_executables
+                .iter()
+                .any(|native| { native.target == NativeTarget::LinuxX86_64Gnu })
+        );
+    }
+
+    #[test]
+    fn keeps_legacy_plugin_exe_compatible_but_rejects_wrong_magic() {
+        let legacy = create_stored_zip(&[
+            (
+                "manifest.pipit",
+                b"PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.legacy\n",
+            ),
+            ("plugin.exe", b"MZ\0\0"),
+        ]);
+        let extracted = read_package_archive(&legacy).expect("legacy archive");
+        assert_eq!(
+            extracted.native_executables[0].target,
+            NativeTarget::WindowsX86_64Legacy
+        );
+
+        let wrong = create_stored_zip(&[
+            (
+                "manifest.pipit",
+                b"PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.wrong\n",
+            ),
+            ("native/aarch64-apple-darwin/plugin", b"MZ\0\0"),
+        ]);
+        assert!(read_package_archive(&wrong).is_err());
     }
 
     #[test]

@@ -1,0 +1,24 @@
+[package]
+name = "pipit-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Target-selected host platform boundary for Pipit"
+
+[lib]
+name = "pipit_platform"
+path = "src/lib.rs"
+
+[dependencies]
+pipit-platform-api = { path = "../platform-api" }
+pipit-protocol = { path = "../protocol" }
+
+[target.'cfg(windows)'.dependencies]
+pipit-platform-windows = { path = "../platform-windows" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+pipit-platform-macos = { path = "../platform-macos" }
+
+[lints]
+workspace = true

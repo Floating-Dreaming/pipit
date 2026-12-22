@@ -10,11 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pipit_platform_windows::dpapi;
 pub use pipit_protocol::archive::*;
+use pipit_protocol::native::NativeTarget;
 pub use pipit_protocol::plugin::*;
 
-const INSTALLED_DIR_NAME: &str = "installed-plugins";
-const PLUGIN_DATA_DIR_NAME: &str = "plugin-data";
-const PLUGIN_WORKER_DIR_NAME: &str = "plugin-workers";
 const STATE_FILE_NAME: &str = "state.conf";
 const MAX_STATE_BYTES: usize = 64 * 1024;
 const MAX_PLUGIN_SETTINGS_BYTES: usize = 32 * 1024;
@@ -33,20 +31,15 @@ pub struct InstalledPlugin {
 }
 
 pub fn installed_plugins_dir() -> Option<PathBuf> {
-    Some(crate::file_index::data_dir()?.join(INSTALLED_DIR_NAME))
+    pipit_platform_windows::paths::current().map(|paths| paths.installed_plugins_dir())
 }
 
 fn plugin_data_dir() -> Option<PathBuf> {
-    Some(crate::file_index::data_dir()?.join(PLUGIN_DATA_DIR_NAME))
+    pipit_platform_windows::paths::current().map(|paths| paths.plugin_data_dir())
 }
 
 fn plugin_worker_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(base)
-            .join("Pipit")
-            .join(PLUGIN_WORKER_DIR_NAME),
-    )
+    pipit_platform_windows::paths::current().map(|paths| paths.plugin_workers_dir())
 }
 
 fn native_worker_digest(bytes: &[u8]) -> String {
@@ -59,14 +52,16 @@ fn native_worker_digest(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn native_worker_file_name(id: &str, digest: &str) -> String {
-    format!("{id}.{digest}.exe")
+fn native_worker_file_name(id: &str, digest: &str, target: NativeTarget) -> String {
+    if target.is_windows() {
+        format!("{id}.{digest}.exe")
+    } else {
+        format!("{id}.{digest}")
+    }
 }
 
 fn is_native_worker_file_name(name: &str, id: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".exe") else {
-        return false;
-    };
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
     let Some((candidate_id, digest)) = stem.rsplit_once('.') else {
         return false;
     };
@@ -103,21 +98,37 @@ fn remove_old_native_workers(id: &str, keep: &Path) {
 }
 
 pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, String> {
-    if cfg!(target_os = "macos") {
-        return Err("macOS 暂不支持 Windows 原生插件包（plugin.exe）".to_owned());
-    }
     if !is_valid_plugin_id(&package.id) {
         return Err("invalid plugin id for native worker".to_owned());
+    }
+    let host = NativeTarget::current()
+        .ok_or_else(|| "native plugins are not supported on this host target".to_owned())?;
+    let target = package.native_target.ok_or_else(|| {
+        let available = package
+            .available_native_targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "native plugin has no executable for host target `{host}`; package targets: {available}"
+        )
+    })?;
+    if !target.matches_host(host) {
+        return Err(format!(
+            "native plugin target `{target}` cannot run on host target `{host}`"
+        ));
     }
     let bytes = package
         .native_bytes
         .as_deref()
-        .ok_or_else(|| "native plugin is missing plugin.exe".to_owned())?;
+        .ok_or_else(|| "native plugin executable is missing".to_owned())?;
     let digest = native_worker_digest(bytes);
     let path = plugin_worker_dir()
         .ok_or_else(|| "plugin worker directory is unavailable".to_owned())?
-        .join(native_worker_file_name(&package.id, &digest));
+        .join(native_worker_file_name(&package.id, &digest, target));
     if fs::read(&path).ok().as_deref() == Some(bytes) {
+        pipit_platform_windows::make_executable(&path)?;
         remove_old_native_workers(&package.id, &path);
         return Ok(path);
     }
@@ -133,6 +144,7 @@ pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, Str
         sequence
     ));
     fs::write(&tmp, bytes).map_err(|e| format!("write native worker: {e}"))?;
+    pipit_platform_windows::make_executable(&tmp)?;
     if path.exists() {
         let _ = fs::remove_file(&path);
     }
@@ -418,7 +430,7 @@ pub fn save_plugin_setting_for_package(
         .ok_or_else(|| format!("插件 `{}` 未声明配置项 `{key}`", package.id))?;
     let normalized = validate_setting_value(spec, value)?;
 
-    let dir = plugin_data_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
+    let dir = plugin_data_dir().ok_or_else(|| "找不到 Pipit 数据目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件配置目录失败: {e}"))?;
     let conf_path = dir.join(format!("{}.conf", package.id));
     let sec_path = secrets_path(&dir, &package.id);
@@ -495,7 +507,7 @@ fn load_disabled_set() -> HashSet<String> {
 }
 
 fn save_disabled_set(disabled: &HashSet<String>) -> Result<(), String> {
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
+    let dir = installed_plugins_dir().ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
     let mut ids: Vec<&String> = disabled.iter().collect();
     ids.sort();
@@ -557,12 +569,9 @@ pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
                 .to_owned(),
         );
     }
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
+    let dir = installed_plugins_dir().ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
 
-    if pkg.runtime == PluginRuntime::Native && pkg.native_bytes.is_none() {
-        return Err("`runtime = native` requires `plugin.exe` in the archive".to_owned());
-    }
     if pkg.runtime == PluginRuntime::Native {
         materialize_native_worker(&pkg)?;
     }
@@ -617,8 +626,52 @@ pub fn uninstall_package(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Packs a plugin directory (`manifest.pipit` + optional `assets/icon.png` + optional `plugin.wasm`)
-/// into a validated `.pipitpkg` ZIP archive.
+fn read_native_entry(path: &Path) -> Result<Vec<u8>, String> {
+    let size = fs::metadata(path)
+        .map_err(|error| format!("unable to inspect {}: {error}", path.display()))?
+        .len();
+    if size > MAX_NATIVE_BYTES as u64 {
+        return Err(format!(
+            "native plugin executable exceeds the {MAX_NATIVE_BYTES}-byte limit: {}",
+            path.display()
+        ));
+    }
+    fs::read(path).map_err(|error| format!("unable to read {}: {error}", path.display()))
+}
+
+fn collect_native_entries(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut entries = Vec::new();
+    for target in NativeTarget::ALL {
+        if target == NativeTarget::WindowsX86_64Legacy {
+            continue;
+        }
+        let name = target.archive_entry_name();
+        let path = dir.join(&name);
+        if path.is_file() {
+            entries.push((name, read_native_entry(&path)?));
+        }
+    }
+    if entries.is_empty() {
+        let legacy = dir.join(NATIVE_ENTRY_NAME);
+        if legacy.is_file() {
+            entries.push((NATIVE_ENTRY_NAME.to_owned(), read_native_entry(&legacy)?));
+        }
+    }
+    if entries.len() > pipit_protocol::native::MAX_NATIVE_TARGETS {
+        return Err(format!(
+            "native plugin package exceeds the {} target limit",
+            pipit_protocol::native::MAX_NATIVE_TARGETS
+        ));
+    }
+    Ok(entries)
+}
+
+/// Packs a plugin directory into a validated `.pipitpkg` ZIP archive.
+///
+/// Native workers may be placed at
+/// `native/<target-triple>/plugin` (or `plugin.exe` on Windows). The legacy
+/// root `plugin.exe` layout is also accepted when no target-specific entries
+/// are present.
 pub fn pack_plugin_directory(
     dir: &Path,
     out_path: Option<&Path>,
@@ -650,12 +703,7 @@ pub fn pack_plugin_directory(
         None
     };
 
-    let native_path = dir.join("plugin.exe");
-    let native_bytes = if native_path.is_file() {
-        Some(fs::read(&native_path).map_err(|e| format!("read plugin.exe failed: {e}"))?)
-    } else {
-        None
-    };
+    let native_entries = collect_native_entries(dir)?;
 
     let mut entries: Vec<(&str, &[u8])> = vec![("manifest.pipit", &manifest_bytes)];
     if let Some(ref icon) = icon_bytes {
@@ -664,8 +712,8 @@ pub fn pack_plugin_directory(
     if let Some(ref wasm) = wasm_bytes {
         entries.push(("plugin.wasm", wasm));
     }
-    if let Some(ref native) = native_bytes {
-        entries.push(("plugin.exe", native));
+    for (name, data) in &native_entries {
+        entries.push((name.as_str(), data.as_slice()));
     }
     let archive = create_stored_zip(&entries);
     let bundle = parse_package_bytes(&archive)?;
@@ -779,13 +827,59 @@ mod tests {
         let second = native_worker_digest(b"second executable");
         assert_ne!(first, second);
 
-        let name = native_worker_file_name("com.example.tools", &first);
+        let name =
+            native_worker_file_name("com.example.tools", &first, NativeTarget::WindowsX86_64Gnu);
         assert!(is_native_worker_file_name(&name, "com.example.tools"));
+        assert!(name.ends_with(".exe"));
+        let macos =
+            native_worker_file_name("com.example.tools", &second, NativeTarget::MacosAarch64);
+        assert!(is_native_worker_file_name(&macos, "com.example.tools"));
+        assert!(!macos.ends_with(".exe"));
         assert!(!is_native_worker_file_name(&name, "com.example.tool"));
         assert!(!is_native_worker_file_name(
             "com.example.tools.exe",
             "com.example.tools"
         ));
+    }
+
+    #[test]
+    fn packs_target_specific_native_worker_for_the_current_host() {
+        let Some(target) = NativeTarget::current() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "pipit-native-pack-{}-{}",
+            std::process::id(),
+            NEXT_WORKER_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let relative = target.archive_entry_name();
+        let worker = root.join(&relative);
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::write(
+            root.join("manifest.pipit"),
+            "PIPIT-PLUGIN-V3\n[plugin]\nid = com.example.native\n\
+             name = Native\nversion = 1.0.0\nruntime = native\n",
+        )
+        .unwrap();
+        let executable = if target.is_windows() {
+            &b"MZ\0\0"[..]
+        } else if matches!(
+            target,
+            NativeTarget::MacosAarch64 | NativeTarget::MacosX86_64
+        ) {
+            &b"\xcf\xfa\xed\xfe\0\0\0\0"[..]
+        } else {
+            &b"\x7fELF\0\0\0\0"[..]
+        };
+        fs::write(&worker, executable).unwrap();
+
+        let output = root.join("packed.pipitpkg");
+        let (archive_path, package) =
+            pack_plugin_directory(&root, Some(&output)).expect("target-specific package");
+        assert_eq!(archive_path, output);
+        assert_eq!(package.native_target, Some(target));
+        assert_eq!(package.native_bytes.as_deref(), Some(executable));
+        let _ = fs::remove_dir_all(&root);
     }
 
     const VALID_PKG: &str = "\

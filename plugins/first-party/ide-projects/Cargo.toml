@@ -1,0 +1,17 @@
+[package]
+name = "pipit-plugin-ide-projects"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pipit-plugin-ide-projects"
+path = "src/main.rs"
+
+[dependencies]
+pipit-plugin-sdk = { path = "../../../sdk/rust" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

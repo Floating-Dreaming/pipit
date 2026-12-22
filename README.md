@@ -2,11 +2,11 @@
 
 **轻快一步，即刻抵达。**
 
-Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。
+Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持。
 
 ## 当前版本
 
-当前是 **v0.5.0**，Windows 11 x64 本地可用版。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.5.0**，Windows 11 x64 本地可用版，并提供实验性的 macOS Apple Silicon 源码构建。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -20,6 +20,7 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v3、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。
 - **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
+- **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 在 Windows 与 macOS 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。
 - 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；旧宿主入口暂仍双轨保留。
 - 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
 - 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
@@ -92,15 +93,15 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ### macOS（实验性，已在 Apple Silicon 上验证）
 
-安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本构建启动器和 WASM 插件宿主，输出本地签名的 `dist/Pipit.app` 与 ZIP。未进行 Apple 公证。
+安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件的安装与查询验证，再输出临时签名的 `dist/Pipit.app`、包含插件包与文档的 ZIP 以及 `SHA256SUMS.txt`。推送到 `main` 后也可手动运行 `Build macOS package` GitHub Actions 工作流，在 `macos-15` arm64 runner 上重新生成并下载 artifact；该工作流不会自动覆盖 Release。
 
 - 用 Option + 空格显示或隐藏。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
-- 配置与历史位于 `~/Library/Application Support/Pipit`。Windows 原生插件包、插件 HTTP 和电源操作尚未适配。详见[功能和验证记录](docs/status.md#本地-macos-arm64-构建)。
+- 配置与历史位于 `~/Library/Application Support/Pipit`。原生插件只选择与当前 Rust target 匹配的执行文件，不能运行 Windows 的 `plugin.exe`；插件 HTTP 和部分电源操作仍未适配。当前仍是临时签名，未进行 Developer ID 签名与 Apple 公证。详见[功能和验证记录](docs/status.md#本地-macos-arm64-构建)。
 
 ### Windows
 
-当前锁定的工具链为 Rust 1.100.1（`x86_64-pc-windows-gnu`，使用 `rust-lld`）。构建期 PATH 需要包含提供 `dlltool.exe` / `windres.exe` 的 MinGW-w64 binutils；生成的可执行文件只依赖 Windows 系统 DLL。
+Windows 发布构建固定使用 Rust 1.100.1（`x86_64-pc-windows-gnu`，使用 `rust-lld`）；本地 Windows 构建前可用 `rustup override set 1.100.1-x86_64-pc-windows-gnu` 选择该工具链。构建期 PATH 需要包含提供 `dlltool.exe` / `windres.exe` 的 MinGW-w64 binutils；生成的可执行文件只依赖 Windows 系统 DLL。
 
 ```powershell
 cargo fmt --all -- --check

@@ -1,3 +1,5 @@
+extern crate pipit_platform as pipit_platform_windows;
+
 use std::{
     cell::RefCell,
     collections::HashMap,

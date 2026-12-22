@@ -71,12 +71,7 @@ pub fn search_roots() -> Vec<PathBuf> {
 }
 
 pub fn profile_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(target_os = "macos") {
-        "HOME"
-    } else {
-        "USERPROFILE"
-    })
-    .map(PathBuf::from)
+    pipit_platform_windows::home_dir()
 }
 
 fn common_roots() -> Vec<PathBuf> {
@@ -121,7 +116,7 @@ fn extra_roots() -> Vec<PathBuf> {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
-    pipit_catalog::frecency::data_dir()
+    pipit_platform_windows::paths::current().map(|paths| paths.data_dir().to_path_buf())
 }
 
 pub fn ensure_folders_file() -> Result<PathBuf, String> {
@@ -226,7 +221,8 @@ fn write_custom_folders(path: &Path, folders: &[String]) -> Result<(), String> {
 }
 
 pub fn ensure_data_dir() -> Result<PathBuf, String> {
-    let directory = data_dir().ok_or_else(|| "LOCALAPPDATA is unavailable".to_owned())?;
+    let directory =
+        data_dir().ok_or_else(|| "the Pipit data directory is unavailable".to_owned())?;
     fs::create_dir_all(&directory)
         .map_err(|error| format!("unable to create {}: {error}", directory.display()))?;
     Ok(directory)

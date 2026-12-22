@@ -1,5 +1,52 @@
 # 架构决策记录
 
+## ADR-0034：双平台安装包由各自宿主构建并保留校验和
+
+**状态：** 已接受并接入（2026-12-22）。
+
+**背景：** Windows 主机不能链接 AppKit/Swift 或生成可验证的 Mach-O 应用包，而原有 `tools/build-macos.sh` 只构建启动器和 WASM 宿主，没有生成四个原生插件包。新增的 IDE 项目插件也最初只识别 Windows 的 VS Code 与 JetBrains 数据路径，因此仅把可执行文件换成 macOS 目标不足以得到可用安装包。
+
+**决策：**
+
+- `tools/build-macos.sh` 在宿主 Mac 上同时构建启动器、WASM 宿主和四个原生插件，按当前 target triple 打包 `.pipitpkg`，先在隔离 HOME 中完成 validate、install、smoke、uninstall，再生成包含 `Pipit.app`、插件包、文档和 `SHA256SUMS.txt` 的 ZIP。
+- `.github/workflows/macos-package.yml` 通过手动 `workflow_dispatch` 在 `macos-15` arm64 runner 上执行格式、Clippy、全量测试和 macOS 打包脚本，只上传 Actions artifact，不默认发布或覆盖 GitHub Release。
+- Windows 安装包仍由 Windows 工具链生成；两个平台的 ZIP 都携带同一代的文档或插件包，并在各自产物目录写入 SHA-256 校验和。macOS 构建继续使用临时签名 `codesign -s -`，公证与 Developer ID 分发不在本决策范围内。
+- IDE 项目插件同时声明 Windows 与 macOS 的文件根，解析 Windows drive/UNC 与 POSIX 路径，并识别两平台的 VS Code、VSCodium 和 IntelliJ IDEA 应用名称。
+
+**影响：** macOS 包可以从已推送提交在 Apple Silicon runner 上重复产出，四个原生插件也能在真实 macOS 上完成隔离加载和查询验证。临时签名产物仍会触发 Gatekeeper 提示，不能当作已公证的正式发行版；Windows 与 macOS 的构建和验证也保持独立，避免用交叉编译结果代替真机测试。
+
+## ADR-0033：原生插件按目标三元组分发可执行文件
+
+**状态：** 已接受并实现（2026-12-22）。
+
+**背景：** `runtime = native` 的四个第一方 worker 源码可以交叉编译到 Apple Silicon，但 v3 归档把根目录 `plugin.exe` 和 Windows `MZ` 头写成唯一原生入口，导致 macOS 无法安装这些插件，也无法为后续 Linux 预留实现。原生 worker 需要保留独立进程、超时和强杀能力，不能简单改成只能使用 WASM。
+
+**决策：**
+
+- `.pipitpkg` 继续使用现有清单版本，归档新增目标路径 `native/<target-triple>/plugin`，Windows 使用 `plugin.exe`。一个包最多包含 8 个目标，每个可执行文件上限 6 MiB，整个归档与总解压大小仍各上限 8 MiB。
+- 协议显式列出支持的 Rust target triple，不在安装时执行任意目标名。`pipit-plugin` 当前目标只接受精确匹配；旧根目录 `plugin.exe` 映射为 Windows x86-64 legacy 目标。
+- 归档读取按 Windows、macOS、Linux 分别校验 PE `MZ`、Mach-O 或 ELF 文件头；缺失当前目标时不执行，并向用户列出包内可选目标。
+- 宿主按当前目标和内容摘要释放文件；Windows 保持 `.exe`，macOS/Linux 使用无扩展名并由平台适配器设置仅当前用户可执行权限。
+
+**影响：** 四个第一方原生插件的协议与凭据逻辑无需重写，只需按目标打包；可以为单一目标发布，也可以在同一包中携带多个目标。旧 Windows 包继续兼容。插件自身的系统路径和应用识别仍须按平台适配并验证，原生插件也仍不是安全沙箱；macOS 的发布签名、公证和实际运行验收属于后续发布工作。
+
+## ADR-0032：应用通过统一平台入口选择宿主服务
+
+**状态：** 已接受，平台边界重构完成（2026-12-22）。
+
+**背景：** ADR-0030 与 ADR-0031 已补齐实验性 macOS 能力，但启动器和 UI 仍直接依赖 `pipit-platform-windows`，AppKit、Win32 与非 Windows 占位实现继续放在同一个 crate。各业务模块也直接读取 `LOCALAPPDATA` 等系统环境变量。这样虽然 macOS 可以运行，但新增 Linux 或调整某个系统实现仍会触及启动器代码。
+
+**决策：**
+
+- 增加 `pipit-platform-api`，保存无操作系统依赖的能力状态、数据目录契约及纯路径解析。路径解析区分配置、数据和缓存，Windows 保持 `%LOCALAPPDATA%\Pipit`，macOS 使用 Application Support/Caches，Linux 使用 XDG 目录。
+- 增加 `pipit-platform` 作为应用唯一依赖的平台入口。启动器与 UI 不直接依赖具体平台实现；操作系统在编译期选择适配器，权限、桌面会话等易变条件通过运行期能力状态上报。
+- 缺失能力必须返回明确错误或 `Unavailable` / `RequiresPermission` 状态，不再用成功返回的空集合或 `false` 冒充实现。
+- Linux 先提供独立、显式不支持的适配器，只实现已经可复用的标准路径契约；后续 X11、Wayland 与桌面门户差异在 Linux 适配器内部处理。
+- 不再在仓库级工具链文件里固定 Windows 主机三元组。Windows 发布作业固定安装 GNU 工具链，macOS/Linux 使用各自宿主工具链。
+- 具体系统实现拆分为 `pipit-platform-windows` 与 `pipit-platform-macos`。前者只包含 Win32、DPAPI、Windows Shell 等 Windows 代码；后者独占 AppKit、Accessibility、Keychain、Carbon 与 LaunchAgent 代码和 Swift 桥接。`pipit-platform` 按目标系统二选一，目标依赖图不包含另一系统的适配器。
+
+**迁移边界：** 启动器、UI、目录搜索与平台相关缓存已经只依赖 `pipit-platform`，现有 Windows 与 macOS 行为由各自 crate 保留；旧 Windows crate 中的 macOS 分支、Swift 源码及构建逻辑已移除。Linux 适配器目前只保证平台契约可编译并给出明确能力缺口，不代表 Linux 桌面功能已实现。
+
 ## ADR-0026：分层准确匹配、文件二级作用域与可配置结果预览
 
 **状态：** 已接受（2026-12-20）。

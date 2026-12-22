@@ -1,8 +1,14 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=macos");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    println!("cargo:rerun-if-changed=swift");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" {
+        return;
+    }
+    let target = env::var("TARGET").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
+    if host != target {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -32,7 +38,7 @@ fn main() {
             "-module-cache-path",
         ])
         .arg(out.join("swift-cache"))
-        .args(["macos/Desktop.swift", "macos/Windows.swift", "-o"])
+        .args(["swift/Desktop.swift", "swift/Windows.swift", "-o"])
         .arg(out.join("libPipitMac.a"))
         .status()
         .unwrap();

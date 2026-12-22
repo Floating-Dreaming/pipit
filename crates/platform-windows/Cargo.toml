@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Windows platform boundary for Pipit"
+description = "Windows host adapter for Pipit"
 
 [lib]
 name = "pipit_platform_windows"
@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 image.workspace = true
+pipit-platform-api = { path = "../platform-api" }
 pipit-protocol = { path = "../protocol" }
 
 [target.'cfg(windows)'.dependencies]

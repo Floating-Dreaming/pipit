@@ -2,15 +2,7 @@
 //!
 //! This crate owns Win32 interactions so the launcher and UI can call a small,
 //! safe interface without spreading platform handles through the rest of the
-//! application.
-
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::{
-    confirm, mac_fd_count, mac_sample, pick_pipitpkg_file, pick_text_file, system_uses_light_theme,
-    window_access,
-};
+//! application. Other operating systems use their own adapter crate.
 pub mod apps;
 pub mod autostart;
 pub mod clipboard;
@@ -898,6 +890,11 @@ mod windows {
     }
 }
 
+/// Windows executes PE files without a separate executable permission bit.
+pub fn make_executable(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(windows)]
 pub use windows::{
     GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
@@ -905,12 +902,7 @@ pub use windows::{
     system_uses_light_theme,
 };
 
-#[cfg(target_os = "macos")]
-mod macos_hotkey;
-#[cfg(target_os = "macos")]
-pub use macos_hotkey::*;
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 mod stub {
     use super::HotkeySpec;
 
@@ -968,27 +960,17 @@ mod other_platform {
     pub fn configure_frameless_window(_hwnd: isize) {}
 
     pub fn shell_open(_target: &str) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        {
-            super::apps::open_url(_target)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err("shell_open is only available on Windows".to_owned())
-        }
+        Err("shell_open is only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn system_uses_light_theme() -> bool {
         false
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn pick_pipitpkg_file() -> Option<std::path::PathBuf> {
         None
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn pick_text_file(_title: &str) -> Option<std::path::PathBuf> {
         None
     }
@@ -996,7 +978,7 @@ mod other_platform {
 
 #[cfg(not(windows))]
 pub use other_platform::*;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub use stub::*;
 
 pub use apps::{
@@ -1022,7 +1004,6 @@ pub use windows_shell::{
     terminate_process,
 };
 
-#[cfg(not(target_os = "macos"))]
 pub fn confirm(title: &str, message: &str) -> bool {
     #[cfg(windows)]
     {
@@ -1126,9 +1107,7 @@ const MAX_SETTINGS_URI_BYTES: usize = 512;
 
 /// Opens an operating-system settings page.
 ///
-/// Windows accepts `ms-settings:` URIs through `ShellExecuteW`; macOS accepts
-/// `x-apple.systempreferences:` URIs through the system `open` tool and falls
-/// back to the System Settings app when a pane identifier is unknown.
+/// Windows accepts `ms-settings:` URIs through `ShellExecuteW`.
 pub fn open_settings_uri(uri: &str) -> Result<(), String> {
     if uri.is_empty() || uri.len() > MAX_SETTINGS_URI_BYTES {
         return Err("settings URI is empty or too long".to_owned());
@@ -1145,37 +1124,10 @@ pub fn open_settings_uri(uri: &str) -> Result<(), String> {
         shell_open(uri)
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        const SCHEME: &str = "x-apple.systempreferences:";
-        if !uri
-            .get(..SCHEME.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(SCHEME))
-        {
-            return Err("settings URI must use the x-apple.systempreferences: scheme".to_owned());
-        }
-        let status = std::process::Command::new("open")
-            .arg(uri)
-            .status()
-            .map_err(|error| format!("failed to launch open: {error}"))?;
-        if status.success() {
-            return Ok(());
-        }
-        let fallback = std::process::Command::new("open")
-            .args(["-b", "com.apple.systempreferences"])
-            .status()
-            .map_err(|error| format!("failed to open System Settings: {error}"))?;
-        if fallback.success() {
-            Ok(())
-        } else {
-            Err(format!("open exited with {fallback}"))
-        }
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         let _ = uri;
-        Err("opening system settings is only supported on Windows and macOS".to_owned())
+        Err("opening system settings is only available on Windows".to_owned())
     }
 }
 

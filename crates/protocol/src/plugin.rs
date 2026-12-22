@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive::{is_zip_archive, read_package_archive};
+use crate::native::NativeTarget;
 
 pub const PACKAGE_EXTENSION: &str = "pipitpkg";
 pub const MAGIC_HEADER_V1: &str = "PIPIT-PLUGIN-V1";
@@ -383,6 +384,8 @@ pub struct PluginPackage {
     pub icon_png: Option<Vec<u8>>,
     pub wasm_bytes: Option<Vec<u8>>,
     pub native_bytes: Option<Vec<u8>>,
+    pub native_target: Option<NativeTarget>,
+    pub available_native_targets: Vec<NativeTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -392,7 +395,7 @@ pub struct ParsedPluginBundle {
     pub icon_png: Option<Vec<u8>>,
     pub is_archive: bool,
     pub has_wasm_module: bool,
-    pub native_bytes: Option<Vec<u8>>,
+    pub native_targets: Vec<NativeTarget>,
     pub has_native_executable: bool,
 }
 
@@ -646,27 +649,47 @@ pub fn validate_setting_value(spec: &PluginSettingSpec, value: &str) -> Result<S
 
 pub fn parse_package_bytes(bytes: &[u8]) -> Result<ParsedPluginBundle, String> {
     if is_zip_archive(bytes) {
-        let extracted = read_package_archive(bytes)?;
+        let mut extracted = read_package_archive(bytes)?;
         let mut package = parse_package(&extracted.manifest_text)?;
         if package.runtime == PluginRuntime::Wasm && extracted.wasm_bytes.is_none() {
             return Err("`runtime = wasm` 插件归档包必须包含有效的 `plugin.wasm`".to_owned());
         }
-        if package.runtime == PluginRuntime::Native && extracted.native_bytes.is_none() {
+        if package.runtime == PluginRuntime::Native && !extracted.has_native_executable {
             return Err(
-                "`runtime = native` requires a valid Windows executable `plugin.exe` in the archive"
+                "`runtime = native` requires `native/<target-triple>/plugin[.exe]` (or legacy `plugin.exe`)"
                     .to_owned(),
             );
         }
+        let native_targets = extracted
+            .native_executables
+            .iter()
+            .map(|native| native.target)
+            .collect::<Vec<_>>();
+        let selected = NativeTarget::current().and_then(|host| {
+            extracted
+                .native_executables
+                .iter()
+                .position(|native| native.target == host)
+                .or_else(|| {
+                    extracted
+                        .native_executables
+                        .iter()
+                        .position(|native| native.target.matches_host(host))
+                })
+                .map(|index| extracted.native_executables.swap_remove(index))
+        });
         package.icon_png = extracted.icon_png.clone();
         package.wasm_bytes = extracted.wasm_bytes;
-        package.native_bytes = extracted.native_bytes.clone();
+        package.native_target = selected.as_ref().map(|native| native.target);
+        package.native_bytes = selected.map(|native| native.bytes);
+        package.available_native_targets = native_targets.clone();
         Ok(ParsedPluginBundle {
             package,
             raw_manifest: extracted.manifest_text,
             icon_png: extracted.icon_png,
             is_archive: true,
             has_wasm_module: extracted.has_wasm_module,
-            native_bytes: extracted.native_bytes,
+            native_targets,
             has_native_executable: extracted.has_native_executable,
         })
     } else {
@@ -686,7 +709,7 @@ pub fn parse_package_bytes(bytes: &[u8]) -> Result<ParsedPluginBundle, String> {
             icon_png: None,
             is_archive: false,
             has_wasm_module: false,
-            native_bytes: None,
+            native_targets: Vec::new(),
             has_native_executable: false,
         })
     }
@@ -2094,6 +2117,8 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         icon_png: None,
         wasm_bytes: None,
         native_bytes: None,
+        native_target: None,
+        available_native_targets: Vec::new(),
     })
 }
 
@@ -2349,7 +2374,40 @@ fn current_utc_date_time() -> (String, String) {
 mod tests {
     use super::*;
     use crate::archive::create_stored_zip;
+    use crate::native::NativeTarget;
 
+    #[test]
+    fn package_selects_the_current_native_target() {
+        let manifest = b"PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.native\n\
+name = Native\nversion = 1.0.0\nruntime = native\n";
+        let zip = create_stored_zip(&[
+            ("manifest.pipit", manifest),
+            ("native/x86_64-pc-windows-gnu/plugin.exe", b"MZ\0\0"),
+            (
+                "native/aarch64-apple-darwin/plugin",
+                b"\xcf\xfa\xed\xfe\0\0\0\0",
+            ),
+            ("native/x86_64-unknown-linux-gnu/plugin", b"\x7fELF\0\0\0\0"),
+        ]);
+        let parsed = parse_package_bytes(&zip).expect("native package");
+        let host = NativeTarget::current().expect("test host must be supported");
+        assert_eq!(parsed.package.native_target, Some(host));
+        assert!(parsed.package.native_bytes.is_some());
+        assert_eq!(parsed.package.available_native_targets.len(), 3);
+        assert_eq!(parsed.native_targets.len(), 3);
+    }
+
+    #[test]
+    fn legacy_plugin_exe_selects_only_on_windows() {
+        let manifest = b"PIPIT-PLUGIN-V3\n[plugin]\nid = com.test.legacy\n\
+name = Legacy\nversion = 1.0.0\nruntime = native\n";
+        let zip = create_stored_zip(&[("manifest.pipit", manifest), ("plugin.exe", b"MZ\0\0")]);
+        let parsed = parse_package_bytes(&zip).expect("legacy package");
+        let expected = NativeTarget::current()
+            .filter(|host| NativeTarget::WindowsX86_64Legacy.matches_host(*host))
+            .map(|_| NativeTarget::WindowsX86_64Legacy);
+        assert_eq!(parsed.package.native_target, expected);
+    }
     #[test]
     fn parses_v3_manifest_with_permissions_typed_settings_actions_and_pages() {
         let manifest = "\

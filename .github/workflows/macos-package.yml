@@ -1,0 +1,82 @@
+name: Build macOS package
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build"
+        required: true
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Verify Apple Silicon runner
+        shell: bash
+        run: |
+          test "$(uname -m)" = "arm64"
+          xcode-select -p
+          xcrun swiftc --version
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1-aarch64-apple-darwin \
+            --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.1-aarch64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Check formatting and lints
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --workspace --locked
+
+      - name: Build application and native plugins
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./tools/build-macos.sh
+
+      - name: Verify package checksums
+        shell: bash
+        run: |
+          cd dist
+          shasum -a 256 -c SHA256SUMS.txt
+          unzip -l Pipit-*-macOS-arm64.zip
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-macOS-arm64
+          path: |
+            dist/Pipit-*-macOS-arm64.zip
+            dist/Pipit.app
+            dist/plugin-packages/*.pipitpkg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

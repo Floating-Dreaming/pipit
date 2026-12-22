@@ -7,11 +7,40 @@ elif command -v rustup >/dev/null; then
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 fi
 export CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked --release -p pipit -p pipit-plugin-host
+cargo build --locked --release \
+    -p pipit \
+    -p pipit-plugin-host \
+    -p pipit-plugin-agent-sessions \
+    -p pipit-plugin-developer-tools \
+    -p pipit-plugin-ide-projects \
+    -p pipit-plugin-system-tools
 arch=$(uname -m)
+host_target=$(rustc -vV | awk '/^host:/ {print $2}')
 version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
+label="${PIPIT_PACKAGE_LABEL:-v$version}"
 mkdir -p dist
 stage=$(mktemp -d "$PWD/target/package.XXXXXX")
+packages=(
+    "pipit-plugin-agent-sessions|com.pipit.agent-sessions|plugins/first-party/agent-sessions|pipit-plugin-agent-sessions"
+    "pipit-plugin-developer-tools|com.pipit.developer-tools|plugins/first-party/developer-tools|pipit-plugin-developer-tools"
+    "pipit-plugin-ide-projects|com.pipit.ide-projects|plugins/first-party/ide-projects|pipit-plugin-ide-projects"
+    "pipit-plugin-system-tools|com.pipit.system-tools|plugins/first-party/system-tools|pipit-plugin-system-tools"
+)
+plugin_packages="$stage/plugin-packages"
+mkdir -p "$plugin_packages"
+for spec in "${packages[@]}"; do
+    IFS='|' read -r crate id source binary <<<"$spec"
+    lipo -verify_arch "$arch" "target/release/$binary"
+    plugin_stage="$stage/plugins/$id"
+    mkdir -p "$plugin_stage/native/$host_target"
+    cp "$source/manifest.pipit" "$plugin_stage/manifest.pipit"
+    cp "target/release/$binary" "$plugin_stage/native/$host_target/plugin"
+    target/release/pipit plugin pack "$plugin_stage" --out "$plugin_packages/$id.pipitpkg"
+    target/release/pipit plugin validate "$plugin_packages/$id.pipitpkg"
+done
+if [[ "${PIPIT_SKIP_PLUGIN_VALIDATION:-0}" != "1" ]]; then
+    scripts/validate-first-party-plugins.sh "$PWD/target/release/pipit" "$plugin_packages"
+fi
 app="$stage/Pipit.app"
 contents="$app/Contents"
 resources="$contents/Resources"
@@ -19,6 +48,8 @@ icons="$stage/Pipit.iconset"
 mkdir -p "$contents/MacOS" "$resources" "$icons"
 cp target/release/{pipit,pipit-plugin-host} "$contents/MacOS/"
 cp -R THIRD_PARTY_NOTICES.md LICENSES "$resources/"
+cp README.md docs/plugin-sdk-guide.md docs/plugin-package-spec.md "$resources/"
+cp -R "$plugin_packages" "$resources/plugin-packages"
 for exe in "$contents/MacOS/"*; do
     lipo -verify_arch "$arch" "$exe"
 done
@@ -58,9 +89,24 @@ codesign -f -s - "$contents/MacOS/pipit-plugin-host"
 codesign -f -s - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 "$contents/MacOS/pipit" --version
-zip="Pipit-$version-macOS-$arch.zip"
-ditto -c -k --keepParent "$app" "$stage/$zip"
-if [[ -e dist/Pipit.app ]]; then mv dist/Pipit.app "$stage/previous.app"; fi
-mv "$app" dist/
-mv "$stage/$zip" dist/
+package_name="Pipit-$label-macOS-$arch"
+package_root="$stage/$package_name"
+mkdir -p "$package_root"
+cp -R "$app" "$package_root/Pipit.app"
+cp -R "$plugin_packages" "$package_root/plugin-packages"
+cp README.md THIRD_PARTY_NOTICES.md "$package_root/"
+cp -R LICENSES "$package_root/"
+cp docs/plugin-sdk-guide.md docs/plugin-package-spec.md "$package_root/"
+zip="Pipit-$label-macOS-$arch.zip"
+ditto -c -k --keepParent "$package_root" "$stage/$zip"
+rm -rf "$PWD/dist/Pipit.app" "$PWD/dist/plugin-packages"
+mkdir -p "$PWD/dist/plugin-packages"
+cp -R "$app" "$PWD/dist/"
+cp -R "$plugin_packages/." "$PWD/dist/plugin-packages/"
+cp target/release/pipit target/release/pipit-plugin-host "$PWD/dist/"
+cp "$stage/$zip" "$PWD/dist/"
+(
+    cd "$PWD/dist"
+    shasum -a 256 "$zip" pipit pipit-plugin-host plugin-packages/*.pipitpkg > SHA256SUMS.txt
+)
 shasum -a 256 "dist/$zip"

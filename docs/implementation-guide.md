@@ -23,14 +23,16 @@
 apps/launcher
   -> ui
   -> kernel
-  -> platform-windows
+  -> platform
   -> plugin-supervisor
   -> storage
 
 ui              -> kernel public view models
 kernel          -> catalog, protocol, storage traits, capability traits
 catalog         -> protocol, storage traits
-platform-windows -> protocol, capability traits
+platform          -> platform-api; Windows/macOS adapter selected by target
+platform-windows -> protocol, platform-api, capability traits
+platform-macos   -> protocol, platform-api, macOS host services
 plugin-supervisor -> protocol, capability-broker client, storage
 worker/plugin-host -> protocol wire, Wasmtime, WIT guest bindings
 sdk/rust         -> WIT guest bindings
@@ -41,10 +43,10 @@ plugins/builtin/* -> SDK or internal provider traits
 
 - `kernel`、`catalog`、`protocol`、`storage` 依赖 Slint、Winit 或平台窗口类型。
 - `sdk/rust` 暴露 Wasmtime、Host 进程内部类型或主程序内核类型。
-- 插件直接依赖 `platform-windows` 或 `storage` 的内部实现。
+- 插件直接依赖具体平台适配器（`platform-windows` / `platform-macos`）或 `storage` 的内部实现。
 - `ui` 直接查询 SQLite、启动 Worker 或决定 Provider 排序。
 
-只创建实际使用的 crate。M0 先建立 `apps/launcher`、`ui`、`kernel`、`catalog`、`protocol`、`platform-windows` 和基准工具；其余在进入对应里程碑时创建。
+只创建实际使用的 crate。当前产品入口依赖统一的 `platform`，具体系统适配器放在独立 crate；新增操作系统时不得在启动器或 UI 中直接选择实现。
 
 ## 3. 核心数据契约
 
@@ -575,7 +577,7 @@ Starting -> Ready -> Busy -> Idle -> Stopping -> Exited
 2. 在 manifest 声明最小权限。文件读只写精确根（如 `~/.codex/sessions`），不要声明整个用户目录；进程只写必要可执行文件名；系统动作逐项声明。
 3. 查询中只使用 `host::list_files` 与 `host::read_file` 的有界操作，先排序再截断，避免为了找最新一条而全量读取。上游文件格式解析和标题清洗放纯函数并写 fixture 单测。
 4. 动作中分别构造终端、IDE、桌面模式。终端恢复参数按具体 Agent 生成；IDE 只传项目目录；桌面只启动应用。不要把用户可控字符串拼进 shell。
-5. 用 `pipit_plugin_sdk::native::serve_native::<P>()` 生成独立 worker，把 manifest 与二进制放同一目录，再 `pipit plugin pack`。宿主会自动校验 `plugin.exe`、运行时与归档上限。
+5. 用 `pipit_plugin_sdk::native::serve_native::<P>()` 生成独立 worker，把 manifest 与二进制按 `native/<target-triple>/plugin[.exe]` 放置，再 `pipit plugin pack`。宿主会按当前目标选择并校验对应可执行格式、运行时与归档上限；旧根目录 `plugin.exe` 仅作为 Windows 兼容布局。
 6. 先跑 crate 单测，再跑 `pipit plugin validate`、安装和 `pipit plugin smoke <id> <raw-scope>`。隔离验收应改写临时 `LOCALAPPDATA`/`USERPROFILE` 并创建假上游数据，不依赖开发者真实会话。
 7. 对危险动作建立 trait 边界（例如 `SystemHost`）并用 mock 验证传入的参数和 guard；自动化只执行查询，不执行真实系统动作。
 8. 最后运行全工作区 fmt、clippy、tests，并在 `docs/status.md` 记录包路径、结果与未覆盖边界。

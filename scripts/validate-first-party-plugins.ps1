@@ -25,6 +25,12 @@ $packages = @(
         Binary = "pipit-plugin-developer-tools.exe"
     },
     @{
+        Crate = "pipit-plugin-ide-projects"
+        Id = "com.pipit.ide-projects"
+        Source = "plugins\first-party\ide-projects"
+        Binary = "pipit-plugin-ide-projects.exe"
+    },
+    @{
         Crate = "pipit-plugin-system-tools"
         Id = "com.pipit.system-tools"
         Source = "plugins\first-party\system-tools"
@@ -119,12 +125,19 @@ function Write-Utf8NoBom {
 
 Push-Location $root
 try {
+    $hostLine = & rustc -vV | Where-Object { $_ -match '^host:\s*' } | Select-Object -First 1
+    $hostTriple = if ($hostLine) { ($hostLine -replace '^host:\s*', '').Trim() } else { '' }
+    if (-not $hostTriple) {
+        throw "Unable to determine the active Rust host target"
+    }
     foreach ($package in $packages) {
         Invoke-Checked "cargo" @("build", "--release", "-p", $package.Crate)
         $stage = Join-Path $stageRoot $package.Id
         New-Item -ItemType Directory -Force -Path $stage | Out-Null
         Copy-Item (Join-Path $root "$($package.Source)\manifest.pipit") (Join-Path $stage "manifest.pipit") -Force
-        Copy-Item (Join-Path $root "target\release\$($package.Binary)") (Join-Path $stage "plugin.exe") -Force
+        $nativeStage = Join-Path $stage "native\$hostTriple"
+        New-Item -ItemType Directory -Force -Path $nativeStage | Out-Null
+        Copy-Item (Join-Path $root "target\release\$($package.Binary)") (Join-Path $nativeStage "plugin.exe") -Force
     }
 
     Invoke-Checked "cargo" @("build", "-p", "pipit")
@@ -149,7 +162,9 @@ try {
         $codexDirectory = Join-Path $env:USERPROFILE ".codex\sessions\2026\12\20"
         $claudeDirectory = Join-Path $env:USERPROFILE ".claude\projects\demo"
         $opencodeDirectory = Join-Path $env:USERPROFILE ".local\share\opencode\storage\session\demo"
-        New-Item -ItemType Directory -Force -Path $codexDirectory, $claudeDirectory, $opencodeDirectory | Out-Null
+        $vscodeStorageDirectory = Join-Path $env:USERPROFILE "AppData\Roaming\Code\User\globalStorage"
+        $ideaOptionsDirectory = Join-Path $env:USERPROFILE "AppData\Roaming\JetBrains\IntelliJIdea2025.3\options"
+        New-Item -ItemType Directory -Force -Path $codexDirectory, $claudeDirectory, $opencodeDirectory, $vscodeStorageDirectory, $ideaOptionsDirectory | Out-Null
         $longCodexTitle = "修复插件协议" * 40
         Write-Utf8NoBom (Join-Path $codexDirectory "fixture.jsonl") @(
             '{"type":"session_meta","payload":{"id":"fixture-codex","cwd":"D:\\fixture\\codex"}}',
@@ -180,12 +195,23 @@ try {
         Write-Utf8NoBom (Join-Path $opencodeDirectory "fixture.json") @(
             '{"id":"fixture-opencode","title":"Inspect native workers","directory":"D:\\fixture\\opencode","time":{"updated":1797780000000}}'
         )
+        Write-Utf8NoBom (Join-Path $vscodeStorageDirectory "storage.json") @(
+            '{"windowsState":{"lastActiveWindow":{"folder":"file:///d%3A/fixture%2Fvscode-project"},"openedWindows":[]},"profileAssociations":{"workspaces":{"file:///d%3A/fixture%2Fvscode-project":{}}}}'
+        )
+        Write-Utf8NoBom (Join-Path $ideaOptionsDirectory "recentProjects.xml") @(
+            '<application><component name="RecentProjectsManager"><option name="recentPaths"><list><option value="$USER_HOME$/IdeaProjects/fixture-idea" /></list></option></component></application>'
+        )
 
         foreach ($package in $packages) {
             $archive = Join-Path $output "$($package.Id).pipitpkg"
             Invoke-Checked $pipit @("plugin", "validate", $archive)
             Invoke-Checked $pipit @("plugin", "install", $archive)
         }
+
+        Invoke-Smoke $pipit "com.pipit.ide-projects" "ide-projects" "vscode-project" 10 "vscode-project" | Out-Null
+        Invoke-Smoke $pipit "com.pipit.ide-projects" "ide-projects" "fixture-idea" 10 "fixture-idea" | Out-Null
+        Invoke-Smoke $pipit "com.pipit.ide-projects" "vscode" "vscode-project" 10 "vscode-project" | Out-Null
+        Invoke-Smoke $pipit "com.pipit.ide-projects" "idea" "fixture-idea" 10 "fixture-idea" | Out-Null
 
         $agent = Invoke-Smoke $pipit "com.pipit.agent-sessions" "agent-sessions" "" 10 "Large session remains searchable"
         if ($agent -notmatch "Refactor scope registry" -or $agent -notmatch "Inspect native workers") {

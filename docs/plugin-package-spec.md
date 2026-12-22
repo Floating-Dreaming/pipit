@@ -122,10 +122,12 @@ pipit plugin uninstall <plugin-id>
 
 ### 运行时与归档
 
-- `runtime = native` 表示独立原生 Rust worker。ZIP 包除 `manifest.pipit` 外必须包含 Windows PE `plugin.exe`；缺失或没有 `MZ` 头均拒绝安装。`plugin.exe` 上限 6 MiB，整个归档和总解压大小各上限 8 MiB。
+- `runtime = native` 表示独立原生 Rust worker。ZIP 包在 `manifest.pipit` 外必须包含至少一个 `native/<target-triple>/plugin`（Windows 为 `plugin.exe`）；同一包最多携带 8 个目标。每个原生可执行文件上限 6 MiB，整个归档和总解压大小各上限 8 MiB。
+- 首选的 Rust 目标三元组包括 `x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`、`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-gnu` 与 `aarch64-unknown-linux-musl`。宿主只选择与自身编译目标匹配的二进制；没有当前目标时安装给出包含可用目标列表的明确错误。
+- 旧包的根目录 `plugin.exe` 继续兼容，并视为 Windows x86-64 legacy 目标；仍校验 `MZ` 头。目标路径中的 macOS 二进制校验 Mach-O 魔数，Linux 二进制校验 ELF 魔数，Windows 二进制校验 PE `MZ` 头。
 - `runtime = wasm` 仍要求 `plugin.wasm`（1 MiB）；`runtime = declarative` 不启动 worker。
 - 原生 worker 是用户选择安装的受信代码，以独立进程运行，不加载进 Pipit 主进程。它可以绕过宿主 API 直接访问系统，因此 capability 权限不是对恶意原生代码的安全沙箱；只有 WASM worker 具有强制隔离边界。
-- 宿主把原生 worker 释放到 `%LOCALAPPDATA%\Pipit\plugin-workers\<id>.<content-digest>.exe`。更新包可生成新摘要文件而不覆盖正在运行的旧 worker；卸载会清理该 ID 的已释放 worker。
+- 宿主把原生 worker 释放到平台数据目录的 `plugin-workers` 下，文件名包含插件 ID 与内容摘要；Windows 追加 `.exe`，macOS/Linux 不带扩展名并设置仅当前用户可执行的权限。更新包可生成新摘要文件而不覆盖正在运行的旧 worker；卸载会清理该 ID 的已释放 worker。
 
 ### 权限字段
 

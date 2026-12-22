@@ -1,10 +1,7 @@
-//! Current-user protection via Windows DPAPI or macOS Keychain and CryptoKit.
+//! Current-user protection via Windows DPAPI.
 //!
 //! Used by both opt-in clipboard persistence and plugin secret storage.
 //! Plaintext secrets are never logged.
-
-#[cfg(target_os = "macos")]
-pub use crate::macos::{protect_bytes, unprotect_bytes};
 
 #[cfg(windows)]
 pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -49,7 +46,7 @@ pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(protected)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub fn protect_bytes(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Err("DPAPI protection is only available on Windows".to_owned())
 }
@@ -95,7 +92,7 @@ pub fn unprotect_bytes(protected: &[u8]) -> Option<Vec<u8>> {
     Some(plaintext)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub fn unprotect_bytes(_protected: &[u8]) -> Option<Vec<u8>> {
     None
 }

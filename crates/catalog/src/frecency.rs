@@ -20,10 +20,6 @@ pub struct Frecency {
 }
 
 impl Frecency {
-    pub fn load() -> Self {
-        Self::load_from(state_path())
-    }
-
     pub fn load_from(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_deref()
@@ -105,22 +101,6 @@ impl Frecency {
             let _ = fs::rename(temp, path);
         }
     }
-}
-
-pub fn data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library/Application Support/Pipit"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Pipit"))
-    }
-}
-
-fn state_path() -> Option<PathBuf> {
-    data_dir().map(|base| base.join("frecency.tsv"))
 }
 
 fn parse(text: &str) -> BTreeMap<u64, Entry> {

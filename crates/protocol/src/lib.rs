@@ -7,6 +7,7 @@
 
 pub mod archive;
 pub mod hotkey;
+pub mod native;
 pub mod plugin;
 pub mod rpc;
 pub mod view;

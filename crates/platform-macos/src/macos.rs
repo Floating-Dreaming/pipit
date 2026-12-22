@@ -1,5 +1,5 @@
 //! C ABI boundary for the statically linked AppKit and Accessibility adapters.
-use crate::{ClipboardText, IconRaster, WindowInfo};
+use crate::{clipboard::ClipboardText, icons::IconRaster, windows_shell::WindowInfo};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},

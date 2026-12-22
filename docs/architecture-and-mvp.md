@@ -318,7 +318,10 @@ crates/
   catalog/                  热目录、拼音字段、frecency、固定项
   protocol/                 Manifest、Frame/Event、RPC、WIT 绑定
   storage/                  SQLite、迁移、对象存储、配额
-  platform-windows/         热键、窗口、剪贴板、应用枚举、系统动作
+  platform-api/             无操作系统依赖的路径与能力契约
+  platform/                 按目标系统选择宿主适配器
+  platform-windows/         Windows 热键、窗口、剪贴板、应用枚举、系统动作
+  platform-macos/           macOS AppKit、Accessibility、Keychain、Carbon 与系统动作
   plugin-supervisor/        安装、进程管理、健康状态、熔断
   capability-broker/        权限、HTTP、Secrets、Open、Notify
 workers/
@@ -488,9 +491,9 @@ tools/
 | 进程内受信核心 | Pipit 主进程 | 无独立隔离，属于产品代码 | 直接 Rust API |
 | 声明式插件 | 数据载入主进程 | 无代码执行；不支持的动态页面/脚本 | manifest 白名单动作 |
 | WASM worker | 独立 `pipit-plugin-host` | Wasmi 内存/CPU/超时/进程崩溃隔离 | 宿主强制 capability，不能绕过 |
-| 原生 worker | 独立 `plugin.exe` | 独立进程、超时、强杀、熔断；不是安全沙箱 | 走宿主 API 时有权限/目标检查；恶意原生代码可绕过 |
+| 原生 worker | 独立 `plugin` / `plugin.exe` | 独立进程、超时、强杀、熔断；不是安全沙箱 | 走宿主 API 时有权限/目标检查；恶意原生代码可绕过 |
 
-宿主把 `.pipitpkg` 作为分发单位，把 `plugin.wasm` 或 `plugin.exe` 作为执行单位。原生 worker 从已校验归档释放到按内容摘要命名的文件，升级不会覆盖运行中的旧可执行文件。插件主进程从不 `dlopen`/链接插件库。
+宿主把 `.pipitpkg` 作为分发单位，把 `plugin.wasm` 或 `native/<target-triple>/plugin[.exe]` 作为执行单位，并按当前系统的目标和架构选择原生文件。原生 worker 从已校验归档释放到按内容摘要命名的文件，升级不会覆盖运行中的旧可执行文件。插件主进程从不 `dlopen`/链接插件库。
 
 动态导航和查询分成两件事：manifest 的 scope 树立即构成静态一级/二级 tab；进入动态 scope 后才向插件服务提交 query。`parent = host:<scope>` 让独立包把子 scope 注入宿主已有分类，而不要求宿主 provider 预先知道插件。查询在独立服务线程执行，服务邮箱只保留最新待执行查询和动作并优先卸载；UI 用 request ID/generation 接收结果，取消、超时和旧结果丢弃均不依赖 UI 线程。
 

@@ -3087,7 +3087,7 @@ dependencies = [
  "pipit-capability-broker",
  "pipit-catalog",
  "pipit-devtools-core",
- "pipit-platform-windows",
+ "pipit-platform",
  "pipit-plugin-supervisor",
  "pipit-processes",
  "pipit-protocol",
@@ -3118,10 +3118,34 @@ name = "pipit-devtools-core"
 version = "0.5.0"
 
 [[package]]
+name = "pipit-platform"
+version = "0.5.0"
+dependencies = [
+ "pipit-platform-api",
+ "pipit-platform-macos",
+ "pipit-platform-windows",
+ "pipit-protocol",
+]
+
+[[package]]
+name = "pipit-platform-api"
+version = "0.5.0"
+
+[[package]]
+name = "pipit-platform-macos"
+version = "0.5.0"
+dependencies = [
+ "image",
+ "pipit-platform-api",
+ "pipit-protocol",
+]
+
+[[package]]
 name = "pipit-platform-windows"
 version = "0.5.0"
 dependencies = [
  "image",
+ "pipit-platform-api",
  "pipit-protocol",
  "windows-icons",
  "windows-sys 0.101.0",
@@ -3152,6 +3176,15 @@ dependencies = [
  "pipit-plugin-supervisor",
  "pipit-protocol",
  "wasmi",
+]
+
+[[package]]
+name = "pipit-plugin-ide-projects"
+version = "0.1.0"
+dependencies = [
+ "pipit-plugin-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3201,7 +3234,7 @@ version = "0.5.0"
 dependencies = [
  "i-slint-backend-testing",
  "image",
- "pipit-platform-windows",
+ "pipit-platform",
  "pipit-protocol",
  "raw-window-handle",
  "slint",

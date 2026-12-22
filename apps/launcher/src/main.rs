@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+extern crate pipit_platform as pipit_platform_windows;
+
 mod benchmark;
 mod cli;
 mod commands;
@@ -312,7 +314,9 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
 
     let recorder = create_recorder(&cli)?;
     let demo_mode = cli.items > 0 || cli.benchmark_dir.is_some();
-    let frecency = Frecency::load();
+    let frecency = Frecency::load_from(
+        pipit_platform_windows::paths::current().map(|paths| paths.frecency_file()),
+    );
     let search_history = search_history::SearchHistory::load();
     let settings = if demo_mode {
         AppSettings::default()
@@ -557,19 +561,28 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
         let desired_hotkey = state.borrow().settings.hotkey;
         let activation = view.activation_handle();
-        let registration =
-            pipit_platform_windows::register_spec(desired_hotkey, move || activation.toggle())
-                .or_else(|first_err| {
-                    if desired_hotkey == HotkeySpec::default_alt_space() {
-                        let activation = view.activation_handle();
-                        pipit_platform_windows::register_spec(
-                            HotkeySpec::fallback_ctrl_alt_space(),
-                            move || activation.toggle(),
-                        )
-                    } else {
-                        Err(first_err)
-                    }
-                });
+        let registration = match pipit_platform_windows::capability_status(
+            pipit_platform_windows::Capability::GlobalHotkey,
+        ) {
+            pipit_platform_windows::CapabilityStatus::Available => {
+                pipit_platform_windows::register_spec(desired_hotkey, move || activation.toggle())
+                    .or_else(|first_err| {
+                        if desired_hotkey == HotkeySpec::default_alt_space() {
+                            let activation = view.activation_handle();
+                            pipit_platform_windows::register_spec(
+                                HotkeySpec::fallback_ctrl_alt_space(),
+                                move || activation.toggle(),
+                            )
+                        } else {
+                            Err(first_err)
+                        }
+                    })
+            }
+            pipit_platform_windows::CapabilityStatus::RequiresPermission(reason)
+            | pipit_platform_windows::CapabilityStatus::Unavailable(reason) => {
+                Err(reason.to_owned())
+            }
+        };
         match registration {
             Ok(hotkey) => {
                 let status = format!("{} 唤起 · Esc 隐藏", hotkey.shortcut());

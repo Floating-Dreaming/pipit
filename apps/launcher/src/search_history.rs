@@ -271,7 +271,7 @@ fn normalize(query: &str) -> Option<String> {
 }
 
 fn state_path() -> Option<PathBuf> {
-    crate::file_index::data_dir().map(|base| base.join("search-history.tsv"))
+    pipit_platform_windows::paths::current().map(|paths| paths.search_history_file())
 }
 
 fn parse(text: &str) -> BTreeMap<String, Entry> {

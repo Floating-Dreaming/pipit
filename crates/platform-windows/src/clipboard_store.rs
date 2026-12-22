@@ -1,8 +1,7 @@
 //! Optional encrypted clipboard history storage.
 //!
 //! Entries are only written after explicit opt-in. The on-disk blob is
-//! protected by DPAPI or a Keychain-backed key, bounded in count and
-//! bytes, and never logged.
+//! protected by Windows DPAPI, bounded in count and bytes, and never logged.
 
 use std::{
     fs,
@@ -22,13 +21,7 @@ pub struct StoredClipboardEntry {
 }
 
 pub fn store_path() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let base =
-        std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join("Library/Application Support"));
-    #[cfg(not(target_os = "macos"))]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    base.filter(|path| path.is_absolute())
-        .map(|base| base.join("Pipit").join("clipboard.dat"))
+    pipit_platform_api::paths::current().map(|paths| paths.clipboard_store_file())
 }
 
 pub fn load() -> Vec<StoredClipboardEntry> {
@@ -43,7 +36,7 @@ pub fn load() -> Vec<StoredClipboardEntry> {
 
 pub fn persist(entries: &[StoredClipboardEntry]) -> Result<(), String> {
     let Some(path) = store_path() else {
-        return Err("LOCALAPPDATA is unavailable".to_owned());
+        return Err("the Pipit data directory is unavailable".to_owned());
     };
     let bytes = encode(entries)?;
     if let Some(parent) = path.parent() {

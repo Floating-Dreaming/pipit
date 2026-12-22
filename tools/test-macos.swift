@@ -1,4 +1,4 @@
-// Compile together with crates/platform-windows/macos/*.swift. No general
+// Compile together with crates/platform-macos/swift/*.swift. No general
 // pasteboard, saved keychain items, or other apps' windows are touched.
 import AppKit
 import CryptoKit

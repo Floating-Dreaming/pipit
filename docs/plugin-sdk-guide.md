@@ -129,7 +129,7 @@ default_enabled = true
 原生包与 WASM 包共用 `pipit_plugin_sdk::PipitPlugin`，区别只在入口和信任边界：
 
 - WASM：`export_plugin!(MyPlugin)`，编译为 `wasm32`，由 `pipit-plugin-host` 强制隔离并执行 capability。
-- 原生：`pipit_plugin_sdk::native::serve_native::<MyPlugin>()`，编译为独立可执行文件并作为 `plugin.exe` 打包。宿主仍通过父进程监督、硬超时、熔断和二进制 RPC 管理它，但恶意原生代码可以绕过宿主 API；安装原生包等同授予其“受信程序”地位。
+- 原生：`pipit_plugin_sdk::native::serve_native::<MyPlugin>()`，编译为独立可执行文件，并按目标三元组放入 `native/<target-triple>/plugin`（Windows 为 `plugin.exe`）。宿主仍通过父进程监督、硬超时、熔断和二进制 RPC 管理它，但恶意原生代码可以绕过宿主 API；安装原生包等同授予其“受信程序”地位。
 
 最小 Cargo 配置：
 
@@ -181,7 +181,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-manifest 需要 `runtime = native`，并把可执行文件命名为 `plugin.exe` 后打 ZIP：
+manifest 需要 `runtime = native`，并把可执行文件放入匹配当前目标三元组的 `native/<target-triple>/` 后打包：
 
 ```ini
 PIPIT-PLUGIN-V3
@@ -203,15 +203,18 @@ label = Agent Sessions
 parent = host:tools
 ```
 
-```powershell
-cargo build --release --manifest-path .\Cargo.toml
-Copy-Item .\target\release\my-native-plugin.exe .\package\plugin.exe
-Copy-Item .\manifest.pipit .\package\manifest.pipit
-pipit plugin pack .\package --out my-native-plugin.pipitpkg
+```bash
+cargo build --release --manifest-path ./Cargo.toml
+mkdir -p package/native/aarch64-apple-darwin
+cp target/release/my-native-plugin package/native/aarch64-apple-darwin/plugin
+cp manifest.pipit package/manifest.pipit
+pipit plugin pack ./package --out my-native-plugin.pipitpkg
 pipit plugin validate my-native-plugin.pipitpkg
 pipit plugin install my-native-plugin.pipitpkg
 pipit plugin smoke com.example.native-demo sessions --query demo
 ```
+
+Windows 使用 `native/x86_64-pc-windows-gnu/plugin.exe`（或实际构建使用的 `x86_64-pc-windows-msvc`）；其他 macOS/Linux 目标只需替换目录名为对应的 Rust target triple。旧根目录 `plugin.exe` 布局仍可读取，但新包应使用目标目录。
 
 宿主能力 API：
 

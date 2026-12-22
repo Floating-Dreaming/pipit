@@ -675,8 +675,8 @@ pub fn smoke_query(
     query: &str,
     limit: u16,
 ) -> Result<Vec<DynamicPluginItem>, String> {
-    let storage_dir = crate::file_index::data_dir()
-        .map(|base| base.join("plugin-data"))
+    let storage_dir = pipit_platform_windows::paths::current()
+        .map(|paths| paths.plugin_data_dir())
         .unwrap_or_else(|| std::env::temp_dir().join("pipit-plugin-data"));
     let settings_cache = HashMap::from([(
         plugin.package.id.clone(),
@@ -796,8 +796,8 @@ fn run_plugin_service<F>(
 ) where
     F: Fn(PluginServiceEvent),
 {
-    let storage_dir = crate::file_index::data_dir()
-        .map(|base| base.join("plugin-data"))
+    let storage_dir = pipit_platform_windows::paths::current()
+        .map(|paths| paths.plugin_data_dir())
         .unwrap_or_else(|| std::env::temp_dir().join("pipit-plugin-data"));
     let mut supervisor = PluginSupervisor::new(SupervisorConfig::default());
 

@@ -93,21 +93,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod platform {
-    pub fn show_notification(title: &str, body: &str) -> Result<(), String> {
-        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let script =
-            format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"");
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .spawn();
-        Ok(())
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 mod platform {
     pub fn show_notification(_title: &str, _body: &str) -> Result<(), String> {
         Ok(())

@@ -17,11 +17,7 @@ use windows_sys::Win32::UI::{
     WindowsAndMessaging::SW_SHOWNORMAL,
 };
 
-const ROOT_GROUP: &str = if cfg!(target_os = "macos") {
-    "应用程序"
-} else {
-    "Start Menu"
-};
+const ROOT_GROUP: &str = "Start Menu";
 const MAX_RESULTS: usize = 2_000;
 const MAX_CANDIDATES: usize = 4_096;
 const MAX_SCAN_DEPTH: usize = 4;
@@ -63,20 +59,6 @@ pub fn scan_installed_apps(limit: usize) -> Vec<InstalledApp> {
     finalize_candidates(candidates, limit)
 }
 
-#[cfg(target_os = "macos")]
-fn mac_open(args: &[&str], target: &OsStr) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
-        .args(args)
-        .arg(target)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open failed: {status}"))
-    }
-}
-
 pub fn open_path(path: &Path) -> Result<(), String> {
     validate_open_path_syntax(path)?;
     if !path.exists() {
@@ -92,11 +74,7 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         shell_execute_wide(&target, "path")
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        mac_open(&[], path.as_os_str())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         Err("opening paths is only available on Windows".to_owned())
     }
@@ -108,11 +86,7 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
         return Err("path does not exist".to_owned());
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        mac_open(&["-R"], path.as_os_str())
-    }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
         let mut command = std::process::Command::new("explorer.exe");
         if path.is_dir() {
@@ -124,6 +98,10 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("failed to open Explorer: {error}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("revealing paths is only available on Windows".to_owned())
     }
 }
 
@@ -159,11 +137,7 @@ pub fn open_in_terminal(path: &Path) -> Result<(), String> {
     } else {
         path.parent().unwrap_or(path)
     };
-    #[cfg(target_os = "macos")]
-    {
-        mac_open(&["-a", "Terminal"], working_directory.as_os_str())
-    }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
         std::process::Command::new("powershell.exe")
             .args(["-NoExit"])
@@ -171,6 +145,11 @@ pub fn open_in_terminal(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("failed to start PowerShell: {error}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = working_directory;
+        Err("opening a terminal is only available on Windows".to_owned())
     }
 }
 
@@ -226,11 +205,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
         shell_execute_wide(&target, "URL")
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        mac_open(&[], OsStr::new(url))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         Err("opening URLs is only available on Windows".to_owned())
     }
@@ -242,20 +217,6 @@ struct ScanBudget {
     entries: usize,
 }
 
-#[cfg(target_os = "macos")]
-fn application_roots() -> Vec<PathBuf> {
-    let mut roots = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/System/Applications"),
-        PathBuf::from("/System/Library/CoreServices/Applications"),
-    ];
-    if let Some(home) = env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
-    }
-    roots
-}
-
-#[cfg(not(target_os = "macos"))]
 fn application_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::with_capacity(2);
     for variable in ["APPDATA", "ProgramData"] {
@@ -327,39 +288,12 @@ fn scan_directory(
         }
 
         let path = entry.path();
-        #[cfg(target_os = "macos")]
-        if path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-        {
-            continue;
-        }
-        #[cfg(target_os = "macos")]
-        if file_type.is_dir()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        {
-            if path.join("Contents/Info.plist").is_file()
-                && let Some(name) = path.file_stem()
-            {
-                candidates.push(InstalledApp {
-                    key: app_key(&path),
-                    name: name.to_string_lossy().into_owned(),
-                    group: group.to_owned(),
-                    path,
-                });
-            }
-            // Bundles are atomic. Never index their private helper applications.
-            continue;
-        }
         if file_type.is_dir() {
             if depth < MAX_SCAN_DEPTH {
                 let next_group = nested_group(depth, group, &entry.file_name());
                 scan_directory(&path, &next_group, depth + 1, budget, candidates);
             }
-        } else if !cfg!(target_os = "macos")
-            && file_type.is_file()
+        } else if file_type.is_file()
             && let Some(app) = app_from_path(&path, group)
         {
             candidates.push(app);
@@ -926,27 +860,6 @@ fn shell_execute_wide_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_scan_stops_at_bundles() {
-        let root = env::temp_dir().join(format!("pipit-apps-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        for item in [
-            "Tools/Example.app",
-            "Tools/Example.app/Contents/Helper.app",
-            ".hidden.app",
-        ] {
-            let contents = root.join(item).join("Contents");
-            fs::create_dir_all(&contents).unwrap();
-            fs::write(contents.join("Info.plist"), b"").unwrap();
-        }
-        let mut found = Vec::new();
-        scan_directory(&root, ROOT_GROUP, 0, &mut ScanBudget::default(), &mut found);
-        fs::remove_dir_all(&root).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!((&*found[0].name, &*found[0].group), ("Example", "Tools"));
-    }
 
     fn app(key: &str, name: &str, group: &str, path: &str) -> InstalledApp {
         InstalledApp {

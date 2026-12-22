@@ -234,7 +234,7 @@ fn serialize(links: &[QuickLink]) -> String {
 }
 
 fn state_path() -> Option<PathBuf> {
-    crate::file_index::data_dir().map(|base| base.join("quicklinks.tsv"))
+    pipit_platform_windows::paths::current().map(|paths| paths.quicklinks_file())
 }
 
 fn percent_encode(input: &str) -> String {

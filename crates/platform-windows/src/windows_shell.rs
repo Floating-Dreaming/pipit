@@ -883,67 +883,48 @@ mod win32 {
 
 #[cfg(not(windows))]
 mod win32 {
-    use super::ProcessInfo;
+    use super::{ProcessInfo, WindowInfo};
 
-    #[cfg(not(target_os = "macos"))]
-    use super::WindowInfo;
-    #[cfg(target_os = "macos")]
-    pub use crate::macos::{
-        center_window_on_monitor, focus_window, foreground_window, list_windows, maximize_window,
-        minimize_window, restore_window, snap_window_left, snap_window_right, snap_window_top_left,
-        snap_window_top_right,
-    };
-    #[cfg(not(target_os = "macos"))]
     pub fn foreground_window() -> isize {
         0
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn list_windows(_limit: usize) -> Vec<WindowInfo> {
         Vec::new()
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn focus_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn maximize_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn minimize_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn restore_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_left(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_right(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_top_left(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_top_right(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn center_window_on_monitor(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }

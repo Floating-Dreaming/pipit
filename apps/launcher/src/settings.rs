@@ -846,7 +846,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn state_path() -> Option<PathBuf> {
-    crate::file_index::data_dir().map(|base| base.join("settings.conf"))
+    pipit_platform_windows::paths::current().map(|paths| paths.settings_file())
 }
 
 #[cfg(test)]
