@@ -30,7 +30,7 @@ plugin_packages="$stage/plugin-packages"
 mkdir -p "$plugin_packages"
 for spec in "${packages[@]}"; do
     IFS='|' read -r crate id source binary <<<"$spec"
-    lipo -verify_arch "$arch" "target/release/$binary"
+    lipo "target/release/$binary" -verify_arch "$arch"
     plugin_stage="$stage/plugins/$id"
     mkdir -p "$plugin_stage/native/$host_target"
     cp "$source/manifest.pipit" "$plugin_stage/manifest.pipit"
@@ -51,7 +51,7 @@ cp -R THIRD_PARTY_NOTICES.md LICENSES "$resources/"
 cp README.md docs/plugin-sdk-guide.md docs/plugin-package-spec.md "$resources/"
 cp -R "$plugin_packages" "$resources/plugin-packages"
 for exe in "$contents/MacOS/"*; do
-    lipo -verify_arch "$arch" "$exe"
+    lipo "$exe" -verify_arch "$arch"
 done
 if [[ ! -f target/Pipit.icns || assets/pipit.ico -nt target/Pipit.icns ]]; then
     sips -s format png assets/pipit.ico --out "$stage/icon.png" >/dev/null
