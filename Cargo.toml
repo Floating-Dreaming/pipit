@@ -13,7 +13,6 @@ members = [
     "crates/ui",
     "plugins/first-party/agent-sessions",
     "plugins/first-party/developer-tools",
-    "plugins/first-party/ide-projects",
     "plugins/first-party/system-tools",
     "sdk/rust",
     "workers/plugin-host",
