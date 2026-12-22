@@ -2,11 +2,11 @@
 
 **轻快一步，即刻抵达。**
 
-Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持。
+Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持；macOS Apple Silicon 构建目前只在 `main` 分支作为未发布的实验性支持开发中。
 
 ## 当前版本
 
-当前是 **v0.5.0**，Windows 11 x64 本地可用版，并提供实验性的 macOS Apple Silicon 源码构建。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.5.0**，Windows 11 x64 本地可用版。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -20,11 +20,17 @@ Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安�
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v3、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。
 - **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
-- **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 在 Windows 与 macOS 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。
 - 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；旧宿主入口暂仍双轨保留。
 - 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
 - 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
 - 提供 `cargo run -p pipit-ui --example render_preview -- <out.png>` 离屏渲染工具，便于无桌面时检查界面像素。
+
+### 未发布（main 开发中）
+
+以下内容已进入 `main` 分支但**尚未随 v0.5.0 发布**，属于下一版本的实验性支持：
+
+- **macOS Apple Silicon 实验性构建**：平台边界拆分与 macOS 适配器源码、`tools/build-macos.sh` 及手动 `Build macOS package` 工作流仅在 `main` 分支提供；生成物使用临时签名、未公证，且未随 v0.5.0 发布或上传 Release。
+- **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。该插件尚未随 v0.5.0 发布，已发布的 v0.5.0 只包含三个插件包。
 
 ## 已实现能力
 
@@ -91,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ## 从源码构建
 
-### macOS（实验性，已在 Apple Silicon 上验证）
+### macOS（实验性，未发布，仅在 main 分支）
 
 安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件的安装与查询验证，再输出临时签名的 `dist/Pipit.app`、包含插件包与文档的 ZIP 以及 `SHA256SUMS.txt`。推送到 `main` 后也可手动运行 `Build macOS package` GitHub Actions 工作流，在 `macos-latest` arm64 runner 上重新生成并下载 artifact；该工作流不会自动覆盖 Release。
 
