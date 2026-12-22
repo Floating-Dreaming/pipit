@@ -20,7 +20,6 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v3、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。
 - **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
-- **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。
 - 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；旧宿主入口暂仍双轨保留。
 - 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
 - 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。

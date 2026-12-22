@@ -123,7 +123,6 @@ jobs:
           $pluginPackages = @(
             "com.pipit.agent-sessions.pipitpkg",
             "com.pipit.developer-tools.pipitpkg",
-            "com.pipit.ide-projects.pipitpkg",
             "com.pipit.system-tools.pipitpkg"
           )
           foreach ($pluginPackage in $pluginPackages) {
@@ -144,7 +143,6 @@ jobs:
           $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $agentHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.agent-sessions.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $devtoolsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $ideProjectsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $systemHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = @(
             "$exeHash  pipit.exe",
@@ -152,7 +150,6 @@ jobs:
             "$zipHash  $zipName",
             "$agentHash  com.pipit.agent-sessions.pipitpkg",
             "$devtoolsHash  com.pipit.developer-tools.pipitpkg",
-            "$ideProjectsHash  com.pipit.ide-projects.pipitpkg",
             "$systemHash  com.pipit.system-tools.pipitpkg"
           )
           Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Value $sums -Encoding ascii
@@ -162,7 +159,6 @@ jobs:
           "ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "AGENT_SESSIONS_SHA256=$agentHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "DEVELOPER_TOOLS_SHA256=$devtoolsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "IDE_PROJECTS_SHA256=$ideProjectsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
@@ -184,7 +180,6 @@ jobs:
           $body = $body.Replace("{{PLUGIN_HOST_SHA256}}", $env:PLUGIN_HOST_SHA256)
           $body = $body.Replace("{{AGENT_SESSIONS_SHA256}}", $env:AGENT_SESSIONS_SHA256)
           $body = $body.Replace("{{DEVELOPER_TOOLS_SHA256}}", $env:DEVELOPER_TOOLS_SHA256)
-          $body = $body.Replace("{{IDE_PROJECTS_SHA256}}", $env:IDE_PROJECTS_SHA256)
           $body = $body.Replace("{{SYSTEM_TOOLS_SHA256}}", $env:SYSTEM_TOOLS_SHA256)
           $bodyPath = Join-Path $PWD "release-notes.generated.md"
           [System.IO.File]::WriteAllText($bodyPath, $body, [System.Text.UTF8Encoding]::new($false))
@@ -206,7 +201,6 @@ jobs:
             "dist\pipit-plugin-host.exe" `
             "dist\plugin-packages\com.pipit.agent-sessions.pipitpkg" `
             "dist\plugin-packages\com.pipit.developer-tools.pipitpkg" `
-            "dist\plugin-packages\com.pipit.ide-projects.pipitpkg" `
             "dist\plugin-packages\com.pipit.system-tools.pipitpkg" `
             "dist\SHA256SUMS.txt"
           if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }
