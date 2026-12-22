@@ -77,6 +77,8 @@ jobs:
           path: |
             dist/Pipit-*-macOS-arm64.zip
             dist/Pipit.app
+            dist/pipit
+            dist/pipit-plugin-host
             dist/plugin-packages/*.pipitpkg
             dist/SHA256SUMS.txt
           if-no-files-found: error
