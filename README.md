@@ -93,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ### macOS（实验性，已在 Apple Silicon 上验证）
 
-安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件的安装与查询验证，再输出临时签名的 `dist/Pipit.app`、包含插件包与文档的 ZIP 以及 `SHA256SUMS.txt`。推送到 `main` 后也可手动运行 `Build macOS package` GitHub Actions 工作流，在 `macos-15` arm64 runner 上重新生成并下载 artifact；该工作流不会自动覆盖 Release。
+安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件的安装与查询验证，再输出临时签名的 `dist/Pipit.app`、包含插件包与文档的 ZIP 以及 `SHA256SUMS.txt`。推送到 `main` 后也可手动运行 `Build macOS package` GitHub Actions 工作流，在 `macos-latest` arm64 runner 上重新生成并下载 artifact；该工作流不会自动覆盖 Release。
 
 - 用 Option + 空格显示或隐藏。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。

@@ -18,7 +18,7 @@
 ## 双平台打包与 CI（已接入）
 
 - `tools/build-macos.sh` 同时构建启动器、WASM 宿主和四个第一方原生插件，按 `native/<target-triple>/` 打包 `.pipitpkg`，在隔离 profile 中安装并查询，再把插件包、文档和校验和装入 macOS ZIP 与 `Pipit.app/Contents/Resources`。
-- `.github/workflows/macos-package.yml` 在 `macos-15` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、插件包和 `SHA256SUMS.txt` 作为 Actions artifact。它不会自动覆盖 GitHub Release 资产。
+- `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包和 `SHA256SUMS.txt` 作为 Actions artifact。它不会自动覆盖 GitHub Release 资产。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
 更新时间：2026-12-22
@@ -249,7 +249,7 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
 - 2026-12-22 双平台安装包与 macOS CI：
   - 新增 `scripts/validate-first-party-plugins.sh`，在隔离 HOME 下执行四个原生包的 validate、install、smoke 和 uninstall；macOS 构建脚本在生成应用包前调用该验证。
-  - `.github/workflows/macos-package.yml` 使用 `macos-15` arm64 runner 产出并上传 macOS 包；签名仍为 `codesign -s -`，不满足 Gatekeeper 分发公证。
+  - `.github/workflows/macos-package.yml` 使用 `macos-latest` arm64 runner 产出并上传 macOS 包；签名仍为 `codesign -s -`，不满足 Gatekeeper 分发公证。
 - 2026-12-22 原生插件多目标包（ADR-0033）：
   - `runtime = native` 包改用 `native/<target-triple>/plugin[.exe]`，宿主按当前目标自动选择；旧根目录 `plugin.exe` 仍作为 Windows x86-64 legacy 包兼容。
   - macOS/Linux 释放 worker 后设置可执行权限；四个第一方插件业务源码未改，均通过 `aarch64-apple-darwin` 编译检查。

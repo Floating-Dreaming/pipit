@@ -9,7 +9,7 @@
 **决策：**
 
 - `tools/build-macos.sh` 在宿主 Mac 上同时构建启动器、WASM 宿主和四个原生插件，按当前 target triple 打包 `.pipitpkg`，先在隔离 HOME 中完成 validate、install、smoke、uninstall，再生成包含 `Pipit.app`、插件包、文档和 `SHA256SUMS.txt` 的 ZIP。
-- `.github/workflows/macos-package.yml` 通过手动 `workflow_dispatch` 在 `macos-15` arm64 runner 上执行格式、Clippy、全量测试和 macOS 打包脚本，只上传 Actions artifact，不默认发布或覆盖 GitHub Release。
+- `.github/workflows/macos-package.yml` 通过手动 `workflow_dispatch` 在 `macos-latest` arm64 runner 上执行格式、Clippy、全量测试和 macOS 打包脚本，只上传 Actions artifact，不默认发布或覆盖 GitHub Release。
 - Windows 安装包仍由 Windows 工具链生成；两个平台的 ZIP 都携带同一代的文档或插件包，并在各自产物目录写入 SHA-256 校验和。macOS 构建继续使用临时签名 `codesign -s -`，公证与 Developer ID 分发不在本决策范围内。
 - IDE 项目插件同时声明 Windows 与 macOS 的文件根，解析 Windows drive/UNC 与 POSIX 路径，并识别两平台的 VS Code、VSCodium 和 IntelliJ IDEA 应用名称。
 
