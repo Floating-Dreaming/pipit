@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-**Pipit 0.5.0 Windows x64 发布构建已完成：原生插件协议、首方插件独立包与 Agent 会话搜索已通过本地构建、测试和隔离安装验收，正在发布 GitHub Release。**
+**Pipit 0.5.0 Windows x64 已发布：原生插件协议、首方插件独立包与 Agent 会话搜索已通过 CI 构建、测试、隔离安装验收并上传 GitHub Release。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
