@@ -5,6 +5,10 @@
 //! this adapter only for macOS targets. The pure plugin launch helpers compile
 //! on every target so their path and quoting rules can be tested directly.
 
+/// Cross-platform pure helpers for macOS plugin program resolution and launch
+/// argv construction. Only the macOS adapter calls them at runtime; the module
+/// still compiles on every target so its path, quoting, and invocation rules
+/// can be unit tested directly.
 pub mod plugin_launch;
 
 #[cfg(target_os = "macos")]
@@ -35,7 +39,7 @@ mod macos;
 
 pub use plugin_launch::{
     PluginInvocation, build_invocation as build_plugin_invocation, build_terminal_invocation,
-    plugin_program_search_dirs,
+    plugin_program_search_dirs, resolve_plugin_program,
 };
 
 #[cfg(target_os = "macos")]

@@ -13,6 +13,8 @@ use std::{
 
 const MAX_PROGRAM_NAME_BYTES: usize = 128;
 const MAX_SEARCH_DIRS: usize = 64;
+const MAX_APP_SCAN_ENTRIES: usize = 512;
+const MAX_APP_SCAN_SUBDIRS: usize = 16;
 
 pub const OPEN_PROGRAM: &str = "/usr/bin/open";
 pub const OSASCRIPT_PROGRAM: &str = "/usr/bin/osascript";
@@ -121,6 +123,75 @@ fn application_roots(home: Option<&Path>) -> Vec<PathBuf> {
     roots
 }
 
+fn is_idea_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case("idea") || program.eq_ignore_ascii_case("idea64")
+}
+
+fn is_intellij_bundle_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("intellij idea") && lower.ends_with(".app")
+}
+
+fn sorted_directory_entries(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut paths = entries
+        .take(MAX_APP_SCAN_ENTRIES)
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+fn collect_intellij_bundles_in(directory: &Path, bundles: &mut Vec<PathBuf>) {
+    for path in sorted_directory_entries(directory) {
+        if !path.is_dir() || !is_app_bundle(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if is_intellij_bundle_name(name) && !bundles.contains(&path) {
+            bundles.push(path);
+        }
+    }
+}
+
+fn scan_intellij_bundles(root: &Path) -> Vec<PathBuf> {
+    let mut bundles = Vec::new();
+    collect_intellij_bundles_in(root, &mut bundles);
+    let entries = sorted_directory_entries(root);
+    let mut subdirs = entries
+        .into_iter()
+        .filter(|path| {
+            path.is_dir()
+                && !path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| {
+                        name.starts_with('.') || name.to_ascii_lowercase().ends_with(".app")
+                    })
+                && !is_app_bundle(path)
+        })
+        .collect::<Vec<_>>();
+    subdirs.sort_by_cached_key(|path| {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        (
+            !(name.contains("jetbrains") || name.contains("toolbox")),
+            name,
+        )
+    });
+    for subdir in subdirs.into_iter().take(MAX_APP_SCAN_SUBDIRS) {
+        collect_intellij_bundles_in(&subdir, &mut bundles);
+    }
+    bundles
+}
+
 fn app_candidates_in(program: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     let Ok(program) = validate_program_name(program) else {
         return Vec::new();
@@ -133,6 +204,15 @@ fn app_candidates_in(program: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
     for root in roots {
         for bundle in bundles {
             candidates.push(root.join(bundle));
+        }
+    }
+    if is_idea_program(program) {
+        for root in roots {
+            for path in scan_intellij_bundles(root) {
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
         }
     }
     candidates
@@ -160,10 +240,50 @@ pub fn resolve_installed_app_bundle(program: &str) -> Option<PathBuf> {
     resolve_app_bundle_in(program, &application_roots(home.as_deref()))
 }
 
+/// Resolves a plugin program within explicit search directories and app roots.
+///
+/// Desktop launches without arguments prefer a known `.app` bundle so a
+/// same-named CLI on `PATH` cannot shadow the GUI application. Terminal and
+/// argument-bearing (CLI) launches search `PATH` first and fall back to the
+/// app bundle.
+pub fn resolve_program_in(
+    program: &str,
+    prefer_app_bundle: bool,
+    search_dirs: &[PathBuf],
+    app_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let program = validate_program_name(program).ok()?;
+    if prefer_app_bundle && let Some(bundle) = resolve_app_bundle_in(program, app_roots) {
+        return Some(bundle);
+    }
+    for directory in search_dirs {
+        let candidate = directory.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    resolve_app_bundle_in(program, app_roots)
+}
+
+/// Resolves a plugin program for the current user and request shape.
+pub fn resolve_plugin_program(program: &str, prefer_app_bundle: bool) -> Option<PathBuf> {
+    let program = validate_program_name(program).ok()?;
+    let home = env::var_os("HOME").map(PathBuf::from);
+    resolve_program_in(
+        program,
+        prefer_app_bundle,
+        &plugin_program_search_dirs(),
+        &application_roots(home.as_deref()),
+    )
+}
+
 /// Builds the argv used to launch a resolved executable or `.app` bundle.
 ///
-/// Application bundles are handed to `/usr/bin/open -a` directly without a
-/// shell; regular executables keep their structured arguments.
+/// Application bundles are opened through `/usr/bin/open -a` without a shell.
+/// Non-flag arguments are passed as Launch Services document arguments so an
+/// already-running application receives and opens the project path; `-` flags
+/// are passed through `--args` after the document arguments. Regular
+/// executables keep their structured arguments.
 pub fn build_invocation(executable: &Path, args: &[String]) -> Result<PluginInvocation, String> {
     if args.iter().any(|arg| arg.contains('\0')) {
         return Err("process arguments contain an embedded NUL".to_owned());
@@ -177,9 +297,14 @@ pub fn build_invocation(executable: &Path, args: &[String]) -> Result<PluginInvo
             .to_str()
             .ok_or_else(|| "application bundle path is not valid UTF-8".to_owned())?;
         let mut open_args = vec!["-a".to_owned(), bundle.to_owned()];
-        if !args.is_empty() {
+        let (flags, documents): (Vec<&String>, Vec<&String>) =
+            args.iter().partition(|arg| arg.starts_with('-'));
+        for document in documents {
+            open_args.push(document.clone());
+        }
+        if !flags.is_empty() {
             open_args.push("--args".to_owned());
-            open_args.extend_from_slice(args);
+            open_args.extend(flags.into_iter().cloned());
         }
         return Ok(PluginInvocation {
             program: PathBuf::from(OPEN_PROGRAM),
@@ -239,7 +364,7 @@ mod tests {
     use super::{
         MAX_SEARCH_DIRS, PluginInvocation, app_bundle_candidates, build_invocation,
         build_terminal_invocation, program_search_dirs, quote_shell_token, resolve_app_bundle_in,
-        validate_program_name,
+        resolve_program_in, validate_program_name,
     };
     use std::{
         env, fs,
@@ -375,11 +500,40 @@ mod tests {
                 vec![
                     "-a".to_owned(),
                     "/Applications/Visual Studio Code.app".to_owned(),
+                    "/Users/fixture/My Project".to_owned(),
                     "--args".to_owned(),
                     "--reuse-window".to_owned(),
-                    "/Users/fixture/My Project".to_owned(),
                 ]
             )
+        );
+
+        let document_only = build_invocation(
+            bundle,
+            &[
+                "/Users/fixture/project-a".to_owned(),
+                "/Users/fixture/project-b".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            document_only.args,
+            vec![
+                "-a".to_owned(),
+                "/Applications/Visual Studio Code.app".to_owned(),
+                "/Users/fixture/project-a".to_owned(),
+                "/Users/fixture/project-b".to_owned(),
+            ]
+        );
+
+        let flags_only = build_invocation(bundle, &["--new-window".to_owned()]).unwrap();
+        assert_eq!(
+            flags_only.args,
+            vec![
+                "-a".to_owned(),
+                "/Applications/Visual Studio Code.app".to_owned(),
+                "--args".to_owned(),
+                "--new-window".to_owned(),
+            ]
         );
 
         let launch_only = build_invocation(bundle, &[]).unwrap();
@@ -399,6 +553,60 @@ mod tests {
         assert_eq!(binary.program, PathBuf::from("/opt/homebrew/bin/codex"));
         assert_eq!(binary.args, ["resume", "session id"]);
         assert!(build_invocation(binary.program.as_path(), &["bad\0arg".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn desktop_launch_prefers_known_app_bundle_over_same_named_path_cli() {
+        let root = env::temp_dir().join(format!("pipit-program-order-{}", process::id()));
+        let bin = root.join("bin");
+        let apps = root.join("Applications");
+        let empty_apps = root.join("EmptyApplications");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(apps.join("Codex.app/Contents")).unwrap();
+        fs::write(apps.join("Codex.app/Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::create_dir_all(&empty_apps).unwrap();
+        fs::write(bin.join("codex"), b"#!/bin/sh\n").unwrap();
+
+        let search_dirs = vec![bin.clone()];
+        let app_roots = vec![apps.clone()];
+        assert_eq!(
+            resolve_program_in("codex", true, &search_dirs, &app_roots),
+            Some(apps.join("Codex.app"))
+        );
+        assert_eq!(
+            resolve_program_in("codex", false, &search_dirs, &app_roots),
+            Some(bin.join("codex"))
+        );
+        assert_eq!(
+            resolve_program_in(
+                "codex",
+                true,
+                &search_dirs,
+                std::slice::from_ref(&empty_apps)
+            ),
+            Some(bin.join("codex"))
+        );
+        assert!(resolve_program_in("../codex", true, &search_dirs, &app_roots).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idea_resolution_finds_versioned_and_toolbox_bundles() {
+        let root = env::temp_dir().join(format!("pipit-idea-bundles-{}", process::id()));
+        let versioned = root.join("Applications/IntelliJ IDEA 2025.2.app");
+        let toolbox = root.join("Applications/JetBrains Toolbox/IntelliJ IDEA Ultimate.app");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(versioned.join("Contents")).unwrap();
+        fs::write(versioned.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::create_dir_all(toolbox.join("Contents")).unwrap();
+        fs::write(toolbox.join("Contents/Info.plist"), b"<plist/>").unwrap();
+
+        let roots = [root.join("Applications")];
+        assert_eq!(resolve_app_bundle_in("idea", &roots), Some(versioned));
+        let _ = fs::remove_dir_all(root.join("Applications/IntelliJ IDEA 2025.2.app"));
+        assert_eq!(resolve_app_bundle_in("idea64", &roots), Some(toolbox));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -433,7 +641,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             app_bundle.args.last().unwrap(),
-            "exec '/usr/bin/open' '-a' '/Applications/Visual Studio Code.app' '--args' '/Users/fixture/project'"
+            "exec '/usr/bin/open' '-a' '/Applications/Visual Studio Code.app' '/Users/fixture/project'"
         );
     }
 }

@@ -188,8 +188,13 @@ impl HostSink {
     }
 }
 
+fn prefer_app_bundle(terminal: bool, args: &[String]) -> bool {
+    !terminal && args.is_empty()
+}
+
 fn launch_plugin_process(request: &ProcessLaunchRequest) -> Result<(), String> {
-    let executable = resolve_plugin_program(&request.program)?;
+    let prefer_desktop_app = prefer_app_bundle(request.terminal, &request.args);
+    let executable = resolve_plugin_program(&request.program, prefer_desktop_app)?;
     if request.terminal {
         return launch_plugin_terminal(&executable, request);
     }
@@ -231,8 +236,8 @@ fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> 
 #[cfg(not(target_os = "macos"))]
 fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
     let mut invocation = build_process_invocation(executable, &request.args)?;
-    let terminal = resolve_plugin_program("wt")
-        .or_else(|_| resolve_plugin_program("wt.exe"))
+    let terminal = resolve_plugin_program("wt", false)
+        .or_else(|_| resolve_plugin_program("wt.exe", false))
         .map_err(|_| "Windows Terminal (wt.exe) is unavailable".to_owned())?;
     let mut command = std::process::Command::new(terminal);
     if let Some(cwd) = request.working_directory.as_deref() {
@@ -367,24 +372,15 @@ fn validate_program_name(program: &str) -> Result<&str, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
+fn resolve_plugin_program(program: &str, prefer_app_bundle: bool) -> Result<PathBuf, String> {
     let trimmed = validate_program_name(program)?;
-    for directory in pipit_platform_windows::plugin_program_search_dirs() {
-        let candidate = directory.join(trimmed);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Some(candidate) = pipit_platform_windows::resolve_app_path(trimmed) {
-        return Ok(candidate);
-    }
-    Err(format!(
-        "program `{program}` was not found on PATH or in macOS Applications"
-    ))
+    pipit_platform_windows::resolve_plugin_program(trimmed, prefer_app_bundle).ok_or_else(|| {
+        format!("program `{program}` was not found on PATH or in macOS Applications")
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
+fn resolve_plugin_program(program: &str, _prefer_app_bundle: bool) -> Result<PathBuf, String> {
     let trimmed = validate_program_name(program)?;
     let mut names = vec![trimmed.to_owned()];
     if Path::new(trimmed).extension().is_none() {
@@ -1213,22 +1209,39 @@ mod tests {
             [
                 "-a",
                 "/Applications/Visual Studio Code.app",
+                "/Users/fixture/project",
                 "--args",
-                "--reuse-window",
-                "/Users/fixture/project"
+                "--reuse-window"
             ]
         );
         assert!(invocation.raw_command_line.is_none());
     }
 
     #[test]
+    fn desktop_launch_without_arguments_prefers_app_bundles() {
+        assert!(prefer_app_bundle(false, &[]));
+        assert!(!prefer_app_bundle(
+            false,
+            &["/Users/fixture/project".to_owned()]
+        ));
+        assert!(!prefer_app_bundle(
+            false,
+            &[
+                "--reuse-window".to_owned(),
+                "/Users/fixture/project".to_owned()
+            ]
+        ));
+        assert!(!prefer_app_bundle(true, &[]));
+    }
+
+    #[test]
     fn program_resolution_rejects_paths_and_parent_traversal() {
-        assert!(resolve_plugin_program(r"C:\Windows\System32\cmd.exe").is_err());
-        assert!(resolve_plugin_program("..\\cmd").is_err());
-        assert!(resolve_plugin_program("").is_err());
-        assert!(resolve_plugin_program("cmd\n").is_err());
-        assert!(resolve_plugin_program("cmd\0").is_err());
-        assert!(resolve_plugin_program("code*").is_err());
-        assert!(resolve_plugin_program(&"a".repeat(129)).is_err());
+        assert!(resolve_plugin_program(r"C:\Windows\System32\cmd.exe", false).is_err());
+        assert!(resolve_plugin_program("..\\cmd", false).is_err());
+        assert!(resolve_plugin_program("", false).is_err());
+        assert!(resolve_plugin_program("cmd\n", false).is_err());
+        assert!(resolve_plugin_program("cmd\0", false).is_err());
+        assert!(resolve_plugin_program("code*", false).is_err());
+        assert!(resolve_plugin_program(&"a".repeat(129), false).is_err());
     }
 }

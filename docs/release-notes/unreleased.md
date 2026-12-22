@@ -1,6 +1,6 @@
 > **未发布草稿（main 开发中）**：本文件记录 v0.5.0 之后尚未发布的改动，不是已发布版本的说明；已发布 v0.5.0 的说明见 [`v0.5.0.md`](v0.5.0.md)。
 
-**Pipit {{TAG}}**（未发布草稿）的当前源码构建覆盖 Windows 11 x64 与实验性的 macOS Apple Silicon，尚未随 v0.5.0 发布。本版引入受信原生 Rust 插件、插件协议 v3、可组合的两级作用域，并把 Agent 会话搜索、IDE 最近项目、系统工具和开发者工具拆为可独立安装的 `.pipitpkg`。
+**Pipit {{TAG}}**（未发布草稿）基于已发布的 v0.5.0 与随后尚未发布的改动：当前源码构建覆盖 Windows 11 x64 与实验性的 macOS Apple Silicon。v0.5.0 已包含受信原生 Rust 插件、插件协议 v3、可组合的两级作用域，以及 Agent 会话搜索、系统工具和开发者工具三个可独立安装的 `.pipitpkg`；本草稿记录之后新增的平台边界与 macOS、IDE 项目插件等未发布变更。
 
 ## 安装与更新
 
@@ -23,7 +23,7 @@
 - 平台实现拆为 `pipit-platform-windows`、`pipit-platform-macos` 与公共的 `pipit-platform` 入口；启动器和 UI 不再直接依赖 Windows crate，配置、缓存和插件目录统一经平台路径服务解析。
 - macOS 的 AppKit、Accessibility、Keychain、Carbon 热键与 LaunchAgent 实现在独立 crate；Linux 使用明确的未实现适配器，为后续扩展保留编译边界。
 - `tools/build-macos.sh` 在真实 Mac 上构建启动器、WASM 宿主和四个原生插件，完成隔离安装与查询验证后生成 ZIP、`Pipit.app` 和 SHA-256 清单；GitHub Actions 的 `Build macOS package` 工作流在 `macos-latest` arm64 runner 上重复这一流程并上传 artifact。
-- macOS 插件 `process_spawn` 会补充常见可执行目录并把已知 GUI 程序解析为 `/Applications` 或 `~/Applications` 下的 `.app`（经 `/usr/bin/open -a` 启动）；终端模式打开 Terminal 并在指定工作目录执行经安全转义的命令。
+- macOS 插件 `process_spawn` 会补充常见可执行目录并把已知 GUI 程序解析为 `/Applications` 或 `~/Applications` 下的 `.app`（路径作为 Launch Services 文档参数交给 `/usr/bin/open -a`，`-` 开头选项经 `--args` 传递；无参数桌面启动优先 `.app`，IntelliJ 支持带版本号的 `.app` 与 JetBrains Toolbox 子目录）；终端模式打开 Terminal 并在指定工作目录执行经安全转义的命令。
 
 ### Agent 会话搜索
 
@@ -43,7 +43,7 @@
 ## 验证
 
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- `cargo test --workspace`：386 项通过（Windows；含 macOS 插件程序解析、参数转义与调用构造的单元测试，macOS 专用逻辑已通过 `aarch64-apple-darwin` 目标 Clippy 编译检查）。
+- `cargo test --workspace`：389 项通过（Windows；含 macOS 插件程序解析、桌面 `.app` 优先、参数转义与调用构造的单元测试，macOS 专用逻辑已通过 `aarch64-apple-darwin` 目标 Clippy 编译检查）。
 - `scripts/validate-first-party-plugins.ps1`：四个 Windows `.pipitpkg` 在隔离 profile 中完成构建、打包、校验、安装、查询和卸载；覆盖会话名索引、拒绝按会话 ID 查询、超长中文标题、34 MiB 会话，以及 VS Code / IntelliJ IDEA 最近项目夹具。
 - `scripts/validate-first-party-plugins.sh` 与 macOS 打包工作流在 Apple Silicon 上执行同等安装、查询和卸载验证，并检查 PE/Mach-O 目标选择与可执行权限。
 - 安装版 GUI 确认两级 Agent scope、真实会话名显示和稳定切换；自动化未触发真实 Agent、IDE、终端或系统危险动作。
@@ -66,7 +66,7 @@
 
 - 原生 Rust 插件是用户明确安装的受信代码，不等同于 WASM 沙箱隔离。
 - 桌面端没有稳定的会话定位协议，只保证启动应用；Claude/OpenCode 的真实恢复动作仍需在对应软件和数据环境验收。
-- IDE 项目插件只读取 VS Code 与 JetBrains 的最近项目状态，不执行全盘扫描；启动依赖可用的 `code` / `idea` 命令行程序。
+- IDE 项目插件只读取 VS Code 与 JetBrains 的最近项目状态，不执行全盘扫描；macOS 上启动依赖可用的 `code` / `idea` 命令行启动器，或已在 `/Applications` / `~/Applications`（含 JetBrains Toolbox 子目录）安装的对应 `.app`（如 `Visual Studio Code.app`、`IntelliJ IDEA*.app`）。
 - 系统工具和开发者工具的旧宿主入口仍双轨存在，彻底退场需要后续迁移。
 - Windows 当前版本未代码签名；macOS 包使用临时签名且未公证，仍会触发 Gatekeeper 提示，不能作为正式签名发行版。
 - 更多说明见 `README.md`、`docs/status.md`、`docs/plugin-sdk-guide.md` 与 `docs/decisions.md`（ADR-0029、ADR-0033、ADR-0034）。

@@ -29,7 +29,7 @@ Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安�
 
 以下内容已进入 `main` 分支但**尚未随 v0.5.0 发布**，属于下一版本的实验性支持：
 
-- **macOS Apple Silicon 实验性构建**：平台边界拆分与 macOS 适配器源码、`tools/build-macos.sh` 及手动 `Build macOS package` 工作流仅在 `main` 分支提供；生成物使用临时签名、未公证，且未随 v0.5.0 发布或上传 Release。
+- **macOS Apple Silicon 实验性构建**：平台边界拆分与 macOS 适配器源码（含 AppKit / Accessibility / Keychain / Carbon 热键与 `LaunchAgents` 开机自启）、`tools/build-macos.sh` 及手动 `Build macOS package` 工作流仅在 `main` 分支提供；生成物使用临时签名、未公证，且未随 v0.5.0 发布或上传 Release。
 - **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。该插件尚未随 v0.5.0 发布，已发布的 v0.5.0 只包含三个插件包。
 
 ## 已实现能力
@@ -49,7 +49,7 @@ Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安�
 | 托盘与单实例 | 隐藏后保持热键监听；托盘可显示或退出；再次启动只唤醒已有窗口 |
 | 插件与主题 | 声明式/主题/混合 `.pipitpkg`（v1 兼容、v2、v3），支持类型化配置（含 DPAPI 加密密钥）、多动作、宿主渲染页面、作用域与主题覆写；统一插件中心管理内置与第三方插件 |
 | WASM 动态插件 | 独立 `pipit-plugin-host.exe` + wasmi 运行时；权限代理限制网络白名单、KV 存储、通知与剪贴板写入；燃料/内存限额、超时强杀、空闲 30 秒回收与熔断；Rust SDK 与 WIT 定义位于 `sdk/rust`、`wit/` |
-| 系统集成 | 当前用户开机自启（Windows `HKCU\...\Run`，macOS `LaunchAgents`）、可配置任务栏托盘/菜单栏快捷入口（插件可注入）与 Windows 通知 |
+| 系统集成 | 当前用户开机自启（Windows `HKCU\...\Run`）、可配置任务栏托盘/菜单栏快捷入口（插件可注入）与 Windows 通知 |
 
 ### 快捷入口
 
