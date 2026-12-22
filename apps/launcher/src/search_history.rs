@@ -271,9 +271,7 @@ fn normalize(query: &str) -> Option<String> {
 }
 
 fn state_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("Pipit").join("search-history.tsv"))
+    crate::file_index::data_dir().map(|base| base.join("search-history.tsv"))
 }
 
 fn parse(text: &str) -> BTreeMap<String, Entry> {
@@ -498,6 +496,11 @@ mod tests {
 
     #[test]
     fn round_trips_history_metadata_and_accepts_legacy_rows() {
+        let local_path = if cfg!(windows) {
+            r"C:\docs\report.pdf"
+        } else {
+            "/docs/report.pdf"
+        };
         let mut history = SearchHistory::default();
         assert!(history.record_with_meta(
             "report",
@@ -507,7 +510,7 @@ mod tests {
                 icon_text: "报".into(),
                 accent: 3,
                 group_label: "文件".into(),
-                target_path: Some(r"C:\docs\report.pdf".into()),
+                target_path: Some(local_path.into()),
             }),
         ));
 
@@ -524,7 +527,7 @@ mod tests {
         assert_eq!(meta.icon_text, "报");
         assert_eq!(meta.accent, 3);
         assert_eq!(meta.group_label, "文件");
-        assert_eq!(meta.target_path.as_deref(), Some(r"C:\docs\report.pdf"));
+        assert_eq!(meta.target_path.as_deref(), Some(local_path));
 
         let legacy = parse("pi\t4\t1700000000\n");
         let old = legacy.get("pi").unwrap();
@@ -534,6 +537,11 @@ mod tests {
 
     #[test]
     fn metadata_is_sanitized_and_paths_must_be_local_and_absolute() {
+        let local_path = if cfg!(windows) {
+            r"C:\ok\site.html"
+        } else {
+            "/ok/site.html"
+        };
         let mut history = SearchHistory::default();
         assert!(history.record_with_meta(
             "doc",
@@ -561,7 +569,7 @@ mod tests {
                 icon_text: "网".into(),
                 accent: 0,
                 group_label: "网页".into(),
-                target_path: Some(r"C:\ok\site.html".into()),
+                target_path: Some(local_path.into()),
             }),
         ));
         assert_eq!(
@@ -574,7 +582,7 @@ mod tests {
                 .unwrap()
                 .target_path
                 .as_deref(),
-            Some(r"C:\ok\site.html")
+            Some(local_path)
         );
 
         let mut missing_meta = SearchHistory::default();

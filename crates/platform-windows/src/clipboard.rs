@@ -1,4 +1,4 @@
-//! Optional, event-driven clipboard text monitoring.
+//! Opt-in clipboard text monitoring via Win32 messages or NSPasteboard.changeCount.
 //!
 //! This module never writes to the clipboard and never logs or persists its
 //! contents. Applications must opt in before starting a watcher.
@@ -10,10 +10,17 @@ pub struct ClipboardText {
     pub text: String,
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::macos::{ClipboardWatcher, start};
+
+#[cfg(windows)]
 const CF_UNICODETEXT_FORMAT: u32 = 13;
+#[cfg(any(windows, test))]
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, test))]
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 
+#[cfg(any(windows, test))]
 fn sensitive_formats_block(
     exclude_present: bool,
     history_format_present: bool,
@@ -22,6 +29,7 @@ fn sensitive_formats_block(
     exclude_present || (history_format_present && !history_allows)
 }
 
+#[cfg(any(windows, test))]
 fn history_dword_allows(bytes: &[u8]) -> bool {
     if bytes.len() < size_of::<u32>() {
         return false;
@@ -30,6 +38,7 @@ fn history_dword_allows(bytes: &[u8]) -> bool {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0
 }
 
+#[cfg(any(windows, test))]
 fn decode_clipboard_text_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.len() < size_of::<u16>()
         || !bytes.len().is_multiple_of(size_of::<u16>())
@@ -568,7 +577,7 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{ClipboardWatcher, start};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
     use super::ClipboardText;
 
@@ -583,7 +592,7 @@ mod stub {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::{ClipboardWatcher, start};
 
 #[cfg(test)]

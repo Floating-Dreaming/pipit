@@ -70,17 +70,29 @@ pub fn search_roots() -> Vec<PathBuf> {
     roots
 }
 
+pub fn profile_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(target_os = "macos") {
+        "HOME"
+    } else {
+        "USERPROFILE"
+    })
+    .map(PathBuf::from)
+}
+
 fn common_roots() -> Vec<PathBuf> {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
+    let Some(profile) = profile_dir() else {
         return Vec::new();
     };
-    let profile = PathBuf::from(profile);
     [
         "Desktop",
         "Documents",
         "Downloads",
         "Pictures",
-        "Videos",
+        if cfg!(target_os = "macos") {
+            "Movies"
+        } else {
+            "Videos"
+        },
         "Music",
         "OneDrive",
     ]
@@ -91,10 +103,10 @@ fn common_roots() -> Vec<PathBuf> {
 }
 
 fn extra_roots() -> Vec<PathBuf> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+    let Some(base) = data_dir() else {
         return Vec::new();
     };
-    let path = base.join("Pipit").join("folders.txt");
+    let path = base.join("folders.txt");
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -109,7 +121,7 @@ fn extra_roots() -> Vec<PathBuf> {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Pipit"))
+    pipit_catalog::frecency::data_dir()
 }
 
 pub fn ensure_folders_file() -> Result<PathBuf, String> {

@@ -134,7 +134,7 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
     PluginDescriptor {
         id: BuiltinPluginId::Clipboard,
         name: "剪贴板历史",
-        description: "默认关闭；事件驱动记录文本并忽略敏感格式，可配置二级页面入口",
+        description: "默认关闭，开启后记录新复制的文本并跳过带敏感标记的内容",
         runtime_label: "原生监听",
         keywords_label: "clip · 剪贴板",
         default_enabled: false,

@@ -33,13 +33,11 @@ pub struct InstalledPlugin {
 }
 
 pub fn installed_plugins_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("Pipit").join(INSTALLED_DIR_NAME))
+    Some(crate::file_index::data_dir()?.join(INSTALLED_DIR_NAME))
 }
 
 fn plugin_data_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("Pipit").join(PLUGIN_DATA_DIR_NAME))
+    Some(crate::file_index::data_dir()?.join(PLUGIN_DATA_DIR_NAME))
 }
 
 fn plugin_worker_dir() -> Option<PathBuf> {
@@ -105,6 +103,9 @@ fn remove_old_native_workers(id: &str, keep: &Path) {
 }
 
 pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        return Err("macOS 暂不支持 Windows 原生插件包（plugin.exe）".to_owned());
+    }
     if !is_valid_plugin_id(&package.id) {
         return Err("invalid plugin id for native worker".to_owned());
     }

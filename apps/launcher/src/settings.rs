@@ -328,7 +328,9 @@ impl Default for AppSettings {
             shadow: true,
             active_theme: "builtin.default".to_owned(),
             single_click_open: true,
-            hide_on_focus_lost: true,
+            // AppKit can report a transient loss of focus during initial activation.
+            // Keep the launcher visible by default on Mac until Esc or an action.
+            hide_on_focus_lost: !cfg!(target_os = "macos"),
             preserve_session: true,
             search_history_enabled: true,
             hide_empty_tabs: true,
@@ -844,9 +846,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn state_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("Pipit").join("settings.conf"))
+    crate::file_index::data_dir().map(|base| base.join("settings.conf"))
 }
 
 #[cfg(test)]

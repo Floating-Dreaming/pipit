@@ -107,10 +107,20 @@ impl Frecency {
     }
 }
 
+pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support/Pipit"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Pipit"))
+    }
+}
+
 fn state_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("Pipit").join("frecency.tsv"))
+    data_dir().map(|base| base.join("frecency.tsv"))
 }
 
 fn parse(text: &str) -> BTreeMap<u64, Entry> {

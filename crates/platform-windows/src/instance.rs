@@ -1,5 +1,6 @@
 //! Single-instance coordination for the resident launcher process.
 
+#[cfg(windows)]
 use std::thread::JoinHandle;
 
 pub enum InstanceAcquisition {

@@ -234,9 +234,7 @@ fn serialize(links: &[QuickLink]) -> String {
 }
 
 fn state_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|base| base.join("Pipit").join("quicklinks.tsv"))
+    crate::file_index::data_dir().map(|base| base.join("quicklinks.tsv"))
 }
 
 fn percent_encode(input: &str) -> String {

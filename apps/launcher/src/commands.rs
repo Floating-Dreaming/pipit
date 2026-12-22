@@ -39,6 +39,7 @@ pub enum Action {
     OpenPathAsAdmin(PathBuf),
     OpenPathInTerminal(PathBuf),
     RevealPath(PathBuf),
+    #[cfg(not(target_os = "macos"))]
     MoveToRecycleBin(PathBuf),
     OpenUri(String),
     CopyText(String),
@@ -342,8 +343,7 @@ impl Catalog {
             &["control panel", "control", "控制面板"],
             70,
         );
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let profile = PathBuf::from(profile);
+        if let Some(profile) = crate::file_index::profile_dir() {
             for (id, title, subtitle, folder, icon, accent, keywords, priority) in [
                 (
                     13,
@@ -381,7 +381,7 @@ impl Catalog {
                     id,
                     title,
                     subtitle,
-                    "在文件资源管理器中打开常用文件夹。",
+                    "在文件管理器中打开常用文件夹。",
                     "文件夹",
                     icon,
                     accent,
@@ -650,8 +650,8 @@ impl Catalog {
             &mut commands,
             31,
             "开启剪贴板历史（加密保存）",
-            "用当前 Windows 用户的 DPAPI 加密保存",
-            "主动开启后，只保存通过敏感格式过滤的文本；使用当前 Windows 用户的 DPAPI 加密，最多 100 条、512 KiB，关闭或清空时删除存储。",
+            "使用当前用户的系统密钥加密保存",
+            "主动开启后，只保存通过敏感格式过滤的文本；使用系统密钥加密，最多 100 条、512 KiB，关闭或清空时删除存储。",
             "Pipit",
             "存",
             2,
@@ -1008,6 +1008,74 @@ impl Catalog {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn use_macos_commands(&mut self) {
+        self.commands.retain(|c| {
+            !matches!(
+                c.action,
+                Action::Launch(_)
+                    | Action::LockWorkstation
+                    | Action::OpenRecycleBin
+                    | Action::EmptyRecycleBin
+                    | Action::SleepSystem
+                    | Action::RestartSystem
+                    | Action::PowerOffSystem
+                    | Action::LogOffUser
+            )
+        });
+        for (id, title, name, path, aliases) in [
+            (
+                1,
+                "打开文本编辑",
+                "TextEdit",
+                "/System/Applications/TextEdit.app",
+                &["textedit", "记事本", "jsb"][..],
+            ),
+            (
+                2,
+                "打开访达",
+                "Finder",
+                "/System/Library/CoreServices/Finder.app",
+                &["finder", "文件管理器"][..],
+            ),
+            (
+                4,
+                "打开计算器",
+                "Calculator",
+                "/System/Applications/Calculator.app",
+                &["calculator", "calc", "jsq"][..],
+            ),
+            (
+                5,
+                "打开终端",
+                "Terminal",
+                "/System/Applications/Utilities/Terminal.app",
+                &["terminal", "shell", "zd"][..],
+            ),
+            (
+                6,
+                "打开活动监视器",
+                "Activity Monitor",
+                "/System/Applications/Utilities/Activity Monitor.app",
+                &["activity monitor", "任务管理器"][..],
+            ),
+        ] {
+            add(
+                &mut self.commands,
+                id,
+                title,
+                name,
+                path,
+                "应用",
+                "开",
+                3,
+                Action::OpenPath(path.into()),
+                aliases,
+                100 - id as u8,
+            );
+        }
+    }
+
     pub fn quicklinks(&self) -> &QuickLinks {
         &self.quicklinks
     }
@@ -1210,6 +1278,15 @@ impl Catalog {
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&right.path.to_string_lossy())
         });
+        #[cfg(target_os = "macos")]
+        for command in &mut self.commands {
+            if let Action::OpenPath(path) = &command.action
+                && command.item.group == "应用"
+                && let Some(app) = apps.iter().find(|app| app.path == *path)
+            {
+                command.item.icon = app.icon.clone();
+            }
+        }
         self.apps = apps
             .into_iter()
             .map(|app| {
@@ -3193,6 +3270,60 @@ mod tests {
     use crate::frecency::Frecency;
     use crate::settings::{AppSettings, MatchPriorityRule};
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_commands_open_bundles_instead_of_windows_executables() {
+        let mut catalog = Catalog::new();
+        catalog.use_macos_commands();
+        assert!(
+            !catalog
+                .commands
+                .iter()
+                .any(|c| matches!(c.action, Action::Launch(_)))
+        );
+        for (query, app) in [
+            ("访达", "Finder.app"),
+            ("终端", "Terminal.app"),
+            ("计算器", "Calculator.app"),
+        ] {
+            assert!(
+                matches!(&catalog.search(query)[0].action, Action::OpenPath(path) if path.ends_with(app))
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_desktop_commands_respect_clipboard_opt_in() {
+        let mut catalog = Catalog::new();
+        catalog.use_macos_commands();
+        assert!(
+            catalog
+                .search("窗口管理")
+                .iter()
+                .any(|r| r.action == Action::OpenWindowsPage)
+        );
+        assert!(
+            catalog
+                .search("clipboard persist")
+                .iter()
+                .any(|r| r.action == Action::EnableClipboardPersistent)
+        );
+        assert!(
+            !catalog
+                .search("clip")
+                .iter()
+                .any(|r| r.action == Action::OpenClipboardPage)
+        );
+        catalog.set_clipboard_enabled(true);
+        assert!(
+            catalog
+                .search("clip")
+                .iter()
+                .any(|r| r.action == Action::OpenClipboardPage)
+        );
+    }
+
     #[test]
     fn empty_query_lists_real_commands_with_quit_last() {
         let catalog = Catalog::new();
@@ -3228,8 +3359,13 @@ mod tests {
         let catalog = Catalog::new();
 
         assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
-        assert_eq!(catalog.search("显示设置")[0].item.title, "显示设置");
-        assert_eq!(catalog.search("wifi")[0].item.title, "网络和 Internet");
+        let (display, network) = if cfg!(target_os = "macos") {
+            ("显示器", "网络")
+        } else {
+            ("显示设置", "网络和 Internet")
+        };
+        assert_eq!(catalog.search(display)[0].item.title, display);
+        assert_eq!(catalog.search("wifi")[0].item.title, network);
     }
 
     #[test]
@@ -3427,7 +3563,12 @@ mod tests {
             catalog
                 .search("系统 蓝牙")
                 .iter()
-                .any(|result| result.item.title == "蓝牙和设备")
+                .any(|result| result.item.title
+                    == if cfg!(target_os = "macos") {
+                        "蓝牙"
+                    } else {
+                        "蓝牙和设备"
+                    })
         );
         let fallback = catalog.search("蓝牙 记事本");
         assert!(!fallback.is_empty());

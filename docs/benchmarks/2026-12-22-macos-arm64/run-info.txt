@@ -1,0 +1,10 @@
+schema=m0-01-v1
+package_version=0.5.0
+items=20000
+target_samples=20
+idle_ms=200
+slint_version=1.19.1
+renderer=software
+backend=winit
+target_os=macos
+target_arch=aarch64

@@ -1,11 +1,18 @@
+#[cfg(any(windows, test))]
 use std::collections::HashSet;
 
 const MAX_WINDOWS: usize = 500;
+#[cfg(any(windows, test))]
 const MAX_PROCESSES: usize = 2_000;
+#[cfg(windows)]
 const MAX_SCANNED_PROCESSES: usize = 32_768;
+#[cfg(windows)]
 const MAX_WINDOW_TITLE_UNITS: usize = 512;
+#[cfg(windows)]
 const MAX_PROCESS_PATH_UNITS: usize = 1_024;
+#[cfg(windows)]
 const MIN_TRACKED_WINDOW_PX: i32 = 1;
+#[cfg(any(windows, test))]
 const WS_EX_TOOLWINDOW_MASK: u32 = 0x0000_0080;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +55,7 @@ pub fn foreground_is_lock_screen() -> bool {
     false
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WindowCandidate {
     hwnd: isize,
@@ -56,18 +64,22 @@ struct WindowCandidate {
     title: String,
 }
 
+#[cfg(any(windows, test))]
 fn effective_limit(limit: usize, max: usize) -> usize {
     limit.min(max)
 }
 
+#[cfg(any(windows, test))]
 fn is_system_process(pid: u32) -> bool {
     pid <= 4
 }
 
+#[cfg(any(windows, test))]
 fn is_safe_termination_target(pid: u32, current_pid: u32) -> bool {
     pid != 0 && !is_system_process(pid) && pid != current_pid
 }
 
+#[cfg(any(windows, test))]
 fn should_include_window(
     title: &str,
     visible: bool,
@@ -82,6 +94,7 @@ fn should_include_window(
         && owner == 0
 }
 
+#[cfg(any(windows, test))]
 fn finalize_processes(mut items: Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
     let limit = effective_limit(limit, MAX_PROCESSES);
     if limit == 0 {
@@ -110,6 +123,7 @@ fn finalize_processes(mut items: Vec<ProcessInfo>, limit: usize) -> Vec<ProcessI
     output
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkArea {
     left: i32,
@@ -118,6 +132,7 @@ struct WorkArea {
     bottom: i32,
 }
 
+#[cfg(any(windows, test))]
 impl WorkArea {
     fn width(self) -> i32 {
         self.right.saturating_sub(self.left)
@@ -128,6 +143,7 @@ impl WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn snap_half_left(area: WorkArea) -> WorkArea {
     WorkArea {
         left: area.left,
@@ -137,6 +153,7 @@ fn snap_half_left(area: WorkArea) -> WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn snap_half_right(area: WorkArea) -> WorkArea {
     WorkArea {
         left: area.left.saturating_add(area.width() / 2),
@@ -146,6 +163,7 @@ fn snap_half_right(area: WorkArea) -> WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn snap_quarter_top_left(area: WorkArea) -> WorkArea {
     WorkArea {
         left: area.left,
@@ -155,6 +173,7 @@ fn snap_quarter_top_left(area: WorkArea) -> WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn snap_quarter_top_right(area: WorkArea) -> WorkArea {
     WorkArea {
         left: area.left.saturating_add(area.width() / 2),
@@ -164,6 +183,7 @@ fn snap_quarter_top_right(area: WorkArea) -> WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn center_window(area: WorkArea, width: i32, height: i32) -> WorkArea {
     let width = width.max(1).min(area.width().max(1));
     let height = height.max(1).min(area.height().max(1));
@@ -177,6 +197,7 @@ fn center_window(area: WorkArea, width: i32, height: i32) -> WorkArea {
     }
 }
 
+#[cfg(any(windows, test))]
 fn clamp_window_to_area(window: WorkArea, area: WorkArea) -> WorkArea {
     let width = window.width().max(1).min(area.width().max(1));
     let height = window.height().max(1).min(area.height().max(1));
@@ -862,48 +883,67 @@ mod win32 {
 
 #[cfg(not(windows))]
 mod win32 {
-    use super::{ProcessInfo, WindowInfo};
+    use super::ProcessInfo;
 
+    #[cfg(not(target_os = "macos"))]
+    use super::WindowInfo;
+    #[cfg(target_os = "macos")]
+    pub use crate::macos::{
+        center_window_on_monitor, focus_window, foreground_window, list_windows, maximize_window,
+        minimize_window, restore_window, snap_window_left, snap_window_right, snap_window_top_left,
+        snap_window_top_right,
+    };
+    #[cfg(not(target_os = "macos"))]
     pub fn foreground_window() -> isize {
         0
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn list_windows(_limit: usize) -> Vec<WindowInfo> {
         Vec::new()
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn focus_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn maximize_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn minimize_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn restore_window(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_left(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_right(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_top_left(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn snap_window_top_right(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn center_window_on_monitor(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }

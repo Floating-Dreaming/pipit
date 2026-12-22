@@ -12,6 +12,21 @@
 
 登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 `Alt + Space` 显示或隐藏。
 
+## 本地 macOS ARM64 构建
+
+macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 Xcode 和 Rust 1.100.1 的 aarch64-apple-darwin 工具链。仓库根目录执行 `tools/build-macos.sh`，脚本优先选择 `target/toolchain/bin`，其次使用 rustup 的 stable 或 PATH 中的 Rust。输出为 `dist/Pipit.app` 和同目录的 ZIP，两个可执行文件均位于 `Contents/MacOS`。签名仅用于本机，未公证。
+
+双击打开，使用 Option + 空格呼出或隐藏。快捷键冲突时默认尝试 Control + Option + 空格，也可从菜单栏打开。Esc 隐藏，菜单栏可退出。Mac 上默认关闭失焦隐藏，以免启动时短暂的焦点切换导致窗口立即隐藏，可在设置中启用。搜索常用目录时可能出现 macOS 文件访问提示。可用 `~/Library/Application Support/Pipit/folders.txt` 添加搜索目录。
+
+### Mac 版功能与验证
+
+- 剪贴板历史默认关闭，在「设置 → 插件 → 剪贴板历史」启用。只记录开启之后的新文本，最多 100 条、总计 512 KiB。默认退出清空。选择加密保存时，密钥保存在登录钥匙串，密文位于用户数据目录的 `clipboard.dat`。输入 `clip` 检索。
+- 输入「窗口管理」进入布局页。未授权时可以切换应用。分屏前先将应用放在固定位置，在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Pipit，再重新打开窗口页。已用独立测试窗口核对左右半屏、左上、右上、居中、最大化、还原。原生最小化与辅助功能按钮在本机的测试窗口都未使窗口最小化，暂未验证成功。
+- 应用图标通过 NSWorkspace 读取。应用扫描时为前 512 项生成图标，超出限制或无法读取时回退文字。文件选择、确认框、系统主题和进程指标已有本地实现。不支持 Windows 原生插件包、电源命令及插件 HTTP。
+- 打包需要 Xcode 的 Swift 编译器。原生自测使用独立粘贴板与临时内存密钥，无需读取通用剪贴板或用户钥匙串。执行 `swiftc crates/platform-windows/macos/*.swift tools/test-macos.swift -o target/mac-checks && target/mac-checks`。
+
+下文记录上游 Windows 状态。
+
 ## 已实现
 
 - Raycast 式单列深色命令面板（720×490 逻辑像素）：顶部搜索框、建议/结果分组、紧凑列表、低饱和图标回退、空结果引导和底部键盘提示；真实应用图标优先显示。

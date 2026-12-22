@@ -409,6 +409,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         )
     } else {
         let mut catalog = Catalog::new();
+        #[cfg(target_os = "macos")]
+        catalog.use_macos_commands();
         catalog.set_clipboard_page_enabled(settings.plugins.clipboard_page);
         catalog.set_installed_plugins_with_cache(installed_plugins.clone(), &plugin_settings_cache);
         let results = catalog.home_suggestions_with_settings(&frecency, &settings);
@@ -541,7 +543,9 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 state.settings.plugins.clipboard_persist,
             )
         };
-        let has_store = !pipit_platform_windows::load_clipboard_store().is_empty();
+        // A stale data file must never opt a Mac user back into clipboard monitoring.
+        let has_store = !cfg!(target_os = "macos")
+            && !pipit_platform_windows::load_clipboard_store().is_empty();
         if want_clipboard || has_store {
             let persist = want_persist || has_store;
             state.borrow_mut().settings.plugins.clipboard = true;
@@ -625,7 +629,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                                 group: app.group,
                                 is_directory: false,
                                 is_app: true,
-                                icon: (index < 64)
+                                icon: (index < if cfg!(target_os = "macos") { 512 } else { 64 })
                                     .then(|| icon_from_path(&app.path, key))
                                     .flatten(),
                             })
@@ -1381,7 +1385,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                             captured_at: pipit_platform_windows::clipboard_store::now_unix(),
                         })
                         .collect::<Vec<_>>();
-                    let _ = pipit_platform_windows::persist_clipboard_store(&stored);
+                    if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
+                        state_ref.status_hint = format!("历史仅保留在内存中，保存失败：{e}");
+                    }
                 }
                 let entries = state_ref.clipboard_entries.clone();
                 if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
@@ -1428,7 +1434,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let mut state = state.borrow_mut();
                 if finished {
                     state.status_hint = match (&state.clipboard_watcher, state.clipboard_persist) {
-                        (Some(_), true) => "剪贴板历史已开启 · DPAPI 加密保存".to_owned(),
+                        (Some(_), true) => "剪贴板历史已开启 · 加密保存".to_owned(),
                         (Some(_), false) => "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned(),
                         (None, _) => format!("{} 唤起 · Esc 隐藏", state.settings.hotkey.label()),
                     };
@@ -3154,7 +3160,7 @@ fn action_option(
 ) -> ActionOption {
     let icon_kind = match title {
         "打开" | "打开链接" | "新开实例" => "app",
-        "在资源管理器中显示" => "folder",
+        "在资源管理器中显示" | "在访达中显示" => "folder",
         "在终端中打开所在位置" => "command",
         "以管理员身份运行" => "settings",
         "移到回收站" | "删除这一条" | "结束进程" => "power",
@@ -3214,7 +3220,11 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                 ActionKind::Primary(result.action.clone()),
             ));
             options.push(action_option(
-                "在资源管理器中显示",
+                if cfg!(target_os = "macos") {
+                    "在访达中显示"
+                } else {
+                    "在资源管理器中显示"
+                },
                 "选中该文件或文件夹",
                 "显",
                 1,
@@ -3234,7 +3244,7 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                 3,
                 ActionKind::Primary(Action::CopyText(item.title.clone())),
             ));
-            if item.group == "应用" {
+            if item.group == "应用" && !cfg!(target_os = "macos") {
                 options.push(action_option(
                     "新开实例",
                     "忽略已有窗口，重新启动应用",
@@ -3251,6 +3261,7 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                     4,
                     ActionKind::Primary(Action::OpenPathInTerminal(path.clone())),
                 ));
+                #[cfg(not(target_os = "macos"))]
                 options.push(action_option(
                     "移到回收站",
                     "可稍后从回收站恢复",
@@ -3434,7 +3445,11 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
             ));
             if let Some(path) = pipit_processes::image_path(*pid) {
                 options.push(action_option(
-                    "在资源管理器中显示",
+                    if cfg!(target_os = "macos") {
+                        "在访达中显示"
+                    } else {
+                        "在资源管理器中显示"
+                    },
                     path.display().to_string(),
                     "显",
                     4,
@@ -3521,6 +3536,16 @@ fn clipboard_page_actions() -> Vec<PageActionItem> {
 }
 
 fn windows_page_actions() -> Vec<PageActionItem> {
+    #[cfg(target_os = "macos")]
+    if !pipit_platform_windows::window_access() {
+        return vec![page_action(
+            "accessibility",
+            "打开辅助功能设置",
+            true,
+            false,
+            true,
+        )];
+    }
     vec![
         page_action("maximize", "最大化", true, false, false),
         page_action("minimize", "最小化", false, false, false),
@@ -3776,6 +3801,12 @@ fn windows_page_model(
         format!("{} 个窗口 · Enter 切换 · 右键最大化", rows.len())
     } else {
         format!("筛选到 {} 个窗口", rows.len())
+    };
+    #[cfg(target_os = "macos")]
+    let default_status = if pipit_platform_windows::window_access() {
+        default_status
+    } else {
+        "当前可切换应用。分屏需在辅助功能中允许 Pipit，授权后重新打开此页。".into()
     };
     let page = LauncherPage {
         kind: "windows".to_owned(),
@@ -4419,6 +4450,15 @@ fn selected_window_hwnd(state: &Rc<RefCell<AppState>>) -> Option<isize> {
 fn handle_windows_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: &str) {
     if key == "close" {
         close_active_page(view, state);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if key == "accessibility" {
+        if let Err(e) = pipit_platform_windows::open_settings_uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        ) {
+            set_page_status(view, state, &e);
+        }
         return;
     }
     let layout = match key {
@@ -5216,6 +5256,7 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
                     let _ = pipit_platform_windows::open_in_terminal(&path);
                 });
         }
+        #[cfg(not(target_os = "macos"))]
         Action::MoveToRecycleBin(path) => {
             if pipit_platform_windows::confirm(
                 "Pipit",
@@ -5341,7 +5382,10 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
                             captured_at: pipit_platform_windows::clipboard_store::now_unix(),
                         })
                         .collect::<Vec<_>>();
-                    let _ = pipit_platform_windows::persist_clipboard_store(&stored);
+                    if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
+                        view.set_status(&format!("已从内存移除，本地密文更新失败：{e}"));
+                        return;
+                    }
                 }
             }
             refresh_current_view(view, state);
@@ -5448,7 +5492,7 @@ fn enable_clipboard(
     }) {
         Ok(watcher) => {
             let status = if persist {
-                "剪贴板历史已开启 · DPAPI 加密保存".to_owned()
+                "剪贴板历史已开启 · 加密保存".to_owned()
             } else {
                 "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned()
             };
@@ -5518,7 +5562,10 @@ fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
         }
         (watcher, close_page)
     };
+    #[cfg(any(windows, target_os = "macos"))]
     drop(watcher);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = watcher;
     let _ = pipit_platform_windows::clear_clipboard_store();
     apply_plain_query(view, state, "");
     refresh_current_view(view, state);
@@ -5699,8 +5746,13 @@ fn schedule_volatile_refresh_if_needed(view: &LauncherWindow, state: &mut AppSta
         .spawn(move || {
             if need_windows {
                 let mut windows = pipit_platform_windows::list_windows(500);
-                if let Some(position) = windows.iter().position(|window| window.hwnd == target_hwnd)
-                {
+                if let Some(position) = windows.iter().position(|window| {
+                    if cfg!(target_os = "macos") {
+                        window.pid as isize == target_hwnd
+                    } else {
+                        window.hwnd == target_hwnd
+                    }
+                }) {
                     let target = windows.remove(position);
                     windows.insert(0, target);
                 }
@@ -6156,7 +6208,8 @@ fn activate_tray_quick_item(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
     view.show_and_focus();
     match id {
         "builtin.clipboard" => {
-            let need_enable = state.borrow().clipboard_watcher.is_none();
+            let need_enable =
+                !cfg!(target_os = "macos") && state.borrow().clipboard_watcher.is_none();
             if need_enable {
                 enable_clipboard(view, state, false, true);
             }
@@ -6977,7 +7030,11 @@ fn toggle_plugin_setting(
         if enabled {
             let persist = state.borrow().settings.plugins.clipboard_persist;
             enable_clipboard(view, state, persist, false);
-            view.set_settings_feedback("已开启剪贴板历史", false);
+            if state.borrow().clipboard_watcher.is_some() {
+                view.set_settings_feedback("已开启剪贴板历史", false);
+            } else {
+                view.set_settings_feedback("未能开启剪贴板历史，请检查粘贴板访问权限", true);
+            }
         } else {
             disable_clipboard(view, state);
             view.set_settings_feedback("已关闭并清空剪贴板历史", false);
@@ -7064,7 +7121,7 @@ fn toggle_plugin_setting(
                             group: app.group,
                             is_directory: false,
                             is_app: true,
-                            icon: (index < 64)
+                            icon: (index < if cfg!(target_os = "macos") { 512 } else { 64 })
                                 .then(|| icon_from_path(&app.path, key))
                                 .flatten(),
                         })
@@ -7085,8 +7142,7 @@ fn toggle_clipboard_persist_setting(
 ) {
     {
         let mut state_ref = state.borrow_mut();
-        state_ref.clipboard_persist = enabled;
-        state_ref.settings.plugins.clipboard_persist = enabled;
+
         if enabled {
             if state_ref.clipboard_watcher.is_some() {
                 let stored = state_ref
@@ -7097,20 +7153,32 @@ fn toggle_clipboard_persist_setting(
                         captured_at: pipit_platform_windows::clipboard_store::now_unix(),
                     })
                     .collect::<Vec<_>>();
-                let _ = pipit_platform_windows::persist_clipboard_store(&stored);
-                state_ref.status_hint = "剪贴板历史已开启 · DPAPI 加密保存".to_owned();
+                if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
+                    view.set_settings_feedback(&format!("未开启加密保存：{e}"), true);
+                    drop(state_ref);
+                    view.update_settings(build_settings_snapshot(&state.borrow()));
+                    return;
+                }
+                state_ref.status_hint = "剪贴板历史已开启 · 加密保存".to_owned();
             }
         } else {
-            let _ = pipit_platform_windows::clear_clipboard_store();
+            if let Err(e) = pipit_platform_windows::clear_clipboard_store() {
+                view.set_settings_feedback(&format!("无法删除密文：{e}"), true);
+                drop(state_ref);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+                return;
+            }
             if state_ref.clipboard_watcher.is_some() {
                 state_ref.status_hint = "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned();
             }
         }
+        state_ref.clipboard_persist = enabled;
+        state_ref.settings.plugins.clipboard_persist = enabled;
         save_settings_with_feedback(
             view,
             &state_ref.settings,
             if enabled {
-                "已开启 DPAPI 加密保存"
+                "已开启加密保存"
             } else {
                 "已关闭加密保存并删除本地密文"
             },
@@ -7457,7 +7525,11 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(titles.contains(&"打开"));
-        assert!(titles.contains(&"在资源管理器中显示"));
+        assert!(titles.contains(&if cfg!(target_os = "macos") {
+            "在访达中显示"
+        } else {
+            "在资源管理器中显示"
+        }));
         assert!(titles.contains(&"复制路径"));
         assert!(matches!(options[0].kind, ActionKind::Primary(_)));
     }
@@ -7633,8 +7705,13 @@ mod tests {
 
     #[test]
     fn history_meta_maps_groups_and_records_local_target_paths() {
+        let local_path = if cfg!(windows) {
+            r"C:\docs\report.pdf"
+        } else {
+            "/docs/report.pdf"
+        };
         let mut file = result(
-            Action::OpenPath(std::path::PathBuf::from(r"C:\docs\report.pdf")),
+            Action::OpenPath(std::path::PathBuf::from(local_path)),
             "report.pdf",
         );
         file.item.group = "文件".into();
@@ -7647,7 +7724,7 @@ mod tests {
         assert_eq!(meta.icon_text, "R");
         assert_eq!(meta.accent, 3);
         assert_eq!(meta.group_label, "文件");
-        assert_eq!(meta.target_path.as_deref(), Some(r"C:\docs\report.pdf"));
+        assert_eq!(meta.target_path.as_deref(), Some(local_path));
 
         let mut settings = result(Action::OpenSettings, "Pipit 设置");
         settings.item.group = "Pipit".into();

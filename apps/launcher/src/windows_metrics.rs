@@ -66,7 +66,7 @@ pub fn sample_current_process() -> Result<ProcessSample, String> {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn sample_current_process() -> Result<ProcessSample, String> {
     Err("Windows process metrics are unavailable on this target".to_owned())
 }
@@ -129,11 +129,6 @@ pub fn sample_process_by_pid(pid: u32) -> Result<ProcessSample, String> {
     )
 }
 
-#[cfg(all(test, not(windows)))]
-pub fn sample_process_by_pid(_pid: u32) -> Result<ProcessSample, String> {
-    Err("Windows process metrics are unavailable on this target".to_owned())
-}
-
 #[cfg(windows)]
 pub fn current_process_handle_count() -> u32 {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
@@ -143,7 +138,7 @@ pub fn current_process_handle_count() -> u32 {
     if ok == 0 { 0 } else { count }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn current_process_handle_count() -> u32 {
     0
 }
@@ -241,4 +236,22 @@ mod tests {
             88
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn sample_current_process() -> Result<ProcessSample, String> {
+    let [internal, footprint, resident, external, user, kernel] =
+        pipit_platform_windows::mac_sample().ok_or("无法读取 macOS 进程统计")?;
+    Ok(ProcessSample {
+        private_working_set_bytes: internal,
+        private_commit_bytes: footprint,
+        working_set_bytes: resident,
+        shared_commit_bytes: external,
+        user_cpu_100ns: user,
+        kernel_cpu_100ns: kernel,
+    })
+}
+#[cfg(target_os = "macos")]
+pub fn current_process_handle_count() -> u32 {
+    pipit_platform_windows::mac_fd_count()
 }
