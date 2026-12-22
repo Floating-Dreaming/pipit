@@ -1,0 +1,18 @@
+[package]
+name = "pipit-plugin-system-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pipit-plugin-system-tools"
+path = "src/main.rs"
+
+[dependencies]
+pipit-plugin-sdk = { path = "../../../sdk/rust" }
+pipit-system-settings = { path = "../../../crates/system-settings" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

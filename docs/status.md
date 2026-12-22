@@ -211,3 +211,11 @@
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-20 至 2026-12-22 插件协议 v3 与首方独立包验证（ADR-0029，未发布）：
+  - 原生 Rust worker 已接入统一 SDK 与进程监督器，归档 `runtime = native` 要求 `plugin.exe`；宿主按内容摘要释放 worker，支持运行中同 ID 升级并清理旧版本。
+  - 能力面新增有界文件根读取、结构化进程启动、窗口控制、进程控制、电源/清空回收站/系统设置；宿主保留目标 guard、设置 URI 校验和二次确认。进程名称还支持 Windows `App Paths`，桌面应用不要求手工暴露完整路径。
+  - 动态动作统一为 `plugin_command`，RPC 版本为 3；插件子 scope 可挂到 `host:<scope>`，静态导航不依赖空结果预热。动态查询已移到独立服务线程，带请求 ID、取消、超时和旧结果丢弃；UI 缓存键保留宿主完整 scope ID，修复了异步结果刚返回就因 worker 原始 scope ID 覆盖缓存键而被清空并重复查询的问题。
+  - 首方包：`plugins/first-party/agent-sessions` 0.2.1（Codex / Claude Code / OpenCode；每个 Agent 可独立配置终端、IDE 或桌面模式及桌面启动程序；终端精确恢复、IDE 开项目、桌面仅启动；Codex 读取 `session_index.jsonl` 的 `thread_name`，Claude 优先 `customTitle`/`summary`，OpenCode 读取 `title`；查询只匹配会话名，不匹配会话 ID、项目目录或 Agent 名称；未命名会话不会用 ID 充当标题；多词加权搜索、UTF-8 字节上限、跳过注入上下文、只读会话前缀且不再按文件大小漏扫）、`developer-tools`（6 个工具 scope，复用 `crates/devtools-core`）、`system-tools`（5 个系统 scope，能力通过 broker）。
+  - 打包产物：`artifacts/plugin-packages/com.pipit.agent-sessions.pipitpkg`（501,622 bytes，SHA-256 `5365057d3b58d2fb4bc09493dd5820205d553f1dba879bedba203a16809ae8eb`）、`com.pipit.developer-tools.pipitpkg`（432,116 bytes，SHA-256 `d2d74f468dcade0fa3640e6abeb1a647f9c1ae820025d9d5c45ffbf191d37864`）、`com.pipit.system-tools.pipitpkg`（467,037 bytes，SHA-256 `a62b0648da71977e3a006c94e38651f8889c7ff78c7ef9aeffd011410791d6f1`）。
+  - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（355 项）和 `scripts/validate-first-party-plugins.ps1`。隔离脚本覆盖三包 validate、install、查询与 uninstall；Agent 会话 fixture 覆盖会话名索引、按 ID 查询必须为 0 条、超长中文标题、34 MiB 填充会话、中文多词搜索及每 Agent 独立模式。安装版对本机真实 Codex 数据扫描到 18 条，GUI 搜索 `pipit` 返回 2 个真实会话名；用完整会话 ID、ID 片段和项目目录查询均为 0 条。
+  - 未覆盖/迁移边界：系统工具和开发者工具的独立包链路已拆出，但宿主旧入口暂仍双轨保留，不能在卸载包后消失；移除旧入口需要一次 GUI 回归。系统危险动作仅做 mock 映射和只读 query，未自动触发真实锁屏、关机、注销、清空回收站或结束进程。原生插件是受信代码而非沙箱；桌面端只保证启动，不保证定位指定会话。本机 Claude/OpenCode 无真实会话数据，且 Claude CLI 未安装；未按 Enter 启动任何真实 Agent、IDE 或终端窗口，也未对三者逐一完成真实恢复动作验收。包尚无发布签名。

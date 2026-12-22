@@ -1,0 +1,16 @@
+[package]
+name = "pipit-plugin-developer-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pipit-plugin-developer-tools"
+path = "src/main.rs"
+
+[dependencies]
+pipit-devtools-core = { path = "../../../crates/devtools-core" }
+pipit-plugin-sdk = { path = "../../../sdk/rust" }
+
+[lints]
+workspace = true

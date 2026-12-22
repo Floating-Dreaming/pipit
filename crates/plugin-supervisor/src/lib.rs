@@ -28,6 +28,12 @@ use pipit_protocol::{
     },
 };
 
+#[derive(Clone, Copy)]
+pub enum WorkerSource<'a> {
+    Wasm(&'a [u8]),
+    Native(&'a std::path::Path),
+}
+
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
     pub worker_binary: PathBuf,
@@ -170,7 +176,7 @@ impl PluginSupervisor {
     pub fn query<H: HttpTransport, A: HostActionSink>(
         &mut self,
         plugin_id: &str,
-        wasm_bytes: &[u8],
+        source: WorkerSource<'_>,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
@@ -181,7 +187,7 @@ impl PluginSupervisor {
     ) -> Result<Vec<DynamicPluginItem>, String> {
         let resp = self.invoke(
             plugin_id,
-            wasm_bytes,
+            source,
             permissions,
             settings,
             WorkerRequest::Query {
@@ -204,7 +210,7 @@ impl PluginSupervisor {
     pub fn execute<H: HttpTransport, A: HostActionSink>(
         &mut self,
         plugin_id: &str,
-        wasm_bytes: &[u8],
+        source: WorkerSource<'_>,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
@@ -214,7 +220,7 @@ impl PluginSupervisor {
     ) -> Result<DynamicActionOutcome, String> {
         let resp = self.invoke(
             plugin_id,
-            wasm_bytes,
+            source,
             permissions,
             settings,
             WorkerRequest::Execute {
@@ -232,21 +238,93 @@ impl PluginSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_cancellable<H: HttpTransport, A: HostActionSink>(
+        &mut self,
+        plugin_id: &str,
+        source: WorkerSource<'_>,
+        permissions: &PluginPermissions,
+        settings: &[(String, String)],
+        generation: u64,
+        scope_id: &str,
+        query: &str,
+        limit: u16,
+        broker: &mut CapabilityBroker<H, A>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<DynamicPluginItem>, String> {
+        let resp = self.invoke_with_cancel(
+            plugin_id,
+            source,
+            permissions,
+            settings,
+            WorkerRequest::Query {
+                generation,
+                scope_id: scope_id.to_owned(),
+                query: query.to_owned(),
+                limit,
+            },
+            self.config.query_timeout,
+            broker,
+            cancel,
+        )?;
+        match resp {
+            WorkerResponse::QueryResult { items, .. } => Ok(items),
+            WorkerResponse::Error { message, .. } => Err(message),
+            _ => Err("plugin returned an unexpected query response".to_owned()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cancellable<H: HttpTransport, A: HostActionSink>(
+        &mut self,
+        plugin_id: &str,
+        source: WorkerSource<'_>,
+        permissions: &PluginPermissions,
+        settings: &[(String, String)],
+        generation: u64,
+        command_id: &str,
+        argument: &str,
+        broker: &mut CapabilityBroker<H, A>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<DynamicActionOutcome, String> {
+        let resp = self.invoke_with_cancel(
+            plugin_id,
+            source,
+            permissions,
+            settings,
+            WorkerRequest::Execute {
+                generation,
+                command_id: command_id.to_owned(),
+                argument: argument.to_owned(),
+            },
+            self.config.execute_timeout,
+            broker,
+            cancel,
+        )?;
+        match resp {
+            WorkerResponse::ExecuteResult { outcome, .. } => Ok(outcome),
+            WorkerResponse::Error { message, .. } => Err(message),
+            _ => Err("plugin returned an unexpected execute response".to_owned()),
+        }
+    }
+
     fn ensure_worker(
         &mut self,
         plugin_id: &str,
-        wasm_bytes: &[u8],
+        source: WorkerSource<'_>,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         if self.workers.contains_key(plugin_id) {
             return Ok(());
         }
-        if !self.config.worker_binary.exists() {
-            return Err(format!(
-                "未找到插件工作进程 `{}`",
-                self.config.worker_binary.display()
-            ));
+        let program = match source {
+            WorkerSource::Wasm(_) => self.config.worker_binary.clone(),
+            WorkerSource::Native(path) => path.to_path_buf(),
+        };
+        if !program.exists() {
+            return Err(format!("未找到插件工作进程 `{}`", program.display()));
         }
         while self.workers.len() >= self.config.max_active_workers.max(1) {
             let lru_id = self
@@ -263,7 +341,7 @@ impl PluginSupervisor {
             }
         }
 
-        let mut cmd = Command::new(&self.config.worker_binary);
+        let mut cmd = Command::new(&program);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -287,18 +365,25 @@ impl PluginSupervisor {
         let mut stdin = BufWriter::new(stdin);
         let stdout = BufReader::new(stdout);
 
-        let init = WorkerRequest::Init {
-            plugin_id: plugin_id.to_owned(),
-            wasm_bytes: wasm_bytes.to_vec(),
-            permissions: permissions.clone(),
-            settings: settings.to_vec(),
+        let init = match source {
+            WorkerSource::Wasm(wasm_bytes) => WorkerRequest::Init {
+                plugin_id: plugin_id.to_owned(),
+                wasm_bytes: wasm_bytes.to_vec(),
+                permissions: permissions.clone(),
+                settings: settings.to_vec(),
+            },
+            WorkerSource::Native(_) => WorkerRequest::InitNative {
+                plugin_id: plugin_id.to_owned(),
+                permissions: permissions.clone(),
+                settings: settings.to_vec(),
+            },
         };
         if let Err(err) = write_frame(&mut stdin, &init.encode()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("初始化插件工作进程失败: {err}"));
         }
-        let ready = read_frame_with_timeout(stdout, self.config.query_timeout);
+        let ready = read_frame_until(stdout, Instant::now() + self.config.query_timeout, cancel);
         match ready {
             Ok((returned_stdout, Some(frame))) => match WorkerResponse::decode(&frame) {
                 Ok(WorkerResponse::Ready) => {
@@ -336,17 +421,47 @@ impl PluginSupervisor {
     fn invoke<H: HttpTransport, A: HostActionSink>(
         &mut self,
         plugin_id: &str,
-        wasm_bytes: &[u8],
+        source: WorkerSource<'_>,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         request: WorkerRequest,
         timeout: Duration,
         broker: &mut CapabilityBroker<H, A>,
     ) -> Result<WorkerResponse, String> {
+        self.invoke_with_cancel(
+            plugin_id,
+            source,
+            permissions,
+            settings,
+            request,
+            timeout,
+            broker,
+            &|| false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_with_cancel<H: HttpTransport, A: HostActionSink>(
+        &mut self,
+        plugin_id: &str,
+        source: WorkerSource<'_>,
+        permissions: &PluginPermissions,
+        settings: &[(String, String)],
+        request: WorkerRequest,
+        timeout: Duration,
+        broker: &mut CapabilityBroker<H, A>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<WorkerResponse, String> {
         if self.is_breaker_open(plugin_id) {
             return Err("该插件因连续失败已暂时熔断，请稍后重试".to_owned());
         }
-        if let Err(err) = self.ensure_worker(plugin_id, wasm_bytes, permissions, settings) {
+        if cancel() {
+            return Err("plugin call cancelled".to_owned());
+        }
+        if let Err(err) = self.ensure_worker(plugin_id, source, permissions, settings, cancel) {
+            if cancel() {
+                return Err("plugin call cancelled".to_owned());
+            }
             self.record_failure(plugin_id);
             return Err(err);
         }
@@ -364,15 +479,19 @@ impl PluginSupervisor {
         let deadline = Instant::now() + timeout;
         let mut stdout = worker.stdout;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if cancel() {
+                let _ = worker.child.kill();
+                let _ = worker.child.wait();
+                return Err("plugin call cancelled".to_owned());
+            }
+            if Instant::now() >= deadline {
                 // Hard kill hung worker without waiting for reader thread.
                 let _ = worker.child.kill();
                 let _ = worker.child.wait();
                 self.record_failure(plugin_id);
                 return Err("插件执行超时，已强制终止工作进程".to_owned());
             }
-            match read_frame_with_timeout(stdout, remaining) {
+            match read_frame_until(stdout, deadline, cancel) {
                 Ok((next_stdout, Some(frame))) => {
                     stdout = next_stdout;
                     let resp = match WorkerResponse::decode(&frame) {
@@ -420,6 +539,9 @@ impl PluginSupervisor {
                 Err(_) => {
                     let _ = worker.child.kill();
                     let _ = worker.child.wait();
+                    if cancel() {
+                        return Err("plugin call cancelled".to_owned());
+                    }
                     self.record_failure(plugin_id);
                     return Err("插件执行超时或读取失败，已强制终止工作进程".to_owned());
                 }
@@ -443,17 +565,32 @@ impl PluginSupervisor {
     }
 }
 
-fn read_frame_with_timeout(
+fn read_frame_until(
     mut reader: BufReader<ChildStdout>,
-    timeout: Duration,
+    deadline: Instant,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(BufReader<ChildStdout>, Option<Vec<u8>>), ()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let res = read_frame(&mut reader, MAX_RPC_FRAME_BYTES).ok();
         let _ = tx.send((reader, res));
     });
-    match rx.recv_timeout(timeout) {
-        Ok((r, Some(frame))) => Ok((r, frame)),
-        _ => Err(()),
+    loop {
+        if cancel() {
+            return Err(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(());
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(10));
+        match rx.recv_timeout(wait) {
+            Ok((reader, Some(frame))) => return Ok((reader, frame)),
+            Ok((reader, None)) => return Ok((reader, None)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+        }
     }
 }

@@ -18,7 +18,7 @@ clipboard_write = true
 title = 运行 WASM 问候
 subtitle = 在独立沙箱进程中执行 greet 并发送系统通知
 keywords = wasm, hello, greet, wh
-action = wasm_command
+action = plugin_command
 value = greet
 
 [scope.wasmhello]
@@ -30,6 +30,6 @@ pinned = false
 
 [tray.hello]
 title = 运行 WASM 问候
-action = wasm_command
+action = plugin_command
 value = greet
 default_enabled = false

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pipit_platform_windows::dpapi;
 pub use pipit_protocol::archive::*;
@@ -13,11 +14,13 @@ pub use pipit_protocol::plugin::*;
 
 const INSTALLED_DIR_NAME: &str = "installed-plugins";
 const PLUGIN_DATA_DIR_NAME: &str = "plugin-data";
+const PLUGIN_WORKER_DIR_NAME: &str = "plugin-workers";
 const STATE_FILE_NAME: &str = "state.conf";
 const MAX_STATE_BYTES: usize = 64 * 1024;
 const MAX_PLUGIN_SETTINGS_BYTES: usize = 32 * 1024;
 const MAX_SECRETS_FILE_BYTES: usize = 64 * 1024;
 const SECRETS_MAGIC: &[u8; 8] = b"PIPITS01";
+static NEXT_WORKER_TEMP: AtomicU64 = AtomicU64::new(1);
 
 /// In-memory cache of resolved plugin settings (`plugin_id -> key -> value`),
 /// combining manifest defaults, non-secret `.conf`, and DPAPI-decrypted secrets.
@@ -37,6 +40,104 @@ pub fn installed_plugins_dir() -> Option<PathBuf> {
 fn plugin_data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(base).join("Pipit").join(PLUGIN_DATA_DIR_NAME))
+}
+
+fn plugin_worker_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(base)
+            .join("Pipit")
+            .join(PLUGIN_WORKER_DIR_NAME),
+    )
+}
+
+fn native_worker_digest(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= bytes.len() as u64;
+    format!("{hash:016x}")
+}
+
+fn native_worker_file_name(id: &str, digest: &str) -> String {
+    format!("{id}.{digest}.exe")
+}
+
+fn is_native_worker_file_name(name: &str, id: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".exe") else {
+        return false;
+    };
+    let Some((candidate_id, digest)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    candidate_id == id && digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn native_worker_paths(id: &str) -> Vec<PathBuf> {
+    if !is_valid_plugin_id(id) {
+        return Vec::new();
+    }
+    let Some(dir) = plugin_worker_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_native_worker_file_name(name, id))
+        })
+        .collect()
+}
+
+fn remove_old_native_workers(id: &str, keep: &Path) {
+    for path in native_worker_paths(id) {
+        if path != keep {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, String> {
+    if !is_valid_plugin_id(&package.id) {
+        return Err("invalid plugin id for native worker".to_owned());
+    }
+    let bytes = package
+        .native_bytes
+        .as_deref()
+        .ok_or_else(|| "native plugin is missing plugin.exe".to_owned())?;
+    let digest = native_worker_digest(bytes);
+    let path = plugin_worker_dir()
+        .ok_or_else(|| "plugin worker directory is unavailable".to_owned())?
+        .join(native_worker_file_name(&package.id, &digest));
+    if fs::read(&path).ok().as_deref() == Some(bytes) {
+        remove_old_native_workers(&package.id, &path);
+        return Ok(path);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "native worker path has no parent".to_owned())?;
+    fs::create_dir_all(dir).map_err(|e| format!("create native worker directory: {e}"))?;
+    let sequence = NEXT_WORKER_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{}.{}.{}.tmp",
+        package.id,
+        std::process::id(),
+        sequence
+    ));
+    fs::write(&tmp, bytes).map_err(|e| format!("write native worker: {e}"))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("activate native worker: {e}"))?;
+    remove_old_native_workers(&package.id, &path);
+    Ok(path)
 }
 
 pub fn package_file_path(id: &str) -> Option<PathBuf> {
@@ -433,7 +534,7 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
         let Ok((pkg, _)) = validate_package_file(&path) else {
             continue;
         };
-        if pkg.runtime == PluginRuntime::Wasm {
+        if pkg.runtime == PluginRuntime::Native && materialize_native_worker(&pkg).is_err() {
             continue;
         }
         let enabled = !disabled.contains(&pkg.id);
@@ -457,6 +558,13 @@ pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
     }
     let dir = installed_plugins_dir().ok_or_else(|| "找不到 LOCALAPPDATA 目录".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
+
+    if pkg.runtime == PluginRuntime::Native && pkg.native_bytes.is_none() {
+        return Err("`runtime = native` requires `plugin.exe` in the archive".to_owned());
+    }
+    if pkg.runtime == PluginRuntime::Native {
+        materialize_native_worker(&pkg)?;
+    }
 
     let target = dir.join(format!("{}.{PACKAGE_EXTENSION}", pkg.id));
     if !target.exists() {
@@ -493,6 +601,9 @@ pub fn uninstall_package(id: &str) -> Result<(), String> {
         return Err(format!("未找到已安装的插件 `{id}`"));
     }
     fs::remove_file(&path).map_err(|e| format!("卸载插件失败: {e}"))?;
+    for worker in native_worker_paths(id) {
+        let _ = fs::remove_file(worker);
+    }
     let mut disabled = load_disabled_set();
     if disabled.remove(id) {
         let _ = save_disabled_set(&disabled);
@@ -538,12 +649,22 @@ pub fn pack_plugin_directory(
         None
     };
 
+    let native_path = dir.join("plugin.exe");
+    let native_bytes = if native_path.is_file() {
+        Some(fs::read(&native_path).map_err(|e| format!("read plugin.exe failed: {e}"))?)
+    } else {
+        None
+    };
+
     let mut entries: Vec<(&str, &[u8])> = vec![("manifest.pipit", &manifest_bytes)];
     if let Some(ref icon) = icon_bytes {
         entries.push(("assets/icon.png", icon));
     }
     if let Some(ref wasm) = wasm_bytes {
         entries.push(("plugin.wasm", wasm));
+    }
+    if let Some(ref native) = native_bytes {
+        entries.push(("plugin.exe", native));
     }
     let archive = create_stored_zip(&entries);
     let bundle = parse_package_bytes(&archive)?;
@@ -592,12 +713,12 @@ notify = true\n\
 title = Run {folder_name}\n\
 subtitle = Execute in isolated WASM worker\n\
 keywords = {folder_name}, run\n\
-action = wasm_command\n\
+action = plugin_command\n\
 value = run\n\
 \n\
 [tray.open]\n\
 title = Run {folder_name}\n\
-action = wasm_command\n\
+action = plugin_command\n\
 value = run\n\
 default_enabled = false\n"
         )
@@ -650,6 +771,21 @@ pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_worker_names_are_content_scoped_and_plugin_scoped() {
+        let first = native_worker_digest(b"first executable");
+        let second = native_worker_digest(b"second executable");
+        assert_ne!(first, second);
+
+        let name = native_worker_file_name("com.example.tools", &first);
+        assert!(is_native_worker_file_name(&name, "com.example.tools"));
+        assert!(!is_native_worker_file_name(&name, "com.example.tool"));
+        assert!(!is_native_worker_file_name(
+            "com.example.tools.exe",
+            "com.example.tools"
+        ));
+    }
 
     const VALID_PKG: &str = "\
 PIPIT-PLUGIN-V1

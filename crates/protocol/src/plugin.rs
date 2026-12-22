@@ -32,6 +32,7 @@ static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub enum PluginRuntime {
     Declarative,
     Wasm,
+    Native,
 }
 
 impl PluginRuntime {
@@ -39,6 +40,7 @@ impl PluginRuntime {
         match self {
             Self::Declarative => "declarative",
             Self::Wasm => "wasm",
+            Self::Native => "native",
         }
     }
 }
@@ -91,6 +93,11 @@ pub struct PluginPermissions {
     pub clipboard_write: bool,
     pub open: bool,
     pub notify: bool,
+    pub filesystem_read: Vec<String>,
+    pub process_spawn: Vec<String>,
+    pub window_control: Vec<String>,
+    pub process_control: Vec<String>,
+    pub system_actions: Vec<String>,
 }
 
 impl PluginPermissions {
@@ -101,6 +108,11 @@ impl PluginPermissions {
             && !self.clipboard_write
             && !self.open
             && !self.notify
+            && self.filesystem_read.is_empty()
+            && self.process_spawn.is_empty()
+            && self.window_control.is_empty()
+            && self.process_control.is_empty()
+            && self.system_actions.is_empty()
     }
 
     pub fn summary(&self) -> String {
@@ -123,11 +135,52 @@ impl PluginPermissions {
         if self.notify {
             parts.push("notify".to_owned());
         }
+        if !self.filesystem_read.is_empty() {
+            parts.push(format!(
+                "filesystem.read: {}",
+                self.filesystem_read.join(", ")
+            ));
+        }
+        if !self.process_spawn.is_empty() {
+            parts.push(format!("process.spawn: {}", self.process_spawn.join(", ")));
+        }
+        if !self.window_control.is_empty() {
+            parts.push(format!(
+                "window.control: {}",
+                self.window_control.join(", ")
+            ));
+        }
+        if !self.process_control.is_empty() {
+            parts.push(format!(
+                "process.control: {}",
+                self.process_control.join(", ")
+            ));
+        }
+        if !self.system_actions.is_empty() {
+            parts.push(format!(
+                "system.actions: {}",
+                self.system_actions.join(", ")
+            ));
+        }
         if parts.is_empty() {
             "无额外权限".to_owned()
         } else {
             parts.join(" · ")
         }
+    }
+}
+
+impl PluginPermissions {
+    pub fn allows_window_control(&self, operation: &str) -> bool {
+        self.window_control.iter().any(|value| value == operation)
+    }
+
+    pub fn allows_process_control(&self, operation: &str) -> bool {
+        self.process_control.iter().any(|value| value == operation)
+    }
+
+    pub fn allows_system_action(&self, action: &str) -> bool {
+        self.system_actions.iter().any(|value| value == action)
     }
 }
 
@@ -209,7 +262,7 @@ pub enum PluginActionSpec {
     FillQuery(String),
     OpenPage(String),
     Notify(String),
-    WasmCommand(String),
+    PluginCommand(String),
 }
 
 impl PluginActionSpec {
@@ -220,7 +273,7 @@ impl PluginActionSpec {
             Self::FillQuery(_) => "fill_query",
             Self::OpenPage(_) => "open_page",
             Self::Notify(_) => "notify",
-            Self::WasmCommand(_) => "wasm_command",
+            Self::PluginCommand(_) => "plugin_command",
         }
     }
 }
@@ -329,6 +382,7 @@ pub struct PluginPackage {
     pub tray_items: Vec<PluginTraySpec>,
     pub icon_png: Option<Vec<u8>>,
     pub wasm_bytes: Option<Vec<u8>>,
+    pub native_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -338,6 +392,8 @@ pub struct ParsedPluginBundle {
     pub icon_png: Option<Vec<u8>>,
     pub is_archive: bool,
     pub has_wasm_module: bool,
+    pub native_bytes: Option<Vec<u8>>,
+    pub has_native_executable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,6 +458,15 @@ pub fn is_valid_command_id(id: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+pub fn host_parent_scope_id(parent: &str) -> Option<&str> {
+    let id = parent.strip_prefix("host:")?;
+    matches!(
+        id,
+        "apps" | "files" | "tools" | "clipboard" | "system" | "web"
+    )
+    .then_some(id)
+}
+
 pub fn is_valid_setting_key(key: &str) -> bool {
     let len = key.len();
     if !(1..=32).contains(&len) {
@@ -459,6 +524,40 @@ pub fn is_valid_network_domain(domain: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
+}
+
+pub fn is_valid_read_root(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty()
+        || path.len() > 1024
+        || path.contains('\0')
+        || path.contains('*')
+        || path.contains('?')
+        || path.split(['/', '\\']).any(|part| part == "..")
+    {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix('~') {
+        return rest.starts_with('/') || rest.starts_with('\\');
+    }
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+pub fn is_valid_program_name(program: &str) -> bool {
+    let program = program.trim();
+    !program.is_empty()
+        && program.len() <= 128
+        && !program.contains(['/', '\\', '*', '?', ':'])
+        && !program.contains("..")
+        && program
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 pub fn parse_bool_strict(raw: &str) -> Option<bool> {
@@ -552,14 +651,23 @@ pub fn parse_package_bytes(bytes: &[u8]) -> Result<ParsedPluginBundle, String> {
         if package.runtime == PluginRuntime::Wasm && extracted.wasm_bytes.is_none() {
             return Err("`runtime = wasm` 插件归档包必须包含有效的 `plugin.wasm`".to_owned());
         }
+        if package.runtime == PluginRuntime::Native && extracted.native_bytes.is_none() {
+            return Err(
+                "`runtime = native` requires a valid Windows executable `plugin.exe` in the archive"
+                    .to_owned(),
+            );
+        }
         package.icon_png = extracted.icon_png.clone();
         package.wasm_bytes = extracted.wasm_bytes;
+        package.native_bytes = extracted.native_bytes.clone();
         Ok(ParsedPluginBundle {
             package,
             raw_manifest: extracted.manifest_text,
             icon_png: extracted.icon_png,
             is_archive: true,
             has_wasm_module: extracted.has_wasm_module,
+            native_bytes: extracted.native_bytes,
+            has_native_executable: extracted.has_native_executable,
         })
     } else {
         if bytes.len() > MAX_PACKAGE_BYTES {
@@ -578,6 +686,8 @@ pub fn parse_package_bytes(bytes: &[u8]) -> Result<ParsedPluginBundle, String> {
             icon_png: None,
             is_archive: false,
             has_wasm_module: false,
+            native_bytes: None,
+            has_native_executable: false,
         })
     }
 }
@@ -1014,6 +1124,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 "runtime" => match val.to_ascii_lowercase().as_str() {
                     "declarative" => runtime = PluginRuntime::Declarative,
                     "wasm" => runtime = PluginRuntime::Wasm,
+                    "native" => runtime = PluginRuntime::Native,
                     other => {
                         return Err(format!(
                             "第 {line_no} 行: 不支持的 runtime `{other}`（仅支持 declarative / wasm）"
@@ -1044,6 +1155,68 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                         }
                     }
                     permissions.network = list;
+                }
+                "filesystem_read" => {
+                    let list: Vec<String> = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if list.len() > 16 || list.iter().any(|path| !is_valid_read_root(path)) {
+                        return Err(format!(
+                            "line {line_no}: `filesystem_read` must list at most 16 absolute paths or ~ paths"
+                        ));
+                    }
+                    permissions.filesystem_read = list;
+                }
+                "process_spawn" => {
+                    let list: Vec<String> = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if list.len() > 32 || list.iter().any(|program| !is_valid_program_name(program))
+                    {
+                        return Err(format!(
+                            "line {line_no}: `process_spawn` must list at most 32 executable names"
+                        ));
+                    }
+                    permissions.process_spawn = list;
+                }
+                "window_control" => {
+                    permissions.window_control = parse_permission_values(
+                        line_no,
+                        "window_control",
+                        val,
+                        &["list", "focus", "layout"],
+                    )?;
+                }
+                "process_control" => {
+                    permissions.process_control = parse_permission_values(
+                        line_no,
+                        "process_control",
+                        val,
+                        &["list", "terminate"],
+                    )?;
+                }
+                "system_actions" => {
+                    permissions.system_actions = parse_permission_values(
+                        line_no,
+                        "system_actions",
+                        val,
+                        &[
+                            "lock",
+                            "recycle_bin",
+                            "empty_recycle_bin",
+                            "sleep",
+                            "restart",
+                            "shutdown",
+                            "logoff",
+                            "settings",
+                        ],
+                    )?;
                 }
                 "storage" => {
                     permissions.storage = parse_bool_strict(val)
@@ -1248,9 +1421,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 "parent" => {
                     let parent = val.trim();
                     if !parent.is_empty() {
-                        if !is_valid_command_id(parent) {
+                        if !is_valid_command_id(parent) && host_parent_scope_id(parent).is_none() {
                             return Err(format!(
-                                "第 {line_no} 行: scope `parent` ID `{parent}` 非法"
+                                "第 {line_no} 行: scope `parent` 必须是本包 ID，或受支持的 `host:<scope>`"
                             ));
                         }
                         sc.parent = Some(parent.to_owned());
@@ -1651,6 +1824,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         let Some(parent_id) = parent_opt else {
             continue;
         };
+        if host_parent_scope_id(parent_id).is_some() {
+            continue;
+        }
         if parent_id == scope_id {
             return Err(format!("作用域 `{scope_id}` 的 `parent` 不能指向自身"));
         }
@@ -1917,17 +2093,18 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         tray_items,
         icon_png: None,
         wasm_bytes: None,
+        native_bytes: None,
     })
 }
 
 fn parse_action_kind(line_no: usize, raw: &str) -> Result<String, String> {
     let kind = raw.to_ascii_lowercase();
     match kind.as_str() {
-        "open_url" | "copy_text" | "fill_query" | "open_page" | "notify" | "wasm_command" => {
+        "open_url" | "copy_text" | "fill_query" | "open_page" | "notify" | "plugin_command" => {
             Ok(kind)
         }
         other => Err(format!(
-            "第 {line_no} 行: 不安全的 action 类型 `{other}`（仅允许 open_url / copy_text / fill_query / open_page / notify / wasm_command）"
+            "第 {line_no} 行: 不安全的 action 类型 `{other}`（仅允许 open_url / copy_text / fill_query / open_page / notify / plugin_command）"
         )),
     }
 }
@@ -1986,22 +2163,45 @@ fn validate_action(
             }
             Ok(PluginActionSpec::Notify(action_value))
         }
-        "wasm_command" => {
-            if runtime != PluginRuntime::Wasm {
+        "plugin_command" => {
+            if !matches!(runtime, PluginRuntime::Wasm | PluginRuntime::Native) {
                 return Err(format!(
-                    "{item_kind} `{item_id}` 使用了 `wasm_command`，仅允许 `runtime = wasm` 插件"
+                    "{item_kind} `{item_id}` 使用了 `plugin_command`，仅允许 `runtime = wasm` 或 `runtime = native` 插件"
                 ));
             }
             let cmd = action_value.trim();
             if cmd.is_empty() || cmd.len() > 64 || !is_valid_command_id(cmd) {
                 return Err(format!(
-                    "{item_kind} `{item_id}` 的 `wasm_command` 命令 ID `{cmd}` 非法"
+                    "{item_kind} `{item_id}` 的 `plugin_command` 命令 ID `{cmd}` 非法"
                 ));
             }
-            Ok(PluginActionSpec::WasmCommand(cmd.to_owned()))
+            Ok(PluginActionSpec::PluginCommand(cmd.to_owned()))
         }
         _ => unreachable!(),
     }
+}
+
+fn parse_permission_values(
+    line_no: usize,
+    field: &str,
+    raw: &str,
+    allowed: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    for value in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let normalized = value.to_ascii_lowercase();
+        if !allowed.contains(&normalized.as_str()) {
+            return Err(format!("第 {line_no} 行: `{field}` 不支持权限项 `{value}`"));
+        }
+        if !values.contains(&normalized) {
+            values.push(normalized);
+        }
+    }
+    Ok(values)
 }
 
 pub fn expand_plugin_template(
@@ -2278,6 +2478,25 @@ parent = b
     }
 
     #[test]
+    fn accepts_plugin_children_under_a_host_scope() {
+        let manifest = "\
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.test.host-child
+name = Host Child
+version = 1.0.0
+[scope.encode]
+label = Encode
+parent = host:tools
+";
+        let pkg = parse_package(manifest).expect("host parent is valid");
+        assert_eq!(pkg.scopes[0].parent.as_deref(), Some("host:tools"));
+
+        let invalid = manifest.replace("host:tools", "host:missing");
+        assert!(parse_package(&invalid).is_err());
+    }
+
+    #[test]
     fn rejects_inline_surface_and_invalid_permissions_and_bad_open_page() {
         let inline = "\
 PIPIT-PLUGIN-V3
@@ -2399,7 +2618,7 @@ network = api.example.com
     }
 
     #[test]
-    fn parses_tray_items_and_enforces_notify_and_wasm_command_rules() {
+    fn parses_tray_items_and_enforces_notify_and_plugin_command_rules() {
         let valid = "\
 PIPIT-PLUGIN-V3
 [plugin]
@@ -2411,7 +2630,7 @@ runtime = wasm
 notify = true
 [command.ping]
 title = Ping
-action = wasm_command
+action = plugin_command
 value = ping
 [tray.open_ping]
 title = 运行 Ping
@@ -2419,7 +2638,7 @@ action = notify
 value = hello
 default_enabled = false
 ";
-        let pkg = parse_package(valid).expect("valid tray + notify + wasm_command");
+        let pkg = parse_package(valid).expect("valid tray + notify + plugin_command");
         assert_eq!(pkg.tray_items.len(), 1);
         assert_eq!(pkg.tray_items[0].id, "open_ping");
         assert!(!pkg.tray_items[0].default_enabled);
@@ -2445,7 +2664,7 @@ name = Bad
 version = 1.0.0
 [command.run]
 title = Run
-action = wasm_command
+action = plugin_command
 value = run
 ";
         assert!(parse_package(decl_wasm_cmd).is_err());

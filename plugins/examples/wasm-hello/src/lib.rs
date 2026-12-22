@@ -27,6 +27,7 @@ impl PipitPlugin for WasmHello {
             icon_kind: "code".into(),
             action_kind: "copy_text".into(),
             action_value: text,
+            action_argument: String::new(),
         }]
     }
 

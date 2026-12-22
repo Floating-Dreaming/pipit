@@ -1028,6 +1028,75 @@ pub fn last_foreground_window() -> isize {
     LAST_EXTERNAL_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Resolves an allowlisted executable name through the per-user or machine
+/// Windows `App Paths` registry keys.
+///
+/// This keeps plugin process launches to executable names instead of accepting
+/// arbitrary filesystem paths while still finding installed desktop apps that
+/// are not on `PATH`.
+pub fn resolve_app_path(program: &str) -> Option<std::path::PathBuf> {
+    let program = program.trim();
+    if program.is_empty()
+        || program.len() > 128
+        || program.contains(['/', '\\', '*', '?', ':', '"', '\0'])
+        || program.contains("..")
+    {
+        return None;
+    }
+    let executable = if program.to_ascii_lowercase().ends_with(".exe") {
+        program.to_owned()
+    } else {
+        format!("{program}.exe")
+    };
+
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        };
+
+        let subkey =
+            format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{executable}")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>();
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut buffer = vec![0u16; 32 * 1024];
+            let mut bytes = u32::try_from(buffer.len() * std::mem::size_of::<u16>()).ok()?;
+            // SAFETY: The subkey is NUL-terminated, the optional value name is
+            // null to read the key's default value, and `buffer` is writable
+            // for exactly `bytes` bytes. RRF_RT_REG_SZ restricts the result to
+            // a NUL-terminated UTF-16 string.
+            let status = unsafe {
+                RegGetValueW(
+                    root,
+                    subkey.as_ptr(),
+                    null(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    buffer.as_mut_ptr().cast(),
+                    &raw mut bytes,
+                )
+            };
+            if status != 0 || bytes < 2 {
+                continue;
+            }
+            let units = usize::try_from(bytes).ok()?.div_euclid(2);
+            let end = buffer[..units.min(buffer.len())]
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(units.min(buffer.len()));
+            let raw = String::from_utf16_lossy(&buffer[..end]);
+            let path = std::path::PathBuf::from(raw.trim());
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 const MAX_SETTINGS_URI_BYTES: usize = 512;
 
 /// Opens an operating-system settings page.
@@ -1087,7 +1156,14 @@ pub fn open_settings_uri(uri: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod settings_uri_tests {
-    use super::open_settings_uri;
+    use super::{open_settings_uri, resolve_app_path};
+
+    #[test]
+    fn app_path_resolution_rejects_paths_and_traversal() {
+        assert!(resolve_app_path("").is_none());
+        assert!(resolve_app_path(r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(resolve_app_path(r"..\cmd").is_none());
+    }
 
     #[test]
     fn rejects_malformed_settings_uris() {

@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use crate::plugin::PluginPermissions;
 
-pub const RPC_PROTOCOL_VERSION: u16 = 1;
+pub const RPC_PROTOCOL_VERSION: u16 = 3;
 pub const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 pub const MAX_INIT_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LIST_ITEMS: usize = 256;
@@ -22,6 +22,118 @@ pub struct DynamicPluginItem {
     pub icon_kind: String,
     pub action_kind: String,
     pub action_value: String,
+    pub action_argument: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntryInfo {
+    pub path: String,
+    pub is_directory: bool,
+    pub size: u64,
+    pub modified_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessLaunchRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub working_directory: Option<String>,
+    pub terminal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowControlInfo {
+    pub hwnd: i64,
+    pub title: String,
+    pub process_name: String,
+    pub pid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessControlInfo {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowControlAction {
+    Focus,
+    Minimize,
+    Maximize,
+    Restore,
+    SnapLeft,
+    SnapRight,
+    SnapTopLeft,
+    SnapTopRight,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemActionKind {
+    Lock,
+    RecycleBin,
+    EmptyRecycleBin,
+    Sleep,
+    Restart,
+    Shutdown,
+    LogOff,
+    Settings,
+}
+
+fn window_action_tag(action: WindowControlAction) -> u8 {
+    match action {
+        WindowControlAction::Focus => 1,
+        WindowControlAction::Minimize => 2,
+        WindowControlAction::Maximize => 3,
+        WindowControlAction::Restore => 4,
+        WindowControlAction::SnapLeft => 5,
+        WindowControlAction::SnapRight => 6,
+        WindowControlAction::SnapTopLeft => 7,
+        WindowControlAction::SnapTopRight => 8,
+        WindowControlAction::Center => 9,
+    }
+}
+
+fn window_action_from_tag(tag: u8) -> Option<WindowControlAction> {
+    Some(match tag {
+        1 => WindowControlAction::Focus,
+        2 => WindowControlAction::Minimize,
+        3 => WindowControlAction::Maximize,
+        4 => WindowControlAction::Restore,
+        5 => WindowControlAction::SnapLeft,
+        6 => WindowControlAction::SnapRight,
+        7 => WindowControlAction::SnapTopLeft,
+        8 => WindowControlAction::SnapTopRight,
+        9 => WindowControlAction::Center,
+        _ => return None,
+    })
+}
+
+fn system_action_tag(action: SystemActionKind) -> u8 {
+    match action {
+        SystemActionKind::Lock => 1,
+        SystemActionKind::RecycleBin => 2,
+        SystemActionKind::EmptyRecycleBin => 3,
+        SystemActionKind::Sleep => 4,
+        SystemActionKind::Restart => 5,
+        SystemActionKind::Shutdown => 6,
+        SystemActionKind::LogOff => 7,
+        SystemActionKind::Settings => 8,
+    }
+}
+
+fn system_action_from_tag(tag: u8) -> Option<SystemActionKind> {
+    Some(match tag {
+        1 => SystemActionKind::Lock,
+        2 => SystemActionKind::RecycleBin,
+        3 => SystemActionKind::EmptyRecycleBin,
+        4 => SystemActionKind::Sleep,
+        5 => SystemActionKind::Restart,
+        6 => SystemActionKind::Shutdown,
+        7 => SystemActionKind::LogOff,
+        8 => SystemActionKind::Settings,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -60,12 +172,48 @@ pub enum HostCapabilityCall {
     CopyText {
         text: String,
     },
+    ListFiles {
+        path: String,
+        max_depth: u8,
+        max_entries: u16,
+    },
+    ReadFile {
+        path: String,
+        offset: u64,
+        max_bytes: u32,
+    },
+    SpawnProcess {
+        request: ProcessLaunchRequest,
+    },
+    ListWindows {
+        limit: u16,
+    },
+    ControlWindow {
+        hwnd: i64,
+        expected_title: String,
+        action: WindowControlAction,
+    },
+    ListProcesses {
+        limit: u16,
+    },
+    TerminateProcess {
+        pid: u32,
+        expected_name: String,
+    },
+    SystemAction {
+        action: SystemActionKind,
+        parameter: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCapabilityResult {
     OkValue(Option<String>),
     HttpResponse { status: u16, body: Vec<u8> },
+    FileList(Vec<FileEntryInfo>),
+    FileBytes(Vec<u8>),
+    WindowList(Vec<WindowControlInfo>),
+    ProcessList(Vec<ProcessControlInfo>),
     OkUnit,
     Denied(String),
     Failed(String),
@@ -76,6 +224,11 @@ pub enum WorkerRequest {
     Init {
         plugin_id: String,
         wasm_bytes: Vec<u8>,
+        permissions: PluginPermissions,
+        settings: Vec<(String, String)>,
+    },
+    InitNative {
+        plugin_id: String,
         permissions: PluginPermissions,
         settings: Vec<(String, String)>,
     },
@@ -170,7 +323,41 @@ impl Encoder {
         self.buf.push(u8::from(v));
     }
 
+    fn permissions(&mut self, permissions: &PluginPermissions) {
+        self.u16(permissions.network.len() as u16);
+        for domain in &permissions.network {
+            self.str(domain);
+        }
+        self.bool(permissions.storage);
+        self.bool(permissions.secrets);
+        self.bool(permissions.clipboard_write);
+        self.bool(permissions.open);
+        self.bool(permissions.notify);
+        self.u16(permissions.filesystem_read.len() as u16);
+        for path in &permissions.filesystem_read {
+            self.str(path);
+        }
+        self.u16(permissions.process_spawn.len() as u16);
+        for program in &permissions.process_spawn {
+            self.str(program);
+        }
+        for values in [
+            &permissions.window_control,
+            &permissions.process_control,
+            &permissions.system_actions,
+        ] {
+            self.u16(values.len() as u16);
+            for value in values {
+                self.str(value);
+            }
+        }
+    }
+
     fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -276,6 +463,68 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    fn permissions(&mut self) -> Result<PluginPermissions, String> {
+        let net_len = usize::from(self.u16()?);
+        if net_len > 64 {
+            return Err("too many network domains in permissions".to_owned());
+        }
+        let mut network = Vec::with_capacity(net_len);
+        for _ in 0..net_len {
+            network.push(self.str(256)?);
+        }
+        let storage = self.bool()?;
+        let secrets = self.bool()?;
+        let clipboard_write = self.bool()?;
+        let open = self.bool()?;
+        let notify = self.bool()?;
+        let filesystem_count = usize::from(self.u16()?);
+        if filesystem_count > 16 {
+            return Err("too many filesystem roots in permissions".to_owned());
+        }
+        let mut filesystem_read = Vec::with_capacity(filesystem_count);
+        for _ in 0..filesystem_count {
+            filesystem_read.push(self.str(1024)?);
+        }
+        let process_count = usize::from(self.u16()?);
+        if process_count > 32 {
+            return Err("too many process programs in permissions".to_owned());
+        }
+        let mut process_spawn = Vec::with_capacity(process_count);
+        for _ in 0..process_count {
+            process_spawn.push(self.str(128)?);
+        }
+        let window_control = self.string_list(8, 32)?;
+        let process_control = self.string_list(8, 32)?;
+        let system_actions = self.string_list(16, 32)?;
+        Ok(PluginPermissions {
+            network,
+            storage,
+            secrets,
+            clipboard_write,
+            open,
+            notify,
+            filesystem_read,
+            process_spawn,
+            window_control,
+            process_control,
+            system_actions,
+        })
+    }
+
+    fn string_list(&mut self, max_count: usize, max_bytes: usize) -> Result<Vec<String>, String> {
+        let count = usize::from(self.u16()?);
+        if count > max_count {
+            return Err(format!(
+                "permission list has {count} values, maximum is {max_count}"
+            ));
+        }
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(self.str(max_bytes)?);
+        }
+        Ok(values)
+    }
+
     fn finish(self) -> Result<(), String> {
         if self.pos != self.data.len() {
             return Err(format!(
@@ -300,15 +549,21 @@ impl WorkerRequest {
                 e.u8(1);
                 e.str(plugin_id);
                 e.bytes(wasm_bytes);
-                e.u16(permissions.network.len() as u16);
-                for domain in &permissions.network {
-                    e.str(domain);
+                e.permissions(permissions);
+                e.u16(settings.len() as u16);
+                for (k, v) in settings {
+                    e.str(k);
+                    e.str(v);
                 }
-                e.bool(permissions.storage);
-                e.bool(permissions.secrets);
-                e.bool(permissions.clipboard_write);
-                e.bool(permissions.open);
-                e.bool(permissions.notify);
+            }
+            Self::InitNative {
+                plugin_id,
+                permissions,
+                settings,
+            } => {
+                e.u8(6);
+                e.str(plugin_id);
+                e.permissions(permissions);
                 e.u16(settings.len() as u16);
                 for (k, v) in settings {
                     e.str(k);
@@ -350,6 +605,38 @@ impl WorkerRequest {
                         e.u16(*status);
                         e.bytes(body);
                     }
+                    HostCapabilityResult::FileList(entries) => {
+                        e.u8(6);
+                        e.u16(entries.len().min(1000) as u16);
+                        for entry in entries.iter().take(1000) {
+                            e.str(&entry.path);
+                            e.bool(entry.is_directory);
+                            e.u64(entry.size);
+                            e.u64(entry.modified_unix_ms);
+                        }
+                    }
+                    HostCapabilityResult::FileBytes(bytes) => {
+                        e.u8(7);
+                        e.bytes(bytes);
+                    }
+                    HostCapabilityResult::WindowList(windows) => {
+                        e.u8(8);
+                        e.u16(windows.len().min(500) as u16);
+                        for window in windows.iter().take(500) {
+                            e.u64(window.hwnd as u64);
+                            e.str(&window.title);
+                            e.str(&window.process_name);
+                            e.u32(window.pid);
+                        }
+                    }
+                    HostCapabilityResult::ProcessList(processes) => {
+                        e.u8(9);
+                        e.u16(processes.len().min(2000) as u16);
+                        for process in processes.iter().take(2000) {
+                            e.u32(process.pid);
+                            e.str(&process.name);
+                        }
+                    }
                     HostCapabilityResult::OkUnit => {
                         e.u8(3);
                     }
@@ -376,22 +663,7 @@ impl WorkerRequest {
             1 => {
                 let plugin_id = d.str(128)?;
                 let wasm_bytes = d.bytes(crate::archive::MAX_WASM_BYTES)?;
-                let net_len = usize::from(d.u16()?);
-                if net_len > 64 {
-                    return Err("too many network domains in Init".to_owned());
-                }
-                let mut network = Vec::with_capacity(net_len);
-                for _ in 0..net_len {
-                    network.push(d.str(256)?);
-                }
-                let permissions = PluginPermissions {
-                    network,
-                    storage: d.bool()?,
-                    secrets: d.bool()?,
-                    clipboard_write: d.bool()?,
-                    open: d.bool()?,
-                    notify: d.bool()?,
-                };
+                let permissions = d.permissions()?;
                 let settings_len = usize::from(d.u16()?);
                 if settings_len > 64 {
                     return Err("too many settings in Init".to_owned());
@@ -403,6 +675,23 @@ impl WorkerRequest {
                 Self::Init {
                     plugin_id,
                     wasm_bytes,
+                    permissions,
+                    settings,
+                }
+            }
+            6 => {
+                let plugin_id = d.str(128)?;
+                let permissions = d.permissions()?;
+                let settings_len = usize::from(d.u16()?);
+                if settings_len > 64 {
+                    return Err("too many settings in InitNative".to_owned());
+                }
+                let mut settings = Vec::with_capacity(settings_len);
+                for _ in 0..settings_len {
+                    settings.push((d.str(64)?, d.str(4096)?));
+                }
+                Self::InitNative {
+                    plugin_id,
                     permissions,
                     settings,
                 }
@@ -426,6 +715,53 @@ impl WorkerRequest {
                         status: d.u16()?,
                         body: d.bytes(256 * 1024)?,
                     },
+                    6 => {
+                        let count = usize::from(d.u16()?);
+                        if count > 1000 {
+                            return Err(format!("FileList entries {count} exceeds 1000"));
+                        }
+                        let mut entries = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            entries.push(FileEntryInfo {
+                                path: d.str(1024)?,
+                                is_directory: d.bool()?,
+                                size: d.u64()?,
+                                modified_unix_ms: d.u64()?,
+                            });
+                        }
+                        HostCapabilityResult::FileList(entries)
+                    }
+                    7 => HostCapabilityResult::FileBytes(d.bytes(256 * 1024)?),
+                    8 => {
+                        let count = usize::from(d.u16()?);
+                        if count > 500 {
+                            return Err(format!("window list {count} exceeds 500"));
+                        }
+                        let mut windows = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            windows.push(WindowControlInfo {
+                                hwnd: d.u64()? as i64,
+                                title: d.str(2048)?,
+                                process_name: d.str(256)?,
+                                pid: d.u32()?,
+                            });
+                        }
+                        HostCapabilityResult::WindowList(windows)
+                    }
+                    9 => {
+                        let count = usize::from(d.u16()?);
+                        if count > 2000 {
+                            return Err(format!("process list {count} exceeds 2000"));
+                        }
+                        let mut processes = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            processes.push(ProcessControlInfo {
+                                pid: d.u32()?,
+                                name: d.str(256)?,
+                            });
+                        }
+                        HostCapabilityResult::ProcessList(processes)
+                    }
                     3 => HostCapabilityResult::OkUnit,
                     4 => HostCapabilityResult::Denied(d.str(1024)?),
                     5 => HostCapabilityResult::Failed(d.str(1024)?),
@@ -458,6 +794,7 @@ impl WorkerResponse {
                     e.str(&item.icon_kind);
                     e.str(&item.action_kind);
                     e.str(&item.action_value);
+                    e.str(&item.action_argument);
                 }
             }
             Self::ExecuteResult {
@@ -508,6 +845,65 @@ impl WorkerResponse {
                         e.u8(7);
                         e.str(text);
                     }
+                    HostCapabilityCall::ListFiles {
+                        path,
+                        max_depth,
+                        max_entries,
+                    } => {
+                        e.u8(8);
+                        e.str(path);
+                        e.u8(*max_depth);
+                        e.u16(*max_entries);
+                    }
+                    HostCapabilityCall::ReadFile {
+                        path,
+                        offset,
+                        max_bytes,
+                    } => {
+                        e.u8(9);
+                        e.str(path);
+                        e.u64(*offset);
+                        e.u32(*max_bytes);
+                    }
+                    HostCapabilityCall::SpawnProcess { request } => {
+                        e.u8(10);
+                        e.str(&request.program);
+                        let count = request.args.len().min(32);
+                        e.u8(count as u8);
+                        for arg in request.args.iter().take(count) {
+                            e.str(arg);
+                        }
+                        e.opt_str(&request.working_directory);
+                        e.bool(request.terminal);
+                    }
+                    HostCapabilityCall::ListWindows { limit } => {
+                        e.u8(11);
+                        e.u16(*limit);
+                    }
+                    HostCapabilityCall::ControlWindow {
+                        hwnd,
+                        expected_title,
+                        action,
+                    } => {
+                        e.u8(12);
+                        e.u64(*hwnd as u64);
+                        e.str(expected_title);
+                        e.u8(window_action_tag(*action));
+                    }
+                    HostCapabilityCall::ListProcesses { limit } => {
+                        e.u8(13);
+                        e.u16(*limit);
+                    }
+                    HostCapabilityCall::TerminateProcess { pid, expected_name } => {
+                        e.u8(14);
+                        e.u32(*pid);
+                        e.str(expected_name);
+                    }
+                    HostCapabilityCall::SystemAction { action, parameter } => {
+                        e.u8(15);
+                        e.u8(system_action_tag(*action));
+                        e.opt_str(parameter);
+                    }
                 }
             }
             Self::Error {
@@ -544,7 +940,8 @@ impl WorkerResponse {
                         subtitle: d.str(512)?,
                         icon_kind: d.str(64)?,
                         action_kind: d.str(32)?,
-                        action_value: d.str(4096)?,
+                        action_value: d.str(64 * 1024)?,
+                        action_argument: d.str(8192)?,
                     });
                 }
                 Self::QueryResult { generation, items }
@@ -581,6 +978,62 @@ impl WorkerResponse {
                     7 => HostCapabilityCall::CopyText {
                         text: d.str(64 * 1024)?,
                     },
+                    8 => HostCapabilityCall::ListFiles {
+                        path: d.str(1024)?,
+                        max_depth: d.u8()?,
+                        max_entries: d.u16()?,
+                    },
+                    9 => HostCapabilityCall::ReadFile {
+                        path: d.str(1024)?,
+                        offset: d.u64()?,
+                        max_bytes: d.u32()?,
+                    },
+                    10 => {
+                        let program = d.str(128)?;
+                        let count = usize::from(d.u8()?);
+                        if count > 32 {
+                            return Err(format!("process args {count} exceeds 32"));
+                        }
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            args.push(d.str(2048)?);
+                        }
+                        HostCapabilityCall::SpawnProcess {
+                            request: ProcessLaunchRequest {
+                                program,
+                                args,
+                                working_directory: d.opt_str(1024)?,
+                                terminal: d.bool()?,
+                            },
+                        }
+                    }
+                    11 => HostCapabilityCall::ListWindows { limit: d.u16()? },
+                    12 => {
+                        let hwnd = d.u64()? as i64;
+                        let expected_title = d.str(2048)?;
+                        let tag = d.u8()?;
+                        let action = window_action_from_tag(tag)
+                            .ok_or_else(|| format!("unknown window action tag {tag}"))?;
+                        HostCapabilityCall::ControlWindow {
+                            hwnd,
+                            expected_title,
+                            action,
+                        }
+                    }
+                    13 => HostCapabilityCall::ListProcesses { limit: d.u16()? },
+                    14 => HostCapabilityCall::TerminateProcess {
+                        pid: d.u32()?,
+                        expected_name: d.str(256)?,
+                    },
+                    15 => {
+                        let tag = d.u8()?;
+                        let action = system_action_from_tag(tag)
+                            .ok_or_else(|| format!("unknown system action tag {tag}"))?;
+                        HostCapabilityCall::SystemAction {
+                            action,
+                            parameter: d.opt_str(1024)?,
+                        }
+                    }
                     other => return Err(format!("unknown HostCapabilityCall tag: {other}")),
                 };
                 Self::HostCall { call_id, call }
@@ -614,6 +1067,11 @@ mod tests {
                     clipboard_write: true,
                     open: true,
                     notify: true,
+                    filesystem_read: vec!["~/.codex/sessions".into()],
+                    process_spawn: vec!["codex".into()],
+                    window_control: vec![],
+                    process_control: vec![],
+                    system_actions: vec![],
                 },
                 settings: vec![("env".into(), "prod".into())],
             },
@@ -636,6 +1094,52 @@ mod tests {
                 },
             },
             WorkerRequest::Shutdown,
+            WorkerRequest::InitNative {
+                plugin_id: "com.pipit.native".into(),
+                permissions: PluginPermissions {
+                    network: vec![],
+                    storage: false,
+                    secrets: false,
+                    clipboard_write: false,
+                    open: false,
+                    notify: false,
+                    filesystem_read: vec!["~/.codex/sessions".into()],
+                    process_spawn: vec!["codex".into()],
+                    window_control: vec![],
+                    process_control: vec![],
+                    system_actions: vec![],
+                },
+                settings: vec![("open_mode".into(), "terminal".into())],
+            },
+            WorkerRequest::HostResult {
+                call_id: 8,
+                result: HostCapabilityResult::FileList(vec![FileEntryInfo {
+                    path: "C:\\sessions\\one.jsonl".into(),
+                    is_directory: false,
+                    size: 42,
+                    modified_unix_ms: 1_700_000_000_000,
+                }]),
+            },
+            WorkerRequest::HostResult {
+                call_id: 9,
+                result: HostCapabilityResult::FileBytes(b"hello".to_vec()),
+            },
+            WorkerRequest::HostResult {
+                call_id: 10,
+                result: HostCapabilityResult::WindowList(vec![WindowControlInfo {
+                    hwnd: 123,
+                    title: "Editor".into(),
+                    process_name: "code.exe".into(),
+                    pid: 42,
+                }]),
+            },
+            WorkerRequest::HostResult {
+                call_id: 11,
+                result: HostCapabilityResult::ProcessList(vec![ProcessControlInfo {
+                    pid: 42,
+                    name: "code.exe".into(),
+                }]),
+            },
         ];
         for req in reqs {
             let encoded = req.encode();
@@ -654,6 +1158,7 @@ mod tests {
                     icon_kind: "code".into(),
                     action_kind: "copy_text".into(),
                     action_value: "hello".into(),
+                    action_argument: String::new(),
                 }],
             },
             WorkerResponse::ExecuteResult {
@@ -672,6 +1177,63 @@ mod tests {
                     method: "GET".into(),
                     url: "https://api.github.com/zen".into(),
                     body: Vec::new(),
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 8,
+                call: HostCapabilityCall::ListFiles {
+                    path: "~/.codex/sessions".into(),
+                    max_depth: 4,
+                    max_entries: 500,
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 9,
+                call: HostCapabilityCall::ReadFile {
+                    path: "C:\\sessions\\one.jsonl".into(),
+                    offset: 12,
+                    max_bytes: 4096,
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 10,
+                call: HostCapabilityCall::SpawnProcess {
+                    request: ProcessLaunchRequest {
+                        program: "codex".into(),
+                        args: vec!["resume".into(), "session-1".into()],
+                        working_directory: Some("D:\\work".into()),
+                        terminal: true,
+                    },
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 11,
+                call: HostCapabilityCall::ListWindows { limit: 50 },
+            },
+            WorkerResponse::HostCall {
+                call_id: 12,
+                call: HostCapabilityCall::ControlWindow {
+                    hwnd: 123,
+                    expected_title: "Editor".into(),
+                    action: WindowControlAction::SnapLeft,
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 13,
+                call: HostCapabilityCall::ListProcesses { limit: 100 },
+            },
+            WorkerResponse::HostCall {
+                call_id: 14,
+                call: HostCapabilityCall::TerminateProcess {
+                    pid: 42,
+                    expected_name: "code.exe".into(),
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 15,
+                call: HostCapabilityCall::SystemAction {
+                    action: SystemActionKind::Settings,
+                    parameter: Some("ms-settings:display".into()),
                 },
             },
             WorkerResponse::Error {
@@ -704,6 +1266,38 @@ mod tests {
         assert_eq!(
             WorkerResponse::decode(&frame).unwrap(),
             WorkerResponse::Ready
+        );
+    }
+
+    #[test]
+    fn permission_layout_is_stable_and_bounded() {
+        let permissions = PluginPermissions {
+            network: vec!["api.example.com".into(), "*.github.com".into()],
+            storage: true,
+            secrets: false,
+            clipboard_write: true,
+            open: false,
+            notify: true,
+            filesystem_read: vec!["~/.codex/sessions".into()],
+            process_spawn: vec!["codex".into(), "wt".into()],
+            window_control: vec!["list".into(), "focus".into()],
+            process_control: vec!["list".into()],
+            system_actions: vec!["lock".into(), "settings".into()],
+        };
+        let encoded = WorkerRequest::InitNative {
+            plugin_id: "com.example.permissions".into(),
+            permissions: permissions.clone(),
+            settings: Vec::new(),
+        }
+        .encode();
+        let decoded = WorkerRequest::decode(&encoded).expect("decode permissions");
+        assert_eq!(
+            decoded,
+            WorkerRequest::InitNative {
+                plugin_id: "com.example.permissions".into(),
+                permissions,
+                settings: Vec::new(),
+            }
         );
     }
 }

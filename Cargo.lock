@@ -3086,6 +3086,7 @@ dependencies = [
  "pinyin",
  "pipit-capability-broker",
  "pipit-catalog",
+ "pipit-devtools-core",
  "pipit-platform-windows",
  "pipit-plugin-supervisor",
  "pipit-processes",
@@ -3113,6 +3114,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipit-devtools-core"
+version = "0.4.0"
+
+[[package]]
 name = "pipit-platform-windows"
 version = "0.4.0"
 dependencies = [
@@ -3120,6 +3125,23 @@ dependencies = [
  "pipit-protocol",
  "windows-icons",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "pipit-plugin-agent-sessions"
+version = "0.2.1"
+dependencies = [
+ "pipit-plugin-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pipit-plugin-developer-tools"
+version = "0.1.0"
+dependencies = [
+ "pipit-devtools-core",
+ "pipit-plugin-sdk",
 ]
 
 [[package]]
@@ -3142,6 +3164,16 @@ version = "0.4.0"
 dependencies = [
  "pipit-capability-broker",
  "pipit-protocol",
+]
+
+[[package]]
+name = "pipit-plugin-system-tools"
+version = "0.1.0"
+dependencies = [
+ "pipit-plugin-sdk",
+ "pipit-system-settings",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

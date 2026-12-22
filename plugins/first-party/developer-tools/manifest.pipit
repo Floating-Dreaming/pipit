@@ -1,0 +1,46 @@
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.developer-tools
+name = 开发者工具
+version = 0.1.0
+author = Pipit
+description = 独立打包的本地开发者计算、转换、JSON 与 Diff 工具，不联网也不执行 Shell。
+icon = code
+runtime = native
+host_api = ^1
+
+[scope.encode]
+label = 编解码
+parent = host:tools
+keywords = encode, decode, base64, b64, url, hex, 编解码, bm
+placeholder = 输入文本，或使用 base64 / b64d / urlencode / hex 前缀…
+
+[scope.generate]
+label = 生成
+parent = host:tools
+keywords = generate, uuid, guid, timestamp, color, 生成, sc
+placeholder = 输入 uuid、ts、color #ff8800 等…
+
+[scope.calculate]
+label = 计算
+parent = host:tools
+keywords = calc, math, 计算, js
+placeholder = 输入算式，例如 1+2*3 或 sqrt(9)…
+
+[scope.convert]
+label = 换算
+parent = host:tools
+keywords = unit, convert, currency, 换算, hs
+placeholder = 输入换算，例如 10 km to mi 或 20C to F…
+
+[scope.json]
+label = JSON
+parent = host:tools
+keywords = json, pretty, compact, validate, 格式化, 压缩, 校验
+placeholder = 输入 pretty / compact / validate 和 JSON 文本…
+
+[scope.diff]
+label = Diff
+parent = host:tools
+keywords = diff, compare, 对比, 差异
+placeholder = 使用 左侧 || 右侧 生成逐行 Diff，可用 \n 表示换行…

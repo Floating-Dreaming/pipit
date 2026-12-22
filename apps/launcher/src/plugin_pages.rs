@@ -180,7 +180,7 @@ fn spec_to_action(
             title: String::new(),
             body: expand_plugin_template(text, "", settings, false),
         },
-        PluginActionSpec::WasmCommand(command_id) => Action::WasmCommand {
+        PluginActionSpec::PluginCommand(command_id) => Action::PluginCommand {
             plugin_id: plugin_id.to_owned(),
             command_id: command_id.clone(),
             argument: String::new(),

@@ -6,14 +6,19 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use pipit_protocol::{
     plugin::{PluginPermissions, is_valid_plugin_id},
-    rpc::{HostCapabilityCall, HostCapabilityResult},
+    rpc::{
+        FileEntryInfo, HostCapabilityCall, HostCapabilityResult, ProcessControlInfo,
+        ProcessLaunchRequest, SystemActionKind, WindowControlAction, WindowControlInfo,
+    },
 };
 
 pub const MAX_KV_KEYS: usize = 64;
@@ -28,6 +33,12 @@ pub const MAX_NOTIFY_BODY_CHARS: usize = 256;
 pub const MAX_NOTIFICATIONS_PER_WINDOW: usize = 5;
 pub const NOTIFY_WINDOW: Duration = Duration::from_secs(10);
 pub const MAX_COPY_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_FILE_READ_BYTES: usize = 256 * 1024;
+pub const MAX_FILE_LIST_ENTRIES: usize = 1000;
+pub const MAX_FILE_LIST_DEPTH: u8 = 8;
+pub const MAX_FILE_LIST_SCANS: usize = 2000;
+pub const MAX_PROCESS_ARGS: usize = 32;
+pub const MAX_PROCESS_ARG_BYTES: usize = 2048;
 
 pub trait HttpTransport {
     fn send(
@@ -43,6 +54,39 @@ pub trait HttpTransport {
 pub trait HostActionSink {
     fn notify(&mut self, title: &str, body: &str) -> Result<(), String>;
     fn copy_text(&mut self, text: &str) -> Result<(), String>;
+
+    fn spawn_process(&mut self, _request: &ProcessLaunchRequest) -> Result<(), String> {
+        Err("structured process launch is unavailable".to_owned())
+    }
+
+    fn list_windows(&mut self, _limit: usize) -> Result<Vec<WindowControlInfo>, String> {
+        Err("window enumeration is unavailable".to_owned())
+    }
+
+    fn control_window(
+        &mut self,
+        _hwnd: i64,
+        _expected_title: &str,
+        _action: WindowControlAction,
+    ) -> Result<(), String> {
+        Err("window control is unavailable".to_owned())
+    }
+
+    fn list_processes(&mut self, _limit: usize) -> Result<Vec<ProcessControlInfo>, String> {
+        Err("process enumeration is unavailable".to_owned())
+    }
+
+    fn terminate_process(&mut self, _pid: u32, _expected_name: &str) -> Result<(), String> {
+        Err("process termination is unavailable".to_owned())
+    }
+
+    fn system_action(
+        &mut self,
+        _action: SystemActionKind,
+        _parameter: Option<&str>,
+    ) -> Result<(), String> {
+        Err("system actions are unavailable".to_owned())
+    }
 }
 
 pub struct NullHttpTransport;
@@ -222,12 +266,401 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                     Err(err) => HostCapabilityResult::Failed(err),
                 }
             }
+            HostCapabilityCall::ListFiles {
+                path,
+                max_depth,
+                max_entries,
+            } => {
+                if self.permissions.filesystem_read.is_empty() {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `filesystem_read` roots".to_owned(),
+                    );
+                }
+                if max_depth > MAX_FILE_LIST_DEPTH {
+                    return HostCapabilityResult::Failed(format!(
+                        "directory depth exceeds {MAX_FILE_LIST_DEPTH}"
+                    ));
+                }
+                let entry_limit = usize::from(max_entries).min(MAX_FILE_LIST_ENTRIES);
+                let root = match self.authorized_read_path(&path) {
+                    Ok(path) if path.is_dir() => path,
+                    Ok(_) => {
+                        return HostCapabilityResult::Failed("path is not a directory".to_owned());
+                    }
+                    Err(reason) => return HostCapabilityResult::Denied(reason),
+                };
+                match list_files_bounded(&root, max_depth, entry_limit) {
+                    Ok(entries) => HostCapabilityResult::FileList(entries),
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::ReadFile {
+                path,
+                offset,
+                max_bytes,
+            } => {
+                if self.permissions.filesystem_read.is_empty() {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `filesystem_read` roots".to_owned(),
+                    );
+                }
+                let limit = usize::try_from(max_bytes)
+                    .unwrap_or(usize::MAX)
+                    .min(MAX_FILE_READ_BYTES);
+                let path = match self.authorized_read_path(&path) {
+                    Ok(path) if path.is_file() => path,
+                    Ok(_) => return HostCapabilityResult::Failed("path is not a file".to_owned()),
+                    Err(reason) => return HostCapabilityResult::Denied(reason),
+                };
+                match read_file_bounded(&path, offset, limit) {
+                    Ok(bytes) => HostCapabilityResult::FileBytes(bytes),
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::SpawnProcess { request } => {
+                if !program_is_allowed(&request.program, &self.permissions.process_spawn) {
+                    return HostCapabilityResult::Denied(format!(
+                        "program `{}` is not allowed by `process_spawn`",
+                        request.program
+                    ));
+                }
+                if request.args.len() > MAX_PROCESS_ARGS
+                    || request
+                        .args
+                        .iter()
+                        .any(|arg| arg.len() > MAX_PROCESS_ARG_BYTES || arg.contains('\0'))
+                {
+                    return HostCapabilityResult::Failed(
+                        "process arguments exceed protocol limits".to_owned(),
+                    );
+                }
+                if let Some(cwd) = request.working_directory.as_deref() {
+                    let path = match expand_home(cwd) {
+                        Ok(path) => path,
+                        Err(err) => return HostCapabilityResult::Failed(err),
+                    };
+                    if !path.is_dir() {
+                        return HostCapabilityResult::Failed(
+                            "working directory does not exist".to_owned(),
+                        );
+                    }
+                }
+                match self.actions.spawn_process(&request) {
+                    Ok(()) => HostCapabilityResult::OkUnit,
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::ListWindows { limit } => {
+                if !self.permissions.allows_window_control("list") {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `window_control = list` permission".to_owned(),
+                    );
+                }
+                let limit = usize::from(limit).clamp(1, 500);
+                match self.actions.list_windows(limit) {
+                    Ok(mut windows) => {
+                        windows.truncate(limit);
+                        HostCapabilityResult::WindowList(windows)
+                    }
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::ControlWindow {
+                hwnd,
+                expected_title,
+                action,
+            } => {
+                let permission = if action == WindowControlAction::Focus {
+                    "focus"
+                } else {
+                    "layout"
+                };
+                if !self.permissions.allows_window_control(permission) {
+                    return HostCapabilityResult::Denied(format!(
+                        "plugin has no `window_control = {permission}` permission"
+                    ));
+                }
+                if expected_title.len() > 2048
+                    || (action == WindowControlAction::Focus
+                        && (hwnd == 0 || expected_title.trim().is_empty()))
+                {
+                    return HostCapabilityResult::Failed(
+                        "window target is invalid or missing a title guard".to_owned(),
+                    );
+                }
+                match self.actions.control_window(hwnd, &expected_title, action) {
+                    Ok(()) => HostCapabilityResult::OkUnit,
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::ListProcesses { limit } => {
+                if !self.permissions.allows_process_control("list") {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `process_control = list` permission".to_owned(),
+                    );
+                }
+                let limit = usize::from(limit).clamp(1, 2000);
+                match self.actions.list_processes(limit) {
+                    Ok(mut processes) => {
+                        processes.truncate(limit);
+                        HostCapabilityResult::ProcessList(processes)
+                    }
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::TerminateProcess { pid, expected_name } => {
+                if !self.permissions.allows_process_control("terminate") {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `process_control = terminate` permission".to_owned(),
+                    );
+                }
+                if pid <= 4 || expected_name.trim().is_empty() || expected_name.len() > 256 {
+                    return HostCapabilityResult::Failed(
+                        "process target is invalid or missing a name guard".to_owned(),
+                    );
+                }
+                match self.actions.terminate_process(pid, &expected_name) {
+                    Ok(()) => HostCapabilityResult::OkUnit,
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::SystemAction { action, parameter } => {
+                let permission = system_action_permission(action);
+                if !self.permissions.allows_system_action(permission) {
+                    return HostCapabilityResult::Denied(format!(
+                        "plugin has no `system_actions = {permission}` permission"
+                    ));
+                }
+                if action == SystemActionKind::Settings {
+                    let Some(uri) = parameter.as_deref() else {
+                        return HostCapabilityResult::Failed(
+                            "settings action requires a settings URI".to_owned(),
+                        );
+                    };
+                    if !is_safe_settings_uri(uri) {
+                        return HostCapabilityResult::Denied(
+                            "settings URI scheme is not allowed".to_owned(),
+                        );
+                    }
+                } else if parameter.is_some() {
+                    return HostCapabilityResult::Failed(
+                        "this system action does not accept a parameter".to_owned(),
+                    );
+                }
+                match self.actions.system_action(action, parameter.as_deref()) {
+                    Ok(()) => HostCapabilityResult::OkUnit,
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
         }
+    }
+
+    fn authorized_read_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let target = expand_home(raw)?;
+        let target = fs::canonicalize(&target)
+            .map_err(|_| format!("path does not exist or is inaccessible: `{raw}`"))?;
+        for root in &self.permissions.filesystem_read {
+            let Ok(root) = expand_home(root) else {
+                continue;
+            };
+            let Ok(root) = fs::canonicalize(root) else {
+                continue;
+            };
+            if target == root || target.starts_with(&root) {
+                return Ok(target);
+            }
+        }
+        Err(format!(
+            "path `{raw}` is outside the plugin's `filesystem_read` roots"
+        ))
     }
 
     fn storage_path(&self) -> PathBuf {
         kv_store_path(&self.storage_dir, &self.plugin_id)
     }
+}
+
+fn expand_home(raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 1024 || raw.contains('\0') {
+        return Err("invalid path".to_owned());
+    }
+    let expanded = if raw == "~" {
+        home_directory().ok_or_else(|| "home directory is unavailable".to_owned())?
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home_directory()
+            .ok_or_else(|| "home directory is unavailable".to_owned())?
+            .join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !expanded.is_absolute() {
+        return Err("path must be absolute or start with ~/".to_owned());
+    }
+    Ok(expanded)
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn list_files_bounded(
+    root: &Path,
+    max_depth: u8,
+    max_entries: usize,
+) -> Result<Vec<FileEntryInfo>, String> {
+    let mut entries = Vec::new();
+    let mut scans_remaining = MAX_FILE_LIST_SCANS;
+    walk_files_bounded(
+        root,
+        root,
+        0,
+        max_depth,
+        max_entries,
+        &mut scans_remaining,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_files_bounded(
+    root: &Path,
+    directory: &Path,
+    depth: u8,
+    max_depth: u8,
+    max_entries: usize,
+    scans_remaining: &mut usize,
+    output: &mut Vec<FileEntryInfo>,
+) -> Result<(), String> {
+    if output.len() >= max_entries || depth > max_depth || *scans_remaining == 0 {
+        return Ok(());
+    }
+    let mut children = Vec::new();
+    for child in fs::read_dir(directory)
+        .map_err(|e| format!("read directory failed: {e}"))?
+        .flatten()
+    {
+        if *scans_remaining == 0 {
+            break;
+        }
+        *scans_remaining -= 1;
+        children.push(child);
+    }
+    children.sort_by_key(|child| std::cmp::Reverse(child.file_name()));
+    for child in children {
+        if output.len() >= max_entries {
+            break;
+        }
+        let path = child.path();
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canonical != root && !canonical.starts_with(root) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&canonical) else {
+            continue;
+        };
+        let modified_unix_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        output.push(FileEntryInfo {
+            path: canonical.to_string_lossy().into_owned(),
+            is_directory: metadata.is_dir(),
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+            modified_unix_ms,
+        });
+        if metadata.is_dir() && depth < max_depth {
+            let _ = walk_files_bounded(
+                root,
+                &canonical,
+                depth + 1,
+                max_depth,
+                max_entries,
+                scans_remaining,
+                output,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_file_bounded(path: &Path, offset: u64, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open file failed: {e}"))?;
+    let length = file
+        .metadata()
+        .map_err(|e| format!("read file metadata failed: {e}"))?
+        .len();
+    if offset >= length || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek file failed: {e}"))?;
+    let remaining = usize::try_from(length - offset).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(max_bytes.min(remaining));
+    file.take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read file failed: {e}"))?;
+    Ok(bytes)
+}
+
+fn program_is_allowed(requested: &str, allowlist: &[String]) -> bool {
+    let requested = program_key(requested);
+    !requested.is_empty()
+        && allowlist
+            .iter()
+            .any(|allowed| program_key(allowed).eq_ignore_ascii_case(requested))
+}
+
+fn program_key(program: &str) -> &str {
+    let lower = program.trim();
+    let without_known_extension =
+        [".exe", ".com", ".cmd", ".bat", ".ps1"]
+            .iter()
+            .find_map(|extension| {
+                let prefix = lower.len().checked_sub(extension.len())?;
+                lower
+                    .get(prefix..)
+                    .filter(|suffix| suffix.eq_ignore_ascii_case(extension))
+                    .map(|_| &lower[..prefix])
+            });
+    without_known_extension.unwrap_or(lower)
+}
+
+fn system_action_permission(action: SystemActionKind) -> &'static str {
+    match action {
+        SystemActionKind::Lock => "lock",
+        SystemActionKind::RecycleBin => "recycle_bin",
+        SystemActionKind::EmptyRecycleBin => "empty_recycle_bin",
+        SystemActionKind::Sleep => "sleep",
+        SystemActionKind::Restart => "restart",
+        SystemActionKind::Shutdown => "shutdown",
+        SystemActionKind::LogOff => "logoff",
+        SystemActionKind::Settings => "settings",
+    }
+}
+
+fn is_safe_settings_uri(uri: &str) -> bool {
+    !uri.is_empty()
+        && uri.len() <= 512
+        && !uri.chars().any(char::is_control)
+        && (uri.starts_with("ms-settings:") || uri.starts_with("x-apple.systempreferences:"))
 }
 
 pub fn kv_store_path(storage_dir: &Path, plugin_id: &str) -> PathBuf {
@@ -430,6 +863,7 @@ mod tests {
     struct MockActions {
         notified: usize,
         copied: Vec<String>,
+        spawned: Vec<ProcessLaunchRequest>,
     }
     impl HostActionSink for MockActions {
         fn notify(&mut self, _title: &str, _body: &str) -> Result<(), String> {
@@ -438,6 +872,48 @@ mod tests {
         }
         fn copy_text(&mut self, text: &str) -> Result<(), String> {
             self.copied.push(text.to_owned());
+            Ok(())
+        }
+        fn spawn_process(&mut self, request: &ProcessLaunchRequest) -> Result<(), String> {
+            self.spawned.push(request.clone());
+            Ok(())
+        }
+        fn list_windows(&mut self, limit: usize) -> Result<Vec<WindowControlInfo>, String> {
+            Ok(vec![WindowControlInfo {
+                hwnd: 123,
+                title: "Demo".into(),
+                process_name: "demo.exe".into(),
+                pid: 42,
+            }]
+            .into_iter()
+            .take(limit)
+            .collect())
+        }
+        fn control_window(
+            &mut self,
+            _hwnd: i64,
+            _expected_title: &str,
+            _action: WindowControlAction,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_processes(&mut self, limit: usize) -> Result<Vec<ProcessControlInfo>, String> {
+            Ok(vec![ProcessControlInfo {
+                pid: 42,
+                name: "demo.exe".into(),
+            }]
+            .into_iter()
+            .take(limit)
+            .collect())
+        }
+        fn terminate_process(&mut self, _pid: u32, _expected_name: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn system_action(
+            &mut self,
+            _action: SystemActionKind,
+            _parameter: Option<&str>,
+        ) -> Result<(), String> {
             Ok(())
         }
     }
@@ -461,6 +937,9 @@ mod tests {
                 clipboard_write: false,
                 open: false,
                 notify: false,
+                filesystem_read: Vec::new(),
+                process_spawn: Vec::new(),
+                ..PluginPermissions::default()
             },
             HashMap::from([("env".into(), "prod".into())]),
             dir.clone(),
@@ -468,6 +947,7 @@ mod tests {
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
+                spawned: Vec::new(),
             },
         );
 
@@ -529,6 +1009,7 @@ mod tests {
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
+                spawned: Vec::new(),
             },
         );
         assert_eq!(
@@ -567,6 +1048,213 @@ mod tests {
             }),
             HostCapabilityResult::OkValue(None)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filesystem_reads_are_rooted_and_bounded() {
+        let dir = temp_dir("files");
+        let allowed = dir.join("allowed");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(allowed.join("one.txt"), b"hello").unwrap();
+        fs::write(
+            allowed.join("large.txt"),
+            vec![b'x'; MAX_FILE_READ_BYTES + 1024],
+        )
+        .unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let mut broker = CapabilityBroker::new(
+            "com.test.files".into(),
+            PluginPermissions {
+                filesystem_read: vec![allowed.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+
+        let listed = broker.handle_call(HostCapabilityCall::ListFiles {
+            path: allowed.to_string_lossy().into_owned(),
+            max_depth: 2,
+            max_entries: 20,
+        });
+        assert!(matches!(listed, HostCapabilityResult::FileList(entries) if entries.len() == 2));
+
+        let read = broker.handle_call(HostCapabilityCall::ReadFile {
+            path: allowed.join("one.txt").to_string_lossy().into_owned(),
+            offset: 0,
+            max_bytes: 99,
+        });
+        assert_eq!(read, HostCapabilityResult::FileBytes(b"hello".to_vec()));
+
+        let capped = broker.handle_call(HostCapabilityCall::ReadFile {
+            path: allowed.join("large.txt").to_string_lossy().into_owned(),
+            offset: 0,
+            max_bytes: u32::MAX,
+        });
+        assert!(
+            matches!(capped, HostCapabilityResult::FileBytes(bytes) if bytes.len() == MAX_FILE_READ_BYTES)
+        );
+
+        let escaped = broker.handle_call(HostCapabilityCall::ReadFile {
+            path: format!("{}\\..\\outside\\secret.txt", allowed.to_string_lossy()),
+            offset: 0,
+            max_bytes: 99,
+        });
+        assert!(matches!(escaped, HostCapabilityResult::Denied(_)));
+
+        let outside_read = broker.handle_call(HostCapabilityCall::ReadFile {
+            path: outside.join("secret.txt").to_string_lossy().into_owned(),
+            offset: 0,
+            max_bytes: 99,
+        });
+        assert!(matches!(outside_read, HostCapabilityResult::Denied(_)));
+
+        let too_deep = broker.handle_call(HostCapabilityCall::ListFiles {
+            path: allowed.to_string_lossy().into_owned(),
+            max_depth: MAX_FILE_LIST_DEPTH + 1,
+            max_entries: 20,
+        });
+        assert!(matches!(too_deep, HostCapabilityResult::Failed(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_spawn_requires_allowlist_and_structured_arguments() {
+        let dir = temp_dir("process");
+        let mut broker = CapabilityBroker::new(
+            "com.test.process".into(),
+            PluginPermissions {
+                process_spawn: vec!["codex".into()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+        let allowed = HostCapabilityCall::SpawnProcess {
+            request: ProcessLaunchRequest {
+                program: "Codex.exe".into(),
+                args: vec!["resume".into(), "session-1".into()],
+                working_directory: None,
+                terminal: true,
+            },
+        };
+        assert_eq!(broker.handle_call(allowed), HostCapabilityResult::OkUnit);
+
+        let denied = HostCapabilityCall::SpawnProcess {
+            request: ProcessLaunchRequest {
+                program: "powershell".into(),
+                args: vec!["-Command".into(), "whoami".into()],
+                working_directory: None,
+                terminal: false,
+            },
+        };
+        assert!(matches!(
+            broker.handle_call(denied),
+            HostCapabilityResult::Denied(_)
+        ));
+
+        let too_many = HostCapabilityCall::SpawnProcess {
+            request: ProcessLaunchRequest {
+                program: "codex".into(),
+                args: vec![String::new(); MAX_PROCESS_ARGS + 1],
+                working_directory: None,
+                terminal: false,
+            },
+        };
+        assert!(matches!(
+            broker.handle_call(too_many),
+            HostCapabilityResult::Failed(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_process_and_system_actions_require_fine_grained_permissions() {
+        let dir = temp_dir("system-capabilities");
+        let mut broker = CapabilityBroker::new(
+            "com.test.system".into(),
+            PluginPermissions {
+                window_control: vec!["list".into(), "layout".into()],
+                process_control: vec!["list".into()],
+                system_actions: vec!["settings".into()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ListWindows { limit: 10 }),
+            HostCapabilityResult::WindowList(windows) if windows.len() == 1
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ControlWindow {
+                hwnd: 0,
+                expected_title: String::new(),
+                action: WindowControlAction::SnapLeft,
+            }),
+            HostCapabilityResult::OkUnit
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ControlWindow {
+                hwnd: 123,
+                expected_title: "Demo".into(),
+                action: WindowControlAction::Focus,
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ListProcesses { limit: 10 }),
+            HostCapabilityResult::ProcessList(processes) if processes.len() == 1
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::TerminateProcess {
+                pid: 42,
+                expected_name: "demo.exe".into(),
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::SystemAction {
+                action: SystemActionKind::Settings,
+                parameter: Some("ms-settings:display".into()),
+            }),
+            HostCapabilityResult::OkUnit
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::SystemAction {
+                action: SystemActionKind::Settings,
+                parameter: Some("file:///C:/secret".into()),
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::SystemAction {
+                action: SystemActionKind::Shutdown,
+                parameter: None,
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

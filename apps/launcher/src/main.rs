@@ -1,12 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod benchmark;
-mod calculator;
 mod cli;
 mod commands;
 mod content_search;
 mod demo_data;
-mod devtools;
 mod file_index;
 pub use pipit_catalog::frecency;
 mod ime_log;
@@ -23,10 +21,10 @@ pub use pipit_catalog::search_text;
 mod session;
 mod settings;
 mod theme;
-mod transform_tools;
 mod tray_menu;
-mod units;
 mod windows_metrics;
+
+use pipit_devtools_core::{calculator, devtools, transform_tools, units};
 
 use std::{
     cell::RefCell,
@@ -116,6 +114,13 @@ struct AppState {
     installed_plugins: Vec<plugin_packages::InstalledPlugin>,
     plugin_settings_cache: plugin_packages::PluginSettingsCache,
     plugin_runtime: plugin_runtime::PluginRuntimeManager,
+    plugin_service: plugin_runtime::PluginServiceHandle,
+    dynamic_plugin_owner: Option<Arc<plugin_packages::InstalledPlugin>>,
+    dynamic_plugin_scope_id: String,
+    dynamic_plugin_query: String,
+    dynamic_plugin_items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    dynamic_plugin_error: Option<String>,
+    plugin_query_generation: u64,
     last_theme_key: String,
     idle_reap_timer: Option<Timer>,
     full_results_query: String,
@@ -188,6 +193,29 @@ struct ToolQueryContext {
 fn tool_prefix_label(prefix: &str) -> Option<&str> {
     let label = prefix.trim_end();
     (!label.is_empty() && label.len() < prefix.len()).then_some(label)
+}
+
+struct PluginQueryResponse {
+    query: String,
+    items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    error: Option<String>,
+}
+
+fn accept_plugin_query_result(
+    current_request_id: u64,
+    request_id: u64,
+    cached_query: &mut String,
+    cached_items: &mut Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    cached_error: &mut Option<String>,
+    response: PluginQueryResponse,
+) -> bool {
+    if current_request_id != request_id {
+        return false;
+    }
+    *cached_query = response.query;
+    *cached_items = response.items;
+    *cached_error = response.error;
+    true
 }
 
 fn status_for_state(state: &AppState) -> String {
@@ -329,6 +357,45 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     let plugin_settings_cache = plugin_packages::build_settings_cache(&installed_plugins);
     let mut plugin_runtime = plugin_runtime::PluginRuntimeManager::new();
     plugin_runtime.reload(&installed_plugins);
+    let plugin_ui = view.plugin_handle();
+    let plugin_service = plugin_runtime::PluginServiceHandle::start(move |event| match event {
+        plugin_runtime::PluginServiceEvent::QueryFinished {
+            request_id,
+            plugin_id,
+            scope_id,
+            query,
+            result,
+        } => {
+            let (items, error) = match result {
+                Ok(items) => (items, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            plugin_ui.report(UiEvent::PluginQueryFinished {
+                request_id,
+                plugin_id,
+                scope_id,
+                query,
+                items,
+                error,
+            });
+        }
+        plugin_runtime::PluginServiceEvent::ActionFinished {
+            request_id,
+            plugin_id,
+            result,
+        } => {
+            let (outcome, error) = match result {
+                Ok(outcome) => (Some(outcome), None),
+                Err(error) => (None, Some(error)),
+            };
+            plugin_ui.report(UiEvent::PluginActionFinished {
+                request_id,
+                plugin_id,
+                outcome,
+                error,
+            });
+        }
+    });
     let initial_tray_items = tray_menu::build_tray_quick_items(&settings, &installed_plugins);
     view.set_tray_quick_items(&initial_tray_items);
     let (backend, mut rows, mut current_results, initial_status) = if demo_mode {
@@ -422,6 +489,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         installed_plugins,
         plugin_settings_cache,
         plugin_runtime,
+        plugin_service,
+        dynamic_plugin_owner: None,
+        dynamic_plugin_scope_id: String::new(),
+        dynamic_plugin_query: String::new(),
+        dynamic_plugin_items: Vec::new(),
+        dynamic_plugin_error: None,
+        plugin_query_generation: 0,
         last_theme_key: String::new(),
         idle_reap_timer: None,
         full_results_query: initial_query_key,
@@ -437,6 +511,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     view.set_event_handler(move |event| {
         handle_ui_event(&weak_view, &handler_state, event);
     });
+    ensure_idle_reap_timer(&state);
 
     let _instance_guard =
         if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
@@ -634,7 +709,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         s.hotkey_guard.take();
         s.scope_hotkeys_guard.take();
         s.idle_reap_timer.take();
-        s.plugin_runtime.unload_all();
+        s.plugin_service.shutdown();
     }
 
     if let Some(recorder) = &recorder {
@@ -1647,15 +1722,67 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             view.set_status(&status);
             view.request_redraw();
         }
+        UiEvent::PluginQueryFinished {
+            request_id,
+            plugin_id: _,
+            scope_id: _,
+            query,
+            items,
+            error,
+        } => {
+            let Some(view) = weak_view.upgrade() else {
+                return;
+            };
+            let accepted = {
+                let mut state_ref = state.borrow_mut();
+                let AppState {
+                    plugin_query_generation,
+                    dynamic_plugin_query,
+                    dynamic_plugin_items,
+                    dynamic_plugin_error,
+                    ..
+                } = &mut *state_ref;
+                accept_plugin_query_result(
+                    *plugin_query_generation,
+                    request_id,
+                    dynamic_plugin_query,
+                    dynamic_plugin_items,
+                    dynamic_plugin_error,
+                    PluginQueryResponse {
+                        query,
+                        items,
+                        error: error.clone(),
+                    },
+                )
+            };
+            if accepted {
+                refresh_current_view(&view, state);
+                if let Some(error) = error {
+                    view.set_status(&format!("插件查询失败：{error}"));
+                }
+            }
+        }
+        UiEvent::PluginActionFinished {
+            request_id: _,
+            plugin_id: _,
+            outcome,
+            error,
+        } => {
+            let Some(view) = weak_view.upgrade() else {
+                return;
+            };
+            if let Some(error) = error {
+                view.set_status(&format!("插件执行失败：{error}"));
+            } else if let Some(outcome) = outcome {
+                apply_plugin_action_outcome(&view, outcome);
+            }
+        }
         UiEvent::LauncherHidden => {
             let mut state_ref = state.borrow_mut();
             state_ref.content_cancel.store(true, Ordering::Relaxed);
             state_ref.action_options.clear();
             state_ref.action_options.shrink_to_fit();
-            let _ = state_ref.plugin_runtime.reap_idle();
-            if state_ref.plugin_runtime.active_worker_count() == 0 {
-                state_ref.idle_reap_timer.take();
-            }
+            state_ref.plugin_service.reap_idle();
             let windows_page_open =
                 matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
             if session::should_clear_volatile_on_hide(windows_page_open)
@@ -2252,7 +2379,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Ok(()) => {
                         {
                             let mut state_ref = state.borrow_mut();
-                            state_ref.plugin_runtime.unload_plugin(&id, true);
+                            state_ref.plugin_service.unload_plugin(id.clone(), true);
                             if state_ref.settings.active_theme == id {
                                 state_ref.settings.active_theme = "builtin.default".to_owned();
                                 let _ = state_ref.settings.save();
@@ -4812,12 +4939,12 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
             let _ = pipit_platform_windows::show_notification(&title, &body);
             view.set_status("已发送通知");
         }
-        Action::WasmCommand {
+        Action::PluginCommand {
             plugin_id,
             command_id,
             argument,
         } => {
-            execute_wasm_plugin_command(view, state, &plugin_id, &command_id, &argument);
+            queue_plugin_command(view, state, &plugin_id, &command_id, &argument);
         }
         Action::QuickLinkAdd {
             keyword,
@@ -5457,6 +5584,13 @@ fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
         state_ref.active_page = None;
     }
     state_ref.plugin_runtime.reload(&installed);
+    state_ref.plugin_service.unload_all();
+    state_ref.dynamic_plugin_owner = None;
+    state_ref.plugin_query_generation = state_ref.plugin_query_generation.wrapping_add(1);
+    state_ref.dynamic_plugin_scope_id.clear();
+    state_ref.dynamic_plugin_query.clear();
+    state_ref.dynamic_plugin_items.clear();
+    state_ref.dynamic_plugin_error = None;
     state_ref.last_theme_key.clear();
     state_ref.installed_plugins = installed;
     state_ref.plugin_settings_cache = cache;
@@ -5625,11 +5759,11 @@ fn spawn_content_search_worker(
         });
 }
 
-fn scope_count_overrides(
+fn scope_count_overrides<'a>(
     state: &AppState,
     effective_query: &str,
-    scoped_override: Option<(&'static str, usize)>,
-) -> Vec<(&'static str, usize)> {
+    scoped_override: Option<(&'a str, usize)>,
+) -> Vec<(&'a str, usize)> {
     let mut overrides = Vec::with_capacity(4);
     if state.content_hit_count > 0 {
         let base_files = state
@@ -5730,7 +5864,7 @@ fn compute_scoped_view(
         all_results
     };
 
-    let (mut filtered, scoped_override) = if resolved.scope_id == "clipboard" {
+    let (mut filtered, mut scoped_override) = if resolved.scope_id == "clipboard" {
         let clip_query = format!("clip {}", resolved.effective_query);
         let (_, results) = search_backend_with_home(
             &state.backend,
@@ -5773,74 +5907,112 @@ fn compute_scoped_view(
         filtered.push(res);
     }
 
-    // Dynamic WASM scoped search: NEVER called on global `"all"` keystrokes,
-    // only when the user explicitly activates a WASM plugin's own scope.
-    if resolved.scope_id != "all" {
-        let wasm_owner = state
+    let dynamic_owner_id = if resolved.scope_id == "all" {
+        None
+    } else {
+        state
             .installed_plugins
             .iter()
-            .find(|p| {
-                p.enabled
-                    && p.package.runtime == plugin_packages::PluginRuntime::Wasm
-                    && p.package.wasm_bytes.is_some()
-                    && p.package.scopes.iter().any(|sc| sc.id == resolved.scope_id)
+            .find(|installed| {
+                installed.enabled
+                    && installed.package.runtime != plugin_packages::PluginRuntime::Declarative
+                    && installed.package.scopes.iter().any(|scope| {
+                        format!("{}:{}", installed.package.id, scope.id) == resolved.scope_id
+                    })
             })
-            .cloned();
-        if let Some(plugin) = wasm_owner {
-            let cache = state.plugin_settings_cache.clone();
-            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-            if let Ok(dynamic_items) = state.plugin_runtime.query_wasm_scope(
-                &plugin,
-                &cache,
-                &resolved.scope_id,
-                &resolved.effective_query,
-                20,
-            ) {
-                for (idx, d) in dynamic_items.into_iter().enumerate() {
-                    let action = match d.action_kind.as_str() {
-                        "open_url" if pipit_protocol::plugin::is_safe_http_url(&d.action_value) => {
-                            Action::OpenUri(d.action_value)
-                        }
-                        "fill_query" => Action::FillQuery(d.action_value),
-                        "notify" => Action::Notify {
-                            title: plugin.package.name.clone(),
-                            body: d.action_value,
-                        },
-                        "wasm_command" => Action::WasmCommand {
-                            plugin_id: plugin.package.id.clone(),
-                            command_id: d.action_value,
-                            argument: resolved.effective_query.clone(),
-                        },
-                        _ => Action::CopyText(d.action_value),
-                    };
-                    filtered.push(SearchResult {
-                        item: LauncherItem {
-                            id: u64::MAX - 400 - idx as u64,
-                            title: d.title,
-                            subtitle: d.subtitle,
-                            description: String::new(),
-                            group: "工具".to_owned(),
-                            icon_text: plugin
-                                .package
-                                .name
-                                .chars()
-                                .next()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "W".to_owned()),
-                            icon_kind: d.icon_kind,
-                            accent: 4,
-                            shortcut: "Enter".to_owned(),
-                            is_header: false,
-                            icon: icon.clone(),
-                        },
-                        action,
-                        secondary_actions: Vec::new(),
-                        plugin_id: Some(plugin.package.id.clone()),
-                        telemetry_id: Some(plugin.package.id.clone()),
-                    });
-                }
-            }
+            .map(|installed| installed.package.id.clone())
+    };
+    let dynamic_owner = dynamic_owner_id.and_then(|plugin_id| {
+        let snapshot_current = state
+            .dynamic_plugin_owner
+            .as_ref()
+            .is_some_and(|plugin| plugin.package.id == plugin_id);
+        if !snapshot_current {
+            state.dynamic_plugin_owner = state
+                .installed_plugins
+                .iter()
+                .find(|installed| installed.package.id == plugin_id)
+                .cloned()
+                .map(Arc::new);
         }
+        state.dynamic_plugin_owner.as_ref().map(Arc::clone)
+    });
+    if let Some(plugin) = dynamic_owner {
+        let raw_scope_id = match state
+            .scope_registry
+            .get(&resolved.scope_id)
+            .map(|scope| &scope.provider)
+        {
+            Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
+            _ => resolved.scope_id.clone(),
+        };
+        let cache_miss = state.dynamic_plugin_scope_id != resolved.scope_id
+            || state.dynamic_plugin_query != resolved.effective_query;
+        if cache_miss {
+            state.dynamic_plugin_scope_id = resolved.scope_id.clone();
+            state.dynamic_plugin_query = resolved.effective_query.clone();
+            state.dynamic_plugin_items.clear();
+            state.dynamic_plugin_error = None;
+            let request_id = state.plugin_service.query(
+                Arc::clone(&plugin),
+                state.plugin_settings_cache.clone(),
+                raw_scope_id,
+                resolved.effective_query.clone(),
+                20,
+            );
+            state.plugin_query_generation = request_id;
+        }
+        let icon = state.plugin_runtime.icon_for(&plugin.package.id);
+        for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
+            let action = match item.action_kind.as_str() {
+                "open_url" if pipit_protocol::plugin::is_safe_http_url(&item.action_value) => {
+                    Action::OpenUri(item.action_value.clone())
+                }
+                "fill_query" => Action::FillQuery(item.action_value.clone()),
+                "notify" => Action::Notify {
+                    title: plugin.package.name.clone(),
+                    body: item.action_value.clone(),
+                },
+                "plugin_command" => Action::PluginCommand {
+                    plugin_id: plugin.package.id.clone(),
+                    command_id: item.action_value.clone(),
+                    argument: item.action_argument.clone(),
+                },
+                _ => Action::CopyText(item.action_value.clone()),
+            };
+            filtered.push(SearchResult {
+                item: LauncherItem {
+                    id: u64::MAX - 400 - idx as u64,
+                    title: item.title.clone(),
+                    subtitle: item.subtitle.clone(),
+                    description: String::new(),
+                    group: "插件".to_owned(),
+                    icon_text: plugin
+                        .package
+                        .name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "W".to_owned()),
+                    icon_kind: item.icon_kind.clone(),
+                    accent: 4,
+                    shortcut: "Enter".to_owned(),
+                    is_header: false,
+                    icon: icon.clone(),
+                },
+                action,
+                secondary_actions: Vec::new(),
+                plugin_id: Some(plugin.package.id.clone()),
+                telemetry_id: Some(plugin.package.id.clone()),
+            });
+        }
+    } else if !state.dynamic_plugin_scope_id.is_empty() {
+        state.dynamic_plugin_owner = None;
+        state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+        state.dynamic_plugin_scope_id.clear();
+        state.dynamic_plugin_query.clear();
+        state.dynamic_plugin_items.clear();
+        state.dynamic_plugin_error = None;
     }
 
     // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
@@ -5853,6 +6025,9 @@ fn compute_scoped_view(
         }
     }
 
+    if !state.dynamic_plugin_scope_id.is_empty() {
+        scoped_override = Some((resolved.scope_id.as_str(), filtered.len()));
+    }
     let count_overrides = scope_count_overrides(state, base_query, scoped_override);
     let primary_chips = state.scope_registry.primary_chips_with_overrides(
         &base_results,
@@ -5906,7 +6081,7 @@ fn sync_tray_items(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
 fn ensure_idle_reap_timer(state: &Rc<RefCell<AppState>>) {
     let need_timer = {
         let s = state.borrow();
-        s.plugin_runtime.active_worker_count() > 0 && s.idle_reap_timer.is_none()
+        s.idle_reap_timer.is_none()
     };
     if !need_timer {
         return;
@@ -5915,69 +6090,66 @@ fn ensure_idle_reap_timer(state: &Rc<RefCell<AppState>>) {
     let weak_state = Rc::downgrade(state);
     timer.start(TimerMode::Repeated, Duration::from_secs(30), move || {
         if let Some(state) = weak_state.upgrade() {
-            let mut s = state.borrow_mut();
-            let _ = s.plugin_runtime.reap_idle();
-            if s.plugin_runtime.active_worker_count() == 0 {
-                s.idle_reap_timer.take();
-            }
+            state.borrow().plugin_service.reap_idle();
         }
     });
     state.borrow_mut().idle_reap_timer = Some(timer);
 }
 
-fn execute_wasm_plugin_command(
+fn queue_plugin_command(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
     plugin_id: &str,
     command_id: &str,
     argument: &str,
 ) {
-    let outcome = {
-        let mut s = state.borrow_mut();
-        let Some(plugin) = s
-            .installed_plugins
-            .iter()
-            .find(|p| p.enabled && p.package.id == plugin_id)
-            .cloned()
-        else {
-            drop(s);
-            view.set_status("未找到对应插件或插件已停用");
-            return;
-        };
-        let cache = s.plugin_settings_cache.clone();
-        s.plugin_runtime
-            .execute_wasm_command(&plugin, &cache, command_id, argument)
+    let s = state.borrow();
+    let Some(plugin) = s
+        .installed_plugins
+        .iter()
+        .find(|p| p.enabled && p.package.id == plugin_id)
+        .cloned()
+    else {
+        drop(s);
+        view.set_status("未找到对应插件或插件已停用");
+        return;
     };
-    ensure_idle_reap_timer(state);
-    match outcome {
-        Ok(res) => {
-            if let Some(text) = res.copy_text
-                && let Ok(mut cb) = arboard::Clipboard::new()
-            {
-                let _ = cb.set_text(text);
-            }
-            if let Some(url) = res.open_url
-                && pipit_protocol::plugin::is_safe_http_url(&url)
-            {
-                let _ = pipit_platform_windows::shell_open(&url);
-            }
-            if res.notify_title.is_some() || res.notify_body.is_some() {
-                let _ = pipit_platform_windows::show_notification(
-                    res.notify_title.as_deref().unwrap_or("Pipit 插件"),
-                    res.notify_body.as_deref().unwrap_or(""),
-                );
-            }
-            let status = if res.status.is_empty() {
-                "WASM 插件命令已执行".to_owned()
-            } else {
-                res.status
-            };
-            view.set_status(&status);
-        }
-        Err(err) => {
-            view.set_status(&format!("插件执行失败：{err}"));
-        }
+    s.plugin_service.execute(
+        Arc::new(plugin),
+        s.plugin_settings_cache.clone(),
+        command_id.to_owned(),
+        argument.to_owned(),
+    );
+    drop(s);
+    view.set_status("插件正在执行…");
+}
+
+fn apply_plugin_action_outcome(
+    view: &LauncherWindow,
+    res: pipit_protocol::rpc::DynamicActionOutcome,
+) {
+    if let Some(text) = res.copy_text
+        && let Ok(mut cb) = arboard::Clipboard::new()
+    {
+        let _ = cb.set_text(text);
     }
+    if let Some(url) = res.open_url
+        && pipit_protocol::plugin::is_safe_http_url(&url)
+    {
+        let _ = pipit_platform_windows::shell_open(&url);
+    }
+    if res.notify_title.is_some() || res.notify_body.is_some() {
+        let _ = pipit_platform_windows::show_notification(
+            res.notify_title.as_deref().unwrap_or("Pipit 插件"),
+            res.notify_body.as_deref().unwrap_or(""),
+        );
+    }
+    let status = if res.status.is_empty() {
+        "插件命令已执行".to_owned()
+    } else {
+        res.status
+    };
+    view.set_status(&status);
 }
 
 fn activate_tray_quick_item(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, id: &str) {
@@ -6066,8 +6238,8 @@ fn activate_tray_quick_item(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
                             false,
                         ),
                     },
-                    pipit_protocol::plugin::PluginActionSpec::WasmCommand(cmd) => {
-                        Action::WasmCommand {
+                    pipit_protocol::plugin::PluginActionSpec::PluginCommand(cmd) => {
+                        Action::PluginCommand {
                             plugin_id: plugin_id.to_owned(),
                             command_id: cmd.clone(),
                             argument: String::new(),
@@ -6688,6 +6860,26 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
             }
             Ok(())
         }
+        PluginSubcommand::Smoke {
+            id,
+            scope,
+            query,
+            limit,
+        } => {
+            let plugin = plugin_packages::load_installed()
+                .into_iter()
+                .find(|item| item.enabled && item.package.id == id)
+                .ok_or_else(|| format!("enabled plugin `{id}` is not installed"))?;
+            let items = plugin_runtime::smoke_query(&plugin, &scope, &query, limit)?;
+            println!("QUERIED {id} scope={scope} count={}", items.len());
+            for item in items {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    item.id, item.title, item.subtitle, item.action_kind, item.action_value
+                );
+            }
+            Ok(())
+        }
         PluginSubcommand::Enable(id) => {
             plugin_packages::set_plugin_enabled(&id, true)?;
             println!("ENABLED {id}");
@@ -7175,8 +7367,8 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, action_options_for, push_clipboard_entry, search_history_rows,
-        tool_prefix_label,
+        ActionKind, accept_plugin_query_result, action_options_for, push_clipboard_entry,
+        search_history_rows, tool_prefix_label,
     };
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::search_history::SearchHistory;
@@ -7202,6 +7394,55 @@ mod tests {
             telemetry_id: None,
             secondary_actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn accepted_plugin_query_keeps_results_for_the_resolved_scope_cache() {
+        let resolved_scope_id = "com.pipit.agent-sessions:agent-sessions".to_owned();
+        let mut cached_query = "pipit".to_owned();
+        let mut cached_items = Vec::new();
+        let mut cached_error = None;
+        let items = vec![pipit_protocol::rpc::DynamicPluginItem {
+            id: "codex:session".into(),
+            title: "Pipit".into(),
+            subtitle: "Codex".into(),
+            icon_kind: "code".into(),
+            action_kind: "plugin_command".into(),
+            action_value: "open".into(),
+            action_argument: "{}".into(),
+        }];
+
+        let accepted = accept_plugin_query_result(
+            7,
+            7,
+            &mut cached_query,
+            &mut cached_items,
+            &mut cached_error,
+            super::PluginQueryResponse {
+                query: "pipit".into(),
+                items,
+                error: None,
+            },
+        );
+
+        assert!(accepted);
+        assert_eq!(resolved_scope_id, "com.pipit.agent-sessions:agent-sessions");
+        assert_eq!(cached_query, "pipit");
+        assert_eq!(cached_items.len(), 1);
+        assert!(cached_error.is_none());
+        assert!(!accept_plugin_query_result(
+            8,
+            7,
+            &mut cached_query,
+            &mut cached_items,
+            &mut cached_error,
+            super::PluginQueryResponse {
+                query: "stale".into(),
+                items: Vec::new(),
+                error: Some("stale".into()),
+            },
+        ));
+        assert_eq!(cached_items.len(), 1);
     }
 
     #[test]

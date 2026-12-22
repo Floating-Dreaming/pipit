@@ -19,6 +19,7 @@ pub struct QueryItem {
     pub icon_kind: String,
     pub action_kind: String,
     pub action_value: String,
+    pub action_argument: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +101,13 @@ pub mod wire {
             Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         }
 
+        pub fn u64(&mut self) -> Option<u64> {
+            let b = self.take(8)?;
+            Some(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+
         pub fn bytes(&mut self) -> Option<Vec<u8>> {
             let n = self.u32()? as usize;
             Some(self.take(n)?.to_vec())
@@ -115,6 +123,10 @@ pub mod wire {
                 1 => Some(Some(self.str()?)),
                 _ => None,
             }
+        }
+
+        pub fn position(&self) -> usize {
+            self.pos
         }
     }
 
@@ -138,6 +150,7 @@ pub mod wire {
             push_str(&mut b, &item.icon_kind);
             push_str(&mut b, &item.action_kind);
             push_str(&mut b, &item.action_value);
+            push_str(&mut b, &item.action_argument);
         }
         b
     }
@@ -161,8 +174,58 @@ pub mod wire {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+
 pub mod host {
     use super::wire::{Reader, push_bytes, push_str};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FileEntry {
+        pub path: String,
+        pub is_directory: bool,
+        pub size: u64,
+        pub modified_unix_ms: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WindowInfo {
+        pub hwnd: i64,
+        pub title: String,
+        pub process_name: String,
+        pub pid: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProcessInfo {
+        pub pid: u32,
+        pub name: String,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WindowAction {
+        Focus,
+        Minimize,
+        Maximize,
+        Restore,
+        SnapLeft,
+        SnapRight,
+        SnapTopLeft,
+        SnapTopRight,
+        Center,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SystemAction {
+        Lock,
+        RecycleBin,
+        EmptyRecycleBin,
+        Sleep,
+        Restart,
+        Shutdown,
+        LogOff,
+        Settings,
+    }
 
     #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "pipit")]
@@ -184,8 +247,8 @@ pub mod host {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn call_raw(_req: &[u8]) -> Option<Vec<u8>> {
-        None
+    fn call_raw(req: &[u8]) -> Option<Vec<u8>> {
+        crate::native::call_host(req)
     }
 
     fn parse_opt_value(resp: Option<Vec<u8>>) -> Result<Option<String>, String> {
@@ -271,6 +334,231 @@ pub mod host {
         push_str(&mut req, text);
         parse_unit(call_raw(&req))
     }
+
+    pub fn list_files(
+        path: &str,
+        max_depth: u8,
+        max_entries: u16,
+    ) -> Result<Vec<FileEntry>, String> {
+        let mut req = vec![8];
+        push_str(&mut req, path);
+        req.push(max_depth);
+        req.extend_from_slice(&max_entries.to_le_bytes());
+        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        let mut reader = Reader::new(&data);
+        match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
+            6 => {
+                let count = usize::from(
+                    reader
+                        .u16()
+                        .ok_or_else(|| "missing file count".to_owned())?,
+                );
+                if count > 1000 {
+                    return Err("host returned too many file entries".to_owned());
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let path = reader
+                        .str()
+                        .ok_or_else(|| "invalid file entry path".to_owned())?;
+                    let is_directory = match reader.u8() {
+                        Some(0) => false,
+                        Some(1) => true,
+                        _ => return Err("invalid file entry kind".to_owned()),
+                    };
+                    let size = reader
+                        .u64()
+                        .ok_or_else(|| "missing file entry size".to_owned())?;
+                    let modified_unix_ms = reader
+                        .u64()
+                        .ok_or_else(|| "missing file entry timestamp".to_owned())?;
+                    entries.push(FileEntry {
+                        path,
+                        is_directory,
+                        size,
+                        modified_unix_ms,
+                    });
+                }
+                Ok(entries)
+            }
+            4 | 5 => Err(reader
+                .str()
+                .unwrap_or_else(|| "file listing failed".to_owned())),
+            _ => Err("unexpected host response".to_owned()),
+        }
+    }
+
+    pub fn read_file(path: &str, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+        let mut req = vec![9];
+        push_str(&mut req, path);
+        req.extend_from_slice(&offset.to_le_bytes());
+        req.extend_from_slice(&max_bytes.to_le_bytes());
+        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        let mut reader = Reader::new(&data);
+        match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
+            7 => reader
+                .bytes()
+                .ok_or_else(|| "invalid file bytes response".to_owned()),
+            4 | 5 => Err(reader
+                .str()
+                .unwrap_or_else(|| "file read failed".to_owned())),
+            _ => Err("unexpected host response".to_owned()),
+        }
+    }
+
+    pub fn spawn_process(
+        program: &str,
+        args: &[String],
+        working_directory: Option<&str>,
+        terminal: bool,
+    ) -> Result<(), String> {
+        if args.len() > 32 {
+            return Err("too many process arguments".to_owned());
+        }
+        let mut req = vec![10];
+        push_str(&mut req, program);
+        req.push(args.len() as u8);
+        for arg in args {
+            push_str(&mut req, arg);
+        }
+        match working_directory {
+            Some(path) => {
+                req.push(1);
+                push_str(&mut req, path);
+            }
+            None => req.push(0),
+        }
+        req.push(u8::from(terminal));
+        parse_unit(call_raw(&req))
+    }
+
+    pub fn list_windows(limit: u16) -> Result<Vec<WindowInfo>, String> {
+        let mut req = vec![11];
+        req.extend_from_slice(&limit.to_le_bytes());
+        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        let mut reader = Reader::new(&data);
+        match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
+            8 => {
+                let count = usize::from(
+                    reader
+                        .u16()
+                        .ok_or_else(|| "missing window count".to_owned())?,
+                );
+                if count > 500 {
+                    return Err("host returned too many windows".to_owned());
+                }
+                let mut windows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    windows.push(WindowInfo {
+                        hwnd: reader
+                            .u64()
+                            .ok_or_else(|| "invalid window handle".to_owned())?
+                            as i64,
+                        title: reader
+                            .str()
+                            .ok_or_else(|| "invalid window title".to_owned())?,
+                        process_name: reader
+                            .str()
+                            .ok_or_else(|| "invalid window process".to_owned())?,
+                        pid: reader
+                            .u32()
+                            .ok_or_else(|| "invalid window pid".to_owned())?,
+                    });
+                }
+                Ok(windows)
+            }
+            4 | 5 => Err(reader
+                .str()
+                .unwrap_or_else(|| "window listing failed".to_owned())),
+            _ => Err("unexpected host response".to_owned()),
+        }
+    }
+
+    pub fn control_window(
+        hwnd: i64,
+        expected_title: &str,
+        action: WindowAction,
+    ) -> Result<(), String> {
+        let mut req = vec![12];
+        req.extend_from_slice(&(hwnd as u64).to_le_bytes());
+        push_str(&mut req, expected_title);
+        req.push(match action {
+            WindowAction::Focus => 1,
+            WindowAction::Minimize => 2,
+            WindowAction::Maximize => 3,
+            WindowAction::Restore => 4,
+            WindowAction::SnapLeft => 5,
+            WindowAction::SnapRight => 6,
+            WindowAction::SnapTopLeft => 7,
+            WindowAction::SnapTopRight => 8,
+            WindowAction::Center => 9,
+        });
+        parse_unit(call_raw(&req))
+    }
+
+    pub fn list_processes(limit: u16) -> Result<Vec<ProcessInfo>, String> {
+        let mut req = vec![13];
+        req.extend_from_slice(&limit.to_le_bytes());
+        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        let mut reader = Reader::new(&data);
+        match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
+            9 => {
+                let count = usize::from(
+                    reader
+                        .u16()
+                        .ok_or_else(|| "missing process count".to_owned())?,
+                );
+                if count > 2000 {
+                    return Err("host returned too many processes".to_owned());
+                }
+                let mut processes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    processes.push(ProcessInfo {
+                        pid: reader
+                            .u32()
+                            .ok_or_else(|| "invalid process pid".to_owned())?,
+                        name: reader
+                            .str()
+                            .ok_or_else(|| "invalid process name".to_owned())?,
+                    });
+                }
+                Ok(processes)
+            }
+            4 | 5 => Err(reader
+                .str()
+                .unwrap_or_else(|| "process listing failed".to_owned())),
+            _ => Err("unexpected host response".to_owned()),
+        }
+    }
+
+    pub fn terminate_process(pid: u32, expected_name: &str) -> Result<(), String> {
+        let mut req = vec![14];
+        req.extend_from_slice(&pid.to_le_bytes());
+        push_str(&mut req, expected_name);
+        parse_unit(call_raw(&req))
+    }
+
+    pub fn system_action(action: SystemAction, parameter: Option<&str>) -> Result<(), String> {
+        let mut req = vec![15];
+        req.push(match action {
+            SystemAction::Lock => 1,
+            SystemAction::RecycleBin => 2,
+            SystemAction::EmptyRecycleBin => 3,
+            SystemAction::Sleep => 4,
+            SystemAction::Restart => 5,
+            SystemAction::Shutdown => 6,
+            SystemAction::LogOff => 7,
+            SystemAction::Settings => 8,
+        });
+        match parameter {
+            Some(value) => {
+                req.push(1);
+                push_str(&mut req, value);
+            }
+            None => req.push(0),
+        }
+        parse_unit(call_raw(&req))
+    }
 }
 
 #[doc(hidden)]
@@ -354,6 +642,7 @@ mod tests {
             icon_kind: "code".into(),
             action_kind: "copy_text".into(),
             action_value: "val".into(),
+            action_argument: String::new(),
         }]);
         assert!(encoded_items.len() > 2);
 

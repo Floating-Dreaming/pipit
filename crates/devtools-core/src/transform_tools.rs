@@ -1,3 +1,5 @@
+//! Stateless developer transforms shared by the host and plugin packages.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 

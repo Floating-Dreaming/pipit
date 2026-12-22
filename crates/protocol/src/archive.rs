@@ -8,13 +8,15 @@
 use std::collections::HashSet;
 
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
-pub const MAX_ARCHIVE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ARCHIVE_ENTRIES: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ASSET_BYTES: usize = 128 * 1024;
 pub const MAX_WASM_BYTES: usize = 1024 * 1024;
-pub const MAX_TOTAL_UNCOMPRESSED: usize = 2 * 1024 * 1024;
+pub const MAX_NATIVE_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_TOTAL_UNCOMPRESSED: usize = 8 * 1024 * 1024;
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
+pub const NATIVE_ENTRY_NAME: &str = "plugin.exe";
 
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -29,6 +31,8 @@ pub struct ExtractedArchive {
     pub icon_png: Option<Vec<u8>>,
     pub wasm_bytes: Option<Vec<u8>>,
     pub has_wasm_module: bool,
+    pub native_bytes: Option<Vec<u8>>,
+    pub has_native_executable: bool,
 }
 
 pub fn is_zip_archive(bytes: &[u8]) -> bool {
@@ -72,6 +76,8 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
     let mut icon_png: Option<Vec<u8>> = None;
     let mut wasm_bytes: Option<Vec<u8>> = None;
     let mut has_wasm_module = false;
+    let mut native_bytes: Option<Vec<u8>> = None;
+    let mut has_native_executable = false;
 
     for _ in 0..entry_count {
         if cursor.checked_add(46).is_none_or(|end| end > cd_end) {
@@ -128,8 +134,9 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
         );
         let is_icon = matches!(canonical.as_str(), "assets/icon.png" | "icon.png");
         let is_wasm = canonical == "plugin.wasm";
+        let is_native = canonical == NATIVE_ENTRY_NAME;
 
-        if !is_manifest && !is_icon && !is_wasm {
+        if !is_manifest && !is_icon && !is_wasm && !is_native {
             continue;
         }
 
@@ -137,6 +144,8 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
             MAX_MANIFEST_BYTES
         } else if is_wasm {
             MAX_WASM_BYTES
+        } else if is_native {
+            MAX_NATIVE_BYTES
         } else {
             MAX_ASSET_BYTES
         };
@@ -173,6 +182,15 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
             }
             has_wasm_module = true;
             wasm_bytes = Some(data);
+        } else if is_native {
+            if data.len() < 2 || &data[..2] != b"MZ" {
+                return Err(
+                    "ZIP entry `plugin.exe` is not a Windows executable (missing MZ header)"
+                        .to_owned(),
+                );
+            }
+            has_native_executable = true;
+            native_bytes = Some(data);
         }
     }
 
@@ -185,6 +203,8 @@ pub fn read_package_archive(bytes: &[u8]) -> Result<ExtractedArchive, String> {
         icon_png,
         wasm_bytes,
         has_wasm_module,
+        native_bytes,
+        has_native_executable,
     })
 }
 

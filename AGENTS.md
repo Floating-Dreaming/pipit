@@ -34,7 +34,7 @@ The repository is intentionally documentation-only at handoff. The first impleme
 - A normal keystroke must not start a third-party worker. Global search reads host-owned hot catalog data and trusted native evaluators only.
 - Third-party dynamic providers use `suggest` and/or `scoped`. They do not participate in global `inline` search.
 - Logical built-in plugins and third-party plugins share the same registration model. Built-ins may be statically linked or use native workers when trust and latency justify it.
-- Plugins are Rust SDK users compiled to WASM Component Model. Do not load native plugin libraries into the main process.
+- Plugins use the Rust SDK and run out of process, either as WASM Component Model workers with an enforced capability sandbox or as user-trusted native workers with host-mediated capability checks. Never load plugin code into the main process.
 - No Node, Chromium, WebView, JavaScript runtime, Electron compatibility, DOM plugins, or uTools/Raycast compatibility in v0.1.
 - v0.1 targets Windows 11 x64 first. Keep the core platform-independent so macOS can be added later.
 - Local-first: no account, cloud sync, marketplace backend, telemetry upload, or remote dependency for core use.
@@ -67,6 +67,7 @@ The repository is intentionally documentation-only at handoff. The first impleme
 - `crates/plugin-supervisor`: installation validation, Worker processes, health, circuit breakers, graceful termination.
 - `crates/capability-broker`: permission checks and host-mediated network, secrets, opening resources, notifications.
 - `workers/plugin-host`: Wasmtime host for exactly one activated third-party plugin instance in v0.1.
+- `plugins/first-party/*`: separately packaged Rust workers exercising the same manifest, scope, action, capability and packaging contracts as external plugins. Native workers are supervised as separate executables and are trusted code, never loaded in-process.
 - `workers/builtin-*`: trusted native background/query Workers for built-ins such as clipboard.
 - `plugins/builtin/*`: first-party providers, actions, and declarative views using the same logical contracts.
 - `sdk/rust`: plugin author SDK. Do not leak Wasmtime or host-internal types into the SDK.

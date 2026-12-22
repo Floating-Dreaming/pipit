@@ -1,5 +1,7 @@
 # Pipit 插件包格式规范 (`.pipitpkg` v3)
 
+> 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。
+
 Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 **`PIPIT-PLUGIN-V3`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
 
 ```powershell
@@ -116,3 +118,45 @@ pipit plugin uninstall <plugin-id>
 ```
 
 开发动态 WASM 插件请参阅 [plugin-sdk-guide.md](file:///d:/code/pipit/docs/plugin-sdk-guide.md)。
+## 原生 worker 与协议 v3 增补
+
+### 运行时与归档
+
+- `runtime = native` 表示独立原生 Rust worker。ZIP 包除 `manifest.pipit` 外必须包含 Windows PE `plugin.exe`；缺失或没有 `MZ` 头均拒绝安装。`plugin.exe` 上限 6 MiB，整个归档和总解压大小各上限 8 MiB。
+- `runtime = wasm` 仍要求 `plugin.wasm`（1 MiB）；`runtime = declarative` 不启动 worker。
+- 原生 worker 是用户选择安装的受信代码，以独立进程运行，不加载进 Pipit 主进程。它可以绕过宿主 API 直接访问系统，因此 capability 权限不是对恶意原生代码的安全沙箱；只有 WASM worker 具有强制隔离边界。
+- 宿主把原生 worker 释放到 `%LOCALAPPDATA%\Pipit\plugin-workers\<id>.<content-digest>.exe`。更新包可生成新摘要文件而不覆盖正在运行的旧 worker；卸载会清理该 ID 的已释放 worker。
+
+### 权限字段
+
+这些字段位于 `[permissions]`，未列出的能力默认拒绝：
+
+| 字段 | 值 | 宿主约束 |
+| --- | --- | --- |
+| `storage` / `secrets` / `clipboard_write` / `open` / `notify` | `true` / `false` | 沿用原能力 |
+| `network` | 域名列表 | 沿用 HTTPS 域名白名单、专用地址与响应上限 |
+| `filesystem_read` | 最多 16 个绝对路径或 `~/...` 根 | 只允许根内文件/目录；拒绝 `..`；单次读取上限 256 KiB，枚举上限 1000 项/深度 8、累计扫描上限 2000 项 |
+| `process_spawn` | 最多 32 个可执行文件名 | 只接受名称，不接受目录、盘符或 `..`；不拼接通用 shell；参数有数量和长度上限 |
+| `window_control` | `list, focus, layout` | 操作目标窗口前核对 HWND 与标题 guard |
+| `process_control` | `list, terminate` | 结束进程前重新核对 PID+名称，并由宿主再次确认 |
+| `system_actions` | `lock`, `recycle_bin`, `empty_recycle_bin`, `sleep`, `restart`, `shutdown`, `logoff`, `settings` | 电源、注销、清空回收站等由宿主再次确认；设置动作只接受受支持 URI scheme |
+
+原生包可声明且使用这些字段；WASM 包只能经宿主 API 使用同样的字段。应用启动按白名单名称从 `PATH`、已知安装位置和 Windows `App Paths` 解析；不把完整任意路径作为配置值传给宿主。
+
+### 动态命令与 scope 父级
+
+- 动态动作类型统一为 `plugin_command`。`[command.<id>]` 的 `action = plugin_command` 仍只允许 `wasm` 或 `native` 运行时；查询结果的 `action_kind` 也使用 `plugin_command`。旧 `wasm_command` 不再接受。
+- `[scope.<id>]` 的 `parent` 可写本插件的 scope ID，或写 `host:apps`、`host:files`、`host:tools`、`host:clipboard`、`host:system`、`host:web`。父级宿主 scope 必须存在；插件子 scope 会出现在该宿主一级 tab 下，不额外生成一级 tab。
+- 插件 scope 的导航 chip 使用静态 manifest 元数据，`hide_empty_tabs = true` 不要求先查询所有动态子 scope。进入动态 scope 后才按需查询；结果异步返回，过期请求不会覆盖新查询。
+- 二级 tab 推荐结构：插件根 scope（如 `agent-sessions`）聚合所有条目，子 scope（`codex`、`claude`、`opencode`）分别限制查询范围。根与子 scope 都是普通 manifest 声明，不是宿主硬编码。
+
+### CLI 验收
+
+```powershell
+pipit plugin validate <path.pipitpkg>
+pipit plugin install <path.pipitpkg>
+pipit plugin smoke <plugin-id> <raw-scope-id> [--query TEXT] [--limit N]
+pipit plugin uninstall <plugin-id>
+```
+
+`plugin smoke` 只执行查询并把结果打印为 TSV，不自动执行 item 的 action，适合在隔离环境中验证 provider、权限和结果映射。涉及锁屏、关机、重启、清空回收站、结束进程的动作必须用 mock 单元测试或人工确认测试，不得放进无人值守冒烟脚本。

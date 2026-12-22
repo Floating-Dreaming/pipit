@@ -1,0 +1,45 @@
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.system-tools
+name = 系统工具
+version = 0.1.0
+author = Pipit
+description = 独立打包的窗口、进程、系统设置与电源工具；危险操作由宿主再次确认。
+icon = system
+runtime = native
+host_api = ^1
+
+[permissions]
+window_control = list, focus, layout
+process_control = list, terminate
+system_actions = lock, recycle_bin, empty_recycle_bin, sleep, restart, shutdown, logoff, settings
+
+[scope.windows]
+label = 窗口
+parent = host:system
+keywords = window, switch, focus, 窗口, 切换, ck
+placeholder = 搜索窗口标题或进程名，回车切换…
+
+[scope.layouts]
+label = 布局
+parent = host:system
+keywords = layout, snap, maximize, minimize, center, 布局, 贴靠, 分屏
+placeholder = 搜索最大化、左侧、右侧、居中…
+
+[scope.processes]
+label = 进程
+parent = host:system
+keywords = process, kill, terminate, 进程, 结束, jc
+placeholder = 搜索进程名或 PID，回车后由宿主确认结束…
+
+[scope.settings]
+label = 系统设置
+parent = host:system
+keywords = settings, control panel, 系统设置, 设置, sz
+placeholder = 搜索 Windows 或 macOS 系统设置页…
+
+[scope.power]
+label = 电源与清理
+parent = host:system
+keywords = power, lock, sleep, restart, shutdown, recycle, 电源, 锁屏, 睡眠, 关机, 回收站
+placeholder = 搜索锁屏、回收站、睡眠、重启、关机和注销…

@@ -1,3 +1,5 @@
+//! Bounded arithmetic evaluator shared by the host and plugin packages.
+
 const MAX_INPUT_BYTES: usize = 512;
 const MAX_INPUT_CHARS: usize = 128;
 const MAX_DEPTH: usize = 32;

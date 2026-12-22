@@ -1,3 +1,5 @@
+//! Bounded JSON and text-diff helpers shared by the host and plugin packages.
+
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 48;
 const MAX_DIFF_LINES: usize = 600;

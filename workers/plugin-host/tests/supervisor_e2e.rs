@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
 
-use pipit_capability_broker::{CapabilityBroker, NullActionSink, NullHttpTransport};
+use pipit_capability_broker::{CapabilityBroker, HttpTransport, NullActionSink, NullHttpTransport};
 use pipit_plugin_supervisor::{PluginSupervisor, SupervisorConfig};
 use pipit_protocol::plugin::PluginPermissions;
 
@@ -24,6 +24,7 @@ fn hello_wasm_module() -> Vec<u8> {
         "code",
         "copy_text",
         "wasm-ok",
+        "",
     ] {
         payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
         payload.extend_from_slice(s.as_bytes());
@@ -35,15 +36,59 @@ fn hello_wasm_module() -> Vec<u8> {
     exec_payload.extend_from_slice(status.as_bytes());
     exec_payload.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]); // 4 None Option<String>
 
-    build_wasm_module(1, &payload, &exec_payload, false, false)
+    build_wasm_module(1, &payload, &exec_payload, QueryBehavior::ReturnData)
 }
 
 fn infinite_loop_wasm_module() -> Vec<u8> {
-    build_wasm_module(1, &[], &[], true, false)
+    build_wasm_module(1, &[], &[], QueryBehavior::Loop)
 }
 
 fn memory_bomb_wasm_module() -> Vec<u8> {
-    build_wasm_module(1, &[], &[], false, true)
+    build_wasm_module(1, &[], &[], QueryBehavior::GrowBomb)
+}
+
+fn slow_http_host_call() -> Vec<u8> {
+    let mut request = vec![5];
+    for value in ["GET", "https://example.com/"] {
+        request.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        request.extend_from_slice(value.as_bytes());
+    }
+    request.extend_from_slice(&0u32.to_le_bytes());
+    request
+}
+
+#[test]
+fn host_call_fixture_is_valid_wasm() {
+    let host_call = slow_http_host_call();
+    let wasm = build_wasm_module(1, &host_call, &[], QueryBehavior::HostCall);
+    let mut config = wasmi::Config::default();
+    config.consume_fuel(true);
+    wasmi::Module::new(&wasmi::Engine::new(&config), &wasm)
+        .expect("host-call fixture must validate");
+}
+
+struct SlowHttpTransport;
+
+impl HttpTransport for SlowHttpTransport {
+    fn send(
+        &mut self,
+        _method: &str,
+        _url: &str,
+        _body: &[u8],
+        _timeout_ms: u32,
+        _max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), String> {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok((200, Vec::new()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QueryBehavior {
+    ReturnData,
+    Loop,
+    GrowBomb,
+    HostCall,
 }
 
 fn write_uleb(buf: &mut Vec<u8>, mut val: u32) {
@@ -70,8 +115,7 @@ fn build_wasm_module(
     init_pages: u32,
     query_data: &[u8],
     exec_data: &[u8],
-    loop_forever: bool,
-    grow_bomb: bool,
+    query_behavior: QueryBehavior,
 ) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
 
@@ -81,6 +125,15 @@ fn build_wasm_module(
     let mut types = vec![2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E];
     push_section(&mut wasm, 1, &types);
     types.clear();
+
+    let imported_functions = match query_behavior {
+        QueryBehavior::HostCall => {
+            let import = b"\x01\x05pipit\x09host_call\x00\x01";
+            push_section(&mut wasm, 2, import);
+            1u8
+        }
+        _ => 0,
+    };
 
     // Function section (3): 3 functions (types 0, 1, 1)
     push_section(&mut wasm, 3, &[3, 0, 1, 1]);
@@ -94,9 +147,9 @@ fn build_wasm_module(
     let mut exp = vec![4];
     for (name, kind, idx) in [
         ("memory", 2u8, 0u8),
-        ("pipit_alloc", 0, 0),
-        ("pipit_query", 0, 1),
-        ("pipit_execute", 0, 2),
+        ("pipit_alloc", 0, imported_functions),
+        ("pipit_query", 0, imported_functions + 1),
+        ("pipit_execute", 0, imported_functions + 2),
     ] {
         write_uleb(&mut exp, name.len() as u32);
         exp.extend_from_slice(name.as_bytes());
@@ -117,21 +170,32 @@ fn build_wasm_module(
 
     // func 1: pipit_query
     let mut f1 = vec![0];
-    if loop_forever {
-        // loop br 0 end; i64.const 0
-        f1.extend_from_slice(&[0x03, 0x40, 0x0C, 0x00, 0x0B, 0x42, 0x00]);
-    } else if grow_bomb {
-        // memory.grow(512) -> drop; i64.const -1
-        f1.push(0x41);
-        write_uleb(&mut f1, 512);
-        f1.extend_from_slice(&[0x40, 0x00]); // memory.grow 0
-        f1.extend_from_slice(&[0x41, 0x00, 0x48]); // i32.lt_s (if grow returned -1)
-        f1.extend_from_slice(&[0x04, 0x40, 0x00, 0x0B]); // if unreachable end
-        f1.extend_from_slice(&[0x42, 0x00]);
-    } else {
-        let packed = ((q_ptr as u64) << 32) | (query_data.len() as u64);
-        f1.push(0x42);
-        write_uleb_i64(&mut f1, packed as i64);
+    match query_behavior {
+        QueryBehavior::Loop => {
+            // loop br 0 end; i64.const 0
+            f1.extend_from_slice(&[0x03, 0x40, 0x0C, 0x00, 0x0B, 0x42, 0x00]);
+        }
+        QueryBehavior::GrowBomb => {
+            // memory.grow(512) -> drop; i64.const -1
+            f1.push(0x41);
+            write_uleb(&mut f1, 512);
+            f1.extend_from_slice(&[0x40, 0x00]); // memory.grow 0
+            f1.extend_from_slice(&[0x41, 0x00, 0x48]); // i32.lt_s (if grow returned -1)
+            f1.extend_from_slice(&[0x04, 0x40, 0x00, 0x0B]); // if unreachable end
+            f1.extend_from_slice(&[0x42, 0x00]);
+        }
+        QueryBehavior::HostCall => {
+            f1.push(0x41);
+            write_uleb(&mut f1, q_ptr);
+            f1.push(0x41);
+            write_uleb(&mut f1, query_data.len() as u32);
+            f1.extend_from_slice(&[0x10, 0x00, 0x1A, 0x42, 0x00]);
+        }
+        QueryBehavior::ReturnData => {
+            let packed = ((q_ptr as u64) << 32) | (query_data.len() as u64);
+            f1.push(0x42);
+            write_uleb_i64(&mut f1, packed as i64);
+        }
     }
     f1.push(0x0B);
 
@@ -214,7 +278,7 @@ fn real_wasm_worker_executes_query_action_and_unloads_cleanly() {
     let items = sup
         .query(
             "com.test.hello",
-            &wasm,
+            pipit_plugin_supervisor::WorkerSource::Wasm(&wasm),
             &PluginPermissions::default(),
             &[],
             generation,
@@ -231,7 +295,7 @@ fn real_wasm_worker_executes_query_action_and_unloads_cleanly() {
     let outcome = sup
         .execute(
             "com.test.hello",
-            &wasm,
+            pipit_plugin_supervisor::WorkerSource::Wasm(&wasm),
             &PluginPermissions::default(),
             &[],
             generation + 1,
@@ -278,7 +342,7 @@ fn hostile_wasm_plugins_trap_and_trip_circuit_breaker() {
         assert!(
             sup.query(
                 "com.test.loop",
-                &loop_wasm,
+                pipit_plugin_supervisor::WorkerSource::Wasm(&loop_wasm),
                 &PluginPermissions::default(),
                 &[],
                 generation,
@@ -297,7 +361,7 @@ fn hostile_wasm_plugins_trap_and_trip_circuit_breaker() {
     assert!(
         sup.query(
             "com.test.bomb",
-            &bomb_wasm,
+            pipit_plugin_supervisor::WorkerSource::Wasm(&bomb_wasm),
             &PluginPermissions::default(),
             &[],
             generation,
@@ -310,6 +374,61 @@ fn hostile_wasm_plugins_trap_and_trip_circuit_breaker() {
     );
 
     sup.unload_all();
+    assert_eq!(sup.active_worker_count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancellation_kills_worker_without_tripping_breaker() {
+    let dir = std::env::temp_dir().join(format!("pipit-sup-cancel-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut sup = PluginSupervisor::new(SupervisorConfig {
+        worker_binary: worker_bin(),
+        idle_timeout: Duration::from_secs(30),
+        query_timeout: Duration::from_secs(2),
+        execute_timeout: Duration::from_secs(2),
+        max_active_workers: 1,
+        breaker_threshold: 1,
+        breaker_cooldown: Duration::from_secs(30),
+    });
+    let mut broker = CapabilityBroker::new(
+        "com.test.cancel".into(),
+        PluginPermissions {
+            network: vec!["example.com".into()],
+            ..Default::default()
+        },
+        HashMap::new(),
+        dir.clone(),
+        SlowHttpTransport,
+        NullActionSink,
+    );
+    let host_call = slow_http_host_call();
+    let wasm = build_wasm_module(1, &host_call, &[], QueryBehavior::HostCall);
+    let started = std::time::Instant::now();
+    let generation = sup.next_generation("com.test.cancel");
+    let result = sup.query_cancellable(
+        "com.test.cancel",
+        pipit_plugin_supervisor::WorkerSource::Wasm(&wasm),
+        &PluginPermissions::default(),
+        &[],
+        generation,
+        "s",
+        "q",
+        5,
+        &mut broker,
+        &|| started.elapsed() >= Duration::from_millis(50),
+    );
+    let error = result.expect_err("a cancelled host-call query must return an error");
+    assert!(
+        error.contains("cancelled"),
+        "query should exit through cancellation: {error}"
+    );
+    assert!(
+        !sup.is_breaker_open("com.test.cancel"),
+        "cancellation opened the breaker: {error}"
+    );
     assert_eq!(sup.active_worker_count(), 0);
     let _ = fs::remove_dir_all(&dir);
 }

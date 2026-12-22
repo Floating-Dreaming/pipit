@@ -1,3 +1,5 @@
+//! Bounded unit and currency conversions shared by the host and plugin packages.
+
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_QUERY_CHARS: usize = 128;
 const MAX_ABS_VALUE: f64 = 1e15;

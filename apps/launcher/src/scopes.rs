@@ -260,7 +260,13 @@ impl ScopeRegistry {
                     break;
                 }
                 let full_id = format!("{}:{}", pkg.id, scope.id);
-                let parent_id = scope.parent.as_ref().map(|p| format!("{}:{}", pkg.id, p));
+                let parent_id = scope.parent.as_ref().map(|parent| {
+                    if let Some(host_scope) = parent.strip_prefix("host:") {
+                        host_scope.to_owned()
+                    } else {
+                        format!("{}:{}", pkg.id, parent)
+                    }
+                });
                 let placeholder = if scope.placeholder.trim().is_empty() {
                     format!("搜索 {}…", scope.label)
                 } else {
@@ -566,7 +572,8 @@ impl ScopeRegistry {
                     || self.count_for_scope(all_results, &scope.id),
                     |(_, count)| *count,
                 );
-            if hide_empty && !is_all && !is_active && count == 0 {
+            let has_static_plugin_navigation = matches!(scope.source, ScopeSource::Plugin(_));
+            if hide_empty && !is_all && !is_active && count == 0 && !has_static_plugin_navigation {
                 continue;
             }
             chips.push(SearchScopeChipItem {
@@ -619,7 +626,12 @@ impl ScopeRegistry {
         let children: Vec<&ScopeDescriptor> = self
             .children_of(root_parent_id)
             .into_iter()
-            .filter(|child| !hide_empty || active_scope_id == child.id || count_for(&child.id) > 0)
+            .filter(|child| {
+                !hide_empty
+                    || active_scope_id == child.id
+                    || count_for(&child.id) > 0
+                    || matches!(child.source, ScopeSource::Plugin(_))
+            })
             .collect();
         if children.is_empty() {
             return Vec::new();
@@ -784,7 +796,7 @@ impl ScopeRegistry {
                             title: scope.label.clone(),
                             body: expand_plugin_template(text, effective_query, settings, false),
                         },
-                        PluginActionSpec::WasmCommand(command_id) => Action::WasmCommand {
+                        PluginActionSpec::PluginCommand(command_id) => Action::PluginCommand {
                             plugin_id: plugin_id.clone(),
                             command_id: command_id.clone(),
                             argument: effective_query.to_owned(),
@@ -971,11 +983,12 @@ value = codex:{query}
                 .any(|c| c.key == "com.example.agent:opencode")
         );
 
-        // When hide_empty is true, 0-count sub-scope chips are hidden.
-        assert!(
-            reg.sub_scope_chips_with_overrides(&[], "com.example.agent:agent", &[], true)
-                .is_empty()
-        );
+        // Plugin navigation is static: hide-empty must not force the host to
+        // query every dynamic child before it can render the second-level tabs.
+        let static_children =
+            reg.sub_scope_chips_with_overrides(&[], "com.example.agent:agent", &[], true);
+        assert_eq!(static_children.len(), 2);
+        assert!(static_children.iter().all(|chip| chip.count == 0));
     }
 
     #[test]
@@ -990,6 +1003,47 @@ value = codex:{query}
 
         let parent_results = reg.build_plugin_scope_results("com.example.agent:agent", "喂养");
         assert_eq!(parent_results.len(), 2);
+    }
+
+    #[test]
+    fn plugin_children_can_attach_to_builtin_primary_tabs() {
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.example.dev-tools
+name = Dev Tools
+version = 1.0.0
+runtime = native
+[scope.encode]
+label = 编解码
+parent = host:tools
+",
+        )
+        .unwrap();
+        let registry = ScopeRegistry::build(
+            &[InstalledPlugin {
+                package: pkg,
+                enabled: true,
+            }],
+            &AppSettings::default(),
+        );
+        let child = registry
+            .get("com.example.dev-tools:encode")
+            .expect("plugin child scope");
+        assert_eq!(child.parent_id.as_deref(), Some("tools"));
+        assert!(
+            registry
+                .children_of("tools")
+                .iter()
+                .any(|scope| scope.id == "com.example.dev-tools:encode")
+        );
+        assert!(
+            !registry
+                .primary_chips(&[], "all")
+                .iter()
+                .any(|chip| chip.key == "com.example.dev-tools:encode")
+        );
     }
 
     #[test]

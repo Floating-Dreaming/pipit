@@ -46,6 +46,20 @@ pub enum UiEvent {
         generation: u64,
         hits: Vec<ContentHit>,
     },
+    PluginQueryFinished {
+        request_id: u64,
+        plugin_id: String,
+        scope_id: String,
+        query: String,
+        items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
+        error: Option<String>,
+    },
+    PluginActionFinished {
+        request_id: u64,
+        plugin_id: String,
+        outcome: Option<pipit_protocol::rpc::DynamicActionOutcome>,
+        error: Option<String>,
+    },
     LauncherShown,
     LauncherShownWithScope(String),
     LauncherHidden,
@@ -163,6 +177,7 @@ struct LauncherState {
     pending_windows: Arc<Mutex<Vec<WindowHit>>>,
     pending_processes: Arc<Mutex<Vec<ProcessHit>>>,
     pending_content_hits: PendingContentHits,
+    pending_plugin_events: Arc<Mutex<Vec<UiEvent>>>,
     pending_open_failures: Arc<Mutex<Vec<(String, String)>>>,
     perf_timer: slint::Timer,
 }
@@ -180,6 +195,7 @@ impl LauncherState {
             pending_windows: Arc::new(Mutex::new(Vec::new())),
             pending_processes: Arc::new(Mutex::new(Vec::new())),
             pending_content_hits: Arc::new(Mutex::new(None)),
+            pending_plugin_events: Arc::new(Mutex::new(Vec::new())),
             pending_open_failures: Arc::new(Mutex::new(Vec::new())),
             perf_timer: slint::Timer::default(),
         }
@@ -590,6 +606,26 @@ pub struct LauncherFilesHandle {
     pending_open_failures: Arc<Mutex<Vec<(String, String)>>>,
 }
 
+#[derive(Clone)]
+pub struct LauncherPluginHandle {
+    ui: slint::Weak<LauncherUi>,
+    pending: Arc<Mutex<Vec<UiEvent>>>,
+}
+
+impl LauncherPluginHandle {
+    pub fn report(&self, event: UiEvent) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(event);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
+            }
+        });
+    }
+}
+
 impl LauncherFilesHandle {
     pub fn report(&self, files: Vec<FileHit>) {
         if let Ok(mut pending) = self.pending.lock() {
@@ -733,6 +769,7 @@ impl LauncherWindow {
 
         let files_state = Rc::downgrade(&state);
         let pending_files = Arc::clone(&state.pending_files);
+        let pending_plugin_events = Arc::clone(&state.pending_plugin_events);
         let pending_appended_files = Arc::clone(&state.pending_appended_files);
         let files_finished = Arc::clone(&state.files_finished);
         let pending_windows = Arc::clone(&state.pending_windows);
@@ -773,6 +810,11 @@ impl LauncherWindow {
                 .ok()
                 .map(|mut pending| std::mem::take(&mut *pending))
                 .unwrap_or_default();
+            let plugin_events = pending_plugin_events
+                .lock()
+                .ok()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
             if let Some(state) = files_state.upgrade() {
                 state.emit(UiEvent::FilesReady { files, finished });
                 if !appended_files.is_empty() {
@@ -789,6 +831,9 @@ impl LauncherWindow {
                 }
                 for (path, error) in open_failures {
                     state.emit(UiEvent::OpenPathFailed { path, error });
+                }
+                for event in plugin_events {
+                    state.emit(event);
                 }
             }
         });
@@ -1582,6 +1627,13 @@ impl LauncherWindow {
             pending_processes: Arc::clone(&self.state.pending_processes),
             pending_content_hits: Arc::clone(&self.state.pending_content_hits),
             pending_open_failures: Arc::clone(&self.state.pending_open_failures),
+        }
+    }
+
+    pub fn plugin_handle(&self) -> LauncherPluginHandle {
+        LauncherPluginHandle {
+            ui: self.ui.as_weak(),
+            pending: Arc::clone(&self.state.pending_plugin_events),
         }
     }
 

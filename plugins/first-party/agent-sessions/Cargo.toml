@@ -1,0 +1,17 @@
+[package]
+name = "pipit-plugin-agent-sessions"
+version = "0.2.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pipit-plugin-agent-sessions"
+path = "src/main.rs"
+
+[dependencies]
+pipit-plugin-sdk = { path = "../../../sdk/rust" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

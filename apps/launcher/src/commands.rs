@@ -93,7 +93,7 @@ pub enum Action {
         title: String,
         body: String,
     },
-    WasmCommand {
+    PluginCommand {
         plugin_id: String,
         command_id: String,
         argument: String,
@@ -2603,7 +2603,7 @@ fn rank_adjust(result: &SearchResult) -> i64 {
         | Action::OpenWindowsPage
         | Action::OpenPluginPage { .. }
         | Action::Notify { .. }
-        | Action::WasmCommand { .. } => 100,
+        | Action::PluginCommand { .. } => 100,
         Action::OpenSettings | Action::OpenMonitor | Action::ShowAbout => -140,
         Action::OpenPath(path) => {
             if path.extension().is_some_and(|extension| {
@@ -2980,7 +2980,7 @@ fn plugin_action_to_action(
             title: String::new(),
             body: expand_plugin_template(text, argument, settings, false),
         },
-        PluginActionSpec::WasmCommand(command_id) => Action::WasmCommand {
+        PluginActionSpec::PluginCommand(command_id) => Action::PluginCommand {
             plugin_id: plugin_id.to_owned(),
             command_id: command_id.clone(),
             argument: argument.to_owned(),
@@ -3120,7 +3120,7 @@ fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
         Action::OpenWindowsPage => "window",
         Action::OpenPluginPage { .. } => "plugin",
         Action::Notify { .. } => "bell",
-        Action::WasmCommand { .. } => "code",
+        Action::PluginCommand { .. } => "code",
         Action::RefreshFileIndex | Action::OpenSearchFoldersFile => "folder",
         Action::OpenDataFolder => "folder",
         Action::OpenQuickLinksFile => "link",

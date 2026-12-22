@@ -479,3 +479,30 @@ tools/
 7. 安装新静态插件后，其命令进入热目录；普通查询无需启动该插件 Worker。
 8. 所有外部 Worker 退出并隐藏 30 分钟后，主程序内存回到 M0 规定范围。
 
+## 2026-12-20 架构增补：受信原生 worker 与动态首方包
+
+本增补与 ADR-0029 一起解释当前实现；早期只列 WASM worker 的段落不再代表完整边界。
+
+| 运行时 | 代码位置 | 隔离边界 | 能力约束 |
+| --- | --- | --- | --- |
+| 进程内受信核心 | Pipit 主进程 | 无独立隔离，属于产品代码 | 直接 Rust API |
+| 声明式插件 | 数据载入主进程 | 无代码执行；不支持的动态页面/脚本 | manifest 白名单动作 |
+| WASM worker | 独立 `pipit-plugin-host` | Wasmi 内存/CPU/超时/进程崩溃隔离 | 宿主强制 capability，不能绕过 |
+| 原生 worker | 独立 `plugin.exe` | 独立进程、超时、强杀、熔断；不是安全沙箱 | 走宿主 API 时有权限/目标检查；恶意原生代码可绕过 |
+
+宿主把 `.pipitpkg` 作为分发单位，把 `plugin.wasm` 或 `plugin.exe` 作为执行单位。原生 worker 从已校验归档释放到按内容摘要命名的文件，升级不会覆盖运行中的旧可执行文件。插件主进程从不 `dlopen`/链接插件库。
+
+动态导航和查询分成两件事：manifest 的 scope 树立即构成静态一级/二级 tab；进入动态 scope 后才向插件服务提交 query。`parent = host:<scope>` 让独立包把子 scope 注入宿主已有分类，而不要求宿主 provider 预先知道插件。查询在独立服务线程执行，服务邮箱只保留最新待执行查询和动作并优先卸载；UI 用 request ID/generation 接收结果，取消、超时和旧结果丢弃均不依赖 UI 线程。
+
+Agent 会话插件是这条链路的首个完整样例：宿主只提供有界文件读取与结构化进程启动，插件自己理解 Codex/Claude/OpenCode 的私有存储格式并生成恢复参数。桌面端只启动配置应用，不伪造无法保证的会话锚定；终端端按 Agent 的参数格式恢复指定 ID；IDE 端只打开工作目录。
+
+## 能力与威胁边界
+
+- `capability-broker` 对 WASM 调用是执行边界，对原生调用是宿主 API 合约和审计点。不能据此声称原生插件被沙箱隔离。
+- `filesystem_read` 是按根授权和单次有界读取，不是文件系统虚拟化；若授予用户主目录或授予可执行任意脚本的进程，实际风险会接近授予该用户权限本身。安装时必须把权限摘要当作信任决策。
+- 结构化进程启动避免把插件参数拼成 cmd/PowerShell 命令，但允许的 CLI 自身仍可能读写文件；`process_spawn` 是高能力权限。
+- 窗口/进程采用 HWND+标题、PID+名称双重 guard，危险系统动作由用户再次确认；这些措施防误操作和界面中的陈旧目标，不防已受信原生代码直接调用 Windows API。
+
+## 验收架构
+
+协议和 broker 用纯 Rust round-trip/拒绝/配额测试覆盖；系统动作映射用 mock `SystemHost` 覆盖，禁止自动化触发真实锁屏或关机。首方包通过 `scripts/validate-first-party-plugins.ps1` 在临时 `LOCALAPPDATA`/`USERPROFILE` 中构建、打包、校验、安装、造会话文件、执行 `pipit plugin smoke` 并卸载，证明包不依赖宿主编译期链接即可运行。

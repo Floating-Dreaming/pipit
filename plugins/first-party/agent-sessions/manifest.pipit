@@ -1,0 +1,95 @@
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.agent-sessions
+name = Agent 会话
+version = 0.2.1
+author = Pipit
+description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端。
+icon = code
+runtime = native
+host_api = ^1
+
+[permissions]
+storage = true
+filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/.local/share/opencode/storage/session
+process_spawn = codex, claude, opencode, code, cursor, wt
+
+[setting.codex_mode]
+label = Codex 打开方式
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+type = select
+options = terminal, ide, desktop
+default = terminal
+
+[setting.claude_mode]
+label = Claude Code 打开方式
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+type = select
+options = terminal, ide, desktop
+default = terminal
+
+[setting.opencode_mode]
+label = OpenCode 打开方式
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+type = select
+options = terminal, ide, desktop
+default = terminal
+
+[setting.codex_program]
+label = Codex CLI 程序
+description = 终端模式下用于恢复 Codex 会话的程序名。
+default = codex
+
+[setting.claude_program]
+label = Claude CLI 程序
+description = 终端模式下用于恢复 Claude 会话的程序名。
+default = claude
+
+[setting.opencode_program]
+label = OpenCode CLI 程序
+description = 终端模式下用于恢复 OpenCode 会话的程序名。
+default = opencode
+
+[setting.codex_desktop_program]
+label = Codex 桌面端程序
+description = Codex 使用桌面端模式时启动的程序名。
+default = codex
+
+[setting.claude_desktop_program]
+label = Claude 桌面端程序
+description = Claude Code 使用桌面端模式时启动的程序名。
+default = claude
+
+[setting.opencode_desktop_program]
+label = OpenCode 桌面端程序
+description = OpenCode 使用桌面端模式时启动的程序名。
+default = opencode
+
+[setting.ide_program]
+label = IDE 程序
+description = IDE 模式使用的可执行程序名，例如 code 或 cursor。
+default = code
+
+[scope.agent-sessions]
+label = Agent 会话
+keywords = agent, session, sessions, 会话, 记录, hy
+pinned = true
+placeholder = 搜索 Codex、Claude Code 与 OpenCode 会话…
+
+[scope.codex]
+label = Codex
+parent = agent-sessions
+keywords = codex, cx, gpt
+placeholder = 搜索 Codex 会话…
+
+[scope.claude]
+label = Claude Code
+parent = agent-sessions
+keywords = claude, cc, claude code
+placeholder = 搜索 Claude Code 会话…
+
+[scope.opencode]
+label = OpenCode
+parent = agent-sessions
+keywords = opencode, oc
+placeholder = 搜索 OpenCode 会话…

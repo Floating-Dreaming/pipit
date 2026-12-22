@@ -13,6 +13,8 @@ PLUGIN SUBCOMMANDS:
     plugin pack <DIR> [--out <PATH>]  Pack a plugin directory into .pipitpkg
     plugin init <DIR> [--wasm]        Scaffold a new plugin directory
     plugin list             List installed third-party plugins
+    plugin smoke <ID> <SCOPE> [--query <TEXT>] [--limit <N>]
+                            Run a read-only query against an installed plugin
     plugin enable <ID>      Enable an installed plugin
     plugin disable <ID>     Disable an installed plugin
     plugin uninstall <ID>   Uninstall an installed plugin
@@ -67,9 +69,21 @@ impl Default for Cli {
 pub enum PluginSubcommand {
     Validate(PathBuf),
     Install(PathBuf),
-    Pack { dir: PathBuf, out: Option<PathBuf> },
-    Init { dir: PathBuf, wasm: bool },
+    Pack {
+        dir: PathBuf,
+        out: Option<PathBuf>,
+    },
+    Init {
+        dir: PathBuf,
+        wasm: bool,
+    },
     List,
+    Smoke {
+        id: String,
+        scope: String,
+        query: String,
+        limit: u16,
+    },
     Enable(String),
     Disable(String),
     Uninstall(String),
@@ -214,6 +228,40 @@ where
             });
         }
         "list" => PluginSubcommand::List,
+        "smoke" => {
+            let id = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin smoke` requires a plugin ID".to_owned())?;
+            let scope = arguments
+                .next()
+                .ok_or_else(|| "`pipit plugin smoke` requires a scope ID".to_owned())?;
+            let mut query = String::new();
+            let mut limit = 10u16;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--query" => query = take_value(arguments, "--query")?,
+                    "--limit" => {
+                        limit = take_value(arguments, "--limit")?
+                            .parse()
+                            .map_err(|_| "`--limit` requires 1..=50".to_owned())?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unexpected argument for `plugin smoke`: `{option}`"
+                        ));
+                    }
+                }
+            }
+            if !(1..=50).contains(&limit) {
+                return Err("`--limit` requires 1..=50".to_owned());
+            }
+            PluginSubcommand::Smoke {
+                id,
+                scope,
+                query,
+                limit,
+            }
+        }
         "enable" => {
             let id = arguments
                 .next()

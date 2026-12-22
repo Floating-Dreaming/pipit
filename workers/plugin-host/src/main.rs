@@ -9,8 +9,8 @@ use std::io::{self, BufReader, BufWriter};
 
 use pipit_protocol::rpc::{
     DynamicActionOutcome, DynamicPluginItem, HostCapabilityCall, HostCapabilityResult,
-    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame,
-    write_frame,
+    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, SystemActionKind, WindowControlAction,
+    WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use wasmi::{
     Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -257,7 +257,9 @@ fn run() -> Result<(), String> {
                 };
                 send_response(resp)?;
             }
-            WorkerRequest::Init { .. } | WorkerRequest::HostResult { .. } => {
+            WorkerRequest::Init { .. }
+            | WorkerRequest::InitNative { .. }
+            | WorkerRequest::HostResult { .. } => {
                 send_response(WorkerResponse::Error {
                     generation: 0,
                     code: "protocol".to_owned(),
@@ -388,6 +390,39 @@ fn encode_host_result(res: &HostCapabilityResult) -> Vec<u8> {
             b.extend_from_slice(&(body.len() as u32).to_le_bytes());
             b.extend_from_slice(body);
         }
+        HostCapabilityResult::FileList(entries) => {
+            b.push(6);
+            b.extend_from_slice(&(entries.len().min(1000) as u16).to_le_bytes());
+            for entry in entries.iter().take(1000) {
+                push_str(&mut b, &entry.path);
+                b.push(u8::from(entry.is_directory));
+                b.extend_from_slice(&entry.size.to_le_bytes());
+                b.extend_from_slice(&entry.modified_unix_ms.to_le_bytes());
+            }
+        }
+        HostCapabilityResult::FileBytes(bytes) => {
+            b.push(7);
+            b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        }
+        HostCapabilityResult::WindowList(windows) => {
+            b.push(8);
+            b.extend_from_slice(&(windows.len().min(500) as u16).to_le_bytes());
+            for window in windows.iter().take(500) {
+                b.extend_from_slice(&(window.hwnd as u64).to_le_bytes());
+                push_str(&mut b, &window.title);
+                push_str(&mut b, &window.process_name);
+                b.extend_from_slice(&window.pid.to_le_bytes());
+            }
+        }
+        HostCapabilityResult::ProcessList(processes) => {
+            b.push(9);
+            b.extend_from_slice(&(processes.len().min(2000) as u16).to_le_bytes());
+            for process in processes.iter().take(2000) {
+                b.extend_from_slice(&process.pid.to_le_bytes());
+                push_str(&mut b, &process.name);
+            }
+        }
         HostCapabilityResult::OkUnit => b.push(3),
         HostCapabilityResult::Denied(msg) => {
             b.push(4);
@@ -436,6 +471,13 @@ impl<'a> WireReader<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
     fn bytes(&mut self, max: usize) -> Result<Vec<u8>, String> {
         let n = self.u32()? as usize;
         if n > max {
@@ -480,6 +522,89 @@ fn decode_guest_host_call(bytes: &[u8]) -> Result<HostCapabilityCall, String> {
         7 => Ok(HostCapabilityCall::CopyText {
             text: r.str(64 * 1024)?,
         }),
+        8 => Ok(HostCapabilityCall::ListFiles {
+            path: r.str(1024)?,
+            max_depth: r.u8()?,
+            max_entries: r.u16()?,
+        }),
+        9 => Ok(HostCapabilityCall::ReadFile {
+            path: r.str(1024)?,
+            offset: r.u64()?,
+            max_bytes: r.u32()?,
+        }),
+        10 => {
+            let program = r.str(128)?;
+            let count = usize::from(r.u8()?);
+            if count > 32 {
+                return Err(format!("process args {count} exceeds 32"));
+            }
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                args.push(r.str(2048)?);
+            }
+            let working_directory = match r.u8()? {
+                0 => None,
+                1 => Some(r.str(1024)?),
+                _ => return Err("invalid working directory option".to_owned()),
+            };
+            let terminal = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err("invalid terminal flag".to_owned()),
+            };
+            Ok(HostCapabilityCall::SpawnProcess {
+                request: pipit_protocol::rpc::ProcessLaunchRequest {
+                    program,
+                    args,
+                    working_directory,
+                    terminal,
+                },
+            })
+        }
+        11 => Ok(HostCapabilityCall::ListWindows { limit: r.u16()? }),
+        12 => {
+            let hwnd = r.u64()? as i64;
+            let expected_title = r.str(2048)?;
+            let action = match r.u8()? {
+                1 => WindowControlAction::Focus,
+                2 => WindowControlAction::Minimize,
+                3 => WindowControlAction::Maximize,
+                4 => WindowControlAction::Restore,
+                5 => WindowControlAction::SnapLeft,
+                6 => WindowControlAction::SnapRight,
+                7 => WindowControlAction::SnapTopLeft,
+                8 => WindowControlAction::SnapTopRight,
+                9 => WindowControlAction::Center,
+                other => return Err(format!("unknown window action tag {other}")),
+            };
+            Ok(HostCapabilityCall::ControlWindow {
+                hwnd,
+                expected_title,
+                action,
+            })
+        }
+        13 => Ok(HostCapabilityCall::ListProcesses { limit: r.u16()? }),
+        14 => Ok(HostCapabilityCall::TerminateProcess {
+            pid: r.u32()?,
+            expected_name: r.str(256)?,
+        }),
+        15 => {
+            let action = match r.u8()? {
+                1 => SystemActionKind::Lock,
+                2 => SystemActionKind::RecycleBin,
+                3 => SystemActionKind::EmptyRecycleBin,
+                4 => SystemActionKind::Sleep,
+                5 => SystemActionKind::Restart,
+                6 => SystemActionKind::Shutdown,
+                7 => SystemActionKind::LogOff,
+                8 => SystemActionKind::Settings,
+                other => return Err(format!("unknown system action tag {other}")),
+            };
+            Ok(HostCapabilityCall::SystemAction {
+                action,
+                parameter: r.opt_str(1024)?,
+            })
+        }
         other => Err(format!("unknown host_call tag: {other}")),
     }
 }
@@ -527,7 +652,8 @@ fn decode_packed_query_result(
                 subtitle: r.str(512)?,
                 icon_kind: r.str(64)?,
                 action_kind: r.str(32)?,
-                action_value: r.str(4096)?,
+                action_value: r.str(64 * 1024)?,
+                action_argument: r.str(8192)?,
             })
         })();
         match item {

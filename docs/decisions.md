@@ -599,3 +599,28 @@
 - 保留同一组 320 个旧文件时，v0.4 首次启动迁移私有工作集 `9.73 MB`、私有提交 `13.45 MB`、总工作集 `36.80 MB`、句柄 `331`；再次启动为 `7.32 MB`、`8.47 MB`、`25.80 MB`、`222`。原实现同口径为 `23.30 MB`、`26.66 MB`、`51.57 MB`、`353`。
 - 回归测试覆盖旧目录不占配额、旧缓存规范化迁移、满容量淘汰、无关文件不阻塞、全新配置多级目录创建，以及缓存文件名校验。
 - 格式检查、clippy、316 项全工作区测试与 GitHub Actions 发布构建通过；详细方法见 `docs/benchmarks/2026-12-20-pipit-v0.4.0-memory.md`，正式资产见 `v0.4.0` Release。
+- Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.4.0
+
+## ADR-0029：受信原生 worker、动态导航与首方插件独立包
+
+**状态：** 已接受，2026-12-20；属于 v0.4.0 之后、尚未发布的协议演进。
+
+**背景：** Agent 会话搜索需要在用户显式进入插件 scope 后读取本地会话文件，并把终端的精确恢复、IDE 的项目打开与桌面端仅启动应用分开处理。原协议只有进程内宿主功能和 WASM worker，不能在 WASM 沙箱外提供受信文件/进程能力；scope 父子关系也只能指向同插件 ID；动态查询又在视图路径中同步等待。与此同时，系统工具和开发者工具仍与宿主实现耦合，难以证明第三方包安装链路真的可用。
+
+**决定：**
+
+- **统一 SDK，两种 worker 边界。** `runtime = native` 的 Rust 包与 WASM 包使用同一个 `PipitPlugin` 接口，但原生包编译为独立 `plugin.exe`，通过同一父进程监督器和带版本号的 RPC 通信，不把原生库加载进主进程。原生包是用户选择安装的受信代码，可绕过宿主 API；它不是安全沙箱。WASM 包继续由 `plugin-host` 强制限制内存、CPU 与 capability。
+- **原生 worker 单独落盘。** 安装器把 `plugin.exe` 写到 `%LOCALAPPDATA%\Pipit\plugin-workers\<id>.<content-digest>.exe`。内容摘要路径允许运行中的旧 worker 与新版本并存，更新不再因 Windows 文件锁失败；卸载和后续加载清理不再引用的版本。
+- **显式、细粒度能力。** v3 manifest/RPC 增加 `filesystem_read`、`process_spawn`、`window_control`、`process_control`、`system_actions`。文件路径先解析 `~`、规范化并限制在声明根目录内，读取/枚举有字节、条目和深度上限。进程启动只接受白名单中的程序名和结构化 argv，不拼接通用 shell；名称依次从 `PATH`、已知安装位置和 Windows `App Paths` 解析。窗口、进程和电源/设置动作还要经过宿主目标保护与二次确认；设置 URI 只允许受支持的 scheme。
+- **协议 v3 与统一命名。** `RPC_PROTOCOL_VERSION = 3`，权限字段在宿主、broker、WASM host 和原生 SDK 间使用同一二进制布局；动态命令统一为 `plugin_command`。旧 `wasm_command` 不保留兼容别名。
+- **可组合的导航。** 插件子 scope 的 `parent` 可以是本插件 scope，也可以是受控的 `host:apps|files|tools|clipboard|system|web`。插件导航 tab 是静态元数据，不依赖先查询出非空结果才能显示，解决 `hide_empty_tabs` 与按需查询的矛盾。
+- **异步动态查询。** 动态 scope 查询进入独立的 `pipit-plugin-service` 线程；UI 只取缓存并提交请求。请求 ID 与 generation 丢弃过期结果，新查询或退出时取消旧调用，取消不算熔断失败；每次调用都有硬超时和 worker 强杀。服务邮箱有界并合并同类任务，只保留最新待执行查询和动作；卸载优先并清除待执行工作，避免连续输入堆积整份插件快照或 WASM 字节。当前动态插件快照以 `Arc` 复用，仅切换归属时复制一次。动作与查询分开发 token，原生/WASM worker 仍共享有界 supervisor。UI 的动态结果缓存键始终使用宿主完整 scope ID；worker 原始 ID 只用于请求路由，结果回写不得覆盖缓存键。
+- **首方包用于验收真实安装链。** `plugins/first-party/agent-sessions` 0.2.1 覆盖 Codex、Claude Code、OpenCode，先按 Agent 缓存，再扫描有界会话前缀；每个 Agent 独立配置 `terminal` / `ide` / `desktop` 模式和桌面启动程序，终端模式恢复精确 ID，IDE 模式只打开项目，桌面模式只启动已配置应用且不声称能锚定会话。Codex 从 `~/.codex/session_index.jsonl` 的 `thread_name` 取名，Claude 优先 `customTitle`/`summary`，OpenCode 读取 `title`；查询只匹配会话名，不匹配 ID、项目目录或 Agent 名称，未命名会话也不会用 ID 充当标题。协议字段按 UTF-8 字节截断；超长中文标题和大于 32 MiB 的会话都不再导致漏扫或 RPC 错误。`developer-tools` 复用独立 `crates/devtools-core`；`system-tools` 通过 capability 调宿主窗口、进程、设置和电源动作。
+- **验收分层。** 协议 round-trip、broker 拒绝/限额、临时目录文件边界、动态结果缓存和 mock 宿主动作映射做单元测试；`scripts/validate-first-party-plugins.ps1` 在隔离的 `LOCALAPPDATA`/`USERPROFILE` 下完成三包构建、打包、校验、安装、假会话查询和卸载，并包含会话名索引、按会话 ID 查询必须为 0 条、超长中文标题与 34 MiB 填充会话。系统动作只做查询与 mock 断言，不在自动化里锁屏、关机或结束真实进程。安装版额外用本机真实 Codex 数据完成只读扫描和两级 scope 的 GUI 查询验收，确认 GUI 展示 `thread_name` 而不是 ID。
+
+**后果：**
+
+- 原生插件交付能力显著扩大，但安全陈述必须准确：它受宿主 API 的权限和审计约束，不等于恶意代码隔离；只有 WASM 才提供强制 capability 沙箱。安装界面必须继续明确信任提示。
+- 动态 scope 不再阻塞 UI，但插件服务当前按单队列串行调用；耗时动作会排在已有调用之后。后续若需要并行，应引入按插件的有界调度，而不是恢复 UI 线程同步调用。
+- 会话格式是上游私有实现，扫描有文件数、前缀字节、索引字节和 TTL 上限；上游结构变化仍需适配。没有保存名称的会话只能用首条有效用户消息作显示名，连用户消息也未进入前缀时显示“未命名会话”，不会回退到 ID。Windows Terminal 和已解析的应用路径是运行前提，桌面端不能保证定位到指定会话。当前真实 GUI 验收只覆盖本机存在会话数据的 Codex；Claude/OpenCode 仍依赖隔离 fixture，真实恢复动作需要各自安装与数据后再验收。
+- 本轮完成了系统工具、开发者工具从宿主实现到独立包和共享核心的迁移，可独立安装、查询、卸载；为降低一次性删除旧 GUI 入口的回归风险，宿主旧入口暂时双轨保留。因此当前不是“卸载包后旧系统/开发工具完全消失”的最终状态；移除旧入口需连同设置卡片、页面和命令回归一次完成。
