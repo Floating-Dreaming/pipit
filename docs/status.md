@@ -1,10 +1,10 @@
 # 项目状态
 
-更新时间：2026-12-20
+更新时间：2026-12-22
 
 ## 当前阶段
 
-**Pipit 0.4.0 本地可用版已实现、安装并配置为开机隐藏驻留。**
+**Pipit 0.5.0 Windows x64 发布构建已完成：原生插件协议、首方插件独立包与 Agent 会话搜索已通过本地构建、测试和隔离安装验收，正在发布 GitHub Release。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe

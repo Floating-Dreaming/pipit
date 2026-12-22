@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to rebuild, for example v0.4.0"
+        description: "Release tag to rebuild, for example v0.5.0"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
         type: string
 
 permissions:
@@ -102,10 +102,16 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
           if (-not (Test-Path -LiteralPath $hostExe)) { throw "Missing $hostExe" }
 
+          & (Join-Path $PWD "scripts\validate-first-party-plugins.ps1")
+          if (-not $?) { throw "First-party plugin validation failed" }
+
           $dist = Join-Path $PWD "dist"
           Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue
           $packageDir = Join-Path $dist "Pipit-$tag-windows-x64"
+          $pluginDir = Join-Path $dist "plugin-packages"
+          $packagePluginDir = Join-Path $packageDir "plugin-packages"
           New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $pluginDir, $packagePluginDir | Out-Null
           Copy-Item -LiteralPath $exe -Destination (Join-Path $packageDir "pipit.exe")
           Copy-Item -LiteralPath $hostExe -Destination (Join-Path $packageDir "pipit-plugin-host.exe")
           Copy-Item -LiteralPath "README.md" -Destination $packageDir
@@ -113,6 +119,19 @@ jobs:
           Copy-Item -LiteralPath "LICENSES" -Destination $packageDir -Recurse
           Copy-Item -LiteralPath "docs\plugin-sdk-guide.md" -Destination $packageDir
           Copy-Item -LiteralPath "docs\plugin-package-spec.md" -Destination $packageDir
+
+          $pluginPackages = @(
+            "com.pipit.agent-sessions.pipitpkg",
+            "com.pipit.developer-tools.pipitpkg",
+            "com.pipit.ide-projects.pipitpkg",
+            "com.pipit.system-tools.pipitpkg"
+          )
+          foreach ($pluginPackage in $pluginPackages) {
+            $source = Join-Path $PWD "artifacts\plugin-packages\$pluginPackage"
+            if (-not (Test-Path -LiteralPath $source)) { throw "Missing $source" }
+            Copy-Item -LiteralPath $source -Destination $pluginDir
+            Copy-Item -LiteralPath $source -Destination $packagePluginDir
+          }
 
           $zipName = "Pipit-$tag-windows-x64.zip"
           $zip = Join-Path $dist $zipName
@@ -123,12 +142,28 @@ jobs:
           $exeHash = (Get-FileHash -LiteralPath (Join-Path $dist "pipit.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $hostHash = (Get-FileHash -LiteralPath (Join-Path $dist "pipit-plugin-host.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sums = @("$exeHash  pipit.exe", "$hostHash  pipit-plugin-host.exe", "$zipHash  $zipName")
+          $agentHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.agent-sessions.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $devtoolsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $ideProjectsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $systemHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
+            "$exeHash  pipit.exe",
+            "$hostHash  pipit-plugin-host.exe",
+            "$zipHash  $zipName",
+            "$agentHash  com.pipit.agent-sessions.pipitpkg",
+            "$devtoolsHash  com.pipit.developer-tools.pipitpkg",
+            "$ideProjectsHash  com.pipit.ide-projects.pipitpkg",
+            "$systemHash  com.pipit.system-tools.pipitpkg"
+          )
           Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Value $sums -Encoding ascii
 
           "EXE_SHA256=$exeHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PLUGIN_HOST_SHA256=$hostHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AGENT_SESSIONS_SHA256=$agentHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "DEVELOPER_TOOLS_SHA256=$devtoolsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IDE_PROJECTS_SHA256=$ideProjectsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
       - name: Update GitHub release
@@ -147,6 +182,10 @@ jobs:
           $body = $body.Replace("{{ZIP_SHA256}}", $env:ZIP_SHA256)
           $body = $body.Replace("{{EXE_SHA256}}", $env:EXE_SHA256)
           $body = $body.Replace("{{PLUGIN_HOST_SHA256}}", $env:PLUGIN_HOST_SHA256)
+          $body = $body.Replace("{{AGENT_SESSIONS_SHA256}}", $env:AGENT_SESSIONS_SHA256)
+          $body = $body.Replace("{{DEVELOPER_TOOLS_SHA256}}", $env:DEVELOPER_TOOLS_SHA256)
+          $body = $body.Replace("{{IDE_PROJECTS_SHA256}}", $env:IDE_PROJECTS_SHA256)
+          $body = $body.Replace("{{SYSTEM_TOOLS_SHA256}}", $env:SYSTEM_TOOLS_SHA256)
           $bodyPath = Join-Path $PWD "release-notes.generated.md"
           [System.IO.File]::WriteAllText($bodyPath, $body, [System.Text.UTF8Encoding]::new($false))
 
@@ -161,5 +200,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to update release notes" }
 
           $zipName = "Pipit-$tag-windows-x64.zip"
-          gh release upload $tag --repo $repo --clobber "dist\$zipName" "dist\pipit.exe" "dist\pipit-plugin-host.exe" "dist\SHA256SUMS.txt"
+          gh release upload $tag --repo $repo --clobber `
+            "dist\$zipName" `
+            "dist\pipit.exe" `
+            "dist\pipit-plugin-host.exe" `
+            "dist\plugin-packages\com.pipit.agent-sessions.pipitpkg" `
+            "dist\plugin-packages\com.pipit.developer-tools.pipitpkg" `
+            "dist\plugin-packages\com.pipit.ide-projects.pipitpkg" `
+            "dist\plugin-packages\com.pipit.system-tools.pipitpkg" `
+            "dist\SHA256SUMS.txt"
           if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }

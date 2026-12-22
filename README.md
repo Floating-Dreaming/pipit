@@ -6,7 +6,7 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 
 ## 当前版本
 
-当前是 **v0.4.0**，Windows 11 x64 本地可用版。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.5.0**，Windows 11 x64 本地可用版。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -18,7 +18,10 @@ Pipit 是一个以 `Alt + Space` 唤起的 Windows 键盘启动器：搜索已�
 - `Alt + Space` 在任意应用中显示或隐藏；失焦自动隐藏。
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；重复启动会唤醒已有实例，不会产生第二个进程。
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
-- 支持声明式与 WASM 动态插件：`.pipitpkg` v3、ZIP 内图标、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行。
+- 支持声明式、WASM 与受信原生插件：`.pipitpkg` v3、Rust SDK、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。
+- **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
+- **IDE 项目插件**：`com.pipit.ide-projects` 独立原生 worker 读取 VS Code / VS Code Insiders / VSCodium 与 IntelliJ IDEA 的最近项目；回车直接打开，检测到对应项目窗口时优先切换而不是重复启动。
+- 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；旧宿主入口暂仍双轨保留。
 - 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
 - 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
 - 提供 `cargo run -p pipit-ui --example render_preview -- <out.png>` 离屏渲染工具，便于无桌面时检查界面像素。
@@ -106,7 +109,7 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 默认剪贴板历史仅保存在内存，最多 100 条且总量不超过 512 KiB；退出即清空，不写日志。
 - 只有主动执行「开启剪贴板历史（加密保存）」才会用当前 Windows 用户的 DPAPI 写入 `%LOCALAPPDATA%\\Pipit\\clipboard.dat`；关闭或清空会删除该文件，明文不落盘。
 - 网页只在用户选择结果并按 `Enter` 后交给默认浏览器；计算、应用与文件搜索不访问网络。
-- 第三方 WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行，不能直接访问文件系统、进程或注册表；网络仅允许清单声明的域名白名单（并阻断本地/私网地址），存储、通知和剪贴板写入均经 Capability Broker 校验。
+- WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行，不能直接访问文件系统、进程或注册表；网络仅允许清单声明的域名白名单（并阻断本地/私网地址），存储、通知和剪贴板写入均经 Capability Broker 校验。原生 Rust 插件是用户明确安装的受信代码，通过独立 worker 与宿主 RPC 通信，不享受 WASM 隔离保证。
 - 不包含账号、云同步、遥测上传、在线市场或远程核心依赖。
 
 ## 当前边界
@@ -117,7 +120,7 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 插件市场、图形化 Quicklink 表单、OCR、AI 与账号同步尚未实现；第三方 WASM 插件暂不支持声明自定义页面。
 - `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆分；`kernel` / `storage` 仍未独立。
 
-设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0025），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/2026-12-19-pipit-v0.1-windows.md`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`。
+设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0029），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`。
 
 ## 许可证
 
