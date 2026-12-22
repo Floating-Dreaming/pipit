@@ -1,9 +1,15 @@
-//! Real Windows file icon extraction with a small, bounded PNG cache.
+//! File icon extraction via Windows Shell or macOS NSWorkspace.
 
 use std::{
-    env, fs,
-    io::{self, Cursor, Read, Write},
-    path::{Component, Path, PathBuf},
+    env,
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+#[cfg(any(windows, test))]
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Component,
     process,
     sync::{
         Mutex,
@@ -11,14 +17,19 @@ use std::{
     },
 };
 
+#[cfg(any(windows, test))]
 const CACHE_MAX_FILES: usize = 320;
+#[cfg(any(windows, test))]
 const CACHE_MAX_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, test))]
 const CACHE_DIRECTORY_ENTRY_SCAN_LIMIT: usize = CACHE_MAX_FILES * 4;
 const CACHE_SCHEMA_DIRECTORY: &str = "v2";
 const TARGET_ICON_SIDE: u32 = 48;
 const MAX_EXTRACTED_SIDE: u32 = 512;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+#[cfg(any(windows, test))]
 const PNG_IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB`\x82";
+#[cfg(any(windows, test))]
 static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,10 +59,12 @@ pub fn icon_cache_dir() -> Option<PathBuf> {
     )
 }
 
+#[cfg(any(windows, test))]
 fn cache_file_name(key: u64) -> String {
     format!("{key:016x}-48.png")
 }
 
+#[cfg(any(windows, test))]
 fn cache_key_from_file_name(name: &str) -> Option<u64> {
     let (key, suffix) = name.split_once('-')?;
     if key.len() != 16
@@ -93,6 +106,7 @@ fn validate_raster(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
 }
 
 /// Decodes one bounded PNG buffer into a fully opaque-or-transparent RGBA icon.
+#[cfg(any(windows, test))]
 fn decode_png_raster(bytes: &[u8]) -> Result<IconRaster, String> {
     if bytes.len() > CACHE_MAX_BYTES {
         return Err(format!(
@@ -124,6 +138,7 @@ fn decode_png_raster(bytes: &[u8]) -> Result<IconRaster, String> {
     Ok(result)
 }
 
+#[cfg(any(windows, test))]
 fn encode_png_raster(raster: &IconRaster) -> Result<Vec<u8>, String> {
     validate_raster(raster.width, raster.height, &raster.rgba)?;
     let image = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba.clone())
@@ -224,12 +239,14 @@ pub fn decode_and_normalize_png(bytes: &[u8]) -> Result<IconRaster, String> {
     })
 }
 
+#[cfg(any(windows, test))]
 fn is_complete_png(bytes: &[u8]) -> bool {
     bytes.len() <= CACHE_MAX_BYTES
         && bytes.starts_with(PNG_SIGNATURE)
         && bytes.ends_with(PNG_IEND_CHUNK)
 }
 
+#[cfg(any(windows, test))]
 fn validate_icon_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("icon source path must be absolute".to_owned());
@@ -263,7 +280,9 @@ pub fn extract_icon_raster(path: &Path) -> Result<IconRaster, String> {
     normalize_raster(raster)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use crate::macos::extract_icon_raster;
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn extract_icon_raster(_path: &Path) -> Result<IconRaster, String> {
     Err("icon extraction is only available on Windows".to_owned())
 }
@@ -291,10 +310,12 @@ pub fn load_or_extract_icon(path: &Path, _key: u64) -> Result<IconRaster, String
     extract_icon_raster(path)
 }
 
+#[cfg(any(windows, test))]
 fn read_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
     read_named_cached_icon(cache_dir, &cache_file_name(key))
 }
 
+#[cfg(any(windows, test))]
 fn read_named_cached_icon(cache_dir: &Path, file_name: &str) -> Result<IconRaster, String> {
     let _dir = open_existing_cache_dir(cache_dir)?;
     let metadata = fs::symlink_metadata(cache_dir.join(file_name))
@@ -320,6 +341,7 @@ fn read_named_cached_icon(cache_dir: &Path, file_name: &str) -> Result<IconRaste
     decode_png_raster(&bytes)
 }
 
+#[cfg(any(windows, test))]
 fn migrate_legacy_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, String> {
     let legacy_dir = cache_dir
         .parent()
@@ -340,6 +362,7 @@ fn migrate_legacy_cached_icon(cache_dir: &Path, key: u64) -> Result<IconRaster, 
     Err("no legacy cached icon is available".to_owned())
 }
 
+#[cfg(any(windows, test))]
 fn write_cached_icon(cache_dir: &Path, key: u64, raster: &IconRaster) -> Result<(), String> {
     let _write_guard = CACHE_WRITE_LOCK
         .lock()
@@ -380,6 +403,7 @@ fn write_cached_icon(cache_dir: &Path, key: u64, raster: &IconRaster) -> Result<
     write_result.map_err(|error| format!("failed to replace icon cache entry: {error}"))
 }
 
+#[cfg(any(windows, test))]
 fn cache_file_count(directory: &Path) -> Result<usize, String> {
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("failed to enumerate icon cache: {error}"))?;
@@ -402,6 +426,7 @@ fn cache_file_count(directory: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+#[cfg(any(windows, test))]
 fn evict_oldest_cache_entry(directory: &Path) -> Result<(), String> {
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("failed to enumerate icon cache for eviction: {error}"))?;
@@ -437,6 +462,7 @@ fn evict_oldest_cache_entry(directory: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|error| format!("failed to evict icon cache entry: {error}"))
 }
 
+#[cfg(any(windows, test))]
 fn directory_is_safe(path: &Path, require_exists: bool) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("icon cache path must be absolute".to_owned());
@@ -457,17 +483,20 @@ fn directory_is_safe(path: &Path, require_exists: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn open_existing_cache_dir(path: &Path) -> Result<fs::File, String> {
     directory_is_safe(path, true)?;
     open_directory_handle(path)
 }
 
+#[cfg(any(windows, test))]
 fn open_or_create_cache_dir(path: &Path) -> Result<fs::File, String> {
     ensure_cache_directory(path)?;
     directory_is_safe(path, true)?;
     open_directory_handle(path)
 }
 
+#[cfg(any(windows, test))]
 fn ensure_cache_directory(path: &Path) -> Result<(), String> {
     let mut missing = Vec::new();
     let mut cursor = path;
@@ -531,7 +560,7 @@ fn open_directory_handle(path: &Path) -> Result<fs::File, String> {
     Ok(handle)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn open_directory_handle(path: &Path) -> Result<fs::File, String> {
     fs::File::open(path).map_err(|error| format!("failed to open icon cache directory: {error}"))
 }
@@ -559,7 +588,7 @@ fn open_cache_file_no_follow(directory: &Path, file_name: &str) -> Result<fs::Fi
     Ok(handle)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn open_cache_file_no_follow(directory: &Path, file_name: &str) -> Result<fs::File, String> {
     fs::File::open(directory.join(file_name))
         .map_err(|error| format!("failed to open cached icon: {error}"))
@@ -577,7 +606,7 @@ fn open_new_temp_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn open_new_temp_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)

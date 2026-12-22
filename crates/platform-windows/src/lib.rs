@@ -4,6 +4,13 @@
 //! safe interface without spreading platform handles through the rest of the
 //! application.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{
+    confirm, mac_fd_count, mac_sample, pick_pipitpkg_file, pick_text_file, system_uses_light_theme,
+    window_access,
+};
 pub mod apps;
 pub mod autostart;
 pub mod clipboard;
@@ -898,7 +905,12 @@ pub use windows::{
     system_uses_light_theme,
 };
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos_hotkey;
+#[cfg(target_os = "macos")]
+pub use macos_hotkey::*;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
     use super::HotkeySpec;
 
@@ -947,34 +959,45 @@ mod stub {
     {
         Err("global hotkeys are only available on Windows".to_owned())
     }
+}
 
+#[cfg(not(windows))]
+mod other_platform {
     pub fn activate_window(_hwnd: isize) {}
 
     pub fn configure_frameless_window(_hwnd: isize) {}
 
     pub fn shell_open(_target: &str) -> Result<(), String> {
-        Err("shell_open is only available on Windows".to_owned())
+        #[cfg(target_os = "macos")]
+        {
+            super::apps::open_url(_target)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("shell_open is only available on Windows".to_owned())
+        }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn system_uses_light_theme() -> bool {
         false
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn pick_pipitpkg_file() -> Option<std::path::PathBuf> {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn pick_text_file(_title: &str) -> Option<std::path::PathBuf> {
         None
     }
 }
 
 #[cfg(not(windows))]
-pub use stub::{
-    GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
-    pick_text_file, register, register_bindings, register_spec, shell_open,
-    system_uses_light_theme,
-};
+pub use other_platform::*;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub use stub::*;
 
 pub use apps::{
     InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,
@@ -999,6 +1022,7 @@ pub use windows_shell::{
     terminate_process,
 };
 
+#[cfg(not(target_os = "macos"))]
 pub fn confirm(title: &str, message: &str) -> bool {
     #[cfg(windows)]
     {
@@ -1043,6 +1067,7 @@ pub fn resolve_app_path(program: &str) -> Option<std::path::PathBuf> {
     {
         return None;
     }
+    #[cfg(windows)]
     let executable = if program.to_ascii_lowercase().ends_with(".exe") {
         program.to_owned()
     } else {

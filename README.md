@@ -90,6 +90,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ## 从源码构建
 
+### macOS（实验性，已在 Apple Silicon 上验证）
+
+安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1），在仓库根目录运行 `./tools/build-macos.sh`。脚本构建启动器和 WASM 插件宿主，输出本地签名的 `dist/Pipit.app` 与 ZIP。未进行 Apple 公证。
+
+- 用 Option + 空格显示或隐藏。失焦自动隐藏默认关闭，可在设置中开启。
+- 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
+- 配置与历史位于 `~/Library/Application Support/Pipit`。Windows 原生插件包、插件 HTTP 和电源操作尚未适配。详见[功能和验证记录](docs/status.md#本地-macos-arm64-构建)。
+
+### Windows
+
 当前锁定的工具链为 Rust 1.100.1（`x86_64-pc-windows-gnu`，使用 `rust-lld`）。构建期 PATH 需要包含提供 `dlltool.exe` / `windres.exe` 的 MinGW-w64 binutils；生成的可执行文件只依赖 Windows 系统 DLL。
 
 ```powershell

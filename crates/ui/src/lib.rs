@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel,
@@ -1952,7 +1953,7 @@ fn reset_query_ui(ui: &LauncherUi) {
 }
 
 fn remember_external_foreground() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pipit_platform_windows::remember_foreground_window();
 }
 

@@ -1709,7 +1709,7 @@ export component PipitSettings inherits Window {
                         }
 
                         SettingToggleRow { title: "已安装应用"; subtitle: "微信、VS Code、浏览器等常用桌面应用"; icon-kind: "app"; icon-accent: 0; checked: root.suggest-apps; toggled(v) => { root.toggle-suggestion("installed_apps", v); } }
-                        SettingToggleRow { title: "常用工具"; subtitle: "记事本、资源管理器、计算器、终端、任务管理器"; icon-kind: "command"; icon-accent: 3; checked: root.suggest-builtin-tools; toggled(v) => { root.toggle-suggestion("builtin_tools", v); } }
+                        SettingToggleRow { title: "常用工具"; subtitle: "文本编辑、文件管理、计算器、终端和进程管理"; icon-kind: "command"; icon-accent: 3; checked: root.suggest-builtin-tools; toggled(v) => { root.toggle-suggestion("builtin_tools", v); } }
                         SettingToggleRow { title: "常用文件夹"; subtitle: "下载、文档、桌面等高频目录"; icon-kind: "folder"; icon-accent: 2; checked: root.suggest-folders; toggled(v) => { root.toggle-suggestion("folders", v); } }
                         SettingToggleRow { title: "系统动作"; subtitle: "锁屏、回收站与电源命令"; icon-kind: "system"; icon-accent: 1; checked: root.suggest-system; toggled(v) => { root.toggle-suggestion("system_commands", v); } }
                         SettingToggleRow { title: "Pipit 快捷项"; subtitle: "设置入口、性能监控、个人快捷链接"; icon-kind: "settings"; icon-accent: 4; checked: root.suggest-pipit; toggled(v) => { root.toggle-suggestion("pipit_commands", v); } }
@@ -1956,7 +1956,7 @@ export component PipitSettings inherits Window {
                                 y: 27px;
                                 width: 220px;
                                 height: 16px;
-                                text: "支持暗色、亮色或自动跟随 Windows";
+                                text: "支持暗色、亮色或自动跟随系统";
                                 color: Theme.text-muted;
                                 font-family: "Microsoft YaHei UI";
                                 font-size: 10.5px;
@@ -2706,7 +2706,7 @@ export component PipitSettings inherits Window {
                         }
                         if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-clipboard : PluginCard {
                             title: "剪贴板历史";
-                            subtitle: "事件驱动记录文本并忽略敏感格式；支持 DPAPI 加密持久化";
+                            subtitle: "记录新复制的文本，跳过敏感标记，可选加密保存";
                             tag-label: "内置";
                             icon-kind: "clipboard"; icon-accent: 4;
                             configurable: true;
@@ -2782,8 +2782,8 @@ export component PipitSettings inherits Window {
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
                         HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.selected-extension = ""; } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
-                        SettingToggleRow { title: "启用剪贴板监听"; subtitle: "仅事件驱动记录纯文本，自动忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
-                        SettingToggleRow { title: "DPAPI 加密持久化保存"; subtitle: "重启后保留最多 100 条历史，使用当前 Windows 用户凭据加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
+                        SettingToggleRow { title: "启用剪贴板监听"; subtitle: "只记录开启后复制的文本，忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
+                        SettingToggleRow { title: "加密保存剪贴板历史"; subtitle: "重启后保留最多 100 条历史，使用当前用户的系统密钥加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
                         SettingToggleRow { title: "启用剪贴板二级页面"; subtitle: "搜索「剪贴 / 剪贴板」回车打开可筛选、固定和删除的完整历史页面（由内置剪贴板插件提供）"; icon-kind: "plugin"; icon-accent: 4; checked: root.clipboard-page-enabled; toggled(v) => { root.toggle-clipboard-page(v); } }
                         ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪切板、剪贴板，或加关键词过滤。"; }
                         ToolDocCard { title: "剪贴板页面"; trigger: "剪贴板 → 回车"; desc: "搜索「剪切」或「剪贴板」后回车进入下方页面；支持筛选、复制、固定与删除，可在上方关闭页面入口。"; }
@@ -3007,7 +3007,7 @@ export component PipitSettings inherits Window {
                                                 if setting.secret : VerticalLayout {
                                                     alignment: center;
                                                     TagBadge {
-                                                        label: setting.has-secret ? "DPAPI 已加密" : "DPAPI 加密";
+                                                        label: setting.has-secret ? "已加密" : "系统密钥加密";
                                                         accent: setting.has-secret;
                                                     }
                                                 }
@@ -3038,7 +3038,7 @@ export component PipitSettings inherits Window {
                                                     horizontal-stretch: 1;
                                                     text: setting.secret ? "" : setting.value;
                                                     placeholder: setting.secret
-                                                        ? (setting.has-secret ? "已加密保存，输入新值覆盖…" : (setting.placeholder.is-empty ? "输入密钥（将通过 DPAPI 加密保存）…" : setting.placeholder))
+                                                        ? (setting.has-secret ? "已加密保存，输入新值覆盖…" : (setting.placeholder.is-empty ? "输入密钥（将通过 系统密钥加密保存）…" : setting.placeholder))
                                                         : (setting.placeholder.is-empty ? "输入配置值…" : setting.placeholder);
                                                     accepted => { root.save-plugin-setting(setting.plugin-id, setting.key, field.text); }
                                                 }
@@ -3098,15 +3098,15 @@ export component PipitSettings inherits Window {
 
                         HorizontalLayout {
                             spacing: 10px;
-                            MetricCard { horizontal-stretch: 1; label: "主进程私有工作集"; value: root.perf-private-ws; target: "目标 ≤ 35 MB"; healthy: root.perf-private-ok; }
-                            MetricCard { horizontal-stretch: 1; label: "总进程树内存"; value: root.perf-tree-ws; target: "目标 ≤ 65 MB"; healthy: root.perf-tree-ok; }
+                            MetricCard { horizontal-stretch: 1; label: "主进程私有内存"; value: root.perf-private-ws; target: "目标 ≤ 35 MB"; healthy: root.perf-private-ok; }
+                            MetricCard { horizontal-stretch: 1; label: "主进程驻留内存"; value: root.perf-tree-ws; target: "目标 ≤ 65 MB"; healthy: root.perf-tree-ok; }
                             MetricCard { horizontal-stretch: 1; label: "搜索 P95 延迟"; value: root.perf-query-p95; target: "目标 ≤ 16 ms"; healthy: root.perf-query-ok; }
                         }
 
                         HorizontalLayout {
                             spacing: 10px;
                             MetricCard { horizontal-stretch: 1; label: "CPU 占用"; value: root.perf-cpu; target: "空闲目标 < 0.1%"; healthy: true; }
-                            MetricCard { horizontal-stretch: 1; label: "系统句柄数"; value: root.perf-handles; target: "当前进程存活句柄"; healthy: true; }
+                            MetricCard { horizontal-stretch: 1; label: "进程资源数"; value: root.perf-handles; target: "句柄或文件描述符"; healthy: true; }
                             MetricCard { horizontal-stretch: 1; label: "运行时长"; value: root.perf-uptime; target: "自本次启动计"; healthy: true; }
                         }
 
