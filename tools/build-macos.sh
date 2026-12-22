@@ -3,8 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -x target/toolchain/bin/cargo ]]; then
     export PATH="$PWD/target/toolchain/bin:$PATH"
-elif command -v rustup >/dev/null; then
-    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 fi
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release \
