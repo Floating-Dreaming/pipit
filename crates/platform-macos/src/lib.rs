@@ -1,48 +1,78 @@
-#![cfg(target_os = "macos")]
-
 //! macOS host services for Pipit.
 //!
 //! AppKit, Accessibility, Keychain, Carbon, and launch-agent details stay in
 //! this crate. Application and UI code depend on `pipit-platform`, which selects
-//! this adapter only for macOS targets.
+//! this adapter only for macOS targets. The pure plugin launch helpers compile
+//! on every target so their path and quoting rules can be tested directly.
 
+pub mod plugin_launch;
+
+#[cfg(target_os = "macos")]
 pub mod apps;
+#[cfg(target_os = "macos")]
 pub mod autostart;
+#[cfg(target_os = "macos")]
 pub mod clipboard;
+#[cfg(target_os = "macos")]
 pub mod clipboard_store;
+#[cfg(target_os = "macos")]
 pub mod dpapi;
+#[cfg(target_os = "macos")]
 pub mod http;
+#[cfg(target_os = "macos")]
 pub mod icons;
+#[cfg(target_os = "macos")]
 pub mod instance;
+#[cfg(target_os = "macos")]
 pub mod notify;
+#[cfg(target_os = "macos")]
 pub mod windows_shell;
 
+#[cfg(target_os = "macos")]
 mod hotkey;
+#[cfg(target_os = "macos")]
 mod macos;
 
+pub use plugin_launch::{
+    PluginInvocation, build_invocation as build_plugin_invocation, build_terminal_invocation,
+    plugin_program_search_dirs,
+};
+
+#[cfg(target_os = "macos")]
 pub use apps::{
     InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,
     reveal_path, scan_installed_apps, shortcut_target_missing,
 };
+#[cfg(target_os = "macos")]
 pub use autostart::{is_auto_start_enabled, set_auto_start_enabled};
+#[cfg(target_os = "macos")]
 pub use clipboard::{ClipboardText, ClipboardWatcher, start as start_clipboard_watcher};
+#[cfg(target_os = "macos")]
 pub use clipboard_store::{
     StoredClipboardEntry, clear as clear_clipboard_store, load as load_clipboard_store,
     persist as persist_clipboard_store,
 };
+#[cfg(target_os = "macos")]
 pub use hotkey::{GlobalHotkey, GlobalHotkeySet, register, register_bindings, register_spec};
+#[cfg(target_os = "macos")]
 pub use http::send_http_request;
+#[cfg(target_os = "macos")]
 pub use icons::{IconRaster, load_or_extract_icon as load_or_extract_icon_raster};
+#[cfg(target_os = "macos")]
 pub use instance::{
     InstanceAcquisition, PrimaryInstance, acquire as acquire_single_instance,
     signal_existing as signal_existing_instance,
 };
+#[cfg(target_os = "macos")]
 pub use macos::{
     confirm, mac_fd_count, mac_sample, pick_pipitpkg_file, pick_text_file, system_uses_light_theme,
     window_access,
 };
+#[cfg(target_os = "macos")]
 pub use notify::show_notification;
+#[cfg(target_os = "macos")]
 pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};
+#[cfg(target_os = "macos")]
 pub use windows_shell::{
     ProcessInfo, WindowInfo, center_window_on_monitor, cursor_monitor_bounds, empty_recycle_bin,
     find_window_by_process_names, focus_window, foreground_is_lock_screen, foreground_window,
@@ -52,16 +82,20 @@ pub use windows_shell::{
     terminate_process,
 };
 
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+#[cfg(target_os = "macos")]
 static LAST_EXTERNAL_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 /// Opens an HTTP(S) URL with the registered macOS handler.
+#[cfg(target_os = "macos")]
 pub fn shell_open(target: &str) -> Result<(), String> {
     apps::open_url(target)
 }
 
 /// Adds the owner execute bit required before launching a materialized plugin.
+#[cfg(target_os = "macos")]
 pub fn make_executable(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -74,6 +108,7 @@ pub fn make_executable(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Remembers the window that was foreground immediately before Pipit opened.
+#[cfg(target_os = "macos")]
 pub fn remember_foreground_window() {
     let window = windows_shell::foreground_window();
     if window != 0 {
@@ -82,36 +117,33 @@ pub fn remember_foreground_window() {
 }
 
 /// Returns the last remembered external window identifier, or zero when none exists.
+#[cfg(target_os = "macos")]
 pub fn last_foreground_window() -> isize {
     LAST_EXTERNAL_WINDOW.load(Ordering::Relaxed)
 }
 
 /// macOS activation is owned by AppKit rather than a caller-supplied window ID.
+#[cfg(target_os = "macos")]
 pub fn activate_window(_window: isize) {}
 
 /// Pipit uses its own native macOS window chrome.
+#[cfg(target_os = "macos")]
 pub fn configure_frameless_window(_window: isize) {}
 
-/// Resolves a bounded executable name for plugin workers.
+/// Resolves a bounded executable name to a known macOS `.app` bundle under
+/// `/Applications` or `~/Applications`.
 ///
-/// The macOS adapter does not yet provide an `App Paths` equivalent, so names
-/// remain unresolved instead of accepting arbitrary filesystem paths.
+/// Names are validated first; arbitrary filesystem paths are never accepted.
 pub fn resolve_app_path(program: &str) -> Option<std::path::PathBuf> {
-    let program = program.trim();
-    if program.is_empty()
-        || program.len() > 128
-        || program.contains(['/', '\\', '*', '?', ':', '"', '\0'])
-        || program.contains("..")
-    {
-        return None;
-    }
-    None
+    plugin_launch::resolve_installed_app_bundle(program)
 }
 
+#[cfg(target_os = "macos")]
 const MAX_SETTINGS_URI_BYTES: usize = 512;
 
 /// Opens a macOS System Settings pane, falling back to the Settings app when
 /// the requested pane identifier is unavailable.
+#[cfg(target_os = "macos")]
 pub fn open_settings_uri(uri: &str) -> Result<(), String> {
     if uri.is_empty() || uri.len() > MAX_SETTINGS_URI_BYTES {
         return Err("settings URI is empty or too long".to_owned());
@@ -149,14 +181,20 @@ pub fn open_settings_uri(uri: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_settings_uri, resolve_app_path};
+    use super::resolve_app_path;
 
     #[test]
     fn app_path_resolution_rejects_paths_and_traversal() {
         assert!(resolve_app_path("").is_none());
         assert!(resolve_app_path("/usr/bin/open").is_none());
         assert!(resolve_app_path("../open").is_none());
+        assert!(resolve_app_path("open\n").is_none());
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::open_settings_uri;
 
     #[test]
     fn settings_uri_requires_the_macos_scheme_and_bounded_input() {

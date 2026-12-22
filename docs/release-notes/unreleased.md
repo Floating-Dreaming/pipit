@@ -43,7 +43,7 @@
 ## 验证
 
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- `cargo test --workspace`：378 项通过。
+- `cargo test --workspace`：386 项通过（Windows；含 macOS 插件程序解析、参数转义与调用构造的单元测试，macOS 专用逻辑已通过 `aarch64-apple-darwin` 目标 Clippy 编译检查）。
 - `scripts/validate-first-party-plugins.ps1`：四个 Windows `.pipitpkg` 在隔离 profile 中完成构建、打包、校验、安装、查询和卸载；覆盖会话名索引、拒绝按会话 ID 查询、超长中文标题、34 MiB 会话，以及 VS Code / IntelliJ IDEA 最近项目夹具。
 - `scripts/validate-first-party-plugins.sh` 与 macOS 打包工作流在 Apple Silicon 上执行同等安装、查询和卸载验证，并检查 PE/Mach-O 目标选择与可执行权限。
 - 安装版 GUI 确认两级 Agent scope、真实会话名显示和稳定切换；自动化未触发真实 Agent、IDE、终端或系统危险动作。

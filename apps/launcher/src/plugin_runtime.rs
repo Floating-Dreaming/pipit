@@ -190,44 +190,63 @@ impl HostSink {
 
 fn launch_plugin_process(request: &ProcessLaunchRequest) -> Result<(), String> {
     let executable = resolve_plugin_program(&request.program)?;
-    let mut invocation = build_process_invocation(&executable, &request.args)?;
     if request.terminal {
-        let terminal = resolve_plugin_program("wt")
-            .or_else(|_| resolve_plugin_program("wt.exe"))
-            .map_err(|_| "Windows Terminal (wt.exe) is unavailable".to_owned())?;
-        let mut command = std::process::Command::new(terminal);
-        if let Some(cwd) = request.working_directory.as_deref() {
-            command.arg("-d").arg(cwd);
-        }
-        command.arg("--").arg(&invocation.program);
-        command.args(&invocation.args);
-        if let Some(raw) = invocation.raw_command_line.take() {
-            append_raw_arg(&mut command, raw)?;
-        }
-        command
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("launch terminal process failed: {e}"))
-    } else {
-        let mut command = std::process::Command::new(&invocation.program);
-        command.args(&invocation.args);
-        if let Some(raw) = invocation.raw_command_line.take() {
-            append_raw_arg(&mut command, raw)?;
-        }
-        if let Some(cwd) = request.working_directory.as_deref() {
-            command.current_dir(cwd);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        command
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("launch process failed: {e}"))
+        return launch_plugin_terminal(&executable, request);
     }
+    let mut invocation = build_process_invocation(&executable, &request.args)?;
+    let mut command = std::process::Command::new(&invocation.program);
+    command.args(&invocation.args);
+    if let Some(raw) = invocation.raw_command_line.take() {
+        append_raw_arg(&mut command, raw)?;
+    }
+    if let Some(cwd) = request.working_directory.as_deref() {
+        command.current_dir(cwd);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("launch process failed: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
+    let invocation = pipit_platform_windows::build_terminal_invocation(
+        executable,
+        &request.args,
+        request.working_directory.as_deref(),
+    )?;
+    std::process::Command::new(&invocation.program)
+        .args(&invocation.args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("launch terminal process failed: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
+    let mut invocation = build_process_invocation(executable, &request.args)?;
+    let terminal = resolve_plugin_program("wt")
+        .or_else(|_| resolve_plugin_program("wt.exe"))
+        .map_err(|_| "Windows Terminal (wt.exe) is unavailable".to_owned())?;
+    let mut command = std::process::Command::new(terminal);
+    if let Some(cwd) = request.working_directory.as_deref() {
+        command.arg("-d").arg(cwd);
+    }
+    command.arg("--").arg(&invocation.program);
+    command.args(&invocation.args);
+    if let Some(raw) = invocation.raw_command_line.take() {
+        append_raw_arg(&mut command, raw)?;
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("launch terminal process failed: {e}"))
 }
 
 fn append_raw_arg(command: &mut std::process::Command, raw: String) -> Result<(), String> {
@@ -250,6 +269,20 @@ struct ProcessInvocation {
     raw_command_line: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+fn build_process_invocation(
+    executable: &Path,
+    args: &[String],
+) -> Result<ProcessInvocation, String> {
+    let invocation = pipit_platform_windows::build_plugin_invocation(executable, args)?;
+    Ok(ProcessInvocation {
+        program: invocation.program,
+        args: invocation.args,
+        raw_command_line: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn build_process_invocation(
     executable: &Path,
     args: &[String],
@@ -303,6 +336,7 @@ fn build_process_invocation(
     ))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn has_cmd_metacharacter(value: &str) -> bool {
     value.chars().any(|ch| {
         matches!(
@@ -312,18 +346,46 @@ fn has_cmd_metacharacter(value: &str) -> bool {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn quote_cmd_token(value: &str) -> String {
     format!("\"{}\"", value)
 }
 
-fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
+fn validate_program_name(program: &str) -> Result<&str, String> {
+    if program.chars().any(char::is_control) {
+        return Err("invalid executable name".to_owned());
+    }
     let trimmed = program.trim();
     if trimmed.is_empty()
+        || trimmed.len() > 128
         || trimmed.contains(['/', '\\', '*', '?', ':', '"', '\0'])
         || trimmed.contains("..")
     {
         return Err("invalid executable name".to_owned());
     }
+    Ok(trimmed)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
+    let trimmed = validate_program_name(program)?;
+    for directory in pipit_platform_windows::plugin_program_search_dirs() {
+        let candidate = directory.join(trimmed);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Some(candidate) = pipit_platform_windows::resolve_app_path(trimmed) {
+        return Ok(candidate);
+    }
+    Err(format!(
+        "program `{program}` was not found on PATH or in macOS Applications"
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
+    let trimmed = validate_program_name(program)?;
     let mut names = vec![trimmed.to_owned()];
     if Path::new(trimmed).extension().is_none() {
         let path_extensions =
@@ -361,6 +423,7 @@ fn resolve_plugin_program(program: &str) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn known_windows_program_candidates(program: &str) -> Vec<PathBuf> {
     let lower = program.to_ascii_lowercase();
     let suffix = if lower.ends_with(".exe") { "" } else { ".exe" };
@@ -1105,6 +1168,7 @@ mod tests {
         assert!(invocation.raw_command_line.is_none());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn script_launch_rejects_shell_metacharacters() {
         let result = build_process_invocation(
@@ -1114,6 +1178,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn powershell_script_arguments_are_passed_as_argv() {
         let invocation = build_process_invocation(
@@ -1130,10 +1195,40 @@ mod tests {
         assert!(invocation.raw_command_line.is_none());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundles_launch_through_open() {
+        let invocation = build_process_invocation(
+            Path::new("/Applications/Visual Studio Code.app"),
+            &[
+                "--reuse-window".to_owned(),
+                "/Users/fixture/project".to_owned(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(invocation.program, PathBuf::from("/usr/bin/open"));
+        assert_eq!(
+            invocation.args,
+            [
+                "-a",
+                "/Applications/Visual Studio Code.app",
+                "--args",
+                "--reuse-window",
+                "/Users/fixture/project"
+            ]
+        );
+        assert!(invocation.raw_command_line.is_none());
+    }
+
     #[test]
     fn program_resolution_rejects_paths_and_parent_traversal() {
         assert!(resolve_plugin_program(r"C:\Windows\System32\cmd.exe").is_err());
         assert!(resolve_plugin_program("..\\cmd").is_err());
         assert!(resolve_plugin_program("").is_err());
+        assert!(resolve_plugin_program("cmd\n").is_err());
+        assert!(resolve_plugin_program("cmd\0").is_err());
+        assert!(resolve_plugin_program("code*").is_err());
+        assert!(resolve_plugin_program(&"a".repeat(129)).is_err());
     }
 }
