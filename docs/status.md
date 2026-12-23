@@ -25,7 +25,7 @@
 
 ## 当前阶段
 
-**Pipit 0.5.1 发布候选已准备（2026-12-23），目标为 Windows 11 x64 与 macOS Apple Silicon 实验性构建双平台发布；版本号、README、发布说明与双平台 `Release package` 链路均已切到该版本。**
+**Pipit 0.5.1 已于 2026-12-23 发布到 GitHub Release（Windows 11 x64 + macOS Apple Silicon 实验性构建；tag `v0.5.1`，release commit `737770c`）。**
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
@@ -44,7 +44,7 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 剪贴板历史默认关闭，在「设置 → 插件 → 剪贴板历史」启用。只记录开启之后的新文本，最多 100 条、总计 512 KiB。默认退出清空。选择加密保存时，密钥保存在登录钥匙串，密文位于用户数据目录的 `clipboard.dat`。输入 `clip` 检索。
 - 输入「窗口管理」进入布局页。未授权时可以切换应用。分屏前先将应用放在固定位置，在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Pipit，再重新打开窗口页。已用独立测试窗口核对左右半屏、左上、右上、居中、最大化、还原。原生最小化与辅助功能按钮在本机的测试窗口都未使窗口最小化，暂未验证成功。
 - 应用图标通过 NSWorkspace 读取。应用扫描时为前 512 项生成图标，超出限制或无法读取时回退文字。文件选择、确认框、系统主题和进程指标已有本地实现。原生包只选择匹配当前 Rust target 的执行文件，不能运行 Windows 的 `plugin.exe`；电源命令及插件 HTTP 仍不支持。
-- 插件 `process_spawn` 在 macOS 可用：程序名先经插件权限白名单，再按 PATH/常见目录与 `/Applications`、`~/Applications` 的 `.app` 解析；带路径参数的 `.app` 启动走 `/usr/bin/open -a <bundle> <path...>`（`-` 开头 flag 经 `--args` 传），无参数桌面模式优先 `.app`，终端模式经 `osascript` 在 Terminal 中执行。基本构建与测试链路已由 macOS arm64 CI run `51216890834` 在 `bbb869d` 上验证全绿；真实 Mac 上的窗口/终端/IDE/辅助功能交互与权限提示仍属实验性，需真机验收。
+- 插件 `process_spawn` 在 macOS 可用：程序名先经插件权限白名单，再按 PATH/常见目录与 `/Applications`、`~/Applications` 的 `.app` 解析；带路径参数的 `.app` 启动走 `/usr/bin/open -a <bundle> <path...>`（`-` 开头 flag 经 `--args` 传），无参数桌面模式优先 `.app`，终端模式经 `osascript` 在 Terminal 中执行。基本构建与测试链路已由 macOS arm64 CI run `51216890834`（`bbb869d`）及正式发布 run `51222873971`（`v0.5.1`）验证全绿；真实 Mac 上的窗口/终端/IDE/辅助功能交互与权限提示仍属实验性，需真机验收。
 - 打包需要 Xcode 的 Swift 编译器。原生自测使用独立粘贴板与临时内存密钥，无需读取通用剪贴板或用户钥匙串。执行 `swiftc crates/platform-macos/swift/*.swift tools/test-macos.swift -o target/mac-checks && target/mac-checks`。
 
 下文记录上游 Windows 状态。
@@ -251,7 +251,8 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 2026-12-23 v0.5.1 双平台发布准备（`2bb91ff`、`6a3b98d`，已合入 main）：
   - `Cargo.toml`、`Cargo.lock`、README 与 `THIRD_PARTY_NOTICES.md` 更新到 0.5.1；`docs/release-notes/unreleased.md` 转为 `docs/release-notes/v0.5.1.md`，已发布的 `v0.5.0.md` 原文保持不变。
   - `Release package` 改为 Windows x64 与 macOS arm64 同 run 构建，并在单一 `publish-release` job 中以 draft → 上传/校验 → 发布顺序创建或更新 Release；macOS 挂载 `Pipit-v0.5.1-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`。README/发布说明补充 macOS 临时签名、未公证与单实例唤醒尚未实现的边界。
-  - 验证：Windows host `cargo fmt --all -- --check`、workspace Clippy、`cargo test --workspace --locked`（389 项）、`aarch64-apple-darwin` workspace Clippy 通过；macOS `Build macOS package` run `51216890834`（`bbb869d`）格式、Clippy、全量测试、构建、校验和与 artifact 上传全绿。发布 tag 运行结果见后续记录。
+  - 验证：Windows host `cargo fmt --all -- --check`、workspace Clippy、`cargo test --workspace --locked`（389 项）、`aarch64-apple-darwin` workspace Clippy 通过；macOS `Build macOS package` run `51216890834`（`bbb869d`）格式、Clippy、全量测试、构建、校验和与 artifact 上传全绿。
+  - 发布完成：`Release package` run `51222873971`（tag `v0.5.1`，commit `737770c`）的 `windows-x64`、`macos-arm64` 与 `publish-release` 全部成功；Release 已非草稿，共 10 项资产，notes 无未替换占位符。Windows 清单 8 项与 macOS ZIP 清单逐项重算一致：`Pipit-v0.5.1-windows-x64.zip`（SHA-256 `f1b35f232eb23c84b9d954ce9daa43a5e07b36d4b67bae52b18a7e8860f82350`）、`Pipit-v0.5.1-macOS-arm64.zip`（`ffc14525a7db3bfb40710e0aa145fd30cd506cda69bd75f7eeddb65ebf35adec`）；两个 ZIP 均检查包含预期应用/二进制、插件包与文档。Release 页面：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.5.1
 - 2026-12-22 审查修复（FIX-01，`d7dd34c`、`9e15f58`、`fab4b0d`、`1603b2f`，main 已合入，未发布）：
   - `tools/build-macos.sh` 不再强制 `RUSTUP_TOOLCHAIN=stable`，沿用已设置的工具链或 rustup default/active（CI 为 1.100.1）。
   - macOS 插件 `process_spawn` 补齐：`crates/platform-macos/src/plugin_launch.rs` 解析 PATH/常见目录与 `/Applications`、`~/Applications` 的 `.app`（含 `IntelliJ IDEA*.app` 有界扫描）；`.app` 项目路径以 `open -a <bundle> <path...>` 文档语义打开、flag 走 `--args`；无参数桌面启动优先 `.app`；终端模式经 `osascript` 在 Terminal 执行。Windows 行为不变。
