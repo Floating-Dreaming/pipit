@@ -1,4 +1,4 @@
-//! Canonical `.pipitpkg` v1 / v2 / v3 manifest schema, parser, validator,
+//! Canonical `.pipitpkg` v1 / v2 / v3 / v4 manifest schema, parser, validator,
 //! template expander, and keyword conflict detector.
 
 use std::collections::{HashMap, HashSet};
@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive::{is_zip_archive, read_package_archive};
+pub use crate::context_action::{ContextActionTargetKind, is_valid_context_action_id};
 use crate::native::NativeTarget;
 
 pub const PACKAGE_EXTENSION: &str = "pipitpkg";
 pub const MAGIC_HEADER_V1: &str = "PIPIT-PLUGIN-V1";
 pub const MAGIC_HEADER_V2: &str = "PIPIT-PLUGIN-V2";
 pub const MAGIC_HEADER_V3: &str = "PIPIT-PLUGIN-V3";
+pub const MAGIC_HEADER_V4: &str = "PIPIT-PLUGIN-V4";
 pub const MAX_PACKAGE_BYTES: usize = 256 * 1024;
 pub const MAX_INSTALLED_PLUGINS: usize = 64;
 pub const MAX_COMMANDS_PER_PLUGIN: usize = 64;
@@ -26,6 +28,7 @@ pub const MAX_PAGE_ITEMS: usize = 64;
 pub const MAX_PAGE_ACTIONS: usize = 6;
 pub const MAX_PAGE_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_TRAY_ITEMS_PER_PLUGIN: usize = 8;
+pub const MAX_CONTEXT_ACTIONS_PER_PLUGIN: usize = 16;
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -288,6 +291,39 @@ pub struct PluginTraySpec {
     pub icon: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextActionPlatform {
+    Windows,
+    Macos,
+}
+
+impl ContextActionPlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows" => Some(Self::Windows),
+            "macos" => Some(Self::Macos),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginContextActionSpec {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub targets: Vec<ContextActionTargetKind>,
+    pub platforms: Vec<ContextActionPlatform>,
+    pub priority: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginSecondaryActionSpec {
     pub id: String,
@@ -381,6 +417,7 @@ pub struct PluginPackage {
     pub scopes: Vec<PluginScopeSpec>,
     pub pages: Vec<PluginPageSpec>,
     pub tray_items: Vec<PluginTraySpec>,
+    pub context_actions: Vec<PluginContextActionSpec>,
     pub icon_png: Option<Vec<u8>>,
     pub wasm_bytes: Option<Vec<u8>>,
     pub native_bytes: Option<Vec<u8>>,
@@ -730,11 +767,19 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         .find(|line| !line.trim().is_empty())
         .ok_or_else(|| "插件包内容为空".to_string())?;
     let header = first_non_empty.trim();
-    if header != MAGIC_HEADER_V1 && header != MAGIC_HEADER_V2 && header != MAGIC_HEADER_V3 {
+    let manifest_version = if header == MAGIC_HEADER_V4 {
+        4
+    } else if header == MAGIC_HEADER_V3 {
+        3
+    } else if header == MAGIC_HEADER_V2 {
+        2
+    } else if header == MAGIC_HEADER_V1 {
+        1
+    } else {
         return Err(format!(
-            "插件包格式头无效，期望 `{MAGIC_HEADER_V3}`、`{MAGIC_HEADER_V2}` 或 `{MAGIC_HEADER_V1}`，实际 `{header}`"
+            "插件包格式头无效，期望 `{MAGIC_HEADER_V4}`、`{MAGIC_HEADER_V3}`、`{MAGIC_HEADER_V2}` 或 `{MAGIC_HEADER_V1}`，实际 `{header}`"
         ));
-    }
+    };
 
     let mut id = None;
     let mut name = None;
@@ -850,6 +895,16 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         icon: Option<String>,
     }
 
+    struct RawContextAction {
+        line_no: usize,
+        id: String,
+        label: Option<String>,
+        command: Option<String>,
+        targets: Option<Vec<ContextActionTargetKind>>,
+        platforms: Option<Vec<ContextActionPlatform>>,
+        priority: Option<u8>,
+    }
+
     enum Section {
         Plugin,
         Permissions,
@@ -862,6 +917,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         PageItem(RawPageItem),
         PageAction(RawPageAction),
         Tray(RawTrayItem),
+        ContextAction(RawContextAction),
     }
 
     struct Collector {
@@ -873,6 +929,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         page_items: Vec<RawPageItem>,
         page_actions: Vec<RawPageAction>,
         tray_items: Vec<RawTrayItem>,
+        context_actions: Vec<RawContextAction>,
     }
 
     impl Collector {
@@ -886,6 +943,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 Section::PageItem(i) => self.page_items.push(i),
                 Section::PageAction(a) => self.page_actions.push(a),
                 Section::Tray(t) => self.tray_items.push(t),
+                Section::ContextAction(a) => self.context_actions.push(a),
                 Section::Plugin | Section::Permissions | Section::Theme => {}
             }
         }
@@ -901,6 +959,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         page_items: Vec::new(),
         page_actions: Vec::new(),
         tray_items: Vec::new(),
+        context_actions: Vec::new(),
     };
     let mut section = Section::Plugin;
 
@@ -1096,6 +1155,47 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 action_value: None,
                 default_enabled: true,
                 icon: None,
+            });
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("[context_action.")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            col.flush(section);
+            if manifest_version < 4 {
+                return Err(format!(
+                    "第 {line_no} 行: `context_action` 节 `[context_action.{rest}]` 需要 `{MAGIC_HEADER_V4}` 清单头（实际 `{header}`）"
+                ));
+            }
+            let action_id = rest.trim();
+            if !is_valid_context_action_id(action_id) {
+                return Err(format!(
+                    "第 {line_no} 行: `context_action` ID `{action_id}` 非法（需为 1-48 位小写字母/数字/`.`/`-`/`_`）"
+                ));
+            }
+            if col
+                .context_actions
+                .iter()
+                .any(|existing| existing.id == action_id)
+            {
+                return Err(format!(
+                    "第 {line_no} 行: 重复的 `context_action` ID `{action_id}`"
+                ));
+            }
+            if col.context_actions.len() >= MAX_CONTEXT_ACTIONS_PER_PLUGIN {
+                return Err(format!(
+                    "第 {line_no} 行: `context_action` 数量超过上限 ({MAX_CONTEXT_ACTIONS_PER_PLUGIN})"
+                ));
+            }
+            section = Section::ContextAction(RawContextAction {
+                line_no,
+                id: action_id.to_owned(),
+                label: None,
+                command: None,
+                targets: None,
+                platforms: None,
+                priority: None,
             });
             continue;
         }
@@ -1560,6 +1660,80 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                     return Err(format!("第 {line_no} 行: 未知托盘项字段 `{other}`"));
                 }
             },
+            Section::ContextAction(act) => {
+                let duplicate = |field: &str| {
+                    format!(
+                        "第 {line_no} 行: context_action `{}` 重复字段 `{field}`",
+                        act.id
+                    )
+                };
+                match key {
+                    "label" => {
+                        if act.label.is_some() {
+                            return Err(duplicate("label"));
+                        }
+                        let raw_label = unescape_value(val);
+                        if raw_label.chars().any(char::is_control) {
+                            return Err(format!(
+                                "第 {line_no} 行: context_action `{}` 的 `label` 不能包含控制字符",
+                                act.id
+                            ));
+                        }
+                        let label = raw_label.trim();
+                        if label.is_empty() {
+                            return Err(format!(
+                                "第 {line_no} 行: context_action `{}` 的 `label` 不能为空",
+                                act.id
+                            ));
+                        }
+                        if label.chars().count() > 64 {
+                            return Err(format!(
+                                "第 {line_no} 行: context_action `{}` 的 `label` 不能超过 64 个字符",
+                                act.id
+                            ));
+                        }
+                        act.label = Some(label.to_owned());
+                    }
+                    "command" => {
+                        if act.command.is_some() {
+                            return Err(duplicate("command"));
+                        }
+                        let command = val.trim();
+                        if !is_valid_command_id(command) {
+                            return Err(format!(
+                                "第 {line_no} 行: context_action `{}` 的 `command` `{command}` 非法（需为合法 command ID）",
+                                act.id
+                            ));
+                        }
+                        act.command = Some(command.to_owned());
+                    }
+                    "targets" => {
+                        if act.targets.is_some() {
+                            return Err(duplicate("targets"));
+                        }
+                        let targets = parse_context_targets(line_no, &act.id, val)?;
+                        act.targets = Some(targets);
+                    }
+                    "platforms" => {
+                        if act.platforms.is_some() {
+                            return Err(duplicate("platforms"));
+                        }
+                        let platforms = parse_context_platforms(line_no, &act.id, val)?;
+                        act.platforms = Some(platforms);
+                    }
+                    "priority" => {
+                        if act.priority.is_some() {
+                            return Err(duplicate("priority"));
+                        }
+                        act.priority = Some(parse_context_priority(line_no, &act.id, val)?);
+                    }
+                    other => {
+                        return Err(format!(
+                            "第 {line_no} 行: 未知 `context_action` 字段 `{other}`"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1616,7 +1790,8 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
     let has_features = !col.commands.is_empty()
         || !col.scopes.is_empty()
         || !col.pages.is_empty()
-        || !col.tray_items.is_empty();
+        || !col.tray_items.is_empty()
+        || !col.context_actions.is_empty();
     let inferred_kind = match (theme.is_some(), has_features) {
         (true, true) => PluginKind::Hybrid,
         (true, false) => PluginKind::Theme,
@@ -2097,6 +2272,48 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         });
     }
 
+    let mut context_actions = Vec::with_capacity(col.context_actions.len());
+    for raw in col.context_actions {
+        if !matches!(runtime, PluginRuntime::Native | PluginRuntime::Wasm) {
+            return Err(format!(
+                "第 {} 行: context_action `{}` 仅允许 `runtime = native` 或 `runtime = wasm` 插件（当前为 `{}`）",
+                raw.line_no,
+                raw.id,
+                runtime.label()
+            ));
+        }
+        let label = raw.label.ok_or_else(|| {
+            format!(
+                "第 {} 行: context_action `{}` 缺少 `label`",
+                raw.line_no, raw.id
+            )
+        })?;
+        let command = raw.command.ok_or_else(|| {
+            format!(
+                "第 {} 行: context_action `{}` 缺少 `command`",
+                raw.line_no, raw.id
+            )
+        })?;
+        let targets = raw.targets.ok_or_else(|| {
+            format!(
+                "第 {} 行: context_action `{}` 缺少 `targets`",
+                raw.line_no, raw.id
+            )
+        })?;
+        let platforms = raw
+            .platforms
+            .unwrap_or_else(|| vec![ContextActionPlatform::Windows, ContextActionPlatform::Macos]);
+        let priority = raw.priority.unwrap_or(50);
+        context_actions.push(PluginContextActionSpec {
+            id: raw.id,
+            label,
+            command,
+            targets,
+            platforms,
+            priority,
+        });
+    }
+
     Ok(PluginPackage {
         id,
         name,
@@ -2114,6 +2331,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         scopes,
         pages,
         tray_items,
+        context_actions,
         icon_png: None,
         wasm_bytes: None,
         native_bytes: None,
@@ -2204,6 +2422,85 @@ fn validate_action(
         }
         _ => unreachable!(),
     }
+}
+
+fn parse_context_targets(
+    line_no: usize,
+    action_id: &str,
+    raw: &str,
+) -> Result<Vec<ContextActionTargetKind>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "第 {line_no} 行: context_action `{action_id}` 的 `targets` 不能为空（需为 file / folder 的非空子集）"
+        ));
+    }
+    let mut targets = Vec::new();
+    for value in raw.split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `targets` 包含空项"
+            ));
+        }
+        let Some(target) = ContextActionTargetKind::parse(value) else {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `targets` 不支持 `{value}`（仅支持 file / folder）"
+            ));
+        };
+        if targets.contains(&target) {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `targets` 包含重复目标 `{value}`"
+            ));
+        }
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+fn parse_context_platforms(
+    line_no: usize,
+    action_id: &str,
+    raw: &str,
+) -> Result<Vec<ContextActionPlatform>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "第 {line_no} 行: context_action `{action_id}` 的 `platforms` 不能为空（需为 windows / macos 的非空子集）"
+        ));
+    }
+    let mut platforms = Vec::new();
+    for value in raw.split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `platforms` 包含空项"
+            ));
+        }
+        let Some(platform) = ContextActionPlatform::parse(value) else {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `platforms` 不支持 `{value}`（仅支持 windows / macos）"
+            ));
+        };
+        if platforms.contains(&platform) {
+            return Err(format!(
+                "第 {line_no} 行: context_action `{action_id}` 的 `platforms` 包含重复平台 `{value}`"
+            ));
+        }
+        platforms.push(platform);
+    }
+    Ok(platforms)
+}
+
+fn parse_context_priority(line_no: usize, action_id: &str, raw: &str) -> Result<u8, String> {
+    let invalid =
+        || format!("第 {line_no} 行: context_action `{action_id}` 的 `priority` 需为 0-100 的整数");
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let priority = raw.parse::<u16>().map_err(|_| invalid())?;
+    if priority > 100 {
+        return Err(invalid());
+    }
+    Ok(priority as u8)
 }
 
 fn parse_permission_values(
@@ -2726,5 +3023,359 @@ action = plugin_command
 value = run
 ";
         assert!(parse_package(decl_wasm_cmd).is_err());
+    }
+
+    fn v4_context_manifest(runtime: &str, sections: &str) -> String {
+        format!(
+            "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.context\nname = Context Workbench\nversion = 1.0.0\nruntime = {runtime}\n\n{sections}\n"
+        )
+    }
+
+    fn assert_context_error(manifest: &str, fragments: &[&str]) {
+        let error = parse_package(manifest).expect_err("context manifest should be rejected");
+        for fragment in fragments {
+            assert!(
+                error.contains(fragment),
+                "expected {fragment:?} in error {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_v4_context_actions_and_retains_v3_capabilities() {
+        let manifest = "\
+PIPIT-PLUGIN-V4
+[plugin]
+id = com.example.v4
+name = V4 Context
+version = 1.0.0
+host_api = ^1
+runtime = native
+
+[permissions]
+storage = true
+
+[setting.mode]
+label = Mode
+type = select
+options = one, two
+default = two
+
+[command.ping]
+title = Ping
+keywords = ping
+action = copy_text
+value = pong
+
+[page.home]
+title = Home
+body = Hello
+
+[tray.quick]
+title = Quick
+action = copy_text
+value = copied
+default_enabled = false
+
+[context_action.open_editor]
+label = Open in \"Editor\"
+command = open
+targets = file, folder
+platforms = windows, macos
+priority = 80
+
+[context_action.copy_path]
+label = Copy Path
+command = copy_path
+targets = folder
+
+[context_action.reveal_mac]
+label = Reveal in Finder
+command = reveal
+targets = file
+platforms = macos
+priority = 0
+
+[context_action.max_priority]
+label = Max
+command = max_handler
+targets = file, folder
+platforms = macos, windows
+priority = 100
+";
+        let pkg = parse_package(manifest).expect("valid v4 manifest");
+        assert_eq!(pkg.runtime, PluginRuntime::Native);
+        assert_eq!(pkg.settings.len(), 1);
+        assert_eq!(pkg.commands.len(), 1);
+        assert_eq!(pkg.pages.len(), 1);
+        assert_eq!(pkg.tray_items.len(), 1);
+        assert!(pkg.permissions.storage);
+        assert!(!pkg.permissions.notify);
+        assert_eq!(pkg.context_actions.len(), 4);
+
+        let open = &pkg.context_actions[0];
+        assert_eq!(open.id, "open_editor");
+        assert_eq!(open.label, "Open in \"Editor\"");
+        assert_eq!(open.command, "open");
+        assert_eq!(
+            open.targets,
+            [
+                ContextActionTargetKind::File,
+                ContextActionTargetKind::Folder
+            ]
+        );
+        assert_eq!(
+            open.platforms,
+            [ContextActionPlatform::Windows, ContextActionPlatform::Macos]
+        );
+        assert_eq!(open.priority, 80);
+
+        let copy = &pkg.context_actions[1];
+        assert_eq!(copy.label, "Copy Path");
+        assert_eq!(copy.targets, [ContextActionTargetKind::Folder]);
+        assert_eq!(
+            copy.platforms,
+            [ContextActionPlatform::Windows, ContextActionPlatform::Macos]
+        );
+        assert_eq!(copy.priority, 50);
+
+        let mac = &pkg.context_actions[2];
+        assert_eq!(mac.platforms, [ContextActionPlatform::Macos]);
+        assert_eq!(mac.priority, 0);
+
+        let max = &pkg.context_actions[3];
+        assert_eq!(
+            max.platforms,
+            [ContextActionPlatform::Macos, ContextActionPlatform::Windows]
+        );
+        assert_eq!(max.priority, 100);
+        assert_eq!(ContextActionPlatform::Windows.as_str(), "windows");
+        assert_eq!(ContextActionPlatform::Macos.as_str(), "macos");
+    }
+
+    #[test]
+    fn older_and_v4_manifests_without_context_actions_report_empty_list() {
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let manifest = format!(
+                "{header}\n[plugin]\nid = com.example.empty\nname = Empty\nversion = 1.0.0\nruntime = native\n"
+            );
+            let pkg = parse_package(&manifest).expect("header should parse");
+            assert!(pkg.context_actions.is_empty(), "{header}");
+        }
+    }
+
+    #[test]
+    fn older_manifests_reject_context_action_sections() {
+        for header in [MAGIC_HEADER_V1, MAGIC_HEADER_V2, MAGIC_HEADER_V3] {
+            let manifest = format!(
+                "{header}\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = native\n\n[context_action.open]\nlabel = Open\ncommand = open\ntargets = file\n"
+            );
+            let error = parse_package(&manifest).expect_err("v1-v3 must reject context actions");
+            assert!(error.contains("第 8 行"), "{error}");
+            assert!(error.contains("context_action"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V4), "{error}");
+        }
+    }
+
+    #[test]
+    fn v4_context_actions_require_native_or_wasm_runtime() {
+        let section = "[context_action.open]\nlabel = Open\ncommand = open\ntargets = file";
+        for runtime in ["native", "wasm"] {
+            let pkg = parse_package(&v4_context_manifest(runtime, section))
+                .expect("native and wasm may declare context actions");
+            assert_eq!(pkg.context_actions.len(), 1);
+            assert!(pkg.permissions.is_empty());
+        }
+        for runtime in ["declarative", "unknown"] {
+            let manifest = v4_context_manifest(runtime, section);
+            if runtime == "unknown" {
+                assert!(parse_package(&manifest).is_err());
+                continue;
+            }
+            assert_context_error(
+                &manifest,
+                &["第 8 行", "context_action", "open", "runtime = native"],
+            );
+        }
+    }
+
+    #[test]
+    fn v4_context_action_reports_missing_and_invalid_fields_with_line() {
+        let missing_label = "[context_action.open]\ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", missing_label),
+            &["第 8 行", "context_action", "open", "缺少 `label`"],
+        );
+        let missing_command = "[context_action.open]\nlabel = Open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", missing_command),
+            &["第 8 行", "context_action", "open", "缺少 `command`"],
+        );
+        let missing_targets = "[context_action.open]\nlabel = Open\ncommand = open";
+        assert_context_error(
+            &v4_context_manifest("native", missing_targets),
+            &["第 8 行", "context_action", "open", "缺少 `targets`"],
+        );
+
+        let empty_label = "[context_action.open]\nlabel =\ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", empty_label),
+            &["第 9 行", "open", "`label`", "不能为空"],
+        );
+        let spaced_label = "[context_action.open]\nlabel =    \ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", spaced_label),
+            &["第 9 行", "open", "`label`", "不能为空"],
+        );
+        let long_label = format!(
+            "[context_action.open]\nlabel = {}\ncommand = open\ntargets = file",
+            "a".repeat(65)
+        );
+        assert_context_error(
+            &v4_context_manifest("native", &long_label),
+            &["第 9 行", "open", "`label`", "64"],
+        );
+        let control_label =
+            "[context_action.open]\nlabel = bad\\nlabel\ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", control_label),
+            &["第 9 行", "open", "`label`", "控制字符"],
+        );
+
+        let bad_command =
+            "[context_action.open]\nlabel = Open\ncommand = Bad Command\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", bad_command),
+            &["第 10 行", "open", "`command`", "非法"],
+        );
+        let empty_command = "[context_action.open]\nlabel = Open\ncommand =\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", empty_command),
+            &["第 10 行", "open", "`command`", "非法"],
+        );
+
+        let unknown =
+            "[context_action.open]\nlabel = Open\ncommand = open\ntargets = file\ncolor = blue";
+        assert_context_error(
+            &v4_context_manifest("native", unknown),
+            &["第 12 行", "未知 `context_action` 字段", "color"],
+        );
+        let duplicate =
+            "[context_action.open]\nlabel = One\nlabel = Two\ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", duplicate),
+            &["第 10 行", "open", "重复字段 `label`"],
+        );
+        let duplicate_priority = "[context_action.open]\nlabel = One\ncommand = open\ntargets = file\npriority = 1\npriority = 2";
+        assert_context_error(
+            &v4_context_manifest("native", duplicate_priority),
+            &["第 13 行", "open", "重复字段 `priority`"],
+        );
+    }
+
+    #[test]
+    fn v4_context_action_validates_targets_platforms_priority_and_ids() {
+        let base = "[context_action.open]\nlabel = Open\ncommand = open\n";
+        for targets in [
+            "targets =",
+            "targets = file,",
+            "targets = file, dir",
+            "targets = file, FILE",
+        ] {
+            let section = format!("{base}{targets}");
+            assert_context_error(
+                &v4_context_manifest("native", &section),
+                &["第 11 行", "open", "`targets`"],
+            );
+        }
+        for platforms in [
+            "targets = file\nplatforms =",
+            "targets = file\nplatforms = linux",
+            "targets = file\nplatforms = windows, WINDOWS",
+        ] {
+            let section = format!("{base}{platforms}");
+            assert_context_error(
+                &v4_context_manifest("native", &section),
+                &["第 12 行", "open", "`platforms`"],
+            );
+        }
+        for priority in [
+            "priority = 101",
+            "priority = -1",
+            "priority = high",
+            "priority = 5.5",
+        ] {
+            let section = format!("{base}targets = file\n{priority}");
+            assert_context_error(
+                &v4_context_manifest("native", &section),
+                &["第 12 行", "open", "`priority`", "0-100"],
+            );
+        }
+
+        for id in ["Bad", "bad id", "bad/id"] {
+            let section =
+                format!("[context_action.{id}]\nlabel = Open\ncommand = open\ntargets = file");
+            assert_context_error(
+                &v4_context_manifest("native", &section),
+                &["第 8 行", "`context_action` ID", "非法"],
+            );
+        }
+        let duplicate_section = "[context_action.open]\nlabel = One\ncommand = open\ntargets = file\n\n[context_action.open]\nlabel = Two\ncommand = open\ntargets = file";
+        assert_context_error(
+            &v4_context_manifest("native", duplicate_section),
+            &["第 13 行", "重复的 `context_action` ID", "open"],
+        );
+    }
+
+    #[test]
+    fn v4_context_action_limit_is_sixteen() {
+        let sections = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    format!(
+                        "[context_action.a{index}]\nlabel = Action {index}\ncommand = run\ntargets = file"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let manifest = v4_context_manifest("native", &sections(16));
+        let pkg = parse_package(&manifest).expect("16 context actions are allowed");
+        assert_eq!(pkg.context_actions.len(), 16);
+
+        let manifest = v4_context_manifest("native", &sections(17));
+        assert_context_error(&manifest, &["第 88 行", "context_action", "超过上限 (16)"]);
+    }
+
+    #[test]
+    fn v4_context_action_parses_from_text_and_zip_bytes() {
+        let manifest = v4_context_manifest(
+            "native",
+            "[context_action.open]\nlabel = Open\ncommand = open\ntargets = file, folder",
+        );
+        let text = parse_package_bytes(manifest.as_bytes()).expect("v4 text package");
+        assert!(!text.is_archive);
+        assert_eq!(text.package.context_actions.len(), 1);
+        assert_eq!(text.package.context_actions[0].command, "open");
+
+        let zip = create_stored_zip(&[
+            ("manifest.pipit", manifest.as_bytes()),
+            ("native/x86_64-pc-windows-gnu/plugin.exe", b"MZ\0\0"),
+            (
+                "native/aarch64-apple-darwin/plugin",
+                b"\xcf\xfa\xed\xfe\0\0\0\0",
+            ),
+            ("native/x86_64-unknown-linux-gnu/plugin", b"\x7fELF\0\0\0\0"),
+        ]);
+        let bundle = parse_package_bytes(&zip).expect("v4 zip package");
+        assert!(bundle.is_archive);
+        assert_eq!(bundle.package.context_actions.len(), 1);
+        assert_eq!(bundle.package.context_actions[0].id, "open");
+        assert_eq!(bundle.raw_manifest, manifest);
     }
 }

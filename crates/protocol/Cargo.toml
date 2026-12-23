@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "UI-agnostic, platform-independent contracts and plugin manifest v3 for Pipit"
+description = "UI-agnostic, platform-independent contracts and plugin manifests v1-v4 for Pipit"
 
 [lib]
 name = "pipit_protocol"
