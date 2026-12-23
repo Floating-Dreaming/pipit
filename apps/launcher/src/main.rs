@@ -6,6 +6,7 @@ mod benchmark;
 mod cli;
 mod commands;
 mod content_search;
+mod context_actions;
 mod demo_data;
 mod file_index;
 pub use pipit_catalog::frecency;
@@ -50,6 +51,10 @@ use commands::{
     Action, AppEntry, Catalog, ClipboardEntry, FileEntry, ProcessEntry, SearchResult, WindowEntry,
     WindowLayout,
 };
+use context_actions::{
+    ActionPagePlan, CONTEXT_ACTION_STALE_MESSAGE, ContextActionChoice, ContextActionSnapshot,
+    HostContextTarget,
+};
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use pipit_platform_windows::{GlobalHotkey, GlobalHotkeySet, HotkeySpec};
@@ -89,6 +94,7 @@ struct AppState {
     visible_sub_scope_ids: Vec<String>,
     more_scopes: HashMap<u64, String>,
     action_options: Vec<ActionOption>,
+    action_panel: Option<ActionPanelState>,
     query: String,
     active_tool: Option<ToolQueryContext>,
     selected_key: Option<u64>,
@@ -181,6 +187,17 @@ struct ActionOption {
 enum ActionKind {
     Primary(Action),
     Secondary(Action),
+    Context(Box<ContextActionSnapshot>),
+    PageNext,
+    PageBack,
+}
+
+#[derive(Clone)]
+struct ActionPanelState {
+    result_key: u64,
+    target: Option<HostContextTarget>,
+    all_options: Vec<ActionOption>,
+    page: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -464,6 +481,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         visible_sub_scope_ids: Vec::new(),
         more_scopes: HashMap::new(),
         action_options: Vec::new(),
+        action_panel: None,
         query: initial_query,
         active_tool: None,
         selected_key: initial_selection,
@@ -1004,6 +1022,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
 
             state.query = text.clone();
+            clear_action_panel(&mut state);
             if let Some(prefix) = state
                 .active_tool
                 .as_ref()
@@ -1162,7 +1181,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
         }
         UiEvent::RowSelected(key) => {
-            state.borrow_mut().selected_key = Some(key);
+            let mut state_ref = state.borrow_mut();
+            state_ref.selected_key = Some(key);
+            clear_action_panel(&mut state_ref);
         }
         UiEvent::RowActivated(key) => {
             let Some(view) = weak_view.upgrade() else {
@@ -1171,6 +1192,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let browse_target = {
                 let mut state = state.borrow_mut();
                 state.selected_key = Some(key);
+                clear_action_panel(&mut state);
                 state.more_scopes.get(&key).cloned()
             };
             if let Some(scope_key) = browse_target {
@@ -1311,36 +1333,68 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let options = {
-                let state = state.borrow();
-                state
-                    .selected_key
-                    .and_then(|key| {
-                        state
-                            .current_results
-                            .iter()
-                            .find(|result| result.item.id == key)
-                    })
-                    .map(action_options_for)
-                    .unwrap_or_default()
+            let prepared = {
+                let state_ref = state.borrow();
+                state_ref.selected_key.and_then(|key| {
+                    let result = state_ref
+                        .current_results
+                        .iter()
+                        .find(|result| result.item.id == key)?;
+                    let (target, context_choices) =
+                        collect_context_choices_for_state(&state_ref, result);
+                    let all_options = action_options_for_panel(result, &context_choices);
+                    let (page_options, plan) = paginated_action_options(&all_options, 0);
+                    Some((key, target, all_options, page_options, plan.page))
+                })
             };
-            if options.is_empty() {
+            let Some((key, target, all_options, page_options, page)) = prepared else {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    clear_action_panel(&mut state_ref);
+                }
+                view.set_status("当前条目没有可用操作");
+                view.request_redraw();
+                return;
+            };
+            if page_options.is_empty() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    clear_action_panel(&mut state_ref);
+                }
                 view.set_status("当前条目没有可用操作");
                 view.request_redraw();
                 return;
             }
-            let ui_actions = options.iter().map(|option| option.ui.clone()).collect();
-            state.borrow_mut().action_options = options;
+            let ui_actions = page_options
+                .iter()
+                .map(|option| option.ui.clone())
+                .collect();
+            {
+                let mut state_ref = state.borrow_mut();
+                state_ref.action_options = page_options;
+                state_ref.action_panel = Some(ActionPanelState {
+                    result_key: key,
+                    target,
+                    all_options,
+                    page,
+                });
+            }
             if view.set_actions(ui_actions) {
                 view.set_status("操作 · ↑↓ 选择 · Enter 执行 · Esc 返回");
                 view.request_redraw();
+            } else {
+                let mut state_ref = state.borrow_mut();
+                clear_action_panel(&mut state_ref);
             }
         }
         UiEvent::ActionsDismissed => {
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            state.borrow_mut().action_options.clear();
+            {
+                let mut state_ref = state.borrow_mut();
+                clear_action_panel(&mut state_ref);
+            }
             let hint = status_for_state(&state.borrow());
             view.set_status(&hint);
             view.request_redraw();
@@ -1350,18 +1404,43 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let option = { state.borrow_mut().action_options.get(index).cloned() };
+            let option = { state.borrow().action_options.get(index).cloned() };
             let Some(option) = option else {
                 return;
             };
+            if matches!(&option.kind, ActionKind::PageNext | ActionKind::PageBack) {
+                let delta = if matches!(&option.kind, ActionKind::PageNext) {
+                    1
+                } else {
+                    -1
+                };
+                if apply_action_panel_page(&view, state, delta) {
+                    return;
+                }
+                {
+                    let mut state_ref = state.borrow_mut();
+                    clear_action_panel(&mut state_ref);
+                }
+                view.close_actions();
+                view.set_status(CONTEXT_ACTION_STALE_MESSAGE);
+                view.request_redraw();
+                return;
+            }
+            if let ActionKind::Context(snapshot) = &option.kind {
+                execute_context_action(snapshot, &view, state);
+                return;
+            }
             view.close_actions();
             {
-                let mut state = state.borrow_mut();
-                state.action_options.clear();
+                let mut state_ref = state.borrow_mut();
+                clear_action_panel(&mut state_ref);
             }
             let (key, hint) = {
-                let state = state.borrow();
-                (state.selected_key.unwrap_or(0), status_for_state(&state))
+                let state_ref = state.borrow();
+                (
+                    state_ref.selected_key.unwrap_or(0),
+                    status_for_state(&state_ref),
+                )
             };
             view.set_status(&hint);
             match option.kind {
@@ -1369,6 +1448,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 ActionKind::Secondary(action) => {
                     execute_secondary_action(action, &view, state, key)
                 }
+                ActionKind::Context(_) | ActionKind::PageNext | ActionKind::PageBack => {}
             }
         }
         UiEvent::ClipboardCaptured(text) => {
@@ -1417,6 +1497,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let selected = demo_data::selected_key(&rows, state_ref.selected_key);
                 state_ref.selected_key = selected;
                 state_ref.current_results = results;
+                clear_action_panel(&mut state_ref);
                 if let Some(ActivePage::Clipboard {
                     status: page_status,
                     ..
@@ -1632,6 +1713,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     })
                     .collect::<Vec<_>>();
                 state_ref.content_hit_count = hit_count;
+                clear_action_panel(&mut state_ref);
                 state_ref.content_hits = content_results.clone();
                 let needle = explicit_content
                     .clone()
@@ -1799,8 +1881,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         UiEvent::LauncherHidden => {
             let mut state_ref = state.borrow_mut();
             state_ref.content_cancel.store(true, Ordering::Relaxed);
-            state_ref.action_options.clear();
-            state_ref.action_options.shrink_to_fit();
+            clear_action_panel(&mut state_ref);
             state_ref.plugin_service.reap_idle();
             let windows_page_open =
                 matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
@@ -3194,7 +3275,7 @@ fn action_option(
     }
 }
 
-fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
+fn host_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
     let item = &result.item;
     let mut options = Vec::new();
     match &result.action {
@@ -3489,17 +3570,117 @@ fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
             ActionKind::Primary(Action::CopyText(item.title.clone())),
         ));
     }
-    for (label, sec_action) in &result.secondary_actions {
+    options
+}
+
+fn context_action_option(choice: &ContextActionChoice) -> ActionOption {
+    let snapshot = choice.snapshot.clone();
+    ActionOption {
+        ui: UiAction {
+            title: snapshot.action.label.clone(),
+            subtitle: snapshot.plugin_name.clone(),
+            icon_text: choice.icon_text.clone(),
+            icon_kind: choice.icon_kind.clone(),
+            accent: choice.accent,
+        },
+        kind: ActionKind::Context(Box::new(snapshot)),
+    }
+}
+
+fn secondary_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
+    result
+        .secondary_actions
+        .iter()
+        .map(|(label, sec_action)| {
+            action_option(
+                label,
+                "插件辅助动作",
+                "插",
+                4,
+                ActionKind::Primary(sec_action.clone()),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
+    let mut options = host_action_options_for(result);
+    options.extend(secondary_action_options_for(result));
+    options
+}
+
+/// Fixed action-panel order: host actions (including copy title), then plugin
+/// context actions, then the result's existing secondary actions.
+fn action_options_for_panel(
+    result: &SearchResult,
+    context_choices: &[ContextActionChoice],
+) -> Vec<ActionOption> {
+    let mut options = host_action_options_for(result);
+    options.extend(context_choices.iter().map(context_action_option));
+    options.extend(secondary_action_options_for(result));
+    options
+}
+
+fn paginated_action_options(
+    all_options: &[ActionOption],
+    requested_page: usize,
+) -> (Vec<ActionOption>, ActionPagePlan) {
+    let plan = context_actions::action_page_plan(all_options.len(), requested_page);
+    let mut options = all_options[plan.start..plan.end].to_vec();
+    if plan.remaining > 0 {
         options.push(action_option(
-            label,
-            "插件辅助动作",
-            "插",
+            &format!("更多操作（{}）…", plan.remaining),
+            "下一页",
+            "更",
             4,
-            ActionKind::Primary(sec_action.clone()),
+            ActionKind::PageNext,
         ));
     }
-    options.truncate(9);
-    options
+    if plan.has_previous {
+        options.push(action_option(
+            "返回",
+            "上一页",
+            "返",
+            1,
+            ActionKind::PageBack,
+        ));
+    }
+    (options, plan)
+}
+
+fn host_context_target_for_state(
+    state: &AppState,
+    result: &SearchResult,
+) -> Option<HostContextTarget> {
+    if result.plugin_id.is_some() {
+        return None;
+    }
+    match &state.backend {
+        SearchBackend::Commands(catalog) => catalog.host_context_target_for(result),
+        SearchBackend::Demo(_) => None,
+    }
+}
+
+fn collect_context_choices_for_state(
+    state: &AppState,
+    result: &SearchResult,
+) -> (Option<HostContextTarget>, Vec<ContextActionChoice>) {
+    let target = host_context_target_for_state(state, result)
+        .filter(|target| target.result_key == result.item.id);
+    let choices = match &target {
+        Some(target) => {
+            context_actions::collect_context_actions_for_host(target, &state.installed_plugins)
+        }
+        None => Vec::new(),
+    };
+    (target, choices)
+}
+
+fn clear_action_panel(state: &mut AppState) {
+    state.action_options.clear();
+    state.action_options.shrink_to_fit();
+    state.action_panel = None;
 }
 
 fn page_action(
@@ -5654,6 +5835,7 @@ fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
     state_ref.last_theme_key.clear();
     state_ref.installed_plugins = installed;
     state_ref.plugin_settings_cache = cache;
+    clear_action_panel(&mut state_ref);
 }
 
 fn open_plugin_page(
@@ -5717,8 +5899,7 @@ fn open_plugin_page(
 fn release_idle_caches(state: &Rc<RefCell<AppState>>) {
     let mut state_ref = state.borrow_mut();
     state_ref.content_cancel.store(true, Ordering::Relaxed);
-    state_ref.action_options.clear();
-    state_ref.action_options.shrink_to_fit();
+    clear_action_panel(&mut state_ref);
     let windows_page_open = matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
     if session::should_clear_volatile_on_hide(windows_page_open)
         && let SearchBackend::Commands(catalog) = &mut state_ref.backend
@@ -6189,6 +6370,114 @@ fn queue_plugin_command(
     view.set_status("插件正在执行…");
 }
 
+fn apply_action_panel_page(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    delta: isize,
+) -> bool {
+    let requested_page = {
+        let state_ref = state.borrow();
+        let Some(panel) = state_ref.action_panel.as_ref() else {
+            return false;
+        };
+        if state_ref.selected_key != Some(panel.result_key) {
+            return false;
+        }
+        let current_target = state_ref
+            .current_results
+            .iter()
+            .find(|result| result.item.id == panel.result_key)
+            .and_then(|result| host_context_target_for_state(&state_ref, result));
+        if panel.target != current_target {
+            return false;
+        }
+        if delta < 0 {
+            panel.page.saturating_sub(1)
+        } else {
+            panel.page.saturating_add(1)
+        }
+    };
+    let (page_options, plan) = {
+        let state_ref = state.borrow();
+        let Some(panel) = state_ref.action_panel.as_ref() else {
+            return false;
+        };
+        paginated_action_options(&panel.all_options, requested_page)
+    };
+    let ui_actions = page_options
+        .iter()
+        .map(|option| option.ui.clone())
+        .collect::<Vec<_>>();
+    {
+        let mut state_ref = state.borrow_mut();
+        let Some(panel) = state_ref.action_panel.as_mut() else {
+            return false;
+        };
+        panel.page = plan.page;
+        state_ref.action_options = page_options;
+    }
+    if view.set_actions(ui_actions) {
+        view.set_status("操作 · ↑↓ 选择 · Enter 执行 · Esc 返回");
+        view.request_redraw();
+        true
+    } else {
+        false
+    }
+}
+
+fn execute_context_action(
+    snapshot: &ContextActionSnapshot,
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+) {
+    let prepared = {
+        let state_ref = state.borrow();
+        let current_key = state_ref.selected_key;
+        let current_target = current_key
+            .and_then(|key| {
+                state_ref
+                    .current_results
+                    .iter()
+                    .find(|result| result.item.id == key)
+            })
+            .and_then(|result| host_context_target_for_state(&state_ref, result));
+        context_actions::validate_context_action_snapshot(
+            snapshot,
+            current_key,
+            current_target.as_ref(),
+            &state_ref.installed_plugins,
+            context_actions::current_context_platform(),
+        )
+        .and_then(|plugin| {
+            context_actions::build_context_action_argument(snapshot)
+                .map(|argument| (plugin, argument))
+        })
+    };
+    view.close_actions();
+    {
+        let mut state_ref = state.borrow_mut();
+        clear_action_panel(&mut state_ref);
+    }
+    match prepared {
+        Ok((plugin, argument)) => {
+            {
+                let state_ref = state.borrow();
+                state_ref.plugin_service.execute(
+                    Arc::new(plugin),
+                    state_ref.plugin_settings_cache.clone(),
+                    snapshot.command.clone(),
+                    argument,
+                );
+            }
+            view.set_status("插件正在执行…");
+        }
+        Err(_) => {
+            view.set_status(CONTEXT_ACTION_STALE_MESSAGE);
+        }
+    }
+    view.request_redraw();
+}
+
 fn apply_plugin_action_outcome(
     view: &LauncherWindow,
     res: pipit_protocol::rpc::DynamicActionOutcome,
@@ -6464,6 +6753,7 @@ fn refresh_current_view_cached(
 ) {
     let (rows, selected, hint, primary_chips, sub_chips, active_label, scope_placeholder) = {
         let mut state = state.borrow_mut();
+        clear_action_panel(&mut state);
         let query = state.query.clone();
         let resolved = if state.active_tool.is_some() {
             scopes::ResolvedQuery {
@@ -7448,12 +7738,19 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, accept_plugin_query_result, action_options_for, push_clipboard_entry,
-        search_history_rows, tool_prefix_label,
+        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, accept_plugin_query_result, action_options_for,
+        action_options_for_panel, context_action_option, host_action_options_for,
+        paginated_action_options, push_clipboard_entry, search_history_rows, tool_prefix_label,
     };
     use crate::commands::{Action, ClipboardEntry, SearchResult};
+    use crate::context_actions::{
+        ContextActionChoice, ContextActionSnapshot, HostContextKind, HostContextTarget,
+    };
+    use crate::plugin_packages::{
+        ContextActionPlatform, ContextActionTargetKind, PluginContextActionSpec, PluginPermissions,
+    };
     use crate::search_history::SearchHistory;
-    use pipit_ui::LauncherItem;
+    use pipit_ui::{LauncherItem, UiAction};
 
     fn result(action: Action, title: &str) -> SearchResult {
         SearchResult {
@@ -7881,5 +8178,251 @@ mod tests {
             rows.iter()
                 .any(|row| row.is_header && row.title == "软件设置")
         );
+    }
+
+    fn context_choice(
+        plugin_id: &str,
+        plugin_name: &str,
+        action_id: &str,
+        label: &str,
+        priority: u8,
+        result_key: u64,
+    ) -> ContextActionChoice {
+        let target = HostContextTarget {
+            result_key,
+            path: std::env::temp_dir()
+                .join("pipit-panel-context-target")
+                .to_string_lossy()
+                .into_owned(),
+            kind: HostContextKind::Folder,
+            source: "host.files".to_owned(),
+        };
+        ContextActionChoice {
+            snapshot: ContextActionSnapshot {
+                result_key,
+                target,
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: plugin_name.to_owned(),
+                plugin_version: "1.0.0".to_owned(),
+                plugin_permissions: PluginPermissions::default(),
+                action: PluginContextActionSpec {
+                    id: action_id.to_owned(),
+                    label: label.to_owned(),
+                    command: "open".to_owned(),
+                    targets: vec![ContextActionTargetKind::Folder],
+                    platforms: vec![ContextActionPlatform::Windows],
+                    priority,
+                },
+                command: "open".to_owned(),
+            },
+            icon_kind: "plugin".to_owned(),
+            icon_text: plugin_name
+                .chars()
+                .next()
+                .map(|character| character.to_uppercase().collect::<String>())
+                .unwrap_or_else(|| "P".to_owned()),
+            accent: 2,
+        }
+    }
+
+    fn synthetic_action_options(count: usize) -> Vec<super::ActionOption> {
+        (0..count)
+            .map(|index| super::ActionOption {
+                ui: UiAction {
+                    title: format!("动作 {index}"),
+                    subtitle: String::new(),
+                    icon_text: "T".to_owned(),
+                    icon_kind: "plugin".to_owned(),
+                    accent: 0,
+                },
+                kind: ActionKind::Primary(Action::CopyText(format!("value-{index}"))),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn action_panel_orders_host_context_and_secondary_actions() {
+        let mut file = result(
+            Action::OpenPath(std::path::PathBuf::from(r"C:\docs\report.pdf")),
+            "report.pdf",
+        );
+        file.item.group = "文件".into();
+        file.secondary_actions = vec![("Secondary Action".into(), Action::CopyText("s".into()))];
+        let choices = vec![
+            context_choice(
+                "com.example.ide",
+                "IDE Plugin",
+                "open_vscode",
+                "Open in VS Code",
+                99,
+                1,
+            ),
+            context_choice(
+                "com.example.ide",
+                "IDE Plugin",
+                "open_idea",
+                "Open in IDEA",
+                1,
+                1,
+            ),
+        ];
+        let panel = action_options_for_panel(&file, &choices);
+        let host = host_action_options_for(&file);
+        assert!(host.len() >= 4);
+        assert_eq!(panel.len(), host.len() + choices.len() + 1);
+        assert_eq!(panel[0].ui.title, "打开");
+        assert!(panel[..host.len()].iter().all(|option| !matches!(
+            option.kind,
+            ActionKind::Context(_) | ActionKind::PageNext | ActionKind::PageBack
+        )));
+        for (offset, choice) in choices.iter().enumerate() {
+            let option = &panel[host.len() + offset];
+            assert_eq!(option.ui.title, choice.snapshot.action.label);
+            assert_eq!(option.ui.subtitle, "IDE Plugin");
+            assert_eq!(option.ui.icon_kind, "plugin");
+            assert_eq!(option.ui.icon_text, "I");
+            assert_eq!(option.ui.accent, 2);
+            assert!(
+                matches!(&option.kind, ActionKind::Context(snapshot) if snapshot.as_ref() == &choice.snapshot)
+            );
+        }
+        let secondary = panel.last().unwrap();
+        assert_eq!(secondary.ui.title, "Secondary Action");
+        assert!(matches!(
+            secondary.kind,
+            ActionKind::Primary(Action::CopyText(_))
+        ));
+
+        let built = context_action_option(&choices[0]);
+        assert_eq!(built.ui.title, "Open in VS Code");
+        assert_eq!(built.ui.subtitle, "IDE Plugin");
+        assert_eq!(built.ui.icon_kind, "plugin");
+        assert_eq!(built.ui.icon_text, "I");
+        assert_eq!(built.ui.accent, 2);
+    }
+
+    #[test]
+    fn action_panel_pagination_is_bounded_and_labels_more_and_back() {
+        for total in [0usize, 1, 7, 8, 9] {
+            let all = synthetic_action_options(total);
+            let (page, plan) = paginated_action_options(&all, 0);
+            assert_eq!(page.len(), total);
+            assert_eq!((plan.page, plan.total_pages), (0, 1));
+            assert!(
+                page.iter()
+                    .all(|option| matches!(option.kind, ActionKind::Primary(Action::CopyText(_))))
+            );
+            for (index, option) in page.iter().enumerate() {
+                assert_eq!(option.ui.title, format!("动作 {index}"));
+            }
+        }
+
+        let all = synthetic_action_options(24);
+        let mut actual_titles = Vec::new();
+        for page_index in 0..3 {
+            let (page, plan) = paginated_action_options(&all, page_index);
+            assert_eq!(plan.page, page_index);
+            let actual: Vec<_> = page
+                .iter()
+                .filter(|option| matches!(option.kind, ActionKind::Primary(_)))
+                .collect();
+            assert_eq!(actual.len(), 8);
+            actual_titles.extend(actual.iter().map(|option| option.ui.title.clone()));
+            match page_index {
+                0 => {
+                    assert_eq!(page.len(), 9);
+                    assert_eq!(page[8].ui.title, "更多操作（16）…");
+                    assert!(matches!(page[8].kind, ActionKind::PageNext));
+                    assert!(page.iter().all(|option| option.ui.title != "返回"));
+                }
+                1 => {
+                    assert_eq!(page.len(), 10);
+                    assert_eq!(page[8].ui.title, "更多操作（8）…");
+                    assert!(matches!(page[8].kind, ActionKind::PageNext));
+                    assert_eq!(page[9].ui.title, "返回");
+                    assert!(matches!(page[9].kind, ActionKind::PageBack));
+                }
+                _ => {
+                    assert_eq!(page.len(), 9);
+                    assert_eq!(page[8].ui.title, "返回");
+                    assert!(matches!(page[8].kind, ActionKind::PageBack));
+                    assert!(
+                        page.iter()
+                            .all(|option| !matches!(option.kind, ActionKind::PageNext))
+                    );
+                }
+            }
+        }
+        assert_eq!(actual_titles.len(), 24);
+        for (index, title) in actual_titles.iter().enumerate() {
+            assert_eq!(title, &format!("动作 {index}"));
+        }
+        let (page, plan) = paginated_action_options(&all, 99);
+        assert_eq!(plan.page, 2);
+        assert_eq!(page[8].ui.title, "返回");
+    }
+
+    #[test]
+    fn host_actions_stay_first_and_all_layers_remain_reachable() {
+        let mut file = result(
+            Action::OpenPath(std::path::PathBuf::from(r"C:\docs\report.pdf")),
+            "report.pdf",
+        );
+        file.item.group = "文件".into();
+        file.secondary_actions = vec![
+            ("Secondary A".into(), Action::CopyText("a".into())),
+            ("Secondary B".into(), Action::CopyText("b".into())),
+        ];
+        let choices: Vec<_> = (0..24)
+            .map(|index| {
+                context_choice(
+                    "com.example.ide",
+                    "IDE Plugin",
+                    &format!("action_{index:02}"),
+                    &format!("Context Action {index}"),
+                    50,
+                    1,
+                )
+            })
+            .collect();
+        let host_titles: Vec<_> = host_action_options_for(&file)
+            .into_iter()
+            .map(|option| option.ui.title)
+            .collect();
+        let all = action_options_for_panel(&file, &choices);
+        assert!(all.len() > 24);
+        assert_eq!(all.len(), host_titles.len() + 24 + 2);
+
+        let mut reachable = Vec::new();
+        let total_pages = crate::context_actions::action_page_plan(all.len(), 0).total_pages;
+        assert!(total_pages >= 4);
+        for page_index in 0..total_pages {
+            let (page, _) = paginated_action_options(&all, page_index);
+            for option in page {
+                if matches!(option.kind, ActionKind::PageNext | ActionKind::PageBack) {
+                    continue;
+                }
+                reachable.push(option.ui.title.clone());
+            }
+        }
+        assert_eq!(reachable.len(), all.len());
+        assert_eq!(&reachable[..host_titles.len()], host_titles.as_slice());
+        for (index, choice) in choices.iter().enumerate() {
+            assert_eq!(
+                reachable[host_titles.len() + index],
+                choice.snapshot.action.label
+            );
+        }
+        assert_eq!(
+            &reachable[host_titles.len() + 24..],
+            ["Secondary A", "Secondary B"]
+        );
+        let unique: std::collections::HashSet<_> = reachable.iter().cloned().collect();
+        assert_eq!(unique.len(), reachable.len());
+    }
+
+    #[test]
+    fn context_action_stale_message_is_stable() {
+        assert_eq!(CONTEXT_ACTION_STALE_MESSAGE, "目标或插件已变化，请重试");
     }
 }

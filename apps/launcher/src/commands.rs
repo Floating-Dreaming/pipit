@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use pipit_protocol::{IconImage, LauncherItem};
 
 use crate::calculator;
+use crate::context_actions::{
+    HOST_SOURCE_FILES, HOST_SOURCE_PATH, HostContextKind, HostContextTarget,
+};
 use crate::frecency::Frecency;
 use crate::plugin_packages::{
     InstalledPlugin, PluginActionSpec, PluginSettingsCache, expand_plugin_template,
@@ -156,6 +159,7 @@ struct Command {
     item: LauncherItem,
     action: Action,
     plugin_id: Option<String>,
+    context_target: Option<HostContextTarget>,
     /// 内置能力的遥测归类 ID（如 `builtin.apps`）。
     /// 第三方插件用 `plugin_id`，内置能力不在 `.pipitpkg` 列表里，
     /// 没有这个字段的话性能面板永远看不到它们的耗时。
@@ -193,6 +197,7 @@ impl Command {
             item,
             action,
             plugin_id: None,
+            context_target: None,
             telemetry_id,
             secondary_actions: Vec::new(),
             keywords,
@@ -1325,6 +1330,16 @@ impl Catalog {
         self.files = files
             .into_iter()
             .map(|file| {
+                let context_target = HostContextTarget::new(
+                    file.id,
+                    &file.path,
+                    if file.is_directory {
+                        HostContextKind::Folder
+                    } else {
+                        HostContextKind::File
+                    },
+                    HOST_SOURCE_FILES,
+                );
                 let file_search_title = if file.is_directory {
                     file.name.clone()
                 } else {
@@ -1379,6 +1394,7 @@ impl Catalog {
                     20,
                 );
                 command.title_search = SearchText::from_text(&file_search_title);
+                command.context_target = context_target;
                 command
             })
             .collect();
@@ -1395,6 +1411,16 @@ impl Catalog {
             .filter(|file| !known.contains(&file.id))
             .collect::<Vec<_>>();
         for file in additions {
+            let context_target = HostContextTarget::new(
+                file.id,
+                &file.path,
+                if file.is_directory {
+                    HostContextKind::Folder
+                } else {
+                    HostContextKind::File
+                },
+                HOST_SOURCE_FILES,
+            );
             let file_search_title = if file.is_directory {
                 file.name.clone()
             } else {
@@ -1449,6 +1475,7 @@ impl Catalog {
                 20,
             );
             command.title_search = SearchText::from_text(&file_search_title);
+            command.context_target = context_target;
             self.files.push(command);
         }
     }
@@ -1521,6 +1548,56 @@ impl Catalog {
     pub fn clear_files(&mut self) {
         self.files.clear();
         self.files.shrink_to_fit();
+    }
+
+    /// Resolves the host context target attached to a host-owned file/folder
+    /// result. Apps, URLs, commands, windows, processes, and plugin results
+    /// always return `None`.
+    pub fn host_context_target_for(&self, result: &SearchResult) -> Option<HostContextTarget> {
+        if result.plugin_id.is_some() {
+            return None;
+        }
+        let Action::OpenPath(path) = &result.action else {
+            return None;
+        };
+        match result.item.group.as_str() {
+            "文件" | "文件夹" => {
+                let command = self.files.iter().find(|command| {
+                    command.item.id == result.item.id
+                        && matches!(&command.action, Action::OpenPath(candidate) if candidate == path)
+                })?;
+                let target = command.context_target.as_ref()?;
+                (target.result_key == result.item.id && path.to_str() == Some(target.path.as_str()))
+                    .then(|| target.clone())
+            }
+            "路径" => {
+                if result.item.id != u64::MAX - 31
+                    || result.telemetry_id.as_deref() != Some("builtin.files")
+                {
+                    return None;
+                }
+                let kind = if path.is_dir() {
+                    HostContextKind::Folder
+                } else if path.is_file() {
+                    HostContextKind::File
+                } else {
+                    return None;
+                };
+                HostContextTarget::new(result.item.id, path, kind, HOST_SOURCE_PATH)
+            }
+            "文件内容" => {
+                if result.telemetry_id.is_some() || !path.is_file() {
+                    return None;
+                }
+                HostContextTarget::new(
+                    result.item.id,
+                    path,
+                    HostContextKind::File,
+                    HOST_SOURCE_FILES,
+                )
+            }
+            _ => None,
+        }
     }
 
     pub fn clear_apps(&mut self) {
@@ -4814,5 +4891,201 @@ title = Main Page
                 .iter()
                 .any(|result| result.item.title == "微信")
         );
+    }
+
+    #[test]
+    fn host_context_targets_attach_only_to_host_file_and_folder_results() {
+        use crate::context_actions::{HOST_SOURCE_FILES, HOST_SOURCE_PATH, HostContextKind};
+
+        let root = std::env::temp_dir().join(format!("pipit-host-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder_path = root.join("folder");
+        std::fs::create_dir_all(&folder_path).unwrap();
+        let file_path = root.join("report.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let appended_path = root.join("appended.txt");
+        std::fs::write(&appended_path, b"appended").unwrap();
+
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![
+            FileEntry {
+                id: 7001,
+                name: "report.txt".into(),
+                path: file_path.clone(),
+                group: "桌面".into(),
+                is_directory: false,
+                icon: None,
+            },
+            FileEntry {
+                id: 7002,
+                name: "folder".into(),
+                path: folder_path.clone(),
+                group: "桌面".into(),
+                is_directory: true,
+                icon: None,
+            },
+        ]);
+
+        let file_result = catalog
+            .search("report")
+            .into_iter()
+            .find(|result| result.item.id == 7001)
+            .expect("file result");
+        let file_target = catalog
+            .host_context_target_for(&file_result)
+            .expect("host file target");
+        assert_eq!(file_target.result_key, 7001);
+        assert_eq!(file_target.path, file_path.to_string_lossy());
+        assert_eq!(file_target.kind, HostContextKind::File);
+        assert_eq!(file_target.source, HOST_SOURCE_FILES);
+
+        let folder_result = catalog
+            .search("folder")
+            .into_iter()
+            .find(|result| result.item.id == 7002)
+            .expect("folder result");
+        let folder_target = catalog
+            .host_context_target_for(&folder_result)
+            .expect("host folder target");
+        assert_eq!(folder_target.kind, HostContextKind::Folder);
+        assert_eq!(folder_target.source, HOST_SOURCE_FILES);
+
+        let direct_file = catalog
+            .search(&file_path.to_string_lossy())
+            .into_iter()
+            .find(|result| result.item.group == "路径")
+            .expect("direct file path result");
+        let direct_file_target = catalog
+            .host_context_target_for(&direct_file)
+            .expect("direct file target");
+        assert_eq!(direct_file_target.result_key, direct_file.item.id);
+        assert_eq!(direct_file_target.kind, HostContextKind::File);
+        assert_eq!(direct_file_target.source, HOST_SOURCE_PATH);
+
+        let direct_folder = catalog
+            .search(&folder_path.to_string_lossy())
+            .into_iter()
+            .find(|result| result.item.group == "路径")
+            .expect("direct folder path result");
+        assert_eq!(
+            catalog
+                .host_context_target_for(&direct_folder)
+                .expect("direct folder target")
+                .kind,
+            HostContextKind::Folder
+        );
+
+        let mut content_hit = direct_file.clone();
+        content_hit.item.id = 7003;
+        content_hit.item.group = "文件内容".into();
+        content_hit.telemetry_id = None;
+        content_hit.action = Action::OpenPath(file_path.clone());
+        content_hit.plugin_id = None;
+        let content_target = catalog
+            .host_context_target_for(&content_hit)
+            .expect("content hit target");
+        assert_eq!(content_target.kind, HostContextKind::File);
+        assert_eq!(content_target.source, HOST_SOURCE_FILES);
+
+        catalog.append_files(vec![FileEntry {
+            id: 7006,
+            name: "appended.txt".into(),
+            path: appended_path.clone(),
+            group: "桌面".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+        let appended_result = catalog
+            .search("appended")
+            .into_iter()
+            .find(|result| result.item.id == 7006)
+            .expect("appended file result");
+        assert_eq!(
+            catalog
+                .host_context_target_for(&appended_result)
+                .expect("appended target")
+                .path,
+            appended_path.to_string_lossy()
+        );
+
+        let mut plugin_result = file_result.clone();
+        plugin_result.plugin_id = Some("com.example.plugin".into());
+        assert!(catalog.host_context_target_for(&plugin_result).is_none());
+
+        catalog.set_apps(vec![AppEntry {
+            id: 7004,
+            name: "Host App Target".into(),
+            path: file_path.clone(),
+            group: "Test".into(),
+            icon: None,
+        }]);
+        let app_result = catalog
+            .search("Host App Target")
+            .into_iter()
+            .find(|result| result.item.id == 7004)
+            .expect("app result");
+        assert!(catalog.host_context_target_for(&app_result).is_none());
+
+        let url_result = catalog
+            .search("https://example.com/path")
+            .into_iter()
+            .find(|result| result.item.group == "网页")
+            .expect("url result");
+        assert!(catalog.host_context_target_for(&url_result).is_none());
+        let command_result = catalog
+            .search("notepad")
+            .into_iter()
+            .find(|result| matches!(result.action, Action::Launch(_)))
+            .expect("command result");
+        assert!(catalog.host_context_target_for(&command_result).is_none());
+        let mut window_result = file_result.clone();
+        window_result.plugin_id = None;
+        window_result.action = Action::FocusWindow(1);
+        window_result.item.id = 7007;
+        window_result.item.group = "窗口".into();
+        assert!(catalog.host_context_target_for(&window_result).is_none());
+        let mut process_result = file_result.clone();
+        process_result.plugin_id = None;
+        process_result.action = Action::TerminateProcess {
+            pid: 1,
+            name: "demo".into(),
+        };
+        process_result.item.id = 7008;
+        process_result.item.group = "进程".into();
+        assert!(catalog.host_context_target_for(&process_result).is_none());
+
+        let mut invalid_catalog = Catalog::new();
+        let parent_path = root.join("folder").join("..").join("report.txt");
+        invalid_catalog.set_files(vec![
+            FileEntry {
+                id: 7010,
+                name: "report-relative.txt".into(),
+                path: PathBuf::from("relative/report.txt"),
+                group: "桌面".into(),
+                is_directory: false,
+                icon: None,
+            },
+            FileEntry {
+                id: 7011,
+                name: "report-parent.txt".into(),
+                path: parent_path,
+                group: "桌面".into(),
+                is_directory: false,
+                icon: None,
+            },
+        ]);
+        let invalid_results = invalid_catalog.search("report");
+        for id in [7010u64, 7011] {
+            let result = invalid_results
+                .iter()
+                .find(|result| result.item.id == id)
+                .unwrap_or_else(|| panic!("invalid file result {id} should still be searchable"));
+            assert!(
+                invalid_catalog.host_context_target_for(result).is_none(),
+                "invalid host path must not produce a target"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
