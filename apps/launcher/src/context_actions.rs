@@ -242,6 +242,9 @@ pub fn validate_context_action_snapshot(
     if plugin.package.version != snapshot.plugin_version {
         return Err("plugin version changed".to_owned());
     }
+    if plugin.package.name != snapshot.plugin_name {
+        return Err("plugin name changed".to_owned());
+    }
     if plugin.package.permissions != snapshot.plugin_permissions {
         return Err("plugin permissions changed".to_owned());
     }
@@ -768,6 +771,19 @@ mod tests {
                 Some(42),
                 Some(&target),
                 std::slice::from_ref(&version_changed),
+                Some(ContextActionPlatform::Windows),
+            )
+            .is_err()
+        );
+
+        let mut name_changed = plugin.clone();
+        name_changed.package.name = "Renamed Tool".to_owned();
+        assert!(
+            validate_context_action_snapshot(
+                &snapshot,
+                Some(42),
+                Some(&target),
+                std::slice::from_ref(&name_changed),
                 Some(ContextActionPlatform::Windows),
             )
             .is_err()

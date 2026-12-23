@@ -1547,15 +1547,7 @@ impl LauncherWindow {
     }
 
     pub fn set_actions(&self, actions: Vec<UiAction>) -> bool {
-        if actions.is_empty() {
-            self.close_actions();
-            return false;
-        }
-        *self.state.actions.borrow_mut() = actions;
-        *self.state.selected_action.borrow_mut() = Some(0);
-        self.ui.set_actions_open(true);
-        refresh_action_rows(&self.ui, &self.state);
-        true
+        set_actions_ui(&self.ui, &self.state, actions)
     }
 
     pub fn close_actions(&self) {
@@ -1654,8 +1646,22 @@ fn close_actions_ui(ui: &LauncherUi, state: &LauncherState) {
     ui.set_actions_open(false);
     ui.set_actions(ModelRc::new(VecModel::from(Vec::<LauncherAction>::new())));
     ui.set_selected_action(-1);
+    ui.invoke_set_action_scroll_offset(0.0);
     state.actions.borrow_mut().clear();
     *state.selected_action.borrow_mut() = None;
+}
+
+fn set_actions_ui(ui: &LauncherUi, state: &LauncherState, actions: Vec<UiAction>) -> bool {
+    if actions.is_empty() {
+        close_actions_ui(ui, state);
+        return false;
+    }
+    *state.actions.borrow_mut() = actions;
+    *state.selected_action.borrow_mut() = Some(0);
+    ui.set_actions_open(true);
+    ui.invoke_set_action_scroll_offset(0.0);
+    refresh_action_rows(ui, state);
+    true
 }
 
 fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) {
@@ -1755,6 +1761,52 @@ fn clear_page_ui(ui: &LauncherUi) {
     sync_launcher_window_height(ui);
 }
 
+const ACTION_ROW_HEIGHT: f32 = 44.0;
+
+fn action_scroll_offset_for_index(
+    index: usize,
+    action_count: usize,
+    current_offset: f32,
+    viewport_height: f32,
+    row_height: f32,
+) -> f32 {
+    if action_count == 0 || index >= action_count || viewport_height <= 0.0 || row_height <= 0.0 {
+        return 0.0;
+    }
+    let content_height = action_count as f32 * row_height;
+    let max_offset = (content_height - viewport_height).max(0.0);
+    if max_offset <= 0.0 {
+        return 0.0;
+    }
+    let current = if current_offset.is_finite() {
+        current_offset.clamp(0.0, max_offset)
+    } else {
+        0.0
+    };
+    let row_top = index as f32 * row_height;
+    let row_bottom = row_top + row_height;
+    if row_top < current {
+        row_top.clamp(0.0, max_offset)
+    } else if row_bottom > current + viewport_height {
+        (row_bottom - viewport_height).clamp(0.0, max_offset)
+    } else {
+        current
+    }
+}
+
+fn scroll_action_into_view(ui: &LauncherUi, index: usize, action_count: usize) {
+    let viewport_height = ui.get_action_list_viewport_height();
+    let current_offset = ui.get_action_scroll_offset();
+    let next_offset = action_scroll_offset_for_index(
+        index,
+        action_count,
+        current_offset,
+        viewport_height,
+        ACTION_ROW_HEIGHT,
+    );
+    ui.invoke_set_action_scroll_offset(next_offset);
+}
+
 fn select_action(ui: &LauncherUi, state: &LauncherState, index: usize) {
     let count = state.actions.borrow().len();
     if index >= count {
@@ -1790,12 +1842,16 @@ fn refresh_action_rows(ui: &LauncherUi, state: &LauncherState) {
             selected: selected == Some(index),
         })
         .collect::<Vec<_>>();
+    let row_count = rows.len();
     ui.set_actions(ModelRc::new(VecModel::from(rows)));
     ui.set_selected_action(
         selected
             .and_then(|index| i32::try_from(index).ok())
             .unwrap_or(-1),
     );
+    if let Some(index) = selected {
+        scroll_action_into_view(ui, index, row_count);
+    }
 }
 
 fn select_backend() -> Result<(), slint::PlatformError> {
@@ -3166,6 +3222,119 @@ mod tests {
             });
 
         assert_eq!(*dismissed.borrow(), 1);
+    }
+
+    #[test]
+    fn action_scroll_offset_covers_first_boundary_wrap_last_and_short_content() {
+        const ROW: f32 = ACTION_ROW_HEIGHT;
+        const VIEW: f32 = 314.0;
+
+        assert_eq!(action_scroll_offset_for_index(0, 0, 0.0, VIEW, ROW), 0.0);
+        for index in 0..7 {
+            assert_eq!(
+                action_scroll_offset_for_index(index, 7, 50.0, VIEW, ROW),
+                0.0
+            );
+        }
+        assert_eq!(action_scroll_offset_for_index(0, 9, 0.0, VIEW, ROW), 0.0);
+        assert_eq!(action_scroll_offset_for_index(5, 9, 0.0, VIEW, ROW), 0.0);
+        assert_eq!(action_scroll_offset_for_index(7, 9, 0.0, VIEW, ROW), 38.0);
+        assert_eq!(action_scroll_offset_for_index(8, 9, 0.0, VIEW, ROW), 82.0);
+        assert_eq!(action_scroll_offset_for_index(8, 9, 82.0, VIEW, ROW), 82.0);
+        assert_eq!(action_scroll_offset_for_index(2, 9, 82.0, VIEW, ROW), 82.0);
+        assert_eq!(action_scroll_offset_for_index(1, 9, 82.0, VIEW, ROW), 44.0);
+        assert_eq!(action_scroll_offset_for_index(0, 9, 44.0, VIEW, ROW), 0.0);
+
+        let wrapped_to_last = action_scroll_offset_for_index(8, 9, 0.0, VIEW, ROW);
+        assert_eq!(wrapped_to_last, 82.0);
+        assert_eq!(
+            action_scroll_offset_for_index(0, 9, wrapped_to_last, VIEW, ROW),
+            0.0
+        );
+        assert_eq!(
+            action_scroll_offset_for_index(23, 24, 0.0, VIEW, ROW),
+            24.0 * ROW - VIEW
+        );
+        assert_eq!(
+            action_scroll_offset_for_index(23, 24, 24.0 * ROW - VIEW, VIEW, ROW),
+            24.0 * ROW - VIEW
+        );
+        assert_eq!(
+            action_scroll_offset_for_index(0, 24, 9999.0, VIEW, ROW),
+            0.0
+        );
+        assert_eq!(action_scroll_offset_for_index(999, 24, 0.0, VIEW, ROW), 0.0);
+        assert_eq!(
+            action_scroll_offset_for_index(0, 9, f32::NAN, VIEW, ROW),
+            0.0
+        );
+        assert_eq!(action_scroll_offset_for_index(0, 9, 0.0, 0.0, ROW), 0.0);
+    }
+
+    #[test]
+    fn actions_scroll_reset_and_close_cover_model_replacement_and_keyboard_moves() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let state = LauncherState::new();
+        let ui_action = |title: &str| UiAction {
+            title: title.into(),
+            subtitle: String::new(),
+            icon_text: "A".into(),
+            icon_kind: "plugin".into(),
+            accent: 0,
+        };
+        let nine = (0..9)
+            .map(|index| ui_action(&format!("动作 {index}")))
+            .collect::<Vec<_>>();
+        assert!(set_actions_ui(&ui, &state, nine));
+        ui.show().unwrap();
+
+        assert_eq!(ui.get_action_list_viewport_height(), 314.0);
+        assert_eq!(ui.get_action_content_height(), 396.0);
+        assert_eq!(ui.get_action_scroll_offset(), 0.0);
+        assert_eq!(*state.selected_action.borrow(), Some(0));
+        assert_eq!(ui.get_selected_action(), 0);
+
+        move_action_selection(&ui, &state, -1);
+        assert_eq!(*state.selected_action.borrow(), Some(8));
+        assert_eq!(ui.get_selected_action(), 8);
+        assert_eq!(ui.get_action_scroll_offset(), 82.0);
+
+        move_action_selection(&ui, &state, 1);
+        assert_eq!(*state.selected_action.borrow(), Some(0));
+        assert_eq!(ui.get_selected_action(), 0);
+        assert_eq!(ui.get_action_scroll_offset(), 0.0);
+
+        for expected in 1..=7 {
+            move_action_selection(&ui, &state, 1);
+            assert_eq!(ui.get_selected_action(), expected);
+        }
+        assert_eq!(ui.get_action_scroll_offset(), 38.0);
+        move_action_selection(&ui, &state, 1);
+        assert_eq!(ui.get_selected_action(), 8);
+        assert_eq!(ui.get_action_scroll_offset(), 82.0);
+
+        assert!(set_actions_ui(
+            &ui,
+            &state,
+            vec![ui_action("动作 A"), ui_action("动作 B")]
+        ));
+        assert_eq!(*state.selected_action.borrow(), Some(0));
+        assert_eq!(ui.get_selected_action(), 0);
+        assert_eq!(ui.get_action_scroll_offset(), 0.0);
+        assert_eq!(ui.get_action_list_viewport_height(), 88.0);
+        assert_eq!(ui.get_action_content_height(), 88.0);
+
+        close_actions_ui(&ui, &state);
+        assert!(!ui.get_actions_open());
+        assert!(state.actions.borrow().is_empty());
+        assert_eq!(*state.selected_action.borrow(), None);
+        assert_eq!(ui.get_selected_action(), -1);
+        assert_eq!(ui.get_action_scroll_offset(), 0.0);
+
+        assert!(!set_actions_ui(&ui, &state, Vec::new()));
+        assert!(!ui.get_actions_open());
+        assert!(state.actions.borrow().is_empty());
     }
 
     #[test]

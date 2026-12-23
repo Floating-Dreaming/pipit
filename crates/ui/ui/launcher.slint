@@ -303,6 +303,9 @@ export component LauncherUi inherits Window {
     in property <length> selected-offset-y: 0px;
     in property <int> selected-action: -1;
     in property <bool> actions-open: false;
+    out property <length> action-scroll-offset: -action-list-flick.content-y;
+    out property <length> action-list-viewport-height: action-list-flick.height;
+    out property <length> action-content-height: action-list-flick.content-height;
     in property <string> status-text: "";
     in property <bool> has-selection;
     in property <string> selected-title;
@@ -503,6 +506,10 @@ export component LauncherUi inherits Window {
         }
         root.move-selection(1);
         return true;
+    }
+
+    public function set-action-scroll-offset(offset: length) {
+        action-list-flick.content-y = -max(0px, offset);
     }
 
     public function scroll-page-row(index: int) {
@@ -2414,7 +2421,8 @@ export component LauncherUi inherits Window {
             }
 
             // Action panel popup
-            if root.actions-open && !root.page-open : Rectangle {
+            Rectangle {
+                visible: root.actions-open && !root.page-open;
                 x: parent.width - 336px;
                 y: 82px;
                 width: 320px;
@@ -2447,68 +2455,95 @@ export component LauncherUi inherits Window {
                     }
                 }
 
-                for action[index] in root.actions : Rectangle {
-                    y: 46px + index * 44px;
+                action-list-flick := Flickable {
+                    x: 0;
+                    y: 46px;
                     width: parent.width;
-                    height: 44px;
-                    background: action.selected
-                        ? Theme.row-selected
-                        : action-touch.has-hover
-                            ? Theme.row-hover
-                            : transparent;
-                    clip: true;
+                    height: parent.height - 46px;
+                    interactive: true;
+                    mouse-drag-pan-enabled: true;
+                    content-width: self.width;
+                    content-height: root.actions.length * 44px;
 
-                    action-touch := TouchArea {
-                        clicked => {
-                            root.action-selected(index);
-                            root.action-activated();
+                    for action[index] in root.actions : Rectangle {
+                        y: index * 44px;
+                        width: parent.width;
+                        height: 44px;
+                        background: action.selected
+                            ? Theme.row-selected
+                            : action-touch.has-hover
+                                ? Theme.row-hover
+                                : transparent;
+                        clip: true;
+
+                        action-touch := TouchArea {
+                            clicked => {
+                                root.action-selected(index);
+                                root.action-activated();
+                            }
+                        }
+
+                        if action.selected : Rectangle {
+                            x: 0;
+                            y: 10px;
+                            width: 2.5px;
+                            height: 24px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        SemanticIcon {
+                            x: 14px;
+                            y: 10px;
+                            size: 24px;
+                            kind: action.icon-kind;
+                            fallback-label: action.icon-text;
+                            accent: action.accent;
+                        }
+
+                        Text {
+                            x: 50px;
+                            y: 5px;
+                            width: parent.width - 66px;
+                            height: 18px;
+                            text: action.title;
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 12px;
+                            font-weight: action.selected ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: 50px;
+                            y: 23px;
+                            width: parent.width - 66px;
+                            height: 16px;
+                            text: action.subtitle;
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10px;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
+                }
 
-                    if action.selected : Rectangle {
-                        x: 0;
-                        y: 10px;
-                        width: 2.5px;
-                        height: 24px;
-                        border-radius: 1.5px;
-                        background: Theme.accent;
-                    }
-
-                    SemanticIcon {
-                        x: 14px;
-                        y: 10px;
-                        size: 24px;
-                        kind: action.icon-kind;
-                        fallback-label: action.icon-text;
-                        accent: action.accent;
-                    }
-
-                    Text {
-                        x: 50px;
-                        y: 5px;
-                        width: parent.width - 66px;
-                        height: 18px;
-                        text: action.title;
-                        color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
-                        font-size: 12px;
-                        font-weight: action.selected ? 600 : 400;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    Text {
-                        x: 50px;
-                        y: 23px;
-                        width: parent.width - 66px;
-                        height: 16px;
-                        text: action.subtitle;
-                        color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
-                        font-size: 10px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                if action-list-flick.content-height > action-list-flick.height : Rectangle {
+                    property <length> scroll-span: max(1px, action-list-flick.content-height - action-list-flick.height);
+                    property <length> thumb-height: min(
+                        action-list-flick.height,
+                        max(24px, action-list-flick.height * action-list-flick.height / max(1px, action-list-flick.content-height))
+                    );
+                    x: parent.width - 6px;
+                    y: 46px
+                        + (max(0px, min(-action-list-flick.content-y, self.scroll-span)) / self.scroll-span)
+                            * max(0px, action-list-flick.height - self.thumb-height);
+                    width: 3px;
+                    height: self.thumb-height;
+                    border-radius: 1.5px;
+                    background: Theme.text-muted.with-alpha(0.55);
                 }
             }
 

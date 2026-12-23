@@ -1003,6 +1003,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 return;
             };
             let mut state = state.borrow_mut();
+            invalidate_action_panel(Some(&view), &mut state);
             let pending_injection_at = state
                 .benchmark
                 .as_mut()
@@ -1022,7 +1023,6 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
 
             state.query = text.clone();
-            clear_action_panel(&mut state);
             if let Some(prefix) = state
                 .active_tool
                 .as_ref()
@@ -1181,20 +1181,29 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
         }
         UiEvent::RowSelected(key) => {
-            let mut state_ref = state.borrow_mut();
-            state_ref.selected_key = Some(key);
-            clear_action_panel(&mut state_ref);
+            let had_panel = {
+                let mut state_ref = state.borrow_mut();
+                select_result_in_state(&mut state_ref, key)
+            };
+            if had_panel
+                && let Some(view) = weak_view.upgrade()
+                && view.is_actions_open()
+            {
+                view.close_actions();
+            }
         }
         UiEvent::RowActivated(key) => {
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let browse_target = {
+            let (browse_target, had_panel) = {
                 let mut state = state.borrow_mut();
-                state.selected_key = Some(key);
-                clear_action_panel(&mut state);
-                state.more_scopes.get(&key).cloned()
+                let had_panel = select_result_in_state(&mut state, key);
+                (state.more_scopes.get(&key).cloned(), had_panel)
             };
+            if should_close_action_overlay(had_panel, view.is_actions_open()) {
+                view.close_actions();
+            }
             if let Some(scope_key) = browse_target {
                 select_scope(&view, state, &scope_key);
                 return;
@@ -1313,15 +1322,19 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let action = {
+            let (action, had_panel) = {
                 let mut state = state.borrow_mut();
-                state.selected_key = Some(key);
-                state
+                let had_panel = select_result_in_state(&mut state, key);
+                let action = state
                     .current_results
                     .iter()
                     .find(|result| result.item.id == key)
-                    .map(|result| result.action.clone())
+                    .map(|result| result.action.clone());
+                (action, had_panel)
             };
+            if should_close_action_overlay(had_panel, view.is_actions_open()) {
+                view.close_actions();
+            }
             if let Some(action) = action {
                 execute_secondary_action(action, &view, state, key);
             } else {
@@ -1497,7 +1510,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let selected = demo_data::selected_key(&rows, state_ref.selected_key);
                 state_ref.selected_key = selected;
                 state_ref.current_results = results;
-                clear_action_panel(&mut state_ref);
+                invalidate_action_panel(Some(&view), &mut state_ref);
                 if let Some(ActivePage::Clipboard {
                     status: page_status,
                     ..
@@ -1713,7 +1726,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     })
                     .collect::<Vec<_>>();
                 state_ref.content_hit_count = hit_count;
-                clear_action_panel(&mut state_ref);
+                invalidate_action_panel(Some(&view), &mut state_ref);
                 state_ref.content_hits = content_results.clone();
                 let needle = explicit_content
                     .clone()
@@ -1879,9 +1892,10 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
         }
         UiEvent::LauncherHidden => {
+            let view = weak_view.upgrade();
             let mut state_ref = state.borrow_mut();
             state_ref.content_cancel.store(true, Ordering::Relaxed);
-            clear_action_panel(&mut state_ref);
+            invalidate_action_panel(view.as_ref(), &mut state_ref);
             state_ref.plugin_service.reap_idle();
             let windows_page_open =
                 matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
@@ -2262,7 +2276,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     .any(|p| p.package.id == theme_id && !p.enabled);
                 if reenable_plugin {
                     let _ = plugin_packages::set_plugin_enabled(&theme_id, true);
-                    reload_installed_plugins(state);
+                    reload_installed_plugins(&view, state);
                 }
                 {
                     let mut state_ref = state.borrow_mut();
@@ -2429,7 +2443,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 }
                 match plugin_packages::install_package_file(std::path::Path::new(trimmed)) {
                     Ok(pkg) => {
-                        reload_installed_plugins(state);
+                        reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
                         view.clear_settings_inputs(false, false, true);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
@@ -2454,7 +2468,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             if let Some(view) = weak_view.upgrade() {
                 match plugin_packages::set_plugin_enabled(&id, enabled) {
                     Ok(()) => {
-                        reload_installed_plugins(state);
+                        reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
@@ -2485,7 +2499,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                                 let _ = state_ref.settings.save();
                             }
                         }
-                        reload_installed_plugins(state);
+                        reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
                         let _ = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
@@ -2515,7 +2529,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 };
                 match plugin_packages::save_plugin_setting_for_package(&package, &key, &value) {
                     Ok(()) => {
-                        reload_installed_plugins(state);
+                        reload_installed_plugins(&view, state);
                         state
                             .borrow_mut()
                             .plugin_runtime
@@ -2541,7 +2555,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         }
         UiEvent::SettingsPerfReleaseIdleCaches => {
             if let Some(view) = weak_view.upgrade() {
-                release_idle_caches(state);
+                release_idle_caches(&view, state);
                 push_perf_snapshot(&view, state);
                 view.set_settings_feedback("已释放窗口/进程快照、历史图标与临时结果缓存", false);
             }
@@ -3677,10 +3691,52 @@ fn collect_context_choices_for_state(
     (target, choices)
 }
 
-fn clear_action_panel(state: &mut AppState) {
-    state.action_options.clear();
-    state.action_options.shrink_to_fit();
-    state.action_panel = None;
+fn take_action_panel(
+    action_options: &mut Vec<ActionOption>,
+    action_panel: &mut Option<ActionPanelState>,
+) -> bool {
+    let had_panel = action_panel.is_some() || !action_options.is_empty();
+    action_options.clear();
+    action_options.shrink_to_fit();
+    *action_panel = None;
+    had_panel
+}
+
+fn clear_action_panel(state: &mut AppState) -> bool {
+    take_action_panel(&mut state.action_options, &mut state.action_panel)
+}
+
+fn should_close_action_overlay(had_panel: bool, actions_open: bool) -> bool {
+    had_panel && actions_open
+}
+
+fn invalidate_action_panel(view: Option<&LauncherWindow>, state: &mut AppState) -> bool {
+    let had_panel = clear_action_panel(state);
+    if let Some(view) = view
+        && should_close_action_overlay(had_panel, view.is_actions_open())
+    {
+        view.close_actions();
+    }
+    had_panel
+}
+
+fn select_result_key(
+    selected_key: &mut Option<u64>,
+    action_options: &mut Vec<ActionOption>,
+    action_panel: &mut Option<ActionPanelState>,
+    key: u64,
+) -> bool {
+    *selected_key = Some(key);
+    take_action_panel(action_options, action_panel)
+}
+
+fn select_result_in_state(state: &mut AppState, key: u64) -> bool {
+    select_result_key(
+        &mut state.selected_key,
+        &mut state.action_options,
+        &mut state.action_panel,
+        key,
+    )
 }
 
 fn page_action(
@@ -5802,7 +5858,7 @@ fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     view.set_status("剪贴板历史已清空");
 }
 
-fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
+fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let installed = plugin_packages::load_installed();
     let cache = plugin_packages::build_settings_cache(&installed);
     let mut state_ref = state.borrow_mut();
@@ -5835,7 +5891,7 @@ fn reload_installed_plugins(state: &Rc<RefCell<AppState>>) {
     state_ref.last_theme_key.clear();
     state_ref.installed_plugins = installed;
     state_ref.plugin_settings_cache = cache;
-    clear_action_panel(&mut state_ref);
+    invalidate_action_panel(Some(view), &mut state_ref);
 }
 
 fn open_plugin_page(
@@ -5896,10 +5952,10 @@ fn open_plugin_page(
     view.show_page(page);
 }
 
-fn release_idle_caches(state: &Rc<RefCell<AppState>>) {
+fn release_idle_caches(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let mut state_ref = state.borrow_mut();
     state_ref.content_cancel.store(true, Ordering::Relaxed);
-    clear_action_panel(&mut state_ref);
+    invalidate_action_panel(Some(view), &mut state_ref);
     let windows_page_open = matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
     if session::should_clear_volatile_on_hide(windows_page_open)
         && let SearchBackend::Commands(catalog) = &mut state_ref.backend
@@ -6753,7 +6809,7 @@ fn refresh_current_view_cached(
 ) {
     let (rows, selected, hint, primary_chips, sub_chips, active_label, scope_placeholder) = {
         let mut state = state.borrow_mut();
-        clear_action_panel(&mut state);
+        invalidate_action_panel(Some(view), &mut state);
         let query = state.query.clone();
         let resolved = if state.active_tool.is_some() {
             scopes::ResolvedQuery {
@@ -7740,7 +7796,8 @@ mod tests {
     use super::{
         ActionKind, CONTEXT_ACTION_STALE_MESSAGE, accept_plugin_query_result, action_options_for,
         action_options_for_panel, context_action_option, host_action_options_for,
-        paginated_action_options, push_clipboard_entry, search_history_rows, tool_prefix_label,
+        paginated_action_options, push_clipboard_entry, search_history_rows, select_result_key,
+        should_close_action_overlay, tool_prefix_label,
     };
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::context_actions::{
@@ -8424,5 +8481,39 @@ mod tests {
     #[test]
     fn context_action_stale_message_is_stable() {
         assert_eq!(CONTEXT_ACTION_STALE_MESSAGE, "目标或插件已变化，请重试");
+    }
+
+    #[test]
+    fn row_selection_change_clears_host_panel_and_only_closes_existing_overlay() {
+        let mut selected_key = Some(7);
+        let mut action_options = synthetic_action_options(3);
+        let mut action_panel = Some(super::ActionPanelState {
+            result_key: 7,
+            target: None,
+            all_options: synthetic_action_options(2),
+            page: 0,
+        });
+        assert!(select_result_key(
+            &mut selected_key,
+            &mut action_options,
+            &mut action_panel,
+            42,
+        ));
+        assert_eq!(selected_key, Some(42));
+        assert!(action_options.is_empty());
+        assert!(action_panel.is_none());
+        assert!(should_close_action_overlay(true, true));
+        assert!(!should_close_action_overlay(false, true));
+        assert!(!should_close_action_overlay(true, false));
+
+        assert!(!select_result_key(
+            &mut selected_key,
+            &mut action_options,
+            &mut action_panel,
+            43,
+        ));
+        assert_eq!(selected_key, Some(43));
+        assert!(action_options.is_empty());
+        assert!(action_panel.is_none());
     }
 }
