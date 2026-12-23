@@ -14,7 +14,7 @@ pipit plugin install path\to\my-plugin.pipitpkg
 - 扩展名必须为 `.pipitpkg`。
 - 支持两种容器格式（按文件头自动识别）：
   1. **UTF-8 纯文本包**：最大 `256 KiB`，首行非空内容必须为 `PIPIT-PLUGIN-V4`（兼容 `V3` / `V2` / `V1`），注释行以 `#` 开头。
-  2. **ZIP 归档包**（`PK\x03\x04`）：最大 `2 MiB`、最多 64 个条目，支持 Stored 与 Deflate（Method 8）并逐项校验 IEEE CRC-32；拒绝目录穿越、重复条目与加密条目。根目录包含清单文件（`manifest.pipit` / `manifest.txt` / `manifest.ini`），可选 `assets/icon.png` 与未来预留的 `plugin.wasm`。
+  2. **ZIP 归档包**（`PK\x03\x04`）：归档文件最大 `8 MiB`、总解压大小上限 `8 MiB`、最多 64 个条目，支持 Stored 与 Deflate（Method 8）并逐项校验 IEEE CRC-32；拒绝目录穿越、重复条目与加密条目。根目录包含清单文件（`manifest.pipit` / `manifest.txt` / `manifest.ini`），可选 `assets/icon.png` 与未来预留的 `plugin.wasm`。
 
 ## 插件类型（`kind`）
 
