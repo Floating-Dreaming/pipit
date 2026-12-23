@@ -531,8 +531,18 @@ mod tests {
 
     #[test]
     fn first_candidate_failure_falls_back_to_second() {
+        let expected = if cfg!(windows) {
+            vec!["idea", "idea64"]
+        } else {
+            vec!["idea64", "idea"]
+        };
         let host = FakeHost {
-            fail_spawn: vec!["idea".to_owned()],
+            settings: if cfg!(windows) {
+                HashMap::new()
+            } else {
+                HashMap::from([(IDEA_PROGRAM_SETTING.to_owned(), "idea64".to_owned())])
+            },
+            fail_spawn: vec![expected[0].to_owned()],
             ..FakeHost::default()
         };
         let project = project("idea", "shop", r"D:\work\shop");
@@ -544,7 +554,7 @@ mod tests {
                 .iter()
                 .map(|(p, _)| p.as_str())
                 .collect::<Vec<_>>(),
-            ["idea", "idea64"]
+            expected
         );
         for (_, args) in &calls.spawned {
             assert_eq!(args, &vec![r"D:\work\shop".to_owned()]);
@@ -553,20 +563,29 @@ mod tests {
 
     #[test]
     fn all_candidates_failing_returns_the_last_error() {
+        let candidates = provider_by_id("idea")
+            .unwrap()
+            .programs_for_platform(cfg!(windows))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let host = FakeHost {
-            fail_spawn: vec!["idea".to_owned(), "idea64".to_owned()],
+            fail_spawn: candidates.clone(),
             ..FakeHost::default()
         };
         let project = project("idea", "shop", r"D:\work\shop");
         let error = open_project(&project, &host).expect_err("launch failure");
         assert!(error.contains("IntelliJ IDEA"), "{error}");
-        assert!(error.contains("idea, idea64"), "{error}");
-        assert!(error.contains("cannot spawn idea64"), "{error}");
+        assert!(error.contains(&candidates.join(", ")), "{error}");
+        assert!(
+            error.contains(&format!("cannot spawn {}", candidates.last().unwrap())),
+            "{error}"
+        );
         assert!(
             error.contains("请在 JetBrains Toolbox 启用 Shell scripts"),
             "{error}"
         );
-        assert_eq!(host.calls.borrow().spawned.len(), 2);
+        assert_eq!(host.calls.borrow().spawned.len(), candidates.len());
     }
 
     #[test]
