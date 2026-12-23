@@ -95,24 +95,93 @@ pub fn plugin_program_search_dirs() -> Vec<PathBuf> {
     program_search_dirs(path.as_deref(), home.as_deref())
 }
 
-/// Maps allowlisted plugin program names to their macOS application bundles.
-pub fn known_app_bundle_names(program: &str) -> &'static [&'static str] {
-    match program.to_ascii_lowercase().as_str() {
-        "code" => &["Visual Studio Code.app"],
-        "code-insiders" => &["Visual Studio Code - Insiders.app"],
-        "codium" => &["VSCodium.app"],
-        "cursor" => &["Cursor.app"],
-        "idea" | "idea64" => &[
+const KNOWN_APP_BUNDLES: &[(&str, &[&str])] = &[
+    ("code", &["Visual Studio Code.app"]),
+    ("code-insiders", &["Visual Studio Code - Insiders.app"]),
+    ("codium", &["VSCodium.app"]),
+    ("cursor", &["Cursor.app"]),
+    (
+        "idea",
+        &[
             "IntelliJ IDEA.app",
             "IntelliJ IDEA CE.app",
             "IntelliJ IDEA Ultimate.app",
             "IntelliJ IDEA Community Edition.app",
         ],
-        "codex" => &["Codex.app"],
-        "claude" => &["Claude.app"],
-        "opencode" => &["OpenCode.app"],
-        _ => &[],
+    ),
+    (
+        "pycharm",
+        &[
+            "PyCharm.app",
+            "PyCharm CE.app",
+            "PyCharm Professional.app",
+            "PyCharm Community Edition.app",
+        ],
+    ),
+    ("webstorm", &["WebStorm.app"]),
+    ("goland", &["GoLand.app"]),
+    ("clion", &["CLion.app"]),
+    ("rider", &["Rider.app"]),
+    ("rustrover", &["RustRover.app"]),
+    ("phpstorm", &["PhpStorm.app"]),
+    ("datagrip", &["DataGrip.app"]),
+    ("rubymine", &["RubyMine.app"]),
+    ("codex", &["Codex.app"]),
+    ("claude", &["Claude.app"]),
+    ("opencode", &["OpenCode.app"]),
+];
+
+/// JetBrains products also ship versioned bundles and Toolbox-installed copies
+/// whose names carry the product prefix, such as `PyCharm 2025.1.app`.
+const JETBRAINS_BUNDLE_PREFIXES: &[(&str, &[&str])] = &[
+    ("idea", &["intellij idea"]),
+    ("pycharm", &["pycharm"]),
+    ("webstorm", &["webstorm"]),
+    ("goland", &["goland"]),
+    ("clion", &["clion"]),
+    ("rider", &["rider"]),
+    ("rustrover", &["rustrover"]),
+    ("phpstorm", &["phpstorm"]),
+    ("datagrip", &["datagrip"]),
+    ("rubymine", &["rubymine"]),
+];
+
+fn canonical_program_name(program: &str) -> String {
+    let lower = program.to_ascii_lowercase();
+    match lower.strip_suffix("64") {
+        Some(stripped) if !stripped.is_empty() => stripped.to_owned(),
+        _ => lower,
     }
+}
+
+/// Maps allowlisted plugin program names to their macOS application bundles.
+///
+/// The legacy Windows-style `*64` aliases reuse the same product mapping as
+/// their base command name.
+pub fn known_app_bundle_names(program: &str) -> &'static [&'static str] {
+    let canonical = canonical_program_name(program);
+    KNOWN_APP_BUNDLES
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .map(|(_, bundles)| *bundles)
+        .unwrap_or(&[])
+}
+
+fn jetbrains_bundle_prefixes(program: &str) -> &'static [&'static str] {
+    let canonical = canonical_program_name(program);
+    JETBRAINS_BUNDLE_PREFIXES
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .map(|(_, prefixes)| *prefixes)
+        .unwrap_or(&[])
+}
+
+fn bundle_name_matches(prefixes: &[&str], name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".app") else {
+        return false;
+    };
+    prefixes.iter().any(|prefix| stem.starts_with(prefix))
 }
 
 fn application_roots(home: Option<&Path>) -> Vec<PathBuf> {
@@ -121,15 +190,6 @@ fn application_roots(home: Option<&Path>) -> Vec<PathBuf> {
         roots.push(home.join("Applications"));
     }
     roots
-}
-
-fn is_idea_program(program: &str) -> bool {
-    program.eq_ignore_ascii_case("idea") || program.eq_ignore_ascii_case("idea64")
-}
-
-fn is_intellij_bundle_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("intellij idea") && lower.ends_with(".app")
 }
 
 fn sorted_directory_entries(directory: &Path) -> Vec<PathBuf> {
@@ -145,7 +205,7 @@ fn sorted_directory_entries(directory: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn collect_intellij_bundles_in(directory: &Path, bundles: &mut Vec<PathBuf>) {
+fn collect_product_bundles_in(directory: &Path, prefixes: &[&str], bundles: &mut Vec<PathBuf>) {
     for path in sorted_directory_entries(directory) {
         if !path.is_dir() || !is_app_bundle(&path) {
             continue;
@@ -153,15 +213,15 @@ fn collect_intellij_bundles_in(directory: &Path, bundles: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if is_intellij_bundle_name(name) && !bundles.contains(&path) {
+        if bundle_name_matches(prefixes, name) && !bundles.contains(&path) {
             bundles.push(path);
         }
     }
 }
 
-fn scan_intellij_bundles(root: &Path) -> Vec<PathBuf> {
+fn scan_product_bundles(root: &Path, prefixes: &[&str]) -> Vec<PathBuf> {
     let mut bundles = Vec::new();
-    collect_intellij_bundles_in(root, &mut bundles);
+    collect_product_bundles_in(root, prefixes, &mut bundles);
     let entries = sorted_directory_entries(root);
     let mut subdirs = entries
         .into_iter()
@@ -187,7 +247,7 @@ fn scan_intellij_bundles(root: &Path) -> Vec<PathBuf> {
         )
     });
     for subdir in subdirs.into_iter().take(MAX_APP_SCAN_SUBDIRS) {
-        collect_intellij_bundles_in(&subdir, &mut bundles);
+        collect_product_bundles_in(&subdir, prefixes, &mut bundles);
     }
     bundles
 }
@@ -206,9 +266,10 @@ fn app_candidates_in(program: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
             candidates.push(root.join(bundle));
         }
     }
-    if is_idea_program(program) {
+    let prefixes = jetbrains_bundle_prefixes(program);
+    if !prefixes.is_empty() {
         for root in roots {
-            for path in scan_intellij_bundles(root) {
+            for path in scan_product_bundles(root, prefixes) {
                 if !candidates.contains(&path) {
                     candidates.push(path);
                 }
@@ -363,7 +424,8 @@ pub fn build_terminal_invocation(
 mod tests {
     use super::{
         MAX_SEARCH_DIRS, PluginInvocation, app_bundle_candidates, build_invocation,
-        build_terminal_invocation, program_search_dirs, quote_shell_token, resolve_app_bundle_in,
+        build_terminal_invocation, bundle_name_matches, jetbrains_bundle_prefixes,
+        known_app_bundle_names, program_search_dirs, quote_shell_token, resolve_app_bundle_in,
         resolve_program_in, validate_program_name,
     };
     use std::{
@@ -466,6 +528,79 @@ mod tests {
         );
         assert!(app_bundle_candidates("../code", Some(home)).is_empty());
         assert!(app_bundle_candidates("unknown-tool", Some(home)).is_empty());
+    }
+
+    #[test]
+    fn app_bundle_candidates_cover_all_ide_products_and_64_aliases() {
+        let apps = Path::new("/Applications");
+        for (program, bundle) in [
+            ("code", "Visual Studio Code.app"),
+            ("code-insiders", "Visual Studio Code - Insiders.app"),
+            ("codium", "VSCodium.app"),
+            ("idea", "IntelliJ IDEA.app"),
+            ("idea64", "IntelliJ IDEA.app"),
+            ("pycharm", "PyCharm.app"),
+            ("pycharm64", "PyCharm.app"),
+            ("webstorm", "WebStorm.app"),
+            ("webstorm64", "WebStorm.app"),
+            ("goland", "GoLand.app"),
+            ("goland64", "GoLand.app"),
+            ("clion", "CLion.app"),
+            ("clion64", "CLion.app"),
+            ("rider", "Rider.app"),
+            ("rider64", "Rider.app"),
+            ("rustrover", "RustRover.app"),
+            ("rustrover64", "RustRover.app"),
+            ("phpstorm", "PhpStorm.app"),
+            ("phpstorm64", "PhpStorm.app"),
+            ("datagrip", "DataGrip.app"),
+            ("datagrip64", "DataGrip.app"),
+            ("rubymine", "RubyMine.app"),
+            ("rubymine64", "RubyMine.app"),
+        ] {
+            assert_eq!(
+                app_bundle_candidates(program, None).first(),
+                Some(&apps.join(bundle)),
+                "{program}"
+            );
+        }
+
+        let pycharm = known_app_bundle_names("pycharm");
+        assert!(pycharm.contains(&"PyCharm CE.app"));
+        assert!(pycharm.contains(&"PyCharm Community Edition.app"));
+        assert_eq!(known_app_bundle_names("pycharm64"), pycharm);
+        let idea = known_app_bundle_names("idea");
+        assert!(idea.contains(&"IntelliJ IDEA CE.app"));
+        assert_eq!(known_app_bundle_names("idea64"), idea);
+        assert!(known_app_bundle_names("unknown-tool").is_empty());
+        assert!(app_bundle_candidates("pycharm64", Some(Path::new("/Users/fixture"))).len() > 1);
+    }
+
+    #[test]
+    fn bundle_prefix_matching_is_bounded_and_product_specific() {
+        let pycharm = jetbrains_bundle_prefixes("pycharm64");
+        assert_eq!(pycharm, jetbrains_bundle_prefixes("pycharm"));
+        assert_eq!(pycharm, ["pycharm"]);
+        assert!(bundle_name_matches(pycharm, "PyCharm.app"));
+        assert!(bundle_name_matches(pycharm, "PyCharm CE.app"));
+        assert!(bundle_name_matches(pycharm, "PyCharm 2025.1.app"));
+        assert!(bundle_name_matches(pycharm, "PyCharm Professional.app"));
+        assert!(!bundle_name_matches(pycharm, "IntelliJ IDEA 2025.1.app"));
+        assert!(!bundle_name_matches(pycharm, "WebStorm.app"));
+        assert!(!bundle_name_matches(pycharm, "PyCharm 2025.1"));
+        assert!(!bundle_name_matches(pycharm, "VSCodium.app"));
+
+        let idea = jetbrains_bundle_prefixes("idea64");
+        assert!(bundle_name_matches(idea, "IntelliJ IDEA 2025.2.app"));
+        assert!(bundle_name_matches(idea, "IntelliJ IDEA CE.app"));
+        assert!(!bundle_name_matches(idea, "PyCharm CE.app"));
+
+        let webstorm = jetbrains_bundle_prefixes("webstorm64");
+        assert!(bundle_name_matches(webstorm, "WebStorm 2025.1.app"));
+        assert!(!bundle_name_matches(webstorm, "IntelliJ IDEA.app"));
+
+        assert!(jetbrains_bundle_prefixes("code").is_empty());
+        assert!(jetbrains_bundle_prefixes("unknown").is_empty());
     }
 
     #[test]
@@ -606,6 +741,33 @@ mod tests {
         assert_eq!(resolve_app_bundle_in("idea", &roots), Some(versioned));
         let _ = fs::remove_dir_all(root.join("Applications/IntelliJ IDEA 2025.2.app"));
         assert_eq!(resolve_app_bundle_in("idea64", &roots), Some(toolbox));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn product_resolution_finds_versioned_and_toolbox_bundles_for_all_jetbrains_products() {
+        let root = env::temp_dir().join(format!("pipit-jetbrains-bundles-{}", process::id()));
+        let versioned = root.join("Applications/PyCharm 2025.1.app");
+        let webstorm = root.join("Applications/WebStorm 2025.1.app");
+        let toolbox = root.join("Applications/JetBrains Toolbox/PyCharm Professional.app");
+        let unrelated = root.join("Applications/IntelliJ IDEA 2025.2.app");
+        let _ = fs::remove_dir_all(&root);
+        for bundle in [&versioned, &webstorm, &toolbox, &unrelated] {
+            fs::create_dir_all(bundle.join("Contents")).unwrap();
+            fs::write(bundle.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        }
+
+        let roots = [root.join("Applications")];
+        assert_eq!(
+            resolve_app_bundle_in("pycharm64", &roots),
+            Some(versioned.clone())
+        );
+        assert_eq!(resolve_app_bundle_in("webstorm64", &roots), Some(webstorm));
+        assert!(resolve_app_bundle_in("goland", &roots).is_none());
+        assert!(resolve_app_bundle_in("rider64", &roots).is_none());
+
+        let _ = fs::remove_dir_all(&versioned);
+        assert_eq!(resolve_app_bundle_in("pycharm", &roots), Some(toolbox));
         let _ = fs::remove_dir_all(&root);
     }
 

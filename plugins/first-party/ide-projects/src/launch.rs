@@ -1,0 +1,709 @@
+//! Window focusing and controlled program launching for IDE projects.
+
+use pipit_plugin_sdk::host::WindowInfo;
+
+use crate::ProjectHost;
+use crate::providers::{IdeFamily, IdeProvider, split_title_segments};
+use crate::scan::Project;
+
+const VSCODE_PROGRAM_SETTING: &str = "vscode_program";
+const IDEA_PROGRAM_SETTING: &str = "idea_program";
+const LEGACY_VSCODE_PROGRAMS: &[&str] = &["code", "code-insiders", "codium"];
+const LEGACY_IDEA_PROGRAMS: &[&str] = &["idea", "idea64"];
+
+const REMOTE_TITLE_MARKERS: &[&str] = &[
+    "[ssh:",
+    "[wsl:",
+    "[dev container:",
+    "[dev-container:",
+    "[container:",
+    "[remote",
+];
+
+pub(crate) fn open_project(project: &Project, host: &impl ProjectHost) -> Result<String, String> {
+    if let Ok(windows) = host.list_windows()
+        && let Some(window) = find_open_window(project, &windows)
+        && host.control_window(window.hwnd, &window.title).is_ok()
+    {
+        return Ok(format!(
+            "已切换到 {} 项目 {}",
+            project.provider.label, project.name
+        ));
+    }
+
+    let programs = launch_programs(project, host)?;
+    let args = std::slice::from_ref(&project.path);
+    let mut last_error = None;
+    for program in programs {
+        match host.spawn_process(&program, args) {
+            Ok(()) => {
+                return Ok(format!(
+                    "已用 {} 打开项目 {}",
+                    project.provider.label, project.name
+                ));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "没有可用的启动程序".to_owned()))
+}
+
+fn launch_programs(project: &Project, host: &impl ProjectHost) -> Result<Vec<String>, String> {
+    let vscode_setting = if project.provider.is_vscode() {
+        host.setting(VSCODE_PROGRAM_SETTING)
+    } else {
+        None
+    };
+    let idea_setting = if project.provider.id == "idea" {
+        host.setting(IDEA_PROGRAM_SETTING)
+    } else {
+        None
+    };
+    resolve_launch_programs(
+        project.provider,
+        vscode_setting.as_deref(),
+        idea_setting.as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// Resolves ordered launch candidates for a provider.
+///
+/// `vscode_program` keeps the legacy family override: `auto` (or a missing
+/// value) uses the provider's own program, while `code`, `code-insiders`, or
+/// `codium` override every VS Code-family provider. `idea_program` only
+/// affects the `idea` provider and moves `idea`/`idea64` to the front while
+/// keeping the other candidate as a fallback.
+pub(crate) fn resolve_launch_programs(
+    provider: &IdeProvider,
+    vscode_setting: Option<&str>,
+    idea_setting: Option<&str>,
+    windows: bool,
+) -> Result<Vec<String>, String> {
+    match provider.family {
+        IdeFamily::VSCode => {
+            let configured = vscode_setting.unwrap_or_default().trim();
+            if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+                return Ok(provider
+                    .programs_for_platform(windows)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect());
+            }
+            if LEGACY_VSCODE_PROGRAMS.contains(&configured) {
+                return Ok(vec![configured.to_owned()]);
+            }
+            Err(format!("不支持的启动命令：{configured}"))
+        }
+        IdeFamily::JetBrains => {
+            let base = provider.programs_for_platform(windows);
+            if provider.id != "idea" {
+                return Ok(base.into_iter().map(str::to_owned).collect());
+            }
+            let configured = idea_setting.unwrap_or_default().trim();
+            if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+                return Ok(base.into_iter().map(str::to_owned).collect());
+            }
+            if !LEGACY_IDEA_PROGRAMS.contains(&configured) {
+                return Err(format!("不支持的启动命令：{configured}"));
+            }
+            let configured = configured.to_owned();
+            let mut programs = vec![configured.clone()];
+            programs.extend(
+                base.into_iter()
+                    .filter(|program| *program != configured)
+                    .map(str::to_owned),
+            );
+            Ok(programs)
+        }
+    }
+}
+
+/// Returns the unique highest-scoring matching window, or `None` when no
+/// visible window matches or the best score is tied. Hidden windows are not
+/// part of the host window snapshot.
+pub(crate) fn find_open_window(project: &Project, windows: &[WindowInfo]) -> Option<WindowInfo> {
+    let mut best: Option<(u8, &WindowInfo)> = None;
+    let mut tied = false;
+    for window in windows {
+        if !project.provider.process_matches(&window.process_name) {
+            continue;
+        }
+        let Some(score) = window_match_score(project, &window.title) else {
+            continue;
+        };
+        match best {
+            None => {
+                best = Some((score, window));
+                tied = false;
+            }
+            Some((best_score, _)) if score > best_score => {
+                best = Some((score, window));
+                tied = false;
+            }
+            Some((best_score, _)) if score == best_score => {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+    if tied {
+        None
+    } else {
+        best.map(|(_, window)| window.clone())
+    }
+}
+
+pub(crate) fn window_match_score(project: &Project, title: &str) -> Option<u8> {
+    let title_lower = title.to_lowercase();
+    if has_remote_marker(&title_lower) {
+        return None;
+    }
+
+    let title_path = title_lower.replace('\\', "/");
+    let project_path = project.path.to_lowercase().replace('\\', "/");
+    if title_contains_path(&title_path, &project_path) {
+        return Some(100);
+    }
+
+    let name = project.name.to_lowercase();
+    let segments = split_title_segments(title);
+    let raw_candidate = match project.provider.family {
+        IdeFamily::VSCode => project.provider.vscode_project_segment(&segments)?,
+        IdeFamily::JetBrains => segments.first().copied()?,
+    };
+    let segment = raw_candidate.trim().to_lowercase();
+    if segment == name {
+        Some(90)
+    } else if let Some(rest) = segment.strip_prefix(&name)
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|character| matches!(character, ' ' | '[' | '(' | '{'))
+    {
+        Some(80)
+    } else {
+        None
+    }
+}
+
+fn has_remote_marker(title_lower: &str) -> bool {
+    REMOTE_TITLE_MARKERS
+        .iter()
+        .any(|marker| title_lower.contains(marker))
+}
+
+fn title_contains_path(title_path: &str, project_path: &str) -> bool {
+    if project_path.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(relative) = title_path[offset..].find(project_path) {
+        let start = offset + relative;
+        let end = start + project_path.len();
+        let before_ok = title_path[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !is_path_continuation(character));
+        let after_ok = title_path[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !is_path_continuation(character));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn is_path_continuation(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use pipit_plugin_sdk::host::FileEntry;
+
+    use super::*;
+    use crate::providers::provider_by_id;
+
+    #[derive(Default)]
+    struct FakeCalls {
+        focused: Vec<(i64, String)>,
+        spawned: Vec<(String, Vec<String>)>,
+    }
+
+    #[derive(Default)]
+    struct FakeHost {
+        windows: Vec<WindowInfo>,
+        settings: HashMap<String, String>,
+        fail_focus: bool,
+        fail_spawn: Vec<String>,
+        calls: RefCell<FakeCalls>,
+    }
+
+    impl ProjectHost for FakeHost {
+        fn read_file(&self, _path: &str) -> Result<Vec<u8>, String> {
+            Err("unexpected read".to_owned())
+        }
+
+        fn list_files(&self, _path: &str) -> Result<Vec<FileEntry>, String> {
+            Err("unexpected listing".to_owned())
+        }
+
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+            Ok(self.windows.clone())
+        }
+
+        fn control_window(&self, hwnd: i64, expected_title: &str) -> Result<(), String> {
+            self.calls
+                .borrow_mut()
+                .focused
+                .push((hwnd, expected_title.to_owned()));
+            if self.fail_focus {
+                Err("focus rejected".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn spawn_process(&self, program: &str, args: &[String]) -> Result<(), String> {
+            self.calls
+                .borrow_mut()
+                .spawned
+                .push((program.to_owned(), args.to_vec()));
+            if self.fail_spawn.iter().any(|failed| failed == program) {
+                Err(format!("cannot spawn {program}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn setting(&self, key: &str) -> Option<String> {
+            self.settings.get(key).cloned()
+        }
+    }
+
+    fn project(provider: &str, name: &str, path: &str) -> Project {
+        let provider = provider_by_id(provider).expect("known provider");
+        Project {
+            provider,
+            name: name.to_owned(),
+            path: path.to_owned(),
+            source: provider.label.to_owned(),
+            active_rank: 1,
+        }
+    }
+
+    fn window(hwnd: i64, process: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            title: title.to_owned(),
+            process_name: process.to_owned(),
+            pid: 7,
+        }
+    }
+
+    #[test]
+    fn vscode_title_matching_is_provider_scoped() {
+        let vscode = project("vscode", "pipit", r"D:\code\pipit");
+        assert_eq!(
+            window_match_score(&vscode, "main.rs - pipit - Visual Studio Code"),
+            Some(90)
+        );
+        assert_eq!(window_match_score(&vscode, "pipit - Code"), Some(90));
+        assert_eq!(
+            window_match_score(&vscode, "pipit - another-project - Visual Studio Code"),
+            None
+        );
+        assert_eq!(
+            window_match_score(&vscode, "main.rs - pipit - Visual Studio Code - Insiders"),
+            None
+        );
+        assert_eq!(
+            window_match_score(&vscode, "main.rs - pipit - VSCodium"),
+            None
+        );
+
+        let insiders = project("vscode-insiders", "pipit", r"D:\code\pipit");
+        assert_eq!(
+            window_match_score(&insiders, "main.rs - pipit - Visual Studio Code - Insiders"),
+            Some(90)
+        );
+        assert_eq!(
+            window_match_score(&insiders, "pipit - Code - Insiders"),
+            Some(90)
+        );
+        assert_eq!(
+            window_match_score(&insiders, "main.rs - pipit - Visual Studio Code"),
+            None
+        );
+        assert_eq!(
+            window_match_score(&insiders, "main.rs - pipit - VSCodium"),
+            None
+        );
+
+        let vscodium = project("vscodium", "pipit", r"D:\code\pipit");
+        assert_eq!(
+            window_match_score(&vscodium, "main.rs - pipit - VSCodium"),
+            Some(90)
+        );
+        assert_eq!(
+            window_match_score(&vscodium, "main.rs - pipit - Visual Studio Code"),
+            None
+        );
+        assert_eq!(
+            window_match_score(&vscodium, "main.rs - pipit - Visual Studio Code - Insiders"),
+            None
+        );
+    }
+
+    #[test]
+    fn jetbrains_title_matching_uses_first_segment_or_full_path() {
+        let idea = project("idea", "shop", r"D:\work\shop");
+        assert_eq!(window_match_score(&idea, "shop – Main.java"), Some(90));
+        assert_eq!(window_match_score(&idea, "Main.java – shop"), None);
+        assert_eq!(window_match_score(&idea, "shop2 – Main.java"), None);
+        assert_eq!(
+            window_match_score(&idea, r"D:\work\shop – Main.java"),
+            Some(100)
+        );
+        assert_eq!(
+            window_match_score(&idea, "shop [work] – Main.java"),
+            Some(80)
+        );
+
+        let pycharm = project("pycharm", "shop", r"D:\work\shop");
+        assert_eq!(window_match_score(&pycharm, "shop – main.py"), Some(90));
+    }
+
+    #[test]
+    fn remote_wsl_and_dev_container_titles_are_skipped() {
+        let vscode = project("vscode", "pipit", r"D:\code\pipit");
+        for title in [
+            "pipit [SSH: devbox] - Visual Studio Code",
+            "pipit [WSL: Ubuntu] - Visual Studio Code",
+            "pipit [Dev Container: rust] - Visual Studio Code",
+            r"D:\code\pipit [SSH: devbox] - Visual Studio Code",
+            "pipit [Remote: ssh] - Visual Studio Code",
+        ] {
+            assert_eq!(window_match_score(&vscode, title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn path_matching_respects_path_boundaries() {
+        let vscode = project("vscode", "pipit", r"D:\code\pipit");
+        assert_eq!(
+            window_match_score(&vscode, r"main.rs - D:\code\pipit - Visual Studio Code"),
+            Some(100)
+        );
+        assert_eq!(
+            window_match_score(&vscode, r"D:\code\pipit2 - Visual Studio Code"),
+            None
+        );
+    }
+
+    #[test]
+    fn unique_highest_score_window_is_focused() {
+        let host = FakeHost {
+            windows: vec![
+                window(1, "Code.exe", "main.rs - pipit - Visual Studio Code"),
+                window(
+                    2,
+                    "Code.exe",
+                    r"main.rs - D:\code\pipit - Visual Studio Code",
+                ),
+            ],
+            ..FakeHost::default()
+        };
+        let project = project("vscode", "pipit", r"D:\code\pipit");
+        let status = open_project(&project, &host).expect("focus project");
+        assert!(status.contains("已切换"));
+        let calls = host.calls.borrow();
+        assert_eq!(calls.focused.len(), 1);
+        assert_eq!(calls.focused[0].0, 2);
+        assert!(calls.spawned.is_empty());
+    }
+
+    #[test]
+    fn tied_windows_do_not_focus_and_fall_back_to_launch() {
+        let host = FakeHost {
+            windows: vec![
+                window(1, "Code.exe", "main.rs - pipit - Visual Studio Code"),
+                window(2, "Code.exe", "lib.rs - pipit - Visual Studio Code"),
+            ],
+            ..FakeHost::default()
+        };
+        let project = project("vscode", "pipit", r"D:\code\pipit");
+        let status = open_project(&project, &host).expect("launch project");
+        assert!(status.contains("已用"));
+        let calls = host.calls.borrow();
+        assert!(calls.focused.is_empty());
+        assert_eq!(calls.spawned.len(), 1);
+        assert_eq!(calls.spawned[0].0, "code");
+    }
+
+    #[test]
+    fn provider_process_mismatch_does_not_focus() {
+        let host = FakeHost {
+            windows: vec![window(
+                1,
+                "Code - Insiders.exe",
+                "pipit - Visual Studio Code",
+            )],
+            ..FakeHost::default()
+        };
+        let vscode = project("vscode", "pipit", r"D:\code\pipit");
+        open_project(&vscode, &host).expect("launch vscode");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned[0].0, "code");
+
+        let host = FakeHost {
+            windows: vec![window(2, "idea64.exe", "shop – main.py")],
+            ..FakeHost::default()
+        };
+        let pycharm = project("pycharm", "shop", r"D:\work\shop");
+        open_project(&pycharm, &host).expect("launch pycharm");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned[0].0, "pycharm");
+    }
+
+    #[test]
+    fn focus_failure_falls_back_to_launch() {
+        let host = FakeHost {
+            windows: vec![window(
+                42,
+                "Visual Studio Code",
+                "main.rs - pipit - Visual Studio Code",
+            )],
+            fail_focus: true,
+            ..FakeHost::default()
+        };
+        let project = project("vscode", "pipit", r"D:\code\pipit");
+        let status = open_project(&project, &host).expect("launch after focus failure");
+        assert!(status.contains("已用"));
+        let calls = host.calls.borrow();
+        assert_eq!(calls.focused.len(), 1);
+        assert_eq!(calls.spawned.len(), 1);
+        assert_eq!(calls.spawned[0].0, "code");
+    }
+
+    #[test]
+    fn remote_window_titles_fall_back_to_launch() {
+        let host = FakeHost {
+            windows: vec![window(
+                7,
+                "Code.exe",
+                "pipit [WSL: Ubuntu] - Visual Studio Code",
+            )],
+            ..FakeHost::default()
+        };
+        let project = project("vscode", "pipit", r"D:\code\pipit");
+        open_project(&project, &host).expect("launch remote project");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned.len(), 1);
+    }
+
+    #[test]
+    fn first_candidate_failure_falls_back_to_second() {
+        let host = FakeHost {
+            fail_spawn: vec!["idea".to_owned()],
+            ..FakeHost::default()
+        };
+        let project = project("idea", "shop", r"D:\work\shop");
+        open_project(&project, &host).expect("launch IDEA with fallback");
+        let calls = host.calls.borrow();
+        assert_eq!(
+            calls
+                .spawned
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["idea", "idea64"]
+        );
+        for (_, args) in &calls.spawned {
+            assert_eq!(args, &vec![r"D:\work\shop".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn all_candidates_failing_returns_the_last_error() {
+        let host = FakeHost {
+            fail_spawn: vec!["idea".to_owned(), "idea64".to_owned()],
+            ..FakeHost::default()
+        };
+        let project = project("idea", "shop", r"D:\work\shop");
+        let error = open_project(&project, &host).expect_err("launch failure");
+        assert_eq!(error, "cannot spawn idea64");
+        assert_eq!(host.calls.borrow().spawned.len(), 2);
+    }
+
+    #[test]
+    fn structured_argv_passes_only_the_project_path() {
+        let host = FakeHost::default();
+        let path = r"D:\My Projects\a & b (1)";
+        let project = project("vscode", "a & b (1)", path);
+        open_project(&project, &host).expect("launch with spaces");
+        let calls = host.calls.borrow();
+        assert_eq!(calls.spawned.len(), 1);
+        assert_eq!(calls.spawned[0].0, "code");
+        assert_eq!(calls.spawned[0].1, vec![path.to_owned()]);
+    }
+
+    #[test]
+    fn legacy_vscode_program_setting_keeps_existing_values() {
+        let vscode = provider_by_id("vscode").unwrap();
+        let vscodium = provider_by_id("vscodium").unwrap();
+        let insiders = provider_by_id("vscode-insiders").unwrap();
+
+        assert_eq!(
+            resolve_launch_programs(vscode, None, None, true).unwrap(),
+            ["code"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscode, Some(""), None, true).unwrap(),
+            ["code"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscode, Some("auto"), None, true).unwrap(),
+            ["code"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscode, Some("code-insiders"), None, true).unwrap(),
+            ["code-insiders"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscode, Some("codium"), None, true).unwrap(),
+            ["codium"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscodium, None, None, true).unwrap(),
+            ["codium"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscodium, Some("auto"), None, true).unwrap(),
+            ["codium"]
+        );
+        assert_eq!(
+            resolve_launch_programs(insiders, Some("auto"), None, true).unwrap(),
+            ["code-insiders"]
+        );
+        assert_eq!(
+            resolve_launch_programs(vscodium, Some("code"), None, true).unwrap(),
+            ["code"]
+        );
+        assert!(resolve_launch_programs(vscode, Some("sublime"), None, true).is_err());
+    }
+
+    #[test]
+    fn legacy_idea_program_setting_only_affects_the_idea_provider() {
+        let idea = provider_by_id("idea").unwrap();
+        let pycharm = provider_by_id("pycharm").unwrap();
+
+        assert_eq!(
+            resolve_launch_programs(idea, None, None, true).unwrap(),
+            ["idea", "idea64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(idea, None, Some("idea"), true).unwrap(),
+            ["idea", "idea64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(idea, None, Some("idea64"), true).unwrap(),
+            ["idea64", "idea"]
+        );
+        assert_eq!(
+            resolve_launch_programs(idea, None, Some("auto"), true).unwrap(),
+            ["idea", "idea64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(idea, None, Some("idea64"), false).unwrap(),
+            ["idea64", "idea"]
+        );
+        assert_eq!(
+            resolve_launch_programs(idea, None, Some("auto"), false).unwrap(),
+            ["idea"]
+        );
+        assert!(resolve_launch_programs(idea, None, Some("ideace"), true).is_err());
+
+        assert_eq!(
+            resolve_launch_programs(pycharm, Some("code"), None, true).unwrap(),
+            ["pycharm", "pycharm64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(pycharm, None, Some("idea64"), true).unwrap(),
+            ["pycharm", "pycharm64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(pycharm, None, Some("bogus"), true).unwrap(),
+            ["pycharm", "pycharm64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(pycharm, None, Some("idea64"), false).unwrap(),
+            ["pycharm"]
+        );
+    }
+
+    #[test]
+    fn open_project_applies_legacy_settings() {
+        let host = FakeHost {
+            settings: HashMap::from([("vscode_program".to_owned(), "code-insiders".to_owned())]),
+            ..FakeHost::default()
+        };
+        open_project(&project("vscode", "pipit", r"D:\code\pipit"), &host).expect("open");
+        assert_eq!(host.calls.borrow().spawned[0].0, "code-insiders");
+
+        let host = FakeHost {
+            settings: HashMap::from([("idea_program".to_owned(), "idea64".to_owned())]),
+            ..FakeHost::default()
+        };
+        open_project(&project("idea", "shop", r"D:\work\shop"), &host).expect("open");
+        assert_eq!(host.calls.borrow().spawned[0].0, "idea64");
+
+        let host = FakeHost {
+            settings: HashMap::from([("idea_program".to_owned(), "idea64".to_owned())]),
+            ..FakeHost::default()
+        };
+        open_project(&project("pycharm", "shop", r"D:\work\shop"), &host).expect("open");
+        assert_eq!(host.calls.borrow().spawned[0].0, "pycharm");
+    }
+
+    #[test]
+    fn recognizes_macos_ide_application_names() {
+        assert!(
+            provider_by_id("vscode")
+                .unwrap()
+                .process_matches("Visual Studio Code")
+        );
+        assert!(
+            provider_by_id("vscode-insiders")
+                .unwrap()
+                .process_matches("Visual Studio Code - Insiders")
+        );
+        assert!(
+            provider_by_id("vscodium")
+                .unwrap()
+                .process_matches("VSCodium")
+        );
+        assert!(
+            provider_by_id("idea")
+                .unwrap()
+                .process_matches("IntelliJ IDEA")
+        );
+        assert!(
+            provider_by_id("idea")
+                .unwrap()
+                .process_matches("IntelliJ IDEA CE")
+        );
+        assert!(
+            provider_by_id("pycharm")
+                .unwrap()
+                .process_matches("PyCharm CE")
+        );
+        assert!(!provider_by_id("vscode").unwrap().process_matches("Safari"));
+    }
+}
