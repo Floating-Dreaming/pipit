@@ -1,47 +1,144 @@
-PIPIT-PLUGIN-V3
+PIPIT-PLUGIN-V4
 [plugin]
 id = com.pipit.ide-projects
 name = IDE 项目
-version = 0.1.0
+version = 0.2.0
 author = Pipit
-description = 搜索 VS Code 与 IntelliJ IDEA 的最近项目；回车打开，已打开时切换到对应窗口。
+description = 搜索 VS Code、VS Code Insiders、VSCodium 与 IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
 icon = code
 runtime = native
-host_api = ^1
+host_api = ^2
 
 [permissions]
 filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains
-process_spawn = code, code-insiders, codium, idea, idea64
+process_spawn = code, code-insiders, codium, idea, idea64, pycharm, pycharm64, webstorm, webstorm64, goland, goland64, clion, clion64, rider, rider64, rustrover, rustrover64, phpstorm, phpstorm64, datagrip, datagrip64, rubymine, rubymine64
 window_control = list, focus
 
 [setting.vscode_program]
-label = VS Code 启动命令
-description = 未找到已打开窗口时用于启动项目的命令。
+label = VS Code 系列启动命令
+description = auto 使用各产品自身命令，显式选择 code / code-insiders / codium 会覆盖整个 VS Code 系列。
 type = select
-options = code, code-insiders, codium
-default = code
+options = auto, code, code-insiders, codium
+default = auto
 
 [setting.idea_program]
 label = IntelliJ IDEA 启动命令
-description = 未找到已打开窗口时用于启动项目的命令；Toolbox 安装需启用命令行启动器。
+description = 仅影响 IntelliJ IDEA；Toolbox 安装请启用 Shell scripts，其他 JetBrains 产品使用自身命令。
 type = select
 options = idea, idea64
 default = idea
 
 [scope.ide-projects]
 label = IDE 项目
-keywords = ide, ide projects, project, projects, vscode, idea, intellij, 项目, 工程, xm, gc
+keywords = ide, ide projects, project, projects, vscode, vscode insiders, vscodium, intellij, idea, jetbrains, pycharm, webstorm, goland, clion, rider, rustrover
 pinned = true
-placeholder = 搜索 VS Code / IntelliJ IDEA 项目，回车打开或切换窗口
+placeholder = 搜索 VS Code、Insiders、VSCodium 与 JetBrains IDE 的项目，回车打开或切换窗口
 
 [scope.vscode]
-label = VS Code
+label = VS Code 系列
 parent = ide-projects
-keywords = vscode, vs code, code, vsc
-placeholder = 搜索 VS Code 最近项目
+keywords = vscode, vs code, vscode insiders, insiders, code insiders, vscodium, codium, code, vsc
+placeholder = 搜索 VS Code / Insiders / VSCodium 最近项目
 
 [scope.idea]
 label = IntelliJ IDEA
 parent = ide-projects
-keywords = idea, intellij, ij
+keywords = idea, intellij, intellij idea, ij
 placeholder = 搜索 IntelliJ IDEA 最近项目
+
+[scope.jetbrains]
+label = JetBrains IDE
+parent = ide-projects
+keywords = jetbrains, intellij idea, idea, intellij, pycharm, webstorm, goland, clion, rider, rustrover, phpstorm, datagrip, rubymine, jb
+placeholder = 搜索 JetBrains 10 款 IDE 的最近项目（IDEA / PyCharm / WebStorm 等）
+
+[context_action.open_vscode]
+label = Open in VS Code
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 90
+
+[context_action.open_idea]
+label = Open in IntelliJ IDEA
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 90
+
+[context_action.open_vscode_insiders]
+label = Open in VS Code Insiders
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_vscodium]
+label = Open in VSCodium
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_pycharm]
+label = Open in PyCharm
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_webstorm]
+label = Open in WebStorm
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_goland]
+label = Open in GoLand
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_clion]
+label = Open in CLion
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_rider]
+label = Open in Rider
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_rustrover]
+label = Open in RustRover
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_phpstorm]
+label = Open in PhpStorm
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_datagrip]
+label = Open in DataGrip
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+
+[context_action.open_rubymine]
+label = Open in RubyMine
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70

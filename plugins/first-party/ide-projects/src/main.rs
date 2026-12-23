@@ -1,3 +1,4 @@
+mod context;
 mod launch;
 mod providers;
 mod scan;
@@ -10,6 +11,7 @@ use pipit_plugin_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
+use context::{CONTEXT_COMMAND_ID, parse_context_action};
 use launch::open_project;
 use providers::{IdeProvider, provider_by_id};
 use scan::{Project, project_name, scan_projects, select_projects, validate_project_path};
@@ -63,24 +65,42 @@ impl PipitPlugin for IdeProjectsPlugin {
     }
 
     fn execute(&mut self, req: ActionRequest) -> ActionResponse {
-        let (provider, path) = match parse_action_target(&req.argument) {
-            Ok(target) => target,
-            Err(error) => return failure(error),
-        };
-        let project = Project {
-            provider,
-            name: project_name(&path).unwrap_or_else(|| path.clone()),
-            path,
-            source: provider.label.to_owned(),
-            active_rank: 0,
-        };
-        match open_project(&project, &NativeProjectHost) {
-            Ok(status) => ActionResponse {
-                status,
-                ..ActionResponse::default()
-            },
+        execute_action_request(&req, &NativeProjectHost)
+    }
+}
+
+fn execute_action_request(req: &ActionRequest, host: &impl ProjectHost) -> ActionResponse {
+    match req.command_id.as_str() {
+        "open" => match parse_action_target(&req.argument) {
+            Ok((provider, path)) => open_action_target(provider, path, host),
             Err(error) => failure(error),
-        }
+        },
+        CONTEXT_COMMAND_ID => match parse_context_action(&req.argument) {
+            Ok((provider, path)) => open_action_target(provider, path, host),
+            Err(error) => failure(error),
+        },
+        other => failure(format!("未知的插件命令：{other}")),
+    }
+}
+
+fn open_action_target(
+    provider: &'static IdeProvider,
+    path: String,
+    host: &impl ProjectHost,
+) -> ActionResponse {
+    let project = Project {
+        provider,
+        name: project_name(&path).unwrap_or_else(|| path.clone()),
+        path,
+        source: provider.label.to_owned(),
+        active_rank: 0,
+    };
+    match open_project(&project, host) {
+        Ok(status) => ActionResponse {
+            status,
+            ..ActionResponse::default()
+        },
+        Err(error) => failure(error),
     }
 }
 
@@ -195,10 +215,14 @@ fn main() -> Result<(), String> {
 mod tests {
     use std::{cell::RefCell, collections::HashMap};
 
+    use pipit_plugin_sdk::context::{
+        ContextActionArgument, ContextActionSelection, ContextActionTarget, ContextActionTargetKind,
+    };
     use pipit_plugin_sdk::host::FileEntry;
 
     use super::scan::scan_projects_with_home;
     use super::*;
+    use crate::providers::providers;
 
     #[derive(Default)]
     struct FakeCalls {
@@ -213,6 +237,8 @@ mod tests {
         listings: HashMap<String, Vec<FileEntry>>,
         windows: Vec<WindowInfo>,
         settings: HashMap<String, String>,
+        fail_focus: bool,
+        fail_spawn: Vec<String>,
         calls: RefCell<FakeCalls>,
     }
 
@@ -243,7 +269,11 @@ mod tests {
                 .borrow_mut()
                 .focused
                 .push((hwnd, expected_title.to_owned()));
-            Ok(())
+            if self.fail_focus {
+                Err("focus rejected".to_owned())
+            } else {
+                Ok(())
+            }
         }
 
         fn spawn_process(&self, program: &str, args: &[String]) -> Result<(), String> {
@@ -251,7 +281,11 @@ mod tests {
                 .borrow_mut()
                 .spawned
                 .push((program.to_owned(), args.to_vec()));
-            Ok(())
+            if self.fail_spawn.iter().any(|failed| failed == program) {
+                Err(format!("cannot spawn {program}"))
+            } else {
+                Ok(())
+            }
         }
 
         fn setting(&self, key: &str) -> Option<String> {
@@ -761,5 +795,711 @@ mod tests {
                 .iter()
                 .any(|item| item.id.starts_with("vscode-insiders:"))
         );
+    }
+
+    const CONTEXT_ACTION_PROVIDERS: [(&str, &str); 13] = [
+        ("open_vscode", "vscode"),
+        ("open_idea", "idea"),
+        ("open_vscode_insiders", "vscode-insiders"),
+        ("open_vscodium", "vscodium"),
+        ("open_pycharm", "pycharm"),
+        ("open_webstorm", "webstorm"),
+        ("open_goland", "goland"),
+        ("open_clion", "clion"),
+        ("open_rider", "rider"),
+        ("open_rustrover", "rustrover"),
+        ("open_phpstorm", "phpstorm"),
+        ("open_datagrip", "datagrip"),
+        ("open_rubymine", "rubymine"),
+    ];
+
+    #[derive(Default)]
+    struct TestManifest {
+        header: String,
+        plugin: HashMap<String, String>,
+        permissions: HashMap<String, String>,
+        settings: HashMap<String, HashMap<String, String>>,
+        scopes: HashMap<String, HashMap<String, String>>,
+        context_actions: HashMap<String, HashMap<String, String>>,
+    }
+
+    impl TestManifest {
+        fn parse(text: &str) -> Self {
+            #[derive(Clone, Copy)]
+            enum Section {
+                Root,
+                Plugin,
+                Permissions,
+                Setting,
+                Scope,
+                ContextAction,
+            }
+
+            let mut manifest = Self {
+                header: String::new(),
+                ..Self::default()
+            };
+            let mut section = Section::Root;
+            let mut current = String::new();
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !line.starts_with('[') && !line.contains('=') {
+                    assert!(manifest.header.is_empty(), "duplicate manifest header");
+                    manifest.header = line.to_owned();
+                    continue;
+                }
+                if let Some(inner) = line
+                    .strip_prefix('[')
+                    .and_then(|line| line.strip_suffix(']'))
+                {
+                    if inner == "plugin" {
+                        section = Section::Plugin;
+                        current.clear();
+                    } else if inner == "permissions" {
+                        section = Section::Permissions;
+                        current.clear();
+                    } else if let Some(name) = inner.strip_prefix("setting.") {
+                        section = Section::Setting;
+                        current = name.to_owned();
+                        manifest.settings.entry(name.to_owned()).or_default();
+                    } else if let Some(name) = inner.strip_prefix("scope.") {
+                        section = Section::Scope;
+                        current = name.to_owned();
+                        manifest.scopes.entry(name.to_owned()).or_default();
+                    } else if let Some(name) = inner.strip_prefix("context_action.") {
+                        section = Section::ContextAction;
+                        current = name.to_owned();
+                        manifest.context_actions.entry(name.to_owned()).or_default();
+                    } else {
+                        panic!("unexpected manifest section `{inner}`");
+                    }
+                    continue;
+                }
+                let (key, value) = line
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("invalid manifest line `{line}`"));
+                let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
+                match section {
+                    Section::Root => panic!("unexpected root manifest line `{line}`"),
+                    Section::Plugin => {
+                        manifest.plugin.insert(key, value);
+                    }
+                    Section::Permissions => {
+                        manifest.permissions.insert(key, value);
+                    }
+                    Section::Setting => {
+                        manifest
+                            .settings
+                            .get_mut(&current)
+                            .unwrap()
+                            .insert(key, value);
+                    }
+                    Section::Scope => {
+                        manifest
+                            .scopes
+                            .get_mut(&current)
+                            .unwrap()
+                            .insert(key, value);
+                    }
+                    Section::ContextAction => {
+                        manifest
+                            .context_actions
+                            .get_mut(&current)
+                            .unwrap()
+                            .insert(key, value);
+                    }
+                }
+            }
+            manifest
+        }
+    }
+
+    fn context_argument(action_id: &str, kind: ContextActionTargetKind, path: &str) -> String {
+        ContextActionArgument::new(
+            action_id,
+            ContextActionTarget {
+                kind,
+                path: path.to_owned(),
+            },
+            ContextActionSelection {
+                item_key: "42".to_owned(),
+                source: "host.files".to_owned(),
+            },
+        )
+        .encode_json()
+        .expect("valid context action")
+    }
+
+    fn action_request(command_id: &str, argument: &str) -> ActionRequest {
+        ActionRequest {
+            command_id: command_id.to_owned(),
+            argument: argument.to_owned(),
+        }
+    }
+
+    #[test]
+    fn manifest_v4_matches_providers_permissions_settings_scopes_and_context_actions() {
+        let manifest = TestManifest::parse(include_str!("../manifest.pipit"));
+        assert_eq!(manifest.header, "PIPIT-PLUGIN-V4");
+        assert_eq!(
+            manifest.plugin.get("id").map(String::as_str),
+            Some("com.pipit.ide-projects")
+        );
+        assert_eq!(
+            manifest.plugin.get("version").map(String::as_str),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            manifest.plugin.get("host_api").map(String::as_str),
+            Some("^2")
+        );
+        assert_eq!(
+            manifest.plugin.get("runtime").map(String::as_str),
+            Some("native")
+        );
+        assert_eq!(
+            manifest.plugin.get("icon").map(String::as_str),
+            Some("code")
+        );
+        let description = manifest.plugin["description"].to_lowercase();
+        for term in [
+            "vs code",
+            "vs code insiders",
+            "vscodium",
+            "intellij idea",
+            "pycharm",
+            "webstorm",
+            "goland",
+            "clion",
+            "rider",
+            "rustrover",
+            "phpstorm",
+            "datagrip",
+            "rubymine",
+            "文件夹",
+        ] {
+            assert!(description.contains(term), "description missing `{term}`");
+        }
+
+        assert_eq!(manifest.permissions.len(), 3);
+        assert_eq!(
+            manifest
+                .permissions
+                .get("filesystem_read")
+                .map(String::as_str),
+            Some(
+                "~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains"
+            )
+        );
+        assert_eq!(
+            manifest
+                .permissions
+                .get("window_control")
+                .map(String::as_str),
+            Some("list, focus")
+        );
+        let process_spawn = &manifest.permissions["process_spawn"];
+        let allowed: Vec<&str> = process_spawn.split(',').map(str::trim).collect();
+        assert_eq!(
+            allowed,
+            [
+                "code",
+                "code-insiders",
+                "codium",
+                "idea",
+                "idea64",
+                "pycharm",
+                "pycharm64",
+                "webstorm",
+                "webstorm64",
+                "goland",
+                "goland64",
+                "clion",
+                "clion64",
+                "rider",
+                "rider64",
+                "rustrover",
+                "rustrover64",
+                "phpstorm",
+                "phpstorm64",
+                "datagrip",
+                "datagrip64",
+                "rubymine",
+                "rubymine64",
+            ]
+        );
+        assert_eq!(allowed.len(), 23);
+        for program in &allowed {
+            assert!(!program.is_empty());
+            assert!(
+                program
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+            );
+            assert!(!program.contains(['/', '\\', '*', '?', ':', '.']));
+        }
+        for provider in providers() {
+            for candidate in provider
+                .programs_for_platform(true)
+                .into_iter()
+                .chain(provider.programs_for_platform(false))
+            {
+                assert!(
+                    allowed.contains(&candidate),
+                    "{} candidate `{candidate}` missing from process_spawn",
+                    provider.id
+                );
+            }
+        }
+
+        assert_eq!(manifest.settings.len(), 2);
+        let vscode_setting = &manifest.settings["vscode_program"];
+        assert_eq!(
+            vscode_setting.get("type").map(String::as_str),
+            Some("select")
+        );
+        assert_eq!(
+            vscode_setting.get("options").map(String::as_str),
+            Some("auto, code, code-insiders, codium")
+        );
+        assert_eq!(
+            vscode_setting.get("default").map(String::as_str),
+            Some("auto")
+        );
+        assert!(vscode_setting["description"].contains("auto"));
+        let idea_setting = &manifest.settings["idea_program"];
+        assert_eq!(
+            idea_setting.get("options").map(String::as_str),
+            Some("idea, idea64")
+        );
+        assert_eq!(
+            idea_setting.get("default").map(String::as_str),
+            Some("idea")
+        );
+        assert!(idea_setting["description"].contains("IntelliJ IDEA"));
+        assert!(idea_setting["description"].contains("JetBrains"));
+
+        assert_eq!(manifest.scopes.len(), 4);
+        for scope_id in ["ide-projects", "vscode", "idea", "jetbrains"] {
+            let scope = manifest
+                .scopes
+                .get(scope_id)
+                .unwrap_or_else(|| panic!("missing scope {scope_id}"));
+            assert!(!scope["label"].is_empty());
+            assert!(scope["label"].chars().count() <= 32);
+            assert!(!scope["placeholder"].is_empty());
+            assert!(scope["placeholder"].chars().count() <= 80);
+            let keywords: Vec<_> = scope["keywords"].split(',').map(str::trim).collect();
+            assert!(!keywords.is_empty());
+            assert!(keywords.len() <= 16);
+        }
+        assert_eq!(manifest.scopes["vscode"]["parent"], "ide-projects");
+        assert_eq!(manifest.scopes["idea"]["parent"], "ide-projects");
+        assert_eq!(manifest.scopes["jetbrains"]["parent"], "ide-projects");
+        let root_keywords = &manifest.scopes["ide-projects"]["keywords"];
+        assert!(root_keywords.contains("vscode insiders"));
+        assert!(root_keywords.contains("vscodium"));
+        assert!(root_keywords.contains("jetbrains"));
+        let vscode_keywords = &manifest.scopes["vscode"]["keywords"];
+        assert!(vscode_keywords.contains("insiders"));
+        assert!(vscode_keywords.contains("vscodium"));
+        let idea_keywords = &manifest.scopes["idea"]["keywords"];
+        assert!(idea_keywords.contains("intellij"));
+        let jetbrains_keywords = &manifest.scopes["jetbrains"]["keywords"];
+        for provider in providers().filter(|provider| provider.is_jetbrains()) {
+            let label = provider.label.to_ascii_lowercase();
+            assert!(
+                jetbrains_keywords.contains(&label),
+                "jetbrains scope missing `{label}`"
+            );
+        }
+
+        let expected_actions: [(&str, &str, &str); 13] = [
+            ("open_vscode", "Open in VS Code", "90"),
+            ("open_idea", "Open in IntelliJ IDEA", "90"),
+            ("open_vscode_insiders", "Open in VS Code Insiders", "70"),
+            ("open_vscodium", "Open in VSCodium", "70"),
+            ("open_pycharm", "Open in PyCharm", "70"),
+            ("open_webstorm", "Open in WebStorm", "70"),
+            ("open_goland", "Open in GoLand", "70"),
+            ("open_clion", "Open in CLion", "70"),
+            ("open_rider", "Open in Rider", "70"),
+            ("open_rustrover", "Open in RustRover", "70"),
+            ("open_phpstorm", "Open in PhpStorm", "70"),
+            ("open_datagrip", "Open in DataGrip", "70"),
+            ("open_rubymine", "Open in RubyMine", "70"),
+        ];
+        assert_eq!(manifest.context_actions.len(), 13);
+        for (action_id, label, priority) in expected_actions {
+            let action = manifest
+                .context_actions
+                .get(action_id)
+                .unwrap_or_else(|| panic!("missing context action {action_id}"));
+            assert_eq!(action.len(), 5);
+            assert_eq!(action.get("label").map(String::as_str), Some(label));
+            assert_eq!(
+                action.get("command").map(String::as_str),
+                Some("open_from_context")
+            );
+            assert_eq!(action.get("targets").map(String::as_str), Some("folder"));
+            assert_eq!(
+                action.get("platforms").map(String::as_str),
+                Some("windows, macos")
+            );
+            assert_eq!(action.get("priority").map(String::as_str), Some(priority));
+        }
+        for (action_id, provider_id) in CONTEXT_ACTION_PROVIDERS {
+            assert_eq!(
+                context::provider_for_context_action(action_id)
+                    .expect("mapped context action")
+                    .id,
+                provider_id
+            );
+            assert!(manifest.context_actions.contains_key(action_id));
+        }
+    }
+
+    #[test]
+    fn context_action_handler_maps_all_providers_and_passes_only_path_argv() {
+        let path = r"D:\work\context folder";
+        for (action_id, provider_id) in CONTEXT_ACTION_PROVIDERS {
+            let host = FakeHost::default();
+            let response = execute_action_request(
+                &action_request(
+                    CONTEXT_COMMAND_ID,
+                    &context_argument(action_id, ContextActionTargetKind::Folder, path),
+                ),
+                &host,
+            );
+            let provider = provider_by_id(provider_id).unwrap();
+            assert!(
+                response
+                    .status
+                    .contains(&format!("已用 {} 打开项目", provider.label)),
+                "{action_id}: {}",
+                response.status
+            );
+            let calls = host.calls.borrow();
+            assert_eq!(calls.spawned.len(), 1, "{action_id}");
+            assert_eq!(
+                calls.spawned[0].0,
+                provider.programs_for_platform(cfg!(windows))[0]
+            );
+            assert_eq!(calls.spawned[0].1, vec![path.to_owned()]);
+            assert!(calls.focused.is_empty());
+        }
+    }
+
+    #[test]
+    fn context_action_default_auto_and_legacy_program_settings() {
+        for (action_id, expected) in [
+            ("open_vscode", "code"),
+            ("open_vscode_insiders", "code-insiders"),
+            ("open_vscodium", "codium"),
+        ] {
+            let host = FakeHost {
+                settings: HashMap::from([("vscode_program".to_owned(), "auto".to_owned())]),
+                ..FakeHost::default()
+            };
+            let response = execute_action_request(
+                &action_request(
+                    CONTEXT_COMMAND_ID,
+                    &context_argument(action_id, ContextActionTargetKind::Folder, r"D:\work\shop"),
+                ),
+                &host,
+            );
+            assert!(response.status.contains("已用"), "{}", response.status);
+            let calls = host.calls.borrow();
+            assert_eq!(calls.spawned[0].0, expected, "{action_id}");
+            assert_eq!(calls.spawned[0].1, vec![r"D:\work\shop".to_owned()]);
+        }
+
+        let host = FakeHost {
+            settings: HashMap::from([("vscode_program".to_owned(), "code".to_owned())]),
+            ..FakeHost::default()
+        };
+        execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_vscode_insiders",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert_eq!(host.calls.borrow().spawned[0].0, "code");
+
+        let host = FakeHost {
+            settings: HashMap::from([("idea_program".to_owned(), "idea64".to_owned())]),
+            ..FakeHost::default()
+        };
+        execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_pycharm",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert_eq!(host.calls.borrow().spawned[0].0, "pycharm");
+
+        let host = FakeHost {
+            settings: HashMap::from([("idea_program".to_owned(), "idea64".to_owned())]),
+            ..FakeHost::default()
+        };
+        execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_idea",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert_eq!(host.calls.borrow().spawned[0].0, "idea64");
+    }
+
+    #[test]
+    fn context_action_focuses_unique_window_or_falls_back_to_structured_launch() {
+        let window = |hwnd| WindowInfo {
+            hwnd,
+            title: "shop – main.py".to_owned(),
+            process_name: if cfg!(windows) {
+                "pycharm64.exe".to_owned()
+            } else {
+                "PyCharm".to_owned()
+            },
+            pid: 9,
+        };
+        let host = FakeHost {
+            windows: vec![window(77)],
+            ..FakeHost::default()
+        };
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_pycharm",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("已切换"), "{}", response.status);
+        assert_eq!(host.calls.borrow().focused.len(), 1);
+        assert_eq!(host.calls.borrow().focused[0].0, 77);
+        assert!(host.calls.borrow().spawned.is_empty());
+
+        let host = FakeHost {
+            windows: vec![window(77)],
+            fail_focus: true,
+            ..FakeHost::default()
+        };
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_pycharm",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("已用"), "{}", response.status);
+        assert_eq!(host.calls.borrow().focused.len(), 1);
+        assert_eq!(host.calls.borrow().spawned.len(), 1);
+        assert_eq!(
+            host.calls.borrow().spawned[0].1,
+            vec![r"D:\work\shop".to_owned()]
+        );
+
+        let mut second = window(78);
+        second.title = "shop – other.py".to_owned();
+        let host = FakeHost {
+            windows: vec![window(77), second],
+            ..FakeHost::default()
+        };
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_pycharm",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("已用"), "{}", response.status);
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned.len(), 1);
+    }
+
+    #[test]
+    fn context_action_failures_name_provider_candidates_and_jetbrains_hint() {
+        let pycharm = provider_by_id("pycharm").unwrap();
+        let candidates: Vec<String> = pycharm
+            .programs_for_platform(cfg!(windows))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let host = FakeHost {
+            fail_spawn: candidates.clone(),
+            ..FakeHost::default()
+        };
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_pycharm",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("PyCharm"), "{}", response.status);
+        assert!(
+            response.status.contains(&candidates.join(", ")),
+            "{}",
+            response.status
+        );
+        assert!(
+            response
+                .status
+                .contains("请在 JetBrains Toolbox 启用 Shell scripts"),
+            "{}",
+            response.status
+        );
+        assert_eq!(host.calls.borrow().spawned.len(), candidates.len());
+        for (_, args) in &host.calls.borrow().spawned {
+            assert_eq!(args, &vec![r"D:\work\shop".to_owned()]);
+        }
+
+        let vscodium = provider_by_id("vscodium").unwrap();
+        let candidates = vscodium.programs_for_platform(cfg!(windows)).join(", ");
+        let host = FakeHost {
+            fail_spawn: vscodium
+                .programs_for_platform(cfg!(windows))
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..FakeHost::default()
+        };
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument(
+                    "open_vscodium",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("VSCodium"), "{}", response.status);
+        assert!(response.status.contains(&candidates), "{}", response.status);
+        assert!(!response.status.contains("Toolbox"), "{}", response.status);
+    }
+
+    #[test]
+    fn context_action_accepts_host_valid_path_above_scan_limit() {
+        let path = format!("C:\\{}", "a".repeat(1500));
+        assert!(path.len() > 1024 && path.len() <= 2048);
+        let host = FakeHost::default();
+        let response = execute_action_request(
+            &action_request(
+                CONTEXT_COMMAND_ID,
+                &context_argument("open_vscode", ContextActionTargetKind::Folder, &path),
+            ),
+            &host,
+        );
+        assert!(response.status.contains("已用"), "{}", response.status);
+        assert_eq!(host.calls.borrow().spawned.len(), 1);
+        assert_eq!(host.calls.borrow().spawned[0].1, vec![path]);
+    }
+
+    #[test]
+    fn unknown_commands_and_invalid_context_requests_do_not_touch_host() {
+        let valid = context_argument(
+            "open_vscode",
+            ContextActionTargetKind::Folder,
+            r"D:\work\shop",
+        );
+        let host = FakeHost::default();
+        let response = execute_action_request(&action_request("open_everything", &valid), &host);
+        assert!(
+            response.status.contains("未知的插件命令"),
+            "{}",
+            response.status
+        );
+        assert!(host.calls.borrow().focused.is_empty());
+        assert!(host.calls.borrow().spawned.is_empty());
+        assert!(host.calls.borrow().reads.is_empty());
+
+        for (argument, expected) in [
+            (
+                context_argument(
+                    "open_sublime",
+                    ContextActionTargetKind::Folder,
+                    r"D:\work\shop",
+                ),
+                "未知的上下文动作",
+            ),
+            (
+                context_argument(
+                    "open_vscode",
+                    ContextActionTargetKind::File,
+                    r"D:\work\shop",
+                ),
+                "仅支持文件夹",
+            ),
+            (
+                context_argument(
+                    "open_vscode",
+                    ContextActionTargetKind::Folder,
+                    "relative/shop",
+                ),
+                "路径无效",
+            ),
+            ("not json".to_owned(), "上下文动作参数无效"),
+        ] {
+            let response =
+                execute_action_request(&action_request(CONTEXT_COMMAND_ID, &argument), &host);
+            assert!(response.status.contains(expected), "{}", response.status);
+            assert!(host.calls.borrow().focused.is_empty());
+            assert!(host.calls.borrow().spawned.is_empty());
+            assert!(host.calls.borrow().reads.is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_open_command_keeps_provider_id_and_ide_compatibility() {
+        for (argument, expected_program) in [
+            (r#"{"ide":"vscode","path":"D:\\code\\pipit"}"#, "code"),
+            (
+                r#"{"provider_id":"pycharm","path":"D:\\work\\shop"}"#,
+                "pycharm",
+            ),
+        ] {
+            let host = FakeHost::default();
+            let response = execute_action_request(&action_request("open", argument), &host);
+            assert!(response.status.contains("已用"), "{}", response.status);
+            let calls = host.calls.borrow();
+            assert_eq!(calls.spawned[0].0, expected_program);
+            assert_eq!(calls.spawned[0].1.len(), 1);
+        }
     }
 }

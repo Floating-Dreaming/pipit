@@ -34,8 +34,8 @@ pub(crate) fn open_project(project: &Project, host: &impl ProjectHost) -> Result
     let programs = launch_programs(project, host)?;
     let args = std::slice::from_ref(&project.path);
     let mut last_error = None;
-    for program in programs {
-        match host.spawn_process(&program, args) {
+    for program in &programs {
+        match host.spawn_process(program, args) {
             Ok(()) => {
                 return Ok(format!(
                     "已用 {} 打开项目 {}",
@@ -45,7 +45,20 @@ pub(crate) fn open_project(project: &Project, host: &impl ProjectHost) -> Result
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| "没有可用的启动程序".to_owned()))
+    let detail = last_error.unwrap_or_else(|| "没有可用的启动程序".to_owned());
+    Err(launch_failure_message(project.provider, &programs, &detail))
+}
+
+fn launch_failure_message(provider: &IdeProvider, tried: &[String], detail: &str) -> String {
+    let mut message = format!(
+        "{} 启动失败（已尝试：{}）：{detail}",
+        provider.label,
+        tried.join(", ")
+    );
+    if provider.is_jetbrains() {
+        message.push_str("；请在 JetBrains Toolbox 启用 Shell scripts");
+    }
+    message
 }
 
 fn launch_programs(project: &Project, host: &impl ProjectHost) -> Result<Vec<String>, String> {
@@ -93,7 +106,11 @@ pub(crate) fn resolve_launch_programs(
             if LEGACY_VSCODE_PROGRAMS.contains(&configured) {
                 return Ok(vec![configured.to_owned()]);
             }
-            Err(format!("不支持的启动命令：{configured}"))
+            let candidates = provider.programs_for_platform(windows).join(", ");
+            Err(format!(
+                "{} 不支持的启动命令：{configured}（可选：auto, code, code-insiders, codium；该产品默认候选：{candidates}）",
+                provider.label
+            ))
         }
         IdeFamily::JetBrains => {
             let base = provider.programs_for_platform(windows);
@@ -105,7 +122,11 @@ pub(crate) fn resolve_launch_programs(
                 return Ok(base.into_iter().map(str::to_owned).collect());
             }
             if !LEGACY_IDEA_PROGRAMS.contains(&configured) {
-                return Err(format!("不支持的启动命令：{configured}"));
+                let candidates = base.join(", ");
+                return Err(format!(
+                    "{} 不支持的启动命令：{configured}（可选：auto, idea, idea64；该产品默认候选：{candidates}）；请在 JetBrains Toolbox 启用 Shell scripts",
+                    provider.label
+                ));
             }
             let configured = configured.to_owned();
             let mut programs = vec![configured.clone()];
@@ -538,8 +559,67 @@ mod tests {
         };
         let project = project("idea", "shop", r"D:\work\shop");
         let error = open_project(&project, &host).expect_err("launch failure");
-        assert_eq!(error, "cannot spawn idea64");
+        assert!(error.contains("IntelliJ IDEA"), "{error}");
+        assert!(error.contains("idea, idea64"), "{error}");
+        assert!(error.contains("cannot spawn idea64"), "{error}");
+        assert!(
+            error.contains("请在 JetBrains Toolbox 启用 Shell scripts"),
+            "{error}"
+        );
         assert_eq!(host.calls.borrow().spawned.len(), 2);
+    }
+
+    #[test]
+    fn launch_failures_include_provider_and_candidates_with_jetbrains_hint_only() {
+        let vscodium = provider_by_id("vscodium").unwrap();
+        let host = FakeHost {
+            fail_spawn: vec!["codium".to_owned()],
+            ..FakeHost::default()
+        };
+        let error = open_project(&project("vscodium", "shop", r"D:\work\shop"), &host)
+            .expect_err("vscodium failure");
+        let candidates = vscodium.programs_for_platform(cfg!(windows)).join(", ");
+        assert!(error.contains("VSCodium"), "{error}");
+        assert!(error.contains(&candidates), "{error}");
+        assert!(error.contains("cannot spawn codium"), "{error}");
+        assert!(!error.contains("Toolbox"), "{error}");
+
+        let pycharm = provider_by_id("pycharm").unwrap();
+        let candidates = pycharm
+            .programs_for_platform(cfg!(windows))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let host = FakeHost {
+            fail_spawn: candidates.clone(),
+            ..FakeHost::default()
+        };
+        let error = open_project(&project("pycharm", "shop", r"D:\work\shop"), &host)
+            .expect_err("pycharm failure");
+        assert!(error.contains("PyCharm"), "{error}");
+        assert!(error.contains(&candidates.join(", ")), "{error}");
+        assert!(
+            error.contains("请在 JetBrains Toolbox 启用 Shell scripts"),
+            "{error}"
+        );
+        assert_eq!(host.calls.borrow().spawned.len(), candidates.len());
+
+        let idea = provider_by_id("idea").unwrap();
+        let error = resolve_launch_programs(idea, None, Some("ideace"), true)
+            .expect_err("invalid idea setting");
+        assert!(error.contains("IntelliJ IDEA"), "{error}");
+        assert!(error.contains("idea, idea64"), "{error}");
+        assert!(
+            error.contains("请在 JetBrains Toolbox 启用 Shell scripts"),
+            "{error}"
+        );
+
+        let insiders = provider_by_id("vscode-insiders").unwrap();
+        let error = resolve_launch_programs(insiders, Some("sublime"), None, true)
+            .expect_err("invalid vscode setting");
+        assert!(error.contains("VS Code Insiders"), "{error}");
+        assert!(error.contains("code-insiders"), "{error}");
+        assert!(!error.contains("Toolbox"), "{error}");
     }
 
     #[test]
@@ -645,6 +725,15 @@ mod tests {
         assert_eq!(
             resolve_launch_programs(pycharm, None, Some("idea64"), false).unwrap(),
             ["pycharm"]
+        );
+        let webstorm = provider_by_id("webstorm").unwrap();
+        assert_eq!(
+            resolve_launch_programs(webstorm, None, Some("idea64"), true).unwrap(),
+            ["webstorm", "webstorm64"]
+        );
+        assert_eq!(
+            resolve_launch_programs(webstorm, None, Some("idea64"), false).unwrap(),
+            ["webstorm"]
         );
     }
 
