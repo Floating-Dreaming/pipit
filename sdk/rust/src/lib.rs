@@ -4,6 +4,8 @@
 //! `wasm32-unknown-unknown`, bundle `plugin.wasm` with `manifest.pipit`, and
 //! pack with `pipit plugin pack <dir>`.
 
+pub mod context;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
     pub scope_id: String,
