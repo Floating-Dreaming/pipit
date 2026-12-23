@@ -8,6 +8,12 @@ on:
         required: true
         default: "main"
         type: string
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -70,6 +76,13 @@ jobs:
           shasum -a 256 -c SHA256SUMS.txt
           unzip -l Pipit-*-macOS-arm64.zip
 
+      - name: Prepare macOS release checksum
+        shell: bash
+        run: |
+          cd dist
+          shasum -a 256 Pipit-*-macOS-arm64.zip > SHA256SUMS-macOS-arm64.txt
+          shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
+
       - name: Upload macOS package
         uses: actions/upload-artifact@v4
         with:
@@ -81,4 +94,5 @@ jobs:
             dist/pipit-plugin-host
             dist/plugin-packages/*.pipitpkg
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS-macOS-arm64.txt
           if-no-files-found: error

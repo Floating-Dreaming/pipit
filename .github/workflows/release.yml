@@ -164,47 +164,124 @@ jobs:
           "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-windows-x64
+          path: |
+            dist/Pipit-*-windows-x64.zip
+            dist/pipit.exe
+            dist/pipit-plugin-host.exe
+            dist/plugin-packages/*.pipitpkg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  macos-arm64:
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
+
+  publish-release:
+    needs:
+      - windows-x64
+      - macos-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-windows-x64
+          path: release-windows
+
+      - name: Download macOS package
+        uses: actions/download-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-macOS-arm64
+          path: release-macos
+
       - name: Update GitHub release
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
-          $tag = $env:RELEASE_TAG
-          $notesPath = Join-Path $PWD "docs\release-notes\$tag.md"
-          if (-not (Test-Path -LiteralPath $notesPath)) { throw "Missing release notes template: $notesPath" }
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          notes_path="docs/release-notes/${tag}.md"
+          if [[ ! -f "$notes_path" ]]; then
+            echo "Missing release notes template: $notes_path" >&2
+            exit 1
+          fi
 
-          $body = [System.IO.File]::ReadAllText($notesPath, [System.Text.Encoding]::UTF8)
-          $body = $body.Replace("{{TAG}}", $tag)
-          $body = $body.Replace("{{ZIP_SHA256}}", $env:ZIP_SHA256)
-          $body = $body.Replace("{{EXE_SHA256}}", $env:EXE_SHA256)
-          $body = $body.Replace("{{PLUGIN_HOST_SHA256}}", $env:PLUGIN_HOST_SHA256)
-          $body = $body.Replace("{{AGENT_SESSIONS_SHA256}}", $env:AGENT_SESSIONS_SHA256)
-          $body = $body.Replace("{{DEVELOPER_TOOLS_SHA256}}", $env:DEVELOPER_TOOLS_SHA256)
-          $body = $body.Replace("{{IDE_PROJECTS_SHA256}}", $env:IDE_PROJECTS_SHA256)
-          $body = $body.Replace("{{SYSTEM_TOOLS_SHA256}}", $env:SYSTEM_TOOLS_SHA256)
-          $bodyPath = Join-Path $PWD "release-notes.generated.md"
-          [System.IO.File]::WriteAllText($bodyPath, $body, [System.Text.UTF8Encoding]::new($false))
+          windows_zip="release-windows/Pipit-${tag}-windows-x64.zip"
+          macos_zip="release-macos/Pipit-${tag}-macOS-arm64.zip"
+          for required in \
+            "$windows_zip" \
+            "release-windows/pipit.exe" \
+            "release-windows/pipit-plugin-host.exe" \
+            "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
+            "release-windows/SHA256SUMS.txt" \
+            "$macos_zip" \
+            "release-macos/SHA256SUMS-macOS-arm64.txt"; do
+            if [[ ! -f "$required" ]]; then
+              echo "Missing release asset: $required" >&2
+              exit 1
+            fi
+          done
 
-          $repo = $env:GITHUB_REPOSITORY
-          gh release view $tag --repo $repo --json id *> $null
-          $exists = $LASTEXITCODE -eq 0
-          if ($exists) {
-            gh release edit $tag --repo $repo --notes-file $bodyPath
-          } else {
-            gh release create $tag --repo $repo --title "Pipit $tag" --notes-file $bodyPath --verify-tag
-          }
-          if ($LASTEXITCODE -ne 0) { throw "Failed to update release notes" }
+          hash() { sha256sum "$1" | awk '{print $1}'; }
+          zip_hash="$(hash "$windows_zip")"
+          exe_hash="$(hash "release-windows/pipit.exe")"
+          host_hash="$(hash "release-windows/pipit-plugin-host.exe")"
+          agent_hash="$(hash "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg")"
+          devtools_hash="$(hash "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg")"
+          ide_hash="$(hash "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg")"
+          system_hash="$(hash "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg")"
+          macos_zip_hash="$(hash "$macos_zip")"
 
-          $zipName = "Pipit-$tag-windows-x64.zip"
-          gh release upload $tag --repo $repo --clobber `
-            "dist\$zipName" `
-            "dist\pipit.exe" `
-            "dist\pipit-plugin-host.exe" `
-            "dist\plugin-packages\com.pipit.agent-sessions.pipitpkg" `
-            "dist\plugin-packages\com.pipit.developer-tools.pipitpkg" `
-            "dist\plugin-packages\com.pipit.ide-projects.pipitpkg" `
-            "dist\plugin-packages\com.pipit.system-tools.pipitpkg" `
-            "dist\SHA256SUMS.txt"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }
+          (cd release-macos && sha256sum --check --strict SHA256SUMS-macOS-arm64.txt)
+
+          body="$(cat "$notes_path")"
+          body="${body//'{{TAG}}'/$tag}"
+          body="${body//'{{ZIP_SHA256}}'/$zip_hash}"
+          body="${body//'{{EXE_SHA256}}'/$exe_hash}"
+          body="${body//'{{PLUGIN_HOST_SHA256}}'/$host_hash}"
+          body="${body//'{{AGENT_SESSIONS_SHA256}}'/$agent_hash}"
+          body="${body//'{{DEVELOPER_TOOLS_SHA256}}'/$devtools_hash}"
+          body="${body//'{{IDE_PROJECTS_SHA256}}'/$ide_hash}"
+          body="${body//'{{SYSTEM_TOOLS_SHA256}}'/$system_hash}"
+          body="${body//'{{MACOS_ZIP_SHA256}}'/$macos_zip_hash}"
+          if [[ "$body" == *"{{"* ]]; then
+            echo "Unreplaced placeholder remains in release notes" >&2
+            exit 1
+          fi
+          printf '%s\n' "$body" > release-notes.generated.md
+
+          repo="$GITHUB_REPOSITORY"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$repo" --notes-file release-notes.generated.md
+          else
+            gh release create "$tag" --repo "$repo" --title "Pipit $tag" --notes-file release-notes.generated.md --verify-tag
+          fi
+
+          gh release upload "$tag" --repo "$repo" --clobber \
+            "$windows_zip" \
+            "release-windows/pipit.exe" \
+            "release-windows/pipit-plugin-host.exe" \
+            "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
+            "release-windows/SHA256SUMS.txt" \
+            "$macos_zip" \
+            "release-macos/SHA256SUMS-macOS-arm64.txt"
