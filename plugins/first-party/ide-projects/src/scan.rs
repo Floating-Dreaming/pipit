@@ -78,6 +78,7 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
             candidates.push(JetBrainsCandidate {
                 path: entry.path.clone(),
                 provider,
+                config_prefix: prefix.prefix,
                 source: format!("{} {version}", prefix.source_label),
                 version: version.to_owned(),
                 file_rank,
@@ -85,16 +86,16 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
         }
     }
 
-    let mut accepted_versions: Vec<(&'static str, String)> = Vec::new();
+    let mut accepted_versions: Vec<AcceptedJetBrainsVersion> = Vec::new();
     let mut bytes_budget = MAX_JETBRAINS_XML_TOTAL_BYTES;
     for candidate in plan_jetbrains_scans(candidates) {
         if bytes_budget == 0 {
             break;
         }
-        if let Some((_, accepted)) = accepted_versions
+        if let Some(accepted) = accepted_versions
             .iter()
-            .find(|(provider_id, _)| *provider_id == candidate.provider.id)
-            && compare_jetbrains_versions(&candidate.version, accepted) == Ordering::Less
+            .find(|accepted| accepted.matches(&candidate))
+            && compare_jetbrains_versions(&candidate.version, &accepted.version) == Ordering::Less
         {
             continue;
         }
@@ -116,14 +117,20 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
         }
         match accepted_versions
             .iter_mut()
-            .find(|(provider_id, _)| *provider_id == candidate.provider.id)
+            .find(|accepted| accepted.matches(&candidate))
         {
-            Some((_, accepted)) => {
-                if compare_jetbrains_versions(&candidate.version, accepted) == Ordering::Greater {
-                    *accepted = candidate.version;
+            Some(accepted) => {
+                if compare_jetbrains_versions(&candidate.version, &accepted.version)
+                    == Ordering::Greater
+                {
+                    accepted.version = candidate.version;
                 }
             }
-            None => accepted_versions.push((candidate.provider.id, candidate.version)),
+            None => accepted_versions.push(AcceptedJetBrainsVersion {
+                provider_id: candidate.provider.id,
+                config_prefix: candidate.config_prefix,
+                version: candidate.version,
+            }),
         }
     }
 }
@@ -132,9 +139,23 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
 struct JetBrainsCandidate {
     path: String,
     provider: &'static IdeProvider,
+    config_prefix: &'static str,
     source: String,
     version: String,
     file_rank: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcceptedJetBrainsVersion {
+    provider_id: &'static str,
+    config_prefix: &'static str,
+    version: String,
+}
+
+impl AcceptedJetBrainsVersion {
+    fn matches(&self, candidate: &JetBrainsCandidate) -> bool {
+        self.provider_id == candidate.provider.id && self.config_prefix == candidate.config_prefix
+    }
 }
 
 /// Orders the bounded read plan.
@@ -954,6 +975,7 @@ mod tests {
         JetBrainsCandidate {
             path,
             provider,
+            config_prefix: config_prefix.prefix,
             source: format!("{} {version}", config_prefix.source_label),
             version,
             file_rank,
@@ -1013,6 +1035,13 @@ mod tests {
         assert_eq!(
             ordered[0].provider.id, ordered[1].provider.id,
             "package name suffixes keep the same provider"
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|candidate| candidate.config_prefix)
+                .collect::<Vec<_>>(),
+            ["PyCharm", "PyCharmCE"]
         );
         same_version.reverse();
         assert_eq!(plan_jetbrains_scans(same_version), ordered);

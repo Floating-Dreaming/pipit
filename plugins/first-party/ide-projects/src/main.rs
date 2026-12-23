@@ -529,6 +529,94 @@ mod tests {
     }
 
     #[test]
+    fn jetbrains_distribution_packages_keep_independent_newest_versions() {
+        let mut host = FakeHost::default();
+        let entries = [
+            ("IntelliJIdea2025.3", r"D:\projects\idea-ultimate-2025.3"),
+            ("IdeaIC2025.2", r"D:\projects\idea-community-2025.2"),
+            ("PyCharm2025.1", r"D:\projects\pycharm-professional-2025.1"),
+            ("PyCharmCE2025.1", r"D:\projects\pycharm-community-2025.1"),
+            ("IntelliJIdea2024.3", r"D:\projects\idea-ultimate-2024.3"),
+            ("IdeaIC2024.3", r"D:\projects\idea-community-2024.3"),
+            ("PyCharm2024.3", r"D:\projects\pycharm-professional-2024.3"),
+            ("PyCharmCE2024.3", r"D:\projects\pycharm-community-2024.3"),
+        ];
+        let mut listing = Vec::new();
+        for (directory, path) in entries {
+            let file = format!("{JETBRAINS_ROOT}\\{directory}\\options\\recentProjects.xml");
+            host.files.insert(file.clone(), jetbrains_xml(path));
+            listing.push(file_entry(&file));
+        }
+        host.listings.insert(JETBRAINS_ROOT.to_owned(), listing);
+
+        let projects = scan_projects_with_home(&host, Some(r"C:\Users\Test"));
+        assert_eq!(projects.len(), 4, "{projects:?}");
+        let find = |path: &str| {
+            projects
+                .iter()
+                .find(|project| project.path == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        };
+        let ultimate = find(r"D:\projects\idea-ultimate-2025.3");
+        assert_eq!(ultimate.provider.id, "idea");
+        assert_eq!(ultimate.source, "IntelliJ IDEA 2025.3");
+        let community = find(r"D:\projects\idea-community-2025.2");
+        assert_eq!(community.provider.id, "idea");
+        assert_eq!(community.source, "IntelliJ IDEA Community 2025.2");
+        let pycharm = find(r"D:\projects\pycharm-professional-2025.1");
+        assert_eq!(pycharm.provider.id, "pycharm");
+        assert_eq!(pycharm.source, "PyCharm 2025.1");
+        let pycharm_ce = find(r"D:\projects\pycharm-community-2025.1");
+        assert_eq!(pycharm_ce.provider.id, "pycharm");
+        assert_eq!(pycharm_ce.source, "PyCharm Community 2025.1");
+        assert!(
+            projects
+                .iter()
+                .all(|project| !project.path.contains("-2024.3")),
+            "older package versions leaked: {projects:?}"
+        );
+    }
+
+    #[test]
+    fn jetbrains_invalid_newest_version_falls_back_to_older_same_package() {
+        let mut host = FakeHost::default();
+        let newest = format!("{JETBRAINS_ROOT}\\IntelliJIdea2025.3\\options\\recentProjects.xml");
+        let older = format!("{JETBRAINS_ROOT}\\IntelliJIdea2024.3\\options\\recentProjects.xml");
+        let community = format!("{JETBRAINS_ROOT}\\IdeaIC2025.2\\options\\recentProjects.xml");
+        host.files
+            .insert(newest.clone(), b"<application><broken".to_vec());
+        host.files.insert(
+            older.clone(),
+            jetbrains_xml(r"D:\projects\idea-ultimate-2024.3"),
+        );
+        host.files.insert(
+            community.clone(),
+            jetbrains_xml(r"D:\projects\idea-community-2025.2"),
+        );
+        host.listings.insert(
+            JETBRAINS_ROOT.to_owned(),
+            vec![
+                file_entry(&newest),
+                file_entry(&older),
+                file_entry(&community),
+            ],
+        );
+
+        let projects = scan_projects_with_home(&host, Some(r"C:\Users\Test"));
+        assert_eq!(projects.len(), 2, "{projects:?}");
+        let ultimate = projects
+            .iter()
+            .find(|project| project.path == r"D:\projects\idea-ultimate-2024.3")
+            .expect("older ultimate fallback");
+        assert_eq!(ultimate.source, "IntelliJ IDEA 2024.3");
+        let community = projects
+            .iter()
+            .find(|project| project.path == r"D:\projects\idea-community-2025.2")
+            .expect("community project");
+        assert_eq!(community.source, "IntelliJ IDEA Community 2025.2");
+    }
+
+    #[test]
     fn repeated_storage_paths_dedup_per_provider_and_keep_macos_locations() {
         let mut host = FakeHost::default();
         let shared =
