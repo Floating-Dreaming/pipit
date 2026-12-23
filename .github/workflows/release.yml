@@ -214,6 +214,10 @@ jobs:
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
           notes_path="docs/release-notes/${tag}.md"
           if [[ ! -f "$notes_path" ]]; then
             echo "Missing release notes template: $notes_path" >&2
@@ -268,20 +272,78 @@ jobs:
           printf '%s\n' "$body" > release-notes.generated.md
 
           repo="$GITHUB_REPOSITORY"
-          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$repo" --notes-file release-notes.generated.md
+          release_states="$(gh api --paginate "repos/${repo}/releases?per_page=100" --jq ".[] | select(.tag_name == \"${tag}\") | .draft")"
+          if grep -qx 'false' <<<"$release_states"; then
+            release_state="published"
+          elif grep -qx 'true' <<<"$release_states"; then
+            release_state="draft"
           else
-            gh release create "$tag" --repo "$repo" --title "Pipit $tag" --notes-file release-notes.generated.md --verify-tag
+            release_state="missing"
           fi
 
-          gh release upload "$tag" --repo "$repo" --clobber \
-            "$windows_zip" \
-            "release-windows/pipit.exe" \
-            "release-windows/pipit-plugin-host.exe" \
-            "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
-            "release-windows/SHA256SUMS.txt" \
-            "$macos_zip" \
-            "release-macos/SHA256SUMS-macOS-arm64.txt"
+          expected_asset_names=(
+            "Pipit-${tag}-windows-x64.zip"
+            "pipit.exe"
+            "pipit-plugin-host.exe"
+            "com.pipit.agent-sessions.pipitpkg"
+            "com.pipit.developer-tools.pipitpkg"
+            "com.pipit.ide-projects.pipitpkg"
+            "com.pipit.system-tools.pipitpkg"
+            "SHA256SUMS.txt"
+            "Pipit-${tag}-macOS-arm64.zip"
+            "SHA256SUMS-macOS-arm64.txt"
+          )
+
+          upload_assets() {
+            gh release upload "$tag" --repo "$repo" --clobber \
+              "$windows_zip" \
+              "release-windows/pipit.exe" \
+              "release-windows/pipit-plugin-host.exe" \
+              "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
+              "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
+              "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
+              "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
+              "release-windows/SHA256SUMS.txt" \
+              "$macos_zip" \
+              "release-macos/SHA256SUMS-macOS-arm64.txt"
+          }
+
+          verify_uploaded_assets() {
+            local asset
+            local uploaded_assets
+            uploaded_assets="$(gh api --paginate "repos/${repo}/releases?per_page=100" --jq ".[] | select(.tag_name == \"${tag}\") | .assets[].name")"
+            for asset in "${expected_asset_names[@]}"; do
+              if ! grep -qxF "$asset" <<<"$uploaded_assets"; then
+                echo "Missing uploaded release asset: $asset" >&2
+                exit 1
+              fi
+            done
+          }
+
+          case "$release_state" in
+            published)
+              echo "Release $tag already exists; uploading assets before updating notes"
+              upload_assets
+              verify_uploaded_assets
+              gh release edit "$tag" --repo "$repo" --notes-file release-notes.generated.md
+              ;;
+            draft)
+              echo "Draft release $tag already exists; uploading assets before publishing"
+              upload_assets
+              verify_uploaded_assets
+              gh release edit "$tag" --repo "$repo" --title "Pipit $tag" --notes-file release-notes.generated.md --draft=false
+              ;;
+            *)
+              echo "Creating draft release $tag"
+              gh release create "$tag" --repo "$repo" --draft --verify-tag --title "Pipit $tag" --notes "Release assets for $tag are being prepared."
+              upload_assets
+              verify_uploaded_assets
+              gh release edit "$tag" --repo "$repo" --title "Pipit $tag" --notes-file release-notes.generated.md --draft=false
+              ;;
+          esac
+
+          final_state="$(gh release view "$tag" --repo "$repo" --json isDraft --jq '.isDraft')"
+          if [[ "$final_state" != "false" ]]; then
+            echo "Release $tag is still a draft after publication" >&2
+            exit 1
+          fi
