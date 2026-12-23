@@ -4,6 +4,8 @@
 //! derived from the single `PROVIDERS` table below so product knowledge is not
 //! duplicated across feature code.
 
+use std::cmp::Ordering;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdeFamily {
     VSCode,
@@ -349,6 +351,8 @@ impl IdeProvider {
 /// A macOS process name matches an app alias exactly, or carries a product
 /// suffix such as " CE" or " Community Edition". A dash suffix marks a
 /// different product ("Visual Studio Code - Insiders") and must not match.
+/// Any suffix containing a `Helper` word (for example "PyCharm CE Helper") is
+/// a support process, not the IDE window.
 fn app_process_matches(process: &str, alias: &str) -> bool {
     if process == alias {
         return true;
@@ -361,7 +365,9 @@ fn app_process_matches(process: &str, alias: &str) -> bool {
     };
     let suffix = rest.trim_start();
     suffix.chars().next().is_some_and(char::is_alphanumeric)
-        && !suffix.to_ascii_lowercase().starts_with("helper")
+        && !suffix
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("helper"))
 }
 
 /// Matches a JetBrains configuration directory using the longest known product
@@ -395,6 +401,44 @@ fn is_jetbrains_version_suffix(suffix: &str) -> bool {
     };
     first.is_ascii_digit()
         && characters.all(|character| character.is_ascii_digit() || character == '.')
+}
+
+/// Compares numeric JetBrains version strings segment by segment so that
+/// `2025.10` sorts as newer than `2025.2`.
+pub(crate) fn compare_jetbrains_versions(left: &str, right: &str) -> Ordering {
+    let mut left_segments = left.split('.');
+    let mut right_segments = right.split('.');
+    loop {
+        match (left_segments.next(), right_segments.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(segment)) => {
+                if !is_zero_version_segment(segment) {
+                    return Ordering::Less;
+                }
+            }
+            (Some(segment), None) => {
+                if !is_zero_version_segment(segment) {
+                    return Ordering::Greater;
+                }
+            }
+            (Some(left_segment), Some(right_segment)) => {
+                let ordering = compare_version_segments(left_segment, right_segment);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+fn compare_version_segments(left: &str, right: &str) -> Ordering {
+    let left = left.trim_start_matches('0');
+    let right = right.trim_start_matches('0');
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+fn is_zero_version_segment(segment: &str) -> bool {
+    segment.bytes().all(|byte| byte == b'0')
 }
 
 pub(crate) fn split_title_segments(title: &str) -> Vec<&str> {
@@ -608,6 +652,10 @@ mod tests {
         assert!(provider("idea").process_matches("IntelliJ IDEA CE"));
         assert!(provider("idea").process_matches("IntelliJ IDEA Ultimate"));
         assert!(!provider("pycharm").process_matches("PyCharm Helper"));
+        assert!(!provider("pycharm").process_matches("PyCharm CE Helper"));
+        assert!(!provider("pycharm").process_matches("PyCharm Community Edition Helper (GPU)"));
+        assert!(!provider("idea").process_matches("IntelliJ IDEA CE Helper"));
+        assert!(!provider("webstorm").process_matches("WebStorm Helper"));
         assert!(!provider("vscode").process_matches("Visual Studio Code Helper (Renderer)"));
         assert!(!provider("pycharm").process_matches("idea64.exe"));
         assert!(!provider("pycharm").process_matches("IntelliJ IDEA"));
@@ -668,5 +716,41 @@ mod tests {
         assert!(jetbrains_config_match("IntelliJIdea2025.1-beta").is_none());
         assert!(jetbrains_config_match("PyCharm").is_none());
         assert!(jetbrains_config_match("").is_none());
+    }
+
+    #[test]
+    fn jetbrains_versions_compare_numerically() {
+        use Ordering::{Equal, Greater, Less};
+
+        assert_eq!(compare_jetbrains_versions("2025.1", "2024.3"), Greater);
+        assert_eq!(compare_jetbrains_versions("2024.3", "2025.1"), Less);
+        assert_eq!(compare_jetbrains_versions("2025.10", "2025.2"), Greater);
+        assert_eq!(compare_jetbrains_versions("2025.2", "2025.10"), Less);
+        assert_eq!(compare_jetbrains_versions("2025.1", "2025.1"), Equal);
+        assert_eq!(compare_jetbrains_versions("2025.01", "2025.1"), Equal);
+        assert_eq!(compare_jetbrains_versions("2025.1.1", "2025.1"), Greater);
+        assert_eq!(compare_jetbrains_versions("2025.1", "2025.1.0"), Equal);
+        assert_eq!(compare_jetbrains_versions("2024.3.9", "2024.3.10"), Less);
+    }
+
+    #[test]
+    fn same_version_across_jetbrains_package_names_keeps_product_identity() {
+        let (pycharm, pycharm_prefix, pycharm_version) =
+            jetbrains_config_match("PyCharm2025.1").unwrap();
+        let (pycharm_ce, pycharm_ce_prefix, pycharm_ce_version) =
+            jetbrains_config_match("PyCharmCE2025.1").unwrap();
+        assert_eq!(pycharm.id, "pycharm");
+        assert_eq!(pycharm_ce.id, "pycharm");
+        assert_ne!(pycharm_prefix.source_label, pycharm_ce_prefix.source_label);
+        assert_eq!(pycharm_version, pycharm_ce_version);
+
+        let (idea, idea_prefix, idea_version) =
+            jetbrains_config_match("IntelliJIdea2025.3").unwrap();
+        let (idea_ic, idea_ic_prefix, idea_ic_version) =
+            jetbrains_config_match("IdeaIC2025.3").unwrap();
+        assert_eq!(idea.id, "idea");
+        assert_eq!(idea_ic.id, "idea");
+        assert_ne!(idea_prefix.source_label, idea_ic_prefix.source_label);
+        assert_eq!(idea_version, idea_ic_version);
     }
 }

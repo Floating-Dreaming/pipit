@@ -3,7 +3,10 @@
 use std::cmp::Ordering;
 
 use crate::ProjectHost;
-use crate::providers::{IdeProvider, JetBrainsConfigPrefix, jetbrains_config_match, providers};
+use crate::providers::{
+    IdeProvider, JetBrainsConfigPrefix, compare_jetbrains_versions, jetbrains_config_match,
+    providers,
+};
 
 pub(crate) const MAX_PROJECTS: usize = 400;
 const MAX_PATH_BYTES: usize = 1024;
@@ -63,45 +66,142 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
             continue;
         };
         for entry in entries {
-            if entry.is_directory || !is_jetbrains_recent_file(&entry.path) {
+            if entry.is_directory {
                 continue;
             }
+            let Some(file_rank) = jetbrains_file_rank(&entry.path) else {
+                continue;
+            };
             let Some((provider, prefix, version)) = jetbrains_config_for_path(&entry.path) else {
                 continue;
             };
-            candidates.push((
-                entry.path.clone(),
+            candidates.push(JetBrainsCandidate {
+                path: entry.path.clone(),
                 provider,
-                format!("{} {version}", prefix.source_label),
-            ));
+                source: format!("{} {version}", prefix.source_label),
+                version: version.to_owned(),
+                file_rank,
+            });
         }
     }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    candidates.dedup_by(|left, right| left.0 == right.0);
 
+    let mut accepted_versions: Vec<(&'static str, String)> = Vec::new();
     let mut bytes_budget = MAX_JETBRAINS_XML_TOTAL_BYTES;
-    for (path, provider, source) in candidates.into_iter().take(MAX_JETBRAINS_XML_FILES) {
+    for candidate in plan_jetbrains_scans(candidates) {
         if bytes_budget == 0 {
             break;
         }
-        let Ok(bytes) = host.read_file(&path) else {
+        if let Some((_, accepted)) = accepted_versions
+            .iter()
+            .find(|(provider_id, _)| *provider_id == candidate.provider.id)
+            && compare_jetbrains_versions(&candidate.version, accepted) == Ordering::Less
+        {
+            continue;
+        }
+        let Ok(bytes) = host.read_file(&candidate.path) else {
             continue;
         };
         if bytes.len() > bytes_budget {
             continue;
         }
         bytes_budget -= bytes.len();
-        parse_jetbrains_xml(&bytes, home, provider, &source, projects);
+        if !parse_jetbrains_xml(
+            &bytes,
+            home,
+            candidate.provider,
+            &candidate.source,
+            projects,
+        ) {
+            continue;
+        }
+        match accepted_versions
+            .iter_mut()
+            .find(|(provider_id, _)| *provider_id == candidate.provider.id)
+        {
+            Some((_, accepted)) => {
+                if compare_jetbrains_versions(&candidate.version, accepted) == Ordering::Greater {
+                    *accepted = candidate.version;
+                }
+            }
+            None => accepted_versions.push((candidate.provider.id, candidate.version)),
+        }
     }
 }
 
-fn is_jetbrains_recent_file(path: &str) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JetBrainsCandidate {
+    path: String,
+    provider: &'static IdeProvider,
+    source: String,
+    version: String,
+    file_rank: u8,
+}
+
+/// Orders the bounded read plan.
+///
+/// Candidates are grouped per JetBrains provider and read round-robin so every
+/// provider with candidates gets its first (newest) configuration file before
+/// any provider receives an additional slot. Within a provider, newer numeric
+/// versions come first and `recentProjects.xml` precedes
+/// `recentProjectDirectories.xml` in the same configuration directory.
+fn plan_jetbrains_scans(candidates: Vec<JetBrainsCandidate>) -> Vec<JetBrainsCandidate> {
+    let jetbrains_providers: Vec<_> = providers()
+        .filter(|provider| provider.is_jetbrains())
+        .collect();
+    let mut groups: Vec<Vec<JetBrainsCandidate>> =
+        jetbrains_providers.iter().map(|_| Vec::new()).collect();
+    for candidate in candidates {
+        let Some(index) = jetbrains_providers
+            .iter()
+            .position(|provider| provider.id == candidate.provider.id)
+        else {
+            continue;
+        };
+        groups[index].push(candidate);
+    }
+    for group in &mut groups {
+        group.sort_by(jetbrains_candidate_order);
+        group.dedup_by(|left, right| left.path == right.path);
+    }
+
+    let mut plan = Vec::new();
+    let mut next_indices = vec![0usize; groups.len()];
+    loop {
+        let mut progressed = false;
+        for (group, next_index) in groups.iter().zip(next_indices.iter_mut()) {
+            if plan.len() >= MAX_JETBRAINS_XML_FILES {
+                return plan;
+            }
+            let Some(candidate) = group.get(*next_index) else {
+                continue;
+            };
+            *next_index += 1;
+            plan.push(candidate.clone());
+            progressed = true;
+        }
+        if !progressed {
+            return plan;
+        }
+    }
+}
+
+fn jetbrains_candidate_order(left: &JetBrainsCandidate, right: &JetBrainsCandidate) -> Ordering {
+    compare_jetbrains_versions(&right.version, &left.version)
+        .then_with(|| left.file_rank.cmp(&right.file_rank))
+        .then_with(|| left.path.cmp(&right.path))
+}
+
+fn jetbrains_file_rank(path: &str) -> Option<u8> {
     let file_name = path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    file_name == "recentprojects.xml" || file_name == "recentprojectdirectories.xml"
+    match file_name.as_str() {
+        "recentprojects.xml" => Some(0),
+        "recentprojectdirectories.xml" => Some(1),
+        _ => None,
+    }
 }
 
 fn jetbrains_config_for_path(
@@ -111,9 +211,21 @@ fn jetbrains_config_for_path(
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .collect();
-    let options_index = parts.iter().position(|part| *part == "options")?;
-    let product = parts.get(options_index.checked_sub(1)?)?;
-    jetbrains_config_match(product)
+    for (index, part) in parts.iter().enumerate() {
+        if *part != "JetBrains" {
+            continue;
+        }
+        let Some(product) = parts.get(index + 1) else {
+            continue;
+        };
+        if parts.get(index + 2).copied() != Some("options") {
+            continue;
+        }
+        if let Some(matched) = jetbrains_config_match(product) {
+            return Some(matched);
+        }
+    }
+    None
 }
 
 fn parse_vscode_storage(bytes: &[u8], provider: &'static IdeProvider, projects: &mut ProjectMap) {
@@ -213,12 +325,12 @@ fn parse_jetbrains_xml(
     provider: &'static IdeProvider,
     source: &str,
     projects: &mut ProjectMap,
-) {
+) -> bool {
     let Ok(xml) = std::str::from_utf8(bytes) else {
-        return;
+        return false;
     };
     let Some(component) = component_body(xml, "RecentProjectsManager") else {
-        return;
+        return false;
     };
 
     let mut paths = Vec::new();
@@ -227,13 +339,14 @@ fn parse_jetbrains_xml(
         paths.push(value);
     }
 
+    let mut inserted = false;
     for raw_path in paths {
         let Some(path) =
             expand_jetbrains_path(&raw_path, home).and_then(|path| validate_project_path(&path))
         else {
             continue;
         };
-        insert_project(
+        inserted |= insert_project(
             projects,
             Project {
                 provider,
@@ -244,6 +357,7 @@ fn parse_jetbrains_xml(
             },
         );
     }
+    inserted
 }
 
 fn component_body<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
@@ -534,9 +648,9 @@ pub(crate) fn project_name(path: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-fn insert_project(projects: &mut ProjectMap, project: Project) {
+fn insert_project(projects: &mut ProjectMap, project: Project) -> bool {
     if project.name.is_empty() || project.path.is_empty() {
-        return;
+        return false;
     }
     let key = (project.provider.id, project.path.to_lowercase());
     match projects.get_mut(&key) {
@@ -545,9 +659,11 @@ fn insert_project(projects: &mut ProjectMap, project: Project) {
                 existing.active_rank = project.active_rank;
                 existing.source = project.source;
             }
+            false
         }
         None => {
             projects.insert(key, project);
+            true
         }
     }
 }
@@ -795,11 +911,120 @@ mod tests {
             )
             .is_none()
         );
-        assert!(is_jetbrains_recent_file("x/options/recentProjects.xml"));
-        assert!(is_jetbrains_recent_file(
-            "x/options/RecentProjectDirectories.XML"
-        ));
-        assert!(!is_jetbrains_recent_file("x/options/other.xml"));
+        assert_eq!(
+            jetbrains_config_for_path(
+                r"C:\Users\options\AppData\Roaming\JetBrains\IntelliJIdea2025.3\options\recentProjects.xml"
+            )
+            .map(|(provider, prefix, version)| (provider.id, prefix.source_label, version)),
+            Some(("idea", "IntelliJ IDEA", "2025.3"))
+        );
+        assert_eq!(
+            jetbrains_config_for_path(
+                r"C:\Users\options\AppData\Roaming\JetBrains\PyCharmCE2025.1\options\recentProjectDirectories.xml"
+            )
+            .map(|(provider, prefix, version)| (provider.id, prefix.source_label, version)),
+            Some(("pycharm", "PyCharm Community", "2025.1"))
+        );
+        assert_eq!(
+            jetbrains_config_for_path(
+                r"C:\Users\JetBrains\options\JetBrains\RubyMine2025.1\options\recentProjects.xml"
+            )
+            .map(|(provider, prefix, version)| (
+                provider.id,
+                prefix.source_label,
+                version
+            )),
+            Some(("rubymine", "RubyMine", "2025.1"))
+        );
+        assert_eq!(jetbrains_file_rank("x/options/recentProjects.xml"), Some(0));
+        assert_eq!(
+            jetbrains_file_rank("x/options/RecentProjectDirectories.XML"),
+            Some(1)
+        );
+        assert_eq!(jetbrains_file_rank("x/options/other.xml"), None);
+    }
+
+    fn jetbrains_candidate(prefix: &str, version: &str, file: &str) -> JetBrainsCandidate {
+        let path =
+            format!(r"C:\Users\Test\AppData\Roaming\JetBrains\{prefix}{version}\options\{file}");
+        let file_rank = jetbrains_file_rank(&path).expect("recent file");
+        let (provider, config_prefix, parsed_version) =
+            jetbrains_config_for_path(&path).expect("known config");
+        let version = parsed_version.to_owned();
+        JetBrainsCandidate {
+            path,
+            provider,
+            source: format!("{} {version}", config_prefix.source_label),
+            version,
+            file_rank,
+        }
+    }
+
+    #[test]
+    fn jetbrains_scan_plan_is_fair_versioned_and_order_independent() {
+        let prefixes = [
+            "IntelliJIdea",
+            "PyCharm",
+            "WebStorm",
+            "GoLand",
+            "CLion",
+            "Rider",
+            "RustRover",
+            "PhpStorm",
+            "DataGrip",
+            "RubyMine",
+        ];
+        let mut candidates = Vec::new();
+        for prefix in prefixes {
+            for version in ["2024.3", "2025.1"] {
+                for file in ["recentProjects.xml", "recentProjectDirectories.xml"] {
+                    candidates.push(jetbrains_candidate(prefix, version, file));
+                }
+            }
+        }
+        assert_eq!(candidates.len(), 40);
+
+        let plan = plan_jetbrains_scans(candidates.clone());
+        assert_eq!(plan.len(), MAX_JETBRAINS_XML_FILES);
+        for prefix in prefixes {
+            let first = plan
+                .iter()
+                .find(|candidate| candidate.path.contains(&format!("JetBrains\\{prefix}")))
+                .unwrap_or_else(|| panic!("missing {prefix}"));
+            assert_eq!(first.version, "2025.1", "{prefix}");
+            assert_eq!(first.file_rank, 0, "{prefix}");
+            assert_eq!(
+                first.path.rsplit('\\').next(),
+                Some("recentProjects.xml"),
+                "{prefix}"
+            );
+        }
+
+        let mut reversed = candidates;
+        reversed.reverse();
+        assert_eq!(plan_jetbrains_scans(reversed), plan);
+
+        let mut same_version = vec![
+            jetbrains_candidate("PyCharmCE", "2025.1", "recentProjects.xml"),
+            jetbrains_candidate("PyCharm", "2025.1", "recentProjects.xml"),
+        ];
+        let ordered = plan_jetbrains_scans(same_version.clone());
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            ordered[0].provider.id, ordered[1].provider.id,
+            "package name suffixes keep the same provider"
+        );
+        same_version.reverse();
+        assert_eq!(plan_jetbrains_scans(same_version), ordered);
+
+        let mut numeric = vec![
+            jetbrains_candidate("RustRover", "2025.9", "recentProjects.xml"),
+            jetbrains_candidate("RustRover", "2025.10", "recentProjects.xml"),
+        ];
+        let ordered = plan_jetbrains_scans(numeric.clone());
+        assert_eq!(ordered[0].version, "2025.10");
+        numeric.reverse();
+        assert_eq!(plan_jetbrains_scans(numeric), ordered);
     }
 
     #[test]

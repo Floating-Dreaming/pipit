@@ -204,6 +204,7 @@ mod tests {
     struct FakeCalls {
         focused: Vec<(i64, String)>,
         spawned: Vec<(String, Vec<String>)>,
+        reads: Vec<String>,
     }
 
     #[derive(Default)]
@@ -217,10 +218,13 @@ mod tests {
 
     impl ProjectHost for FakeHost {
         fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-            self.files
+            let bytes = self
+                .files
                 .get(path)
                 .cloned()
-                .ok_or_else(|| "missing".to_owned())
+                .ok_or_else(|| "missing".to_owned())?;
+            self.calls.borrow_mut().reads.push(path.to_owned());
+            Ok(bytes)
         }
 
         fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String> {
@@ -389,6 +393,139 @@ mod tests {
 
         let projects = scan_projects_with_home(&host, Some(r"C:\Users\Test"));
         assert!(projects.is_empty(), "unexpected projects: {projects:?}");
+    }
+
+    #[test]
+    fn jetbrains_scan_is_fair_and_newest_version_wins_regardless_of_listing_order() {
+        let providers = [
+            ("idea", "IntelliJIdea", "2024.3", "2025.1"),
+            ("pycharm", "PyCharm", "2024.3", "2025.1"),
+            ("webstorm", "WebStorm", "2024.3", "2025.1"),
+            ("goland", "GoLand", "2024.3", "2025.1"),
+            ("clion", "CLion", "2024.3", "2025.1"),
+            ("rider", "Rider", "2024.3", "2025.1"),
+            ("rustrover", "RustRover", "2025.9", "2025.10"),
+            ("phpstorm", "PhpStorm", "2024.3", "2025.1"),
+            ("datagrip", "DataGrip", "2024.3", "2025.1"),
+            ("rubymine", "RubyMine", "2024.3", "2025.1"),
+        ];
+
+        let build_host = |reverse: bool| {
+            let mut host = FakeHost::default();
+            let mut entries = Vec::new();
+            for (id, prefix, old_version, new_version) in providers {
+                let newest = format!(r"D:\projects\{id}\new-core");
+                let newest_dirs = format!(r"D:\projects\{id}\new-dirs");
+                let old = format!(r"D:\projects\{id}\old-core");
+                let old_dirs = format!(r"D:\projects\{id}\old-dirs");
+
+                let files = [
+                    (
+                        format!(
+                            "{JETBRAINS_ROOT}\\{prefix}{new_version}\\options\\recentProjects.xml"
+                        ),
+                        &newest,
+                    ),
+                    (
+                        format!(
+                            "{JETBRAINS_ROOT}\\{prefix}{new_version}\\options\\recentProjectDirectories.xml"
+                        ),
+                        &newest_dirs,
+                    ),
+                    (
+                        format!(
+                            "{JETBRAINS_ROOT}\\{prefix}{old_version}\\options\\recentProjects.xml"
+                        ),
+                        &old,
+                    ),
+                    (
+                        format!(
+                            "{JETBRAINS_ROOT}\\{prefix}{old_version}\\options\\recentProjectDirectories.xml"
+                        ),
+                        &old_dirs,
+                    ),
+                ];
+                for (path, project_path) in files {
+                    host.files.insert(path.clone(), jetbrains_xml(project_path));
+                    entries.push(file_entry(&path));
+                }
+            }
+            if reverse {
+                entries.reverse();
+            }
+            host.listings.insert(JETBRAINS_ROOT.to_owned(), entries);
+            host
+        };
+
+        let first_host = build_host(false);
+        let first_projects = scan_projects_with_home(&first_host, Some(r"C:\Users\Test"));
+        let second_host = build_host(true);
+        let second_projects = scan_projects_with_home(&second_host, Some(r"C:\Users\Test"));
+
+        assert_eq!(first_projects.len(), 20);
+        for (id, _, _, new_version) in providers {
+            let projects: Vec<_> = first_projects
+                .iter()
+                .filter(|project| project.provider.id == id)
+                .collect();
+            assert_eq!(projects.len(), 2, "{id}: {projects:?}");
+            let expected_source = format!("{} {new_version}", provider_by_id(id).unwrap().label);
+            for project in projects {
+                assert_eq!(project.source, expected_source, "{id}");
+                assert!(
+                    project.path.contains("\\new-"),
+                    "stale project leaked: {}",
+                    project.path
+                );
+            }
+        }
+        for id in ["rubymine", "rustrover", "webstorm"] {
+            assert!(
+                first_projects
+                    .iter()
+                    .any(|project| project.provider.id == id),
+                "missing lexicographically late provider {id}"
+            );
+        }
+        assert_eq!(
+            first_projects
+                .iter()
+                .find(|project| project.provider.id == "rustrover")
+                .unwrap()
+                .source,
+            "RustRover 2025.10"
+        );
+
+        let first_reads = first_host.calls.borrow().reads.clone();
+        let second_reads = second_host.calls.borrow().reads.clone();
+        assert!(first_reads.len() <= 32, "reads: {}", first_reads.len());
+        assert_eq!(first_reads, second_reads);
+        let bytes_read: usize = first_reads
+            .iter()
+            .map(|path| first_host.files[path].len())
+            .sum();
+        assert!(bytes_read <= 2 * 1024 * 1024, "bytes read: {bytes_read}");
+
+        let summarize = |projects: &[Project]| {
+            let mut rows: Vec<_> = projects
+                .iter()
+                .map(|project| {
+                    (
+                        project.provider.id,
+                        project.name.clone(),
+                        project.path.clone(),
+                        project.source.clone(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            summarize(&first_projects),
+            summarize(&second_projects),
+            "listing order changed results"
+        );
     }
 
     #[test]
