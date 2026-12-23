@@ -21,17 +21,46 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-23
+更新时间：2026-12-23（v0.6.0 发布收口）
 
 ## 当前阶段
 
-**Pipit 0.5.1 已于 2026-12-23 发布到 GitHub Release（Windows 11 x64 + macOS Apple Silicon 实验性构建；tag `v0.5.1`，release commit `737770c`）。**
+**当前版本 0.6.0（发布日期：2026-12-23；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；发布 tag `v0.6.0`）。**
+
+`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.0`；版本说明见 `docs/release-notes/v0.6.0.md`，插件与升级契约见 ADR-0035。
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
 ```
 
 登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 `Alt + Space` 显示或隐藏。
+
+## v0.6.0 发布收口（2026-12-23）
+
+### 版本与资产
+
+- 工作区包版本从 `0.5.1` 升至 `0.6.0`：`Cargo.toml` 的 `[workspace.package] version = "0.6.0"`，`Cargo.lock` 仅同步 15 个继承 workspace 版本的包条目，第三方依赖版本未变化。`THIRD_PARTY_NOTICES.md` 当前版本文字更新为 v0.6.0，第三方许可与归属正文保持不变。
+- Windows 11 x64 资产名示例：`Pipit-v0.6.0-windows-x64.zip`、`pipit.exe`、`pipit-plugin-host.exe`、`com.pipit.agent-sessions.pipitpkg`、`com.pipit.developer-tools.pipitpkg`、`com.pipit.ide-projects.pipitpkg`（插件版本 0.2.0）、`com.pipit.system-tools.pipitpkg` 与 `SHA256SUMS.txt`。
+- macOS Apple Silicon 实验性资产名示例：`Pipit-v0.6.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`；签名仍为 ad hoc 临时签名，未经 Developer ID 签名或 Apple 公证。
+- 新增 `docs/release-notes/v0.6.0.md`：首行为 `**Pipit {{TAG}}**` 并标注 2026-12-23，包含 `Release package` 所需的全部 9 个校验占位符，未修改已发布的 `v0.5.0.md` 与 `v0.5.1.md`。
+
+### 主要能力与契约
+
+- 插件清单 V4：`PIPIT-PLUGIN-V4`、`host_api = ^2`（可选元数据）；解析器兼容 V1–V3。`[context_action.<id>]` 只允许 `runtime = native` 或 `wasm`（`declarative` 拒绝），每插件最多 16 个，ID 唯一；`targets` 为 `file`/`folder` 非空子集，`platforms` 省略默认 `windows, macos`，`priority` 省略默认 50、取值 0–100；静态声明不会启动 worker，也不授予新权限。V1–V3 清单出现 `context_action` 节会被拒绝并提示需要 V4 头。
+- `ContextActionArgument` 固定 JSON schema 版本 1：`schema_version`、`action_id`、`target {kind, path}`、`selection {item_key, source}`，整段上限 8192 字节；`pipit_plugin_sdk::context::ContextActionArgument::encode_json` 输出顺序稳定的紧凑 JSON，`decode_json` 严格拒绝缺失、未知、重复、类型错误、尾随内容/逗号与超限值。协议字段 `target.path` 上限 4096 字节，宿主实际目标路径上限 2048 字节。
+- 宿主文件/文件夹上下文动作：只给受信宿主文件/文件夹结果目标，插件结果/应用/URL/命令/窗口/进程不附带目标；打开动作面板时才从启用的 native/wasm 插件收集静态动作，按目标/平台过滤；同一目标按 `priority DESC, plugin_id ASC, action_id ASC` 排序，最多 24 项。面板固定顺序为宿主动作 → 插件上下文动作 → 结果辅助动作。
+- 动作分页与滚动：总数 ≤9 时单页全部显示；>9 时每页 8 个实际动作并追加“更多操作（N）…”“返回”导航项；弹层保持原窗口内受限高度与固定标题，列表区间可滚轮/拖拽滚动并在溢出时显示滚动指示，键盘选中项自动滚入可见区域。
+- 执行前快照重验：重新核对当前选中结果键、完整宿主目标、平台、命令、动作 targets/platforms、插件存在/启用/运行时/版本/名称/权限、动作 ID 与完整声明；任一变化都拒绝执行、不调用 worker，并显示固定提示“目标或插件已变化，请重试”。通过后才把固定 JSON 传入 `ActionRequest.argument`。
+- `com.pipit.ide-projects` 0.2.0：数据驱动 provider 表覆盖 VS Code、VS Code Insiders、VSCodium 与 IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine 共 13 个 IDE；提供 `ide-projects`、`vscode`、`idea`、`jetbrains` 4 个 scope 与 13 个静态文件夹动作（`open_vscode` / `open_idea` priority 90，其余 70；全部 `command = open_from_context`、`targets = folder`、`platforms = windows, macos`）。
+- IDE 行为：读取 VS Code `storage.json` 与 JetBrains `recentProjects.xml` / `recentProjectDirectories.xml`，不做全盘扫描；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配。优先聚焦同 provider 唯一最高分可见窗口；无匹配、标题并列、聚焦失败或远端标题标记时回退结构化 CLI 单路径 argv。`vscode_program=auto` 默认各产品自身命令，显式 `code`/`code-insiders`/`codium` 覆盖整个 VS Code 系列；`idea_program` 只影响 IntelliJ IDEA。失败错误包含 provider 与尝试候选，仅 JetBrains 追加 Toolbox Shell scripts 提示。
+- IDE 上下文 handler：严格解码，仅接受 `Folder`，13 个 action ID 精确映射 provider，只使用 `target.path`、忽略 selection/标题；独立校验非空 UTF-8、≤2048 字节（独立于旧 1024 字节扫描上限，1025–2048 可用）、无控制字符/U+FFFD、无 `..` 分量、绝对本地路径，拒绝相对路径与 Remote/SSH/WSL/Dev Container URI。旧 `open` 的 `{provider_id|ide, path}` 与旧查询/缓存/排序语义保持兼容。
+- 文档更新：`docs/plugin-package-spec.md` 增补 V4 头、`context_action` 字段与默认值、目标/平台/权限语义、分页/失效行为与 `ContextActionArgument` 契约；`docs/plugin-sdk-guide.md` 增补 `decode_json`/`encode_json` 严格校验与最小 native 处理器示例；`docs/decisions.md` 新增 ADR-0035；`plugins/first-party/ide-projects/README.md` 更新 13 IDE、4 scope、设置、13 动作、Toolbox、远端排除与 macOS 待验收边界；README、状态与发布说明同步到 0.6.0。
+
+### 插件升级顺序与验证
+
+- **升级顺序：** 用户必须先升级 Pipit 宿主到 v0.6.0，再安装或更新 `com.pipit.ide-projects` 0.2.0。v0.6.0 宿主继续兼容 V1–V3 旧插件；旧宿主不能读取 V4 清单或执行 V4 上下文动作。v0.6.0 的 Windows/macOS 发布 ZIP 均包含 0.2.0 插件包；单独下载插件时在宿主升级后执行 `pipit plugin install <包路径>`。
+- **当前验证：** `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 已通过；`docs/release-notes/v0.5.0.md` 与 `v0.5.1.md` 无 diff。
+- **当前边界：** 13 个文件夹动作是静态声明，不按本机是否安装对应 IDE 动态隐藏；窗口标题匹配与聚焦为 best-effort；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配，带远端标记的窗口标题也不参与本地聚焦匹配；JetBrains Toolbox 可能需要启用 Shell scripts；macOS 发布包仍为 ad hoc 临时签名且未公证，真实 Mac 上的 GUI/IDE 聚焦与启动仍需人工验收。宿主目标路径 ≤2048 字节，协议字段上限 4096 字节；原生 worker 是用户安装的受信独立进程，不是安全沙箱。
 
 ## 本地 macOS ARM64 构建
 
@@ -232,6 +261,8 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - JSON / Diff 页面上限为 64 KiB 输入、JSON 48 层嵌套、Diff 单侧 600 行；第三方 WASM 插件声明自定义页面仍未支持，声明式 `[page.*]` 页面由宿主统一渲染。
 - Quicklink 目前通过命令和本地 TSV 编辑，没有图形化表单。
 - 声明式与 WASM 插件运行时已实现；插件市场、OCR、AI、账号/同步与代码签名尚未实现。
+- IDE 文件夹上下文动作不按本机是否安装对应 IDE 动态隐藏；标题匹配/窗口聚焦是 best-effort，Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配，JetBrains Toolbox 可能需要启用 Shell scripts；macOS 仍为 ad hoc 临时签名且未公证，真实 GUI/IDE 行为待人工验收。
+- 宿主上下文目标路径上限为 2048 字节（协议 `ContextActionArgument.target.path` 字段上限 4096 字节、整段 JSON 上限 8192 字节）；原生 worker 是用户安装的受信独立进程，不是安全沙箱。
 - `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` / `sdk/rust` / `workers/plugin-host` 已拆分；查询与动作状态仍集中在 `apps/launcher`，`kernel` / `storage` 尚未独立。
 - Slint Royalty-free 2.0 的署名条件已通过“关于 Pipit”窗口中的 `AboutSlint` 实现；wasmi 许可已登记在 `THIRD_PARTY_NOTICES.md`，完整第三方许可清单与签名流程仍需在正式分发前补齐。
 
@@ -248,6 +279,10 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-23 v0.6.0 文档与发布收口（分支 `release/docs-v0.6.0`）：
+  - `Cargo.toml`、`Cargo.lock`（仅 15 个 workspace 包版本）与 `THIRD_PARTY_NOTICES.md` 更新到 0.6.0；新增 `docs/release-notes/v0.6.0.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-23，包含全部 9 个发布占位符），已发布的 `v0.5.0.md`、`v0.5.1.md` 保持原文。
+  - 新增 ADR-0035（插件清单 V4 与静态上下文动作契约），同步 `docs/plugin-package-spec.md`、`docs/plugin-sdk-guide.md`、`plugins/first-party/ide-projects/README.md`、README 与 `docs/status.md`；版本、能力、升级顺序、风险披露与限制均按合入实现核对。
+  - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo test --workspace --locked`（482 passed / 0 failed）、`git diff --check` 通过。
 - 2026-12-23 v0.5.1 双平台发布准备（`2bb91ff`、`6a3b98d`，已合入 main）：
   - `Cargo.toml`、`Cargo.lock`、README 与 `THIRD_PARTY_NOTICES.md` 更新到 0.5.1；`docs/release-notes/unreleased.md` 转为 `docs/release-notes/v0.5.1.md`，已发布的 `v0.5.0.md` 原文保持不变。
   - `Release package` 改为 Windows x64 与 macOS arm64 同 run 构建，并在单一 `publish-release` job 中以 draft → 上传/校验 → 发布顺序创建或更新 Release；macOS 挂载 `Pipit-v0.5.1-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`。README/发布说明补充 macOS 临时签名、未公证与单实例唤醒尚未实现的边界。

@@ -1,8 +1,8 @@
-# Pipit 插件包格式规范 (`.pipitpkg` v3)
+# Pipit 插件包格式规范 (`.pipitpkg` v4)
 
-> 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。
+> 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。2026-12-23 增补：`PIPIT-PLUGIN-V4` 清单头、静态 `[context_action.<id>]` 与 `ContextActionArgument` 契约以文末“V4 清单与上下文动作增补”为准。
 
-Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 **`PIPIT-PLUGIN-V3`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
+Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 `PIPIT-PLUGIN-V3`，当前清单头为 **`PIPIT-PLUGIN-V4`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
 
 ```powershell
 pipit plugin validate path\to\my-plugin.pipitpkg
@@ -13,7 +13,7 @@ pipit plugin install path\to\my-plugin.pipitpkg
 
 - 扩展名必须为 `.pipitpkg`。
 - 支持两种容器格式（按文件头自动识别）：
-  1. **UTF-8 纯文本包**：最大 `256 KiB`，首行非空内容必须为 `PIPIT-PLUGIN-V3`（兼容 `V2` / `V1`），注释行以 `#` 开头。
+  1. **UTF-8 纯文本包**：最大 `256 KiB`，首行非空内容必须为 `PIPIT-PLUGIN-V4`（兼容 `V3` / `V2` / `V1`），注释行以 `#` 开头。
   2. **ZIP 归档包**（`PK\x03\x04`）：最大 `2 MiB`、最多 64 个条目，支持 Stored 与 Deflate（Method 8）并逐项校验 IEEE CRC-32；拒绝目录穿越、重复条目与加密条目。根目录包含清单文件（`manifest.pipit` / `manifest.txt` / `manifest.ini`），可选 `assets/icon.png` 与未来预留的 `plugin.wasm`。
 
 ## 插件类型（`kind`）
@@ -32,9 +32,9 @@ pipit plugin install path\to\my-plugin.pipitpkg
 | `author` | 否 | 作者名称 |
 | `description` | 否 | 插件用途简介 |
 | `kind` | 否 | `command` / `theme` / `hybrid`（缺省自动推断） |
-| `host_api` | 否 | 兼容的宿主 API 版本范围，例如 `^1` |
+| `host_api` | 否 | 兼容的宿主 API 版本范围，例如 `^2`（V4 建议）或旧包使用的 `^1` |
 | `icon` | 否 | 1–24 位小写字母/数字/`-` 组成的语义图标 token；缺省或未知时回退到内置图标或插件名首字符 |
-| `runtime` | 否 | `declarative`（默认）或 `wasm`（需以 ZIP 打包并包含有效的 `plugin.wasm`；在独立 `pipit-plugin-host` 沙箱进程中运行） |
+| `runtime` | 否 | `declarative`（默认）、`wasm`（需以 ZIP 打包并包含有效的 `plugin.wasm`；在独立 `pipit-plugin-host` 沙箱进程中运行）或 `native`（独立原生 worker，ZIP 需包含匹配目标的 `native/<target-triple>/plugin[.exe]`，详见下方 v3/V4 增补） |
 
 ## 能力权限（`[permissions]`，v3）
 
@@ -162,3 +162,80 @@ pipit plugin uninstall <plugin-id>
 ```
 
 `plugin smoke` 只执行查询并把结果打印为 TSV，不自动执行 item 的 action，适合在隔离环境中验证 provider、权限和结果映射。涉及锁屏、关机、重启、清空回收站、结束进程的动作必须用 mock 单元测试或人工确认测试，不得放进无人值守冒烟脚本。
+
+## V4 清单与上下文动作增补
+
+### 清单头与兼容性
+
+- `PIPIT-PLUGIN-V4` 是当前清单头；解析器仍接受 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 `PIPIT-PLUGIN-V3`。文本包和 ZIP 包使用同一套 V4 解析规则。
+- V4 才允许声明 `[context_action.<action_id>]`。若 V1–V3 清单中出现 `context_action` 节，解析会明确拒绝并提示需要 `PIPIT-PLUGIN-V4` 头，不会静默忽略动作。
+- 旧宿主不能读取 V4 清单，因此用户必须先把 Pipit 宿主升级到支持 V4 的版本（v0.6.0 或更高），再安装或更新带 V4 上下文动作的插件；v0.6.0 宿主仍兼容旧 V1–V3 包。
+- 清单中的 `host_api` 是可选的兼容元数据，V4 示例为 `host_api = ^2`；真正的 V4 能力门是清单头版本。
+
+### `[context_action.<action_id>]`
+
+V4 静态声明宿主文件/文件夹上下文动作；每个插件最多 **16** 个，动作 ID 不得重复。每个动作只描述“在何种宿主目标/平台显示什么命令”，不会启动 worker，也不会授予新权限。
+
+```ini
+PIPIT-PLUGIN-V4
+[plugin]
+id = com.example.context-demo
+name = Context Demo
+version = 1.0.0
+runtime = native
+host_api = ^2
+
+[context_action.open_my_tool]
+label = Open in My Tool
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 70
+```
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `<action_id>`（节名） | 是 | 1–48 位小写 ASCII 字母/数字或 `.`、`-`、`_`，全插件唯一。 |
+| `label` | 是 | 去除首尾空白后非空，最多 64 个字符，不能包含控制字符。 |
+| `command` | 是 | 合法 command ID（1–48 位小写 ASCII 字母/数字或 `.`、`-`、`_`）；执行时作为 `ActionRequest.command_id` 传给插件 worker。它不需要另外声明为 `[command.<id>]` 搜索命令。 |
+| `targets` | 是 | 逗号分隔的非空子集，仅允许 `file`、`folder`，不允许空项或重复项（大小写不敏感）。 |
+| `platforms` | 否 | 逗号分隔的非空子集，仅允许 `windows`、`macos`，不允许空项或重复项；省略时默认 `windows` 与 `macos`。 |
+| `priority` | 否 | 0–100 的整数（ASCII 数字），省略时默认 `50`。 |
+| 其他字段 | — | 未知字段、重复字段、重复节均被拒绝。 |
+
+- **运行时限制：** `[context_action.<id>]` 只允许 `runtime = native` 或 `runtime = wasm`；`runtime = declarative`（含缺省 runtime）声明上下文动作会导致清单解析失败。
+- **权限：** 上下文动作不新增权限字段；执行动作时仍受该插件已声明的 `process_spawn`、`window_control`、`filesystem_read` 等能力白名单约束。V4 不会因为声明了动作而允许任意命令、路径或网络访问。
+
+### 宿主目标、筛选与显示规则
+
+1. **目标来源：** 上下文动作只附加于宿主自己拥有的文件/文件夹结果（例如本地文件搜索的 `host.files` / `host.path` 目标）。插件结果、应用、URL、命令、窗口与进程不会获得上下文目标。
+2. **目标校验：** 宿主目标路径必须是非空 UTF-8、绝对路径、无控制字符、无 `..` 分量，且 **不超过 2048 字节**。这是宿主限制，比协议/SDK 的 `ContextActionArgument` 字段上限 4096 字节更严格；宿主不会把 `file://`、Remote/SSH/WSL/Dev Container URI 或相对路径当作本地目标。
+3. **静态收集：** 打开动作面板时，宿主仅从已安装且已启用的 `native`/`wasm` 插件收集静态动作，并按目标类型（`file` / `folder`）与当前平台（`windows` / `macos`）过滤；查询和翻页不会启动 worker。
+4. **排序与上限：** 对同一目标，动作按 `priority` 降序、`plugin_id` 升序、`action_id` 升序排列，最多保留 24 项。动作面板总顺序固定为：宿主内置动作（如复制标题等）→ 插件上下文动作 → 结果的既有辅助动作。
+5. **分页与滚动：** 动作总数不超过 9 时单页全部显示；超过 9 时每页显示 8 个实际动作，并追加“更多操作（N）…”与“返回”导航项。动作弹层高度受限、标题固定，列表区域可滚动（支持鼠标滚轮/拖拽）并在溢出时显示滚动指示；键盘上下移动会把选中项滚入可见区域。
+6. **执行前重验：** 动作被选中执行时，宿主会重新核对当前选中结果键、完整目标（路径、类型、来源与结果键）、平台、命令、动作的目标/平台过滤、插件仍存在且启用、运行时为 `native`/`wasm`、插件版本/名称/权限未变，以及动作声明仍存在且完全相同。任何一项变化都拒绝执行、不调用插件，并显示固定提示“目标或插件已变化，请重试”。
+7. **执行：** 重验通过后，宿主把固定 JSON 作为 `ActionRequest.argument` 传给插件的 `execute`，命令 ID 为动作声明的 `command`。
+
+### 动作参数固定 JSON 契约（`ContextActionArgument`）
+
+`schema_version = 1`；字段固定且编码顺序稳定：
+
+```json
+{"schema_version":1,"action_id":"open_vscode","target":{"kind":"folder","path":"D:\\code\\pipit"},"selection":{"item_key":"42","source":"host.files"}}
+```
+
+| 字段 | 约束 |
+| --- | --- |
+| `schema_version` | JSON 整数，必须为 `1`。 |
+| `action_id` | 1–48 位小写 ASCII 字母/数字或 `.`、`-`、`_`。 |
+| `target.kind` | `file` 或 `folder`。 |
+| `target.path` | 非空字符串；协议/SDK 字段上限 **4096 字节**，宿主实际只产生 **≤2048 字节**的本地绝对目标（见上）。 |
+| `selection.item_key` | 非空字符串，最多 256 字节；宿主使用结果键，仅作上下文标识，不能当作路径。 |
+| `selection.source` | 1–64 位小写 ASCII 字母/数字或 `.`、`_`、`-`、`:`（例如 `host.files`、`host.path`）。 |
+| 整段 JSON | 编码后最多 8192 字节。 |
+
+- `ContextActionArgument::encode_json` 校验字段后输出紧凑、字段顺序固定的 JSON（`schema_version`、`action_id`、`target.kind`、`target.path`、`selection.item_key`、`selection.source`），正确转义引号、反斜杠与控制字符。
+- `ContextActionArgument::decode_json` 严格校验：输入必须是一个 JSON 对象；字段可任意顺序，但必须且只能包含上述字段，缺失、未知、重复或类型错误均拒绝；拒绝尾随内容、尾随逗号、超出字节上限、非法 ID 与空/超长值。
+- 插件不得从 `selection.item_key`、`selection.source`、结果标题或窗口标题反推目标路径；需要路径时只信任 `target.path`，并在执行前按自身业务再校验（例如 IDE 插件只接受 `folder` 目标、本地绝对路径且 ≤2048 字节）。`selection` 仅可作为宿主提供的关联元数据，不得持久化用于权限判断。
+
+SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](plugin-sdk-guide.md)。

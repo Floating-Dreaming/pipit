@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "pipit"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "pinyin",
@@ -3101,25 +3101,25 @@ dependencies = [
 
 [[package]]
 name = "pipit-capability-broker"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pipit-protocol",
 ]
 
 [[package]]
 name = "pipit-catalog"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pinyin",
 ]
 
 [[package]]
 name = "pipit-devtools-core"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "pipit-platform"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pipit-platform-api",
  "pipit-platform-macos",
@@ -3129,11 +3129,11 @@ dependencies = [
 
 [[package]]
 name = "pipit-platform-api"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "pipit-platform-macos"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "image",
  "pipit-platform-api",
@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "pipit-platform-windows"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "image",
  "pipit-platform-api",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "pipit-plugin-host"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pipit-capability-broker",
  "pipit-plugin-supervisor",
@@ -3189,11 +3189,11 @@ dependencies = [
 
 [[package]]
 name = "pipit-plugin-sdk"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "pipit-plugin-supervisor"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pipit-capability-broker",
  "pipit-protocol",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "pipit-processes"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
@@ -3219,18 +3219,18 @@ dependencies = [
 
 [[package]]
 name = "pipit-protocol"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "miniz_oxide 0.8.9",
 ]
 
 [[package]]
 name = "pipit-system-settings"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "pipit-ui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "i-slint-backend-testing",
  "image",

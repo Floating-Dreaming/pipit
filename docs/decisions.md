@@ -1,5 +1,25 @@
 # 架构决策记录
 
+## ADR-0035：插件清单 V4 与静态上下文动作契约
+
+**状态：** 已接受并实现（2026-12-23，v0.6.0）。
+
+**背景：** 普通文件/文件夹结果需要由插件提供上下文动作，同时不能在搜索、翻页或仅展示菜单时启动 worker。原 V1–V3 清单没有上下文动作声明；若由宿主硬编码产品动作，会把插件能力塞回主程序，也无法让第三方原生产出受控的文件/文件夹动作。上下文动作还必须只接收宿主信任的目标，不能用插件结果、窗口标题或 selection 元数据伪造路径，并在执行前防止目标或插件已变化。
+
+**决定：**
+
+- **V4 清单与静态声明。** 新增 `PIPIT-PLUGIN-V4` 头；解析器继续接受 `PIPIT-PLUGIN-V1`/`V2`/`V3` 旧包。仅 V4 允许 `[context_action.<id>]`，V1–V3 出现该节直接拒绝并提示需要 V4 头。`[context_action.<id>]` 仅允许 `runtime = native` 或 `runtime = wasm`（`declarative` 被拒绝），每插件最多 16 个且 ID 唯一；`label` 非空且不超过 64 字符且不含控制字符，`command` 为合法 command ID（执行时作为 `ActionRequest.command_id`，无需另声明为 `[command.*]`），`targets` 为 `file`/`folder` 的非空子集，`platforms` 省略时默认 `windows` 与 `macos`、显式值只能为其非空子集，`priority` 省略时默认 `50`、取值 0–100；未知/重复字段或节被拒绝。静态声明不启动 worker、不授予额外权限；只有用户选择动作且宿主重验通过后才调用插件的 `execute`。
+- **宿主信任边界与目标上限。** 上下文目标只由宿主自己拥有的文件/文件夹结果创建（`host.files` / `host.path`），插件结果、应用、URL、命令、窗口和进程永不附带上下文目标。宿主目标要求非空 UTF-8、绝对本地路径、无控制字符、无 `..` 分量且 **≤2048 字节**；这比协议/SDK 的 `ContextActionArgument.target.path` 字段上限 **4096 字节** 更严格，宿主也不会把 `file://`、Remote/SSH/WSL/Dev Container URI 或相对路径当作本地目标。路径与 `selection` 分离：允许的路径来源只有宿主 `target.path`，不能从 `selection.item_key` / `selection.source` 或结果/窗口标题反推路径或持久化 selection 作为权限依据。
+- **动作层级、展示与分页。** 动作面板打开时才从已安装且已启用的 `native`/`wasm` 插件收集静态动作，按目标类型和当前平台过滤，不因搜索或翻页调用 worker。同一目标按 `priority` 降序、`plugin_id` 升序、`action_id` 升序排序，最多保留 24 项；面板固定顺序为宿主内置动作 → 插件上下文动作 → 结果辅助动作。动作总数 ≤9 时单页显示全部；>9 时每页 8 个实际动作并追加“更多操作（N）…”“返回”导航。弹层高度受限于原窗口、标题固定，动作列表在受限视口内可滚轮/拖拽滚动，溢出时显示滚动指示，键盘选择变化自动把选中行滚入视野。
+- **固定参数契约与 SDK。** 宿主执行时把 `ContextActionArgument` 的规范紧凑 JSON 放入 `ActionRequest.argument`：`schema_version` 必须为 1，`action_id` 为 1–48 字节小写 ASCII ID，`target.kind` 为 `file`/`folder`，`target.path` 非空且字段上限 4096 字节，`selection.item_key` 非空且 ≤256 字节，`selection.source` 为 1–64 字节合法小写来源 ID，整段最多 8192 字节；编码字段顺序与转义稳定。`pipit_plugin_sdk::context::ContextActionArgument::decode_json` 与 `encode_json` 在 native/WASM SDK 中共用同一严格契约，解码拒绝缺失、未知、重复、类型错误、尾随内容/逗号及超限值。插件仍须精确映射 `action_id`、拒绝未知 action/目标类型、重新校验 `target.path`（如本地绝对、≤2048 字节、无控制字符/`..`），并通过结构化 argv 传单个路径，不拼 shell。
+- **执行前快照重验。** 面板收集动作时为每个候选保存快照：结果键、完整宿主目标、插件 ID/名称/版本/权限、动作声明与 command。执行前重新核对当前选中结果键、当前目标与快照完全一致、目标路径/来源仍有效、当前平台、command 与动作 targets/platforms、插件仍安装且启用、运行时仍为 native/wasm、插件版本/名称/权限未变，以及动作 ID 仍存在且声明完全一致；任一变化都拒绝执行、不调用 worker，并显示固定提示“目标或插件已变化，请重试”。参数在重验通过后才编码发送。
+- **旧包与宿主升级顺序。** v0.6.0 宿主继续兼容 V1–V3 包；带 `context_action` 的 V4 包只能在支持 V4 的宿主（v0.6.0 及以上）安装/使用，旧宿主会因未知清单头拒绝 V4 包。用户必须先升级 Pipit 到 v0.6.0，再安装或更新 V4 插件（例如 `com.pipit.ide-projects` 0.2.0）。旧包不能借此使用 V4 上下文动作。
+- **信任模型不变量。** `runtime = native` worker 仍是用户明确安装的受信代码，以独立进程运行并可绕过宿主 API，不是安全沙箱；上下文动作契约不改变这一点。WASM worker 继续受 `plugin-host` 强制隔离与 capability 限制。IDE 项目插件 0.2.0 是首个 V4 参照实现：13 个静态文件夹动作精确映射 13 个 provider，仅接受文件夹目标，使用独立 2048 字节路径校验（不沿用旧 `open`/扫描的 1024 字节上限）。
+
+**验证：** `pipit-protocol` 覆盖 V4 头、V1–V3 拒绝 `context_action`、native/wasm/declarative 限制、字段/重复/上限（16）与 ZIP/文本解析；`pipit-plugin-sdk` 覆盖固定 schema 编码/严格解码；launcher 覆盖筛选排序、24 项上限、分页、目标校验与全量快照失效；IDE 插件覆盖 13 动作映射、路径边界（1024/1025/2048/2049）、ignore selection、FakeHost 聚焦/回退/错误与权限/设置兼容。v0.6.0 收口时 `cargo test --workspace --locked` 为 482 passed / 0 failed。
+
+**影响：** 上下文动作完全由插件静态声明，不依赖本机是否安装目标程序（未安装时仍显示并由错误提示暴露尝试候选）；窗口标题匹配与聚焦始终是 best-effort。V4 引入严格升级顺序，发布说明与用户文档必须提示先升级宿主再安装 0.2.0。原生插件仍不是安全沙箱，只有 WASM 具强制隔离。
+
 ## ADR-0034：双平台安装包由各自宿主构建并保留校验和
 
 **状态：** 已接受并接入（2026-12-22）。
