@@ -1871,6 +1871,17 @@ fn select_backend() -> Result<(), slint::PlatformError> {
         })
     };
 
+    #[cfg(target_os = "macos")]
+    let selector = {
+        use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+        selector.with_winit_window_attributes_hook(|attributes| {
+            attributes
+                .with_transparent(true)
+                .with_decorations(false)
+                .with_has_shadow(false)
+        })
+    };
+
     selector.select()
 }
 
