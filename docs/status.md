@@ -17,7 +17,7 @@
 - 录制器与设置页：录制器输出中立 `Meta+`，保留修饰键单独按下不提交、Esc 取消；预设按钮由宿主快照提供 canonical spec 与平台标签，激活态按 canonical spec/平台标签比较；快照包含当前 canonical spec、是否已注册、状态文案、非阻塞警告/错误文案与预设列表，启动或重绑失败时设置页持续展示原因。
 - 启动与事务式重绑：启动只尝试保存（或默认 `Alt+Space`）的精确热键，失败不写 `settings.conf`、不改内存/状态热键、不尝试 `Ctrl+Alt+Space` 或任何 fallback，`hotkey_guard` 保持空并记录可见错误；即时重绑在旧 guard 存活时注册新键，仅注册成功且 `settings.save()` 成功后才替换 guard/更新设置，注册或保存失败保留旧 guard 与旧 settings；新 spec 与当前已注册 guard 相同时幂等成功且不自我释放。作用域热键按 scope 保活独立 `GlobalHotkey` guard：设置/修改在旧 guard 与旧配置存活时仅注册新增/变更键，保存成功后才提交并释放旧 guard；清除先保存成功再释放旧 guard；跨作用域/主热键冲突、注册失败或保存失败均回滚整个编辑并保留全部旧 guard 与旧设置，反馈含 scope 与热键信息；同 spec 已生效时幂等不重注册不保存。插件/作用域重建路径保活未变更 guard，逐项失败输出可见警告（stderr/设置页反馈），不静默替换键位。
 - 验证（Windows 主机 + 交叉检查）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（506 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui -p pipit --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 与 `git diff --check` 通过；测试覆盖别名/canonical、平台显示与预设、冲突码纯映射、主热键与作用域热键事务重绑/回滚/幂等、启动失败不 fallback、重建警告路径、录制器 `Meta` token、macOS 快照标签/预设与错误提示。
-- 残余边界：真实 macOS 上的 Carbon 注册、Spotlight 冲突提示、设置页录制/预设交互与注册状态展示仍待 Mac 真机人工验收；本轮未修改 macOS 系统快捷键设置，未新增第三方依赖，未改插件协议/SDK/权限/模型/打包、版本号、发布说明、tag 或 Release；该修复尚未发布到新的版本资产。
+- 残余边界：真实 macOS 上的 Carbon 注册、Spotlight 冲突提示、设置页录制/预设交互与注册状态展示仍待 Mac 真机人工验收；本轮未修改 macOS 系统快捷键设置，未新增第三方依赖，未改插件协议/SDK/权限/模型/打包、版本号、发布说明、tag 或 Release；该修复已纳入 `v0.6.2` 发布准备（tag 前阶段）；正式发布由后续 tag 工作流完成。
 
 ## 首方插件随应用打包与自动同步（2026-12-24，待真实 Mac/UI 验收）
 
@@ -28,7 +28,7 @@
 - CLI：`plugin list` 保留原列顺序并在末列追加 `source=bundled|user`，空列表输出 `No plugins installed.`；`plugin smoke` 仅允许已启用插件；`plugin uninstall <id>` 对可信随附 ID 返回非零错误且不删除；`plugin install <PATH>` 对可信随附 ID 仅接受严格高于当前已安装版本，低于/等于/无法比较返回非零错误，更新保留 disabled；普通用户插件安装/重复安装继续保留 disabled。
 - 打包/安装/工作流：`scripts/validate-first-party-plugins.ps1` 新增 `-PackOnly`（共享首方列表与 pack 逻辑，并校验 `plugin list` 裸 exe 的 `source=user`）；`tools/install.ps1` 默认经 `-PackOnly` 产出四包并复制到安装目录 `plugin-packages/`（隔离 `APPDATA` 下自动创建开始菜单目录），`-SkipBuild` 缺 release exe 或四个 `.pipitpkg` 时明确报错。`tools/build-macos.sh` 在签名验证后确认 `.app/Contents/Resources/plugin-packages/` 四包；`release.yml` 与 `macos-package.yml` 新增空 profile 首次 `plugin list`（不执行 install）、disable 持久化、Windows 隔离 `install.ps1 -SkipBuild` 四包布局/安装目录首启同步、macOS `.app` 资源路径与裸 `dist/pipit` 不加载随附包的验证步骤。
 - 验证（Windows 主机）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（518 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui -p pipit --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 与 `git diff --check` 通过。本机 `scripts/validate-first-party-plugins.ps1 -PackOnly` 成功产出四个首方包；完整 `scripts/validate-first-party-plugins.ps1` 在隔离环境中通过 pack/validate/install/list(`source=user`)/smoke/uninstall，并输出 `VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`。`cargo build --release --locked -p pipit -p pipit-plugin-host` 通过后，以隔离 `LOCALAPPDATA`/`APPDATA` 运行 `tools/install.ps1 -SkipBuild -NoLaunch -NoStartWithWindows`：安装目录 `plugin-packages/` 含四个 `.pipitpkg`，安装的 `pipit.exe plugin list` 首次自动同步四项 `enabled`/`source=bundled`；`plugin disable com.pipit.agent-sessions` 后再次 list 仍为 disabled/source=bundled；`plugin uninstall` 该 bundled 插件退出码 1 且文件保留；裸 `target\release\pipit.exe` 在空隔离 profile 下输出 `No plugins installed.` 且不出现 `source=bundled`。
-- 残余边界：真实 macOS 上的 `.app` 首启同步、`Contents/Resources/plugin-packages` 资源布局、插件中心随附徽标/隐藏卸载按钮/失败警告视觉与交互仍待 Mac 真机或 macOS runner 人工验收；Windows 干净 GitHub runner 上的 `release.yml` 新验证步骤仍需 CI 实际执行确认；本轮未修改 `.pipitpkg` 格式、插件 SDK/RPC/权限/沙箱/worker 协议、版本号、发布说明、tag/Release 或远程，也不把本变更称为新的发布版本。
+- 残余边界：真实 macOS 上的 `.app` 首启同步、`Contents/Resources/plugin-packages` 资源布局、插件中心随附徽标/隐藏卸载按钮/失败警告视觉与交互仍待 Mac 真机或 macOS runner 人工验收；Windows 干净 GitHub runner 上的 `release.yml` 新验证步骤仍需 CI 实际执行确认；本轮未修改 `.pipitpkg` 格式、插件 SDK/RPC/权限/沙箱/worker 协议、版本号、发布说明、tag/Release 或远程；该变更已纳入 `v0.6.2` 发布准备（tag 前阶段）；正式发布由后续 tag 工作流完成。
 
 ## macOS 弹窗透明修复（2026-12-24，待真机验收）
 
@@ -49,19 +49,41 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-24（v0.6.1 正式发布收口；macOS 热键修复待真机验收；首方插件随附同步待真实 Mac/UI 验收）
+更新时间：2026-12-24（v0.6.2 发布准备，tag 前阶段）
 
 ## 当前阶段
 
-**当前版本 0.6.1（发布日期：2026-12-24；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；发布 tag `v0.6.1`）。**
+**当前版本 0.6.2（发布日期：2026-12-24；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；计划发布 tag `v0.6.2`，当前 tag 前阶段）。**
 
-`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.1`；版本说明见 `docs/release-notes/v0.6.1.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038。
+`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.2`；版本说明见 `docs/release-notes/v0.6.2.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038。
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
 ```
 
 登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 Windows `Alt + Space`（macOS 默认 `Option + Space`）显示或隐藏。
+
+## v0.6.2 发布准备（2026-12-24，tag 前阶段）
+
+### 版本、文档与范围
+
+- `Cargo.toml` 的 `[workspace.package] version` 从 `0.6.1` 升至 `0.6.2`；`Cargo.lock` 仅同步继承 workspace 版本的 15 个项目包条目（`0.6.1` → `0.6.2`），第三方依赖版本与校验和零变化。`THIRD_PARTY_NOTICES.md` 当前版本文字更新为 v0.6.2，许可与归属正文保持不变。
+- README 当前版本、Windows/macOS 当前下载资产名（`Pipit-v0.6.2-windows-x64.zip`、`Pipit-v0.6.2-macOS-arm64.zip`）、源码构建与发布标签说明更新到 v0.6.2，ADR 指针更新为最新到 ADR-0038；保留 v0.6.0/V4 历史语义与既有功能说明。
+- 新增 `docs/release-notes/v0.6.2.md`：首行为 `**Pipit {{TAG}}**` 并标注 2026-12-24，包含 `Release package` 所需的全部 9 个且仅这 9 个校验占位符；未修改已发布的 `v0.6.1.md`、`v0.6.0.md` 与 v0.5.x 说明。
+- `docs/decisions.md` 的 ADR-0037 与 ADR-0038 状态更新为已纳入 `v0.6.2` 发布准备，保留真实 macOS 人工验收与 Windows 干净 runner CI 验证待完成等边界；ADR-0036 及更早 ADR 未改。
+- 本版包含两项已合入 `main` `b794f59` 的变更：macOS 全局热键平台语义/`Command+Space` 可解析与冲突提示/移除静默回退（含作用域热键事务化，ADR-0037）；四个首方插件随应用打包、启动/CLI 前自动同步、可信 `bundled` 身份、插件中心徽标与卸载限制、安装器及双平台工作流首启验证（ADR-0038）。插件包清单/协议、SDK、权限、Worker 与 `com.pipit.*` 首方插件版本未变（`agent-sessions` 0.2.1、`developer-tools` 0.1.0、`ide-projects` 0.2.0、`system-tools` 0.1.0）。
+
+### 已验证事实
+
+- PM 在 `main` `b794f59` 上实测通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（518 passed / 0 failed，33 组 test result）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui -p pipit --target aarch64-apple-darwin --all-targets --locked -- -D warnings`、`cargo build --release --locked -p pipit -p pipit-plugin-host`；`scripts/validate-first-party-plugins.ps1` 完整隔离验证通过（`VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`）。
+- 隔离烟测覆盖：裸 exe 无 bundled（`No plugins installed.` 且无 `source=bundled`）；`dist`/ZIP 布局首次 `plugin list`（未执行手工 install）自动同步四项 `enabled`/`source=bundled`；`plugin disable` 后再次 list/同步保持 `disabled`/`source=bundled` 且其他项 enabled；bundled `plugin uninstall` 退出码 1 且包/状态保留；`tools/install.ps1 -SkipBuild -NoLaunch -NoStartWithWindows` 隔离安装后 `plugin-packages/` 四包齐全且安装目录 `pipit.exe plugin list` 首次同步四项 `enabled`/`source=bundled`。
+- 本轮 `release/v0.6.2` 发布准备门禁：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（518 passed / 0 failed）与 `git diff --check` 通过。
+- 当前仅完成本地发布准备 commit：尚未 push、尚未创建 `v0.6.2` tag、尚未触发双平台构建工作流或创建/更新 GitHub Release；正式发布由后续发布流程在独立审查通过后完成。
+
+### 验收边界
+
+- 真实 macOS 上的 Carbon 热键注册、Spotlight 冲突提示、设置页录制/预设/注册状态交互、`.app/Contents/Resources/plugin-packages` 首次同步、插件中心“随附首方”徽标/隐藏卸载按钮/同步警告的视觉与交互仍属发布后待人工验收项；macOS 包仍为 ad hoc 临时签名、未公证。
+- Windows/macOS GitHub Actions 新增的首次同步与安装器验证步骤仍需 tag 后在实际干净 runner 上执行确认；Windows 未代码签名，原生插件仍是受信本地代码而非安全沙箱。
 
 ## v0.6.1 正式发布收口（2026-12-24）
 
@@ -353,6 +375,11 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-24 v0.6.2 发布准备（分支 `release/v0.6.2`，tag 前阶段）：
+  - `Cargo.toml` 的 `[workspace.package] version` 从 `0.6.1` 升至 `0.6.2`；`Cargo.lock` 仅同步继承 workspace 版本的 15 个项目包条目，第三方依赖版本/校验和零变化；`THIRD_PARTY_NOTICES.md` 当前版本文字更新为 v0.6.2，许可与归属正文不变。
+  - README 当前版本、Windows/macOS 当前资产名、源码构建和发布标签说明更新到 v0.6.2，ADR 指针更新为最新到 ADR-0038；新增 `docs/release-notes/v0.6.2.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-24，包含全部 9 个且仅这 9 个校验占位符），已发布的 v0.6.1/v0.6.0/v0.5.x 说明保持原文。
+  - ADR-0037 与 ADR-0038 状态更新为已纳入 `v0.6.2` 发布准备（保留真机/干净 runner 验收边界，ADR-0036 及更早未改）；status 记录本版热键与随附首方插件两项变更、`b794f59` 上的 518 passed / 0 failed 门禁、首方校验脚本与隔离安装/首启烟测事实。
+  - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（518 passed / 0 failed）与 `git diff --check` 通过；当时未 push、未创建 tag 或 GitHub Release（正式发布由后续 tag 工作流完成）。
 - 2026-12-24 首方插件随应用打包、自动同步与集成（分支 `fix/mac-hotkey-bundled-plugins`，ADR-0038）：
   - `pipit-platform-api` 增加可执行文件派生随附目录纯函数与 Windows/macOS 原子替换辅助；新增 `bundled_plugins` 可信发现/版本矩阵/逐插件事务同步与 worker 安全清理，`plugin_packages` 拆分可注入目录的原子写入/worker 物化/disabled 保留逻辑与 `InstalledPlugin.bundled`。
   - GUI 启动与 CLI `list/smoke/enable/disable/install/uninstall` 前自动同步（`validate/pack/init` 不同步）；`plugin list` 末列追加 `source=bundled|user`；显式 install 对随附 ID 只接受严格更高版本；bundled 卸载在 CLI 与宿主 handler 均被拒绝。

@@ -2,7 +2,7 @@
 
 ## ADR-0038：首方插件随应用打包、可信发现与启动同步
 
-**状态：** 已实现（2026-12-24，待真实 macOS 首启/插件中心交互与 Windows 安装器在干净 runner 上验收）；单元测试、Windows 本机脚本与工作流配置通过，真实 macOS 运行与 UI 人工验收仍待执行。
+**状态：** 已实现并纳入 `v0.6.2` 发布准备（2026-12-24，待真实 macOS 首启/插件中心交互与 Windows 安装器在干净 runner 上验收）；单元测试、Windows 本机脚本与工作流配置通过，真实 macOS 运行与 UI 人工验收仍待执行。
 
 **背景：** 四个首方插件（`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`）已随 ZIP 附带在 `plugin-packages/` 或 `Pipit.app/Contents/Resources/plugin-packages/`，但运行时只扫描用户 `installed-plugins/`，安装后仍需手工 `pipit plugin install`。同时旧 `install_package_file()` 会清掉 `state.conf` 的 disabled 状态，原生 worker 物化会提前删除旧 worker，且没有原子替换、失败回滚或孤儿 worker 回收；插件中心也无法区分随附首方与用户插件，卸载操作可能删除随附模块。
 
@@ -22,7 +22,7 @@
 
 ## ADR-0037：平台中立热键语义与事务式注册
 
-**状态：** 已实现（2026-12-24，待 macOS 真机人工验收）；协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过，真实 Mac 上的 Carbon 注册与设置页交互仍待验收。
+**状态：** 已实现并纳入 `v0.6.2` 发布准备（2026-12-24，待 macOS 真机人工验收）；协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过，真实 Mac 上的 Carbon 注册与设置页交互仍待验收。
 
 **背景：** 原 `HotkeySpec` 使用 `win` 位且 `label()` 固定输出 `Win`/`Alt`；macOS 设置页仍显示 `Win`，录制器把 `meta` 拼成 `Win+`，仅 `GlobalHotkey::shortcut()` 做字符串替换。启动与 macOS/Windows 注册层还会在默认键失败时自动改试 `Ctrl+Alt+Space`，导致 macOS 上无法准确设置 `Command+Space`、冲突后热键被静默改写为 `Ctrl` 组合，且失败原因未进入设置页状态。
 
