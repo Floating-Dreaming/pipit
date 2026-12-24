@@ -58,8 +58,8 @@ use context_actions::{
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use pipit_platform_windows::{
-    GlobalHotkey, GlobalHotkeySet, HotkeyPlatform, HotkeyRegistrationError, HotkeySpec,
-    hotkey_label, hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
+    GlobalHotkey, HotkeyPlatform, HotkeyRegistrationError, HotkeySpec, hotkey_label,
+    hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
 };
 use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
 use pipit_ui::{
@@ -109,7 +109,7 @@ struct AppState {
     perf: perf_monitor::PerfMonitor,
     hotkey_guard: Option<GlobalHotkey>,
     hotkey_warning: Option<String>,
-    scope_hotkeys_guard: Option<GlobalHotkeySet>,
+    scope_hotkeys_guards: HashMap<String, GlobalHotkey>,
     activation_handle: LauncherActivationHandle,
     content_generation: Arc<AtomicU64>,
     content_cancel: Arc<AtomicBool>,
@@ -497,7 +497,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         perf: perf_monitor::PerfMonitor::new(),
         hotkey_guard: None,
         hotkey_warning: None,
-        scope_hotkeys_guard: None,
+        scope_hotkeys_guards: HashMap::new(),
         activation_handle,
         content_generation: Arc::new(AtomicU64::new(0)),
         content_cancel: Arc::new(AtomicBool::new(false)),
@@ -623,9 +623,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 view.set_status("热键不可用 · 仅窗口模式");
             }
         }
-        for (id, warn) in rebuild_scopes_and_hotkeys(&state, true) {
-            eprintln!("pipit: scope hotkey `{id}` warning: {warn}");
-        }
+        let _ = rebuild_scopes_and_hotkeys(&state, true);
     }
 
     if !demo_mode {
@@ -747,7 +745,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     {
         let mut s = state.borrow_mut();
         s.hotkey_guard.take();
-        s.scope_hotkeys_guard.take();
+        s.scope_hotkeys_guards.clear();
         s.idle_reap_timer.take();
         s.plugin_service.shutdown();
     }
@@ -2453,7 +2451,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
                         view.clear_settings_inputs(false, false, true);
-                        let _ = rebuild_scopes_and_hotkeys(state, true);
+                        let scope_warnings = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -2465,7 +2463,12 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         } else {
                             format!("已安装插件 {} v{}", pkg.name, pkg.version)
                         };
-                        view.set_settings_feedback(&feedback, false);
+                        let (feedback, is_error) =
+                            match scope_hotkey_warnings_suffix(&scope_warnings) {
+                                Some(warning) => (format!("{feedback}；{warning}"), true),
+                                None => (feedback, false),
+                            };
+                        view.set_settings_feedback(&feedback, is_error);
                     }
                     Err(error) => view.set_settings_feedback(&error, true),
                 }
@@ -2477,18 +2480,21 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Ok(()) => {
                         reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
-                        let _ = rebuild_scopes_and_hotkeys(state, true);
+                        let scope_warnings = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
-                        view.set_settings_feedback(
-                            if enabled {
-                                "已启用插件"
-                            } else {
-                                "已停用插件"
-                            },
-                            false,
-                        );
+                        let feedback = if enabled {
+                            "已启用插件"
+                        } else {
+                            "已停用插件"
+                        };
+                        let (feedback, is_error) =
+                            match scope_hotkey_warnings_suffix(&scope_warnings) {
+                                Some(warning) => (format!("{feedback}；{warning}"), true),
+                                None => (feedback.to_owned(), false),
+                            };
+                        view.set_settings_feedback(&feedback, is_error);
                     }
                     Err(error) => view.set_settings_feedback(&error, true),
                 }
@@ -2508,11 +2514,16 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         }
                         reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
-                        let _ = rebuild_scopes_and_hotkeys(state, true);
+                        let scope_warnings = rebuild_scopes_and_hotkeys(state, true);
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
-                        view.set_settings_feedback("插件已卸载", false);
+                        let (feedback, is_error) =
+                            match scope_hotkey_warnings_suffix(&scope_warnings) {
+                                Some(warning) => (format!("插件已卸载；{warning}"), true),
+                                None => ("插件已卸载".to_owned(), false),
+                            };
+                        view.set_settings_feedback(&feedback, is_error);
                     }
                     Err(error) => view.set_settings_feedback(&error, true),
                 }
@@ -2701,60 +2712,68 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         UiEvent::SettingsSetScopeHotkey { id, spec } => {
             if let Some(view) = weak_view.upgrade() {
                 let trimmed = spec.trim();
-                if trimmed.is_empty() {
-                    {
-                        let mut state_ref = state.borrow_mut();
-                        state_ref.settings.scope_hotkeys.remove(&id);
-                        save_settings_with_feedback(&view, &state_ref.settings, "已清除作用域热键");
+                let edit = if trimmed.is_empty() {
+                    ScopeHotkeyEdit::Clear {
+                        scope_id: id.clone(),
                     }
-                    let _ = rebuild_scopes_and_hotkeys(state, true);
-                    view.update_settings(build_settings_snapshot(&state.borrow()));
-                    return;
-                }
-                let parsed = match HotkeySpec::parse(trimmed) {
-                    Ok(s) if s.is_valid() => s,
-                    Ok(_) => {
-                        view.set_settings_feedback(
-                            &format!("快捷键至少需要一个修饰键（{}）", hotkey_modifier_hint()),
-                            true,
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        view.set_settings_feedback(&hotkey_parse_feedback(&e), true);
-                        return;
-                    }
-                };
-                if parsed == state.borrow().settings.hotkey {
-                    view.set_settings_feedback("该热键已被主唤起快捷键占用", true);
-                    return;
-                }
-                let old = {
-                    let mut state_ref = state.borrow_mut();
-                    state_ref.settings.scope_hotkeys.insert(id.clone(), parsed)
-                };
-                let warnings = rebuild_scopes_and_hotkeys(state, true);
-                if let Some((_, err)) = warnings.iter().find(|(wid, _)| wid == &id) {
-                    {
-                        let mut state_ref = state.borrow_mut();
-                        match old {
-                            Some(prev) => {
-                                state_ref.settings.scope_hotkeys.insert(id, prev);
-                            }
-                            None => {
-                                state_ref.settings.scope_hotkeys.remove(&id);
-                            }
-                        }
-                    }
-                    let _ = rebuild_scopes_and_hotkeys(state, true);
-                    view.set_settings_feedback(&format!("作用域热键冲突：{err}"), true);
                 } else {
-                    let state_ref = state.borrow();
-                    save_settings_with_feedback(
-                        &view,
-                        &state_ref.settings,
-                        &format!("已绑定作用域热键 {}", hotkey_label(parsed)),
-                    );
+                    let parsed = match HotkeySpec::parse(trimmed) {
+                        Ok(s) if s.is_valid() => s,
+                        Ok(_) => {
+                            view.set_settings_feedback(
+                                &format!("快捷键至少需要一个修饰键（{}）", hotkey_modifier_hint()),
+                                true,
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            view.set_settings_feedback(&hotkey_parse_feedback(&e), true);
+                            return;
+                        }
+                    };
+                    if scope_hotkey_conflicts_with_main(&state.borrow().settings, parsed) {
+                        view.set_settings_feedback("该热键已被主唤起快捷键占用", true);
+                        return;
+                    }
+                    if !state.borrow().settings.scope_hotkeys.contains_key(&id)
+                        && state.borrow().settings.scope_hotkeys.len()
+                            >= crate::settings::MAX_SCOPE_HOTKEYS
+                    {
+                        view.set_settings_feedback("作用域热键数量已达上限（最多 16 个）", true);
+                        return;
+                    }
+                    ScopeHotkeyEdit::Set {
+                        scope_id: id.clone(),
+                        spec: parsed,
+                    }
+                };
+                let platform = HotkeyPlatform::current();
+                let result = {
+                    let mut state_ref = state.borrow_mut();
+                    let activation = state_ref.activation_handle.clone();
+                    let AppState {
+                        settings,
+                        scope_hotkeys_guards,
+                        ..
+                    } = &mut *state_ref;
+                    apply_scope_hotkey_edit(
+                        settings,
+                        scope_hotkeys_guards,
+                        |guard| guard.spec(),
+                        edit,
+                        |scope_id, spec| register_scope_hotkey(&activation, scope_id, spec),
+                        |candidate| candidate.save(),
+                    )
+                };
+                match &result {
+                    Ok(success) => {
+                        let message = scope_hotkey_edit_feedback(platform, success);
+                        view.set_settings_feedback(&message, false);
+                    }
+                    Err(failure) => {
+                        let message = scope_hotkey_failure_feedback(platform, failure);
+                        view.set_settings_feedback(&message, true);
+                    }
                 }
                 view.update_settings(build_settings_snapshot(&state.borrow()));
             }
@@ -3163,11 +3182,241 @@ fn section_index_for_group(group: &str) -> usize {
     }
 }
 
+fn scope_hotkey_conflicts_with_main(settings: &AppSettings, spec: HotkeySpec) -> bool {
+    settings.hotkey == spec
+}
+
+fn register_scope_hotkey(
+    activation: &LauncherActivationHandle,
+    scope_id: &str,
+    spec: HotkeySpec,
+) -> Result<GlobalHotkey, HotkeyRegistrationError> {
+    let activation = activation.clone();
+    let scope_id = scope_id.to_owned();
+    pipit_platform_windows::register_spec(spec, move || {
+        activation.show_with_scope(scope_id.clone());
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScopeHotkeyEdit {
+    Set { scope_id: String, spec: HotkeySpec },
+    Clear { scope_id: String },
+}
+
+#[derive(Debug)]
+enum ScopeHotkeyEditError {
+    Register(HotkeyRegistrationError),
+    Save(String),
+}
+
+#[derive(Debug)]
+struct ScopeHotkeyEditFailure {
+    scope_id: String,
+    spec: Option<HotkeySpec>,
+    error: ScopeHotkeyEditError,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScopeHotkeyEditSuccess {
+    scope_id: String,
+    spec: Option<HotkeySpec>,
+    changed: bool,
+}
+
+fn scope_hotkey_edit_feedback(
+    platform: HotkeyPlatform,
+    success: &ScopeHotkeyEditSuccess,
+) -> String {
+    match success.spec {
+        Some(spec) if success.changed => {
+            format!("已绑定作用域热键 {}", hotkey_label_for(platform, spec))
+        }
+        Some(spec) => format!("作用域热键已是 {}", hotkey_label_for(platform, spec)),
+        None => "已清除作用域热键".to_owned(),
+    }
+}
+
+fn scope_hotkey_failure_feedback(
+    platform: HotkeyPlatform,
+    failure: &ScopeHotkeyEditFailure,
+) -> String {
+    match &failure.error {
+        ScopeHotkeyEditError::Register(error) => {
+            let label = failure
+                .spec
+                .map(|spec| hotkey_label_for(platform, spec))
+                .unwrap_or_default();
+            format!(
+                "作用域 {} 注册失败：{}",
+                failure.scope_id,
+                error.user_message(platform, &label)
+            )
+        }
+        ScopeHotkeyEditError::Save(error) => {
+            format!("无法保存作用域热键设置：{error}；已保留原配置与热键")
+        }
+    }
+}
+
+fn apply_scope_hotkey_edit<G>(
+    settings: &mut AppSettings,
+    guards: &mut HashMap<String, G>,
+    guard_spec: impl Fn(&G) -> HotkeySpec,
+    edit: ScopeHotkeyEdit,
+    register: impl FnOnce(&str, HotkeySpec) -> Result<G, HotkeyRegistrationError>,
+    save: impl FnOnce(&AppSettings) -> Result<(), String>,
+) -> Result<ScopeHotkeyEditSuccess, ScopeHotkeyEditFailure> {
+    match edit {
+        ScopeHotkeyEdit::Set { scope_id, spec } => {
+            if !spec.is_valid() {
+                return Err(ScopeHotkeyEditFailure {
+                    scope_id,
+                    spec: Some(spec),
+                    error: ScopeHotkeyEditError::Register(HotkeyRegistrationError::Invalid),
+                });
+            }
+            let existing_same_guard = guards
+                .get(&scope_id)
+                .is_some_and(|guard| guard_spec(guard) == spec);
+            let same_settings = settings.scope_hotkeys.get(&scope_id) == Some(&spec);
+            if existing_same_guard && same_settings {
+                return Ok(ScopeHotkeyEditSuccess {
+                    scope_id,
+                    spec: Some(spec),
+                    changed: false,
+                });
+            }
+            let new_guard = if existing_same_guard {
+                None
+            } else {
+                match register(&scope_id, spec) {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        return Err(ScopeHotkeyEditFailure {
+                            scope_id,
+                            spec: Some(spec),
+                            error: ScopeHotkeyEditError::Register(error),
+                        });
+                    }
+                }
+            };
+            let mut candidate = settings.clone();
+            candidate.scope_hotkeys.insert(scope_id.clone(), spec);
+            if let Err(error) = save(&candidate) {
+                drop(new_guard);
+                return Err(ScopeHotkeyEditFailure {
+                    scope_id,
+                    spec: Some(spec),
+                    error: ScopeHotkeyEditError::Save(error),
+                });
+            }
+            if let Some(new_guard) = new_guard {
+                let old_guard = guards.insert(scope_id.clone(), new_guard);
+                drop(old_guard);
+            }
+            *settings = candidate;
+            Ok(ScopeHotkeyEditSuccess {
+                scope_id,
+                spec: Some(spec),
+                changed: true,
+            })
+        }
+        ScopeHotkeyEdit::Clear { scope_id } => {
+            if !settings.scope_hotkeys.contains_key(&scope_id) {
+                return Ok(ScopeHotkeyEditSuccess {
+                    scope_id,
+                    spec: None,
+                    changed: false,
+                });
+            }
+            let mut candidate = settings.clone();
+            candidate.scope_hotkeys.remove(&scope_id);
+            if let Err(error) = save(&candidate) {
+                return Err(ScopeHotkeyEditFailure {
+                    scope_id,
+                    spec: None,
+                    error: ScopeHotkeyEditError::Save(error),
+                });
+            }
+            *settings = candidate;
+            let old_guard = guards.remove(&scope_id);
+            drop(old_guard);
+            Ok(ScopeHotkeyEditSuccess {
+                scope_id,
+                spec: None,
+                changed: true,
+            })
+        }
+    }
+}
+
+fn sync_scope_hotkeys<G>(
+    mut old_guards: HashMap<String, G>,
+    desired: Vec<(String, HotkeySpec)>,
+    guard_spec: impl Fn(&G) -> HotkeySpec,
+    mut register: impl FnMut(&str, HotkeySpec) -> Result<G, HotkeyRegistrationError>,
+    platform: HotkeyPlatform,
+) -> (HashMap<String, G>, Vec<(String, String)>) {
+    let desired_ids: std::collections::HashSet<String> = desired
+        .iter()
+        .map(|(scope_id, _)| scope_id.clone())
+        .collect();
+    old_guards.retain(|scope_id, _| desired_ids.contains(scope_id));
+    let mut next_guards = HashMap::new();
+    let mut warnings = Vec::new();
+    for (scope_id, spec) in desired {
+        if old_guards
+            .get(&scope_id)
+            .is_some_and(|guard| guard_spec(guard) == spec)
+        {
+            let guard = old_guards.remove(&scope_id).expect("guard checked above");
+            next_guards.insert(scope_id, guard);
+            continue;
+        }
+        let label = hotkey_label_for(platform, spec);
+        match register(&scope_id, spec) {
+            Ok(guard) => {
+                let old_guard = old_guards.remove(&scope_id);
+                next_guards.insert(scope_id, guard);
+                drop(old_guard);
+            }
+            Err(error) => {
+                warnings.push((
+                    scope_id.clone(),
+                    format!(
+                        "作用域 {scope_id}：{}",
+                        error.user_message(platform, &label)
+                    ),
+                ));
+                if let Some(old_guard) = old_guards.remove(&scope_id) {
+                    next_guards.insert(scope_id, old_guard);
+                }
+            }
+        }
+    }
+    drop(old_guards);
+    (next_guards, warnings)
+}
+
+fn scope_hotkey_warnings_suffix(warnings: &[(String, String)]) -> Option<String> {
+    (!warnings.is_empty()).then(|| {
+        format!(
+            "作用域热键警告：{}",
+            warnings
+                .iter()
+                .map(|(_, warning)| warning.as_str())
+                .collect::<Vec<_>>()
+                .join("；")
+        )
+    })
+}
+
 fn rebuild_scopes_and_hotkeys(
     state: &Rc<RefCell<AppState>>,
     reregister_hotkeys: bool,
 ) -> Vec<(String, String)> {
-    let (bindings, activation, old_guard) = {
+    let (bindings, activation, old_guards) = {
         let mut state_ref = state.borrow_mut();
         let reg = scopes::ScopeRegistry::build_with_cache(
             &state_ref.installed_plugins,
@@ -3190,33 +3439,30 @@ fn rebuild_scopes_and_hotkeys(
             None
         };
         let old = if reregister_hotkeys {
-            state_ref.scope_hotkeys_guard.take()
+            std::mem::take(&mut state_ref.scope_hotkeys_guards)
         } else {
-            None
+            HashMap::new()
         };
         state_ref.scope_registry = reg;
         (bindings, state_ref.activation_handle.clone(), old)
     };
-    drop(old_guard);
 
     let Some(bindings) = bindings else {
         return Vec::new();
     };
-    if bindings.is_empty() {
-        return Vec::new();
+    let platform = HotkeyPlatform::current();
+    let (new_guards, warnings) = sync_scope_hotkeys(
+        old_guards,
+        bindings,
+        |guard| guard.spec(),
+        |scope_id, spec| register_scope_hotkey(&activation, scope_id, spec),
+        platform,
+    );
+    state.borrow_mut().scope_hotkeys_guards = new_guards;
+    for (scope_id, warning) in &warnings {
+        eprintln!("pipit: scope hotkey `{scope_id}` warning: {warning}");
     }
-    match pipit_platform_windows::register_bindings(bindings, move |scope_id| {
-        activation.show_with_scope(scope_id.to_owned());
-    }) {
-        Ok((guard, warnings)) => {
-            state.borrow_mut().scope_hotkeys_guard = Some(guard);
-            warnings
-        }
-        Err(error) => vec![(
-            "*".to_owned(),
-            error.user_message(HotkeyPlatform::current(), "作用域热键"),
-        )],
-    }
+    warnings
 }
 
 fn first_selectable_key(rows: &[LauncherItem]) -> Option<u64> {
@@ -7958,11 +8204,14 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, HotkeyRebindError, accept_plugin_query_result,
-        action_options_for, action_options_for_panel, context_action_option,
+        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, HotkeyRebindError, ScopeHotkeyEdit,
+        ScopeHotkeyEditError, accept_plugin_query_result, action_options_for,
+        action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
         host_action_options_for, hotkey_snapshot_for, paginated_action_options,
-        push_clipboard_entry, register_startup_hotkey, search_history_rows, select_result_key,
-        should_close_action_overlay, tool_prefix_label, transactional_rebind_hotkey,
+        push_clipboard_entry, register_startup_hotkey, scope_hotkey_conflicts_with_main,
+        scope_hotkey_edit_feedback, scope_hotkey_failure_feedback, search_history_rows,
+        select_result_key, should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
+        transactional_rebind_hotkey,
     };
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::context_actions::{
@@ -7972,9 +8221,14 @@ mod tests {
         ContextActionPlatform, ContextActionTargetKind, PluginContextActionSpec, PluginPermissions,
     };
     use crate::search_history::SearchHistory;
+    use crate::settings::AppSettings;
     use pipit_platform_windows::{HotkeyPlatform, HotkeyRegistrationError, HotkeySpec};
     use pipit_ui::{LauncherItem, UiAction};
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        rc::Rc,
+    };
 
     fn result(action: Action, title: &str) -> SearchResult {
         SearchResult {
@@ -8934,5 +9188,400 @@ mod tests {
                 ("Alt+Q", "Alt+Q"),
             ]
         );
+    }
+
+    #[derive(Default)]
+    struct FakeHotkeyBackend {
+        active: HashMap<String, String>,
+        dropped: usize,
+    }
+
+    struct FakeScopeGuard {
+        scope_id: String,
+        spec: HotkeySpec,
+        backend: Rc<RefCell<FakeHotkeyBackend>>,
+    }
+
+    impl FakeScopeGuard {
+        fn spec(&self) -> HotkeySpec {
+            self.spec
+        }
+    }
+
+    impl Drop for FakeScopeGuard {
+        fn drop(&mut self) {
+            let mut backend = self.backend.borrow_mut();
+            let key = self.spec.canonical();
+            if backend.active.get(&key) == Some(&self.scope_id) {
+                backend.active.remove(&key);
+            }
+            backend.dropped += 1;
+        }
+    }
+
+    fn fake_scope_registrar(
+        backend: &Rc<RefCell<FakeHotkeyBackend>>,
+    ) -> impl Fn(&str, HotkeySpec) -> Result<FakeScopeGuard, HotkeyRegistrationError> {
+        let backend_rc = Rc::clone(backend);
+        move |scope_id, spec| {
+            let guard_backend = Rc::clone(&backend_rc);
+            let key = spec.canonical();
+            let mut backend = backend_rc.borrow_mut();
+            if backend.active.contains_key(&key) {
+                return Err(HotkeyRegistrationError::Conflict);
+            }
+            backend.active.insert(key, scope_id.to_owned());
+            Ok(FakeScopeGuard {
+                scope_id: scope_id.to_owned(),
+                spec,
+                backend: guard_backend,
+            })
+        }
+    }
+
+    fn settings_with_scope(scope_id: &str, spec: &str) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings
+            .scope_hotkeys
+            .insert(scope_id.to_owned(), HotkeySpec::parse(spec).unwrap());
+        settings
+    }
+
+    #[test]
+    fn scope_hotkey_cross_scope_conflict_keeps_old_guard_and_settings() {
+        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let before = settings.clone();
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", files_spec).unwrap(),
+        );
+        let save_called = Rc::new(Cell::new(false));
+        let save_flag = Rc::clone(&save_called);
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Set {
+                scope_id: "apps".to_owned(),
+                spec: files_spec,
+            },
+            fake_scope_registrar(&backend),
+            |_| {
+                save_flag.set(true);
+                Ok(())
+            },
+        );
+        let failure = match result {
+            Ok(_) => panic!("cross-scope conflict must be rejected"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.error,
+            ScopeHotkeyEditError::Register(HotkeyRegistrationError::Conflict)
+        ));
+        let message = scope_hotkey_failure_feedback(HotkeyPlatform::Windows, &failure);
+        assert!(message.contains("作用域 apps"));
+        assert!(message.contains("Alt+F"));
+        assert!(!message.contains("已绑定"));
+        assert_eq!(settings, before);
+        assert_eq!(settings.scope_hotkeys.get("files"), Some(&files_spec));
+        assert!(!settings.scope_hotkeys.contains_key("apps"));
+        assert!(guards.contains_key("files"));
+        assert_eq!(guards.len(), 1);
+        assert!(!save_called.get());
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+F").map(String::as_str),
+            Some("files")
+        );
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 0);
+    }
+
+    #[test]
+    fn scope_hotkey_save_failure_releases_new_guard_and_keeps_old_state() {
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let before = settings.clone();
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", HotkeySpec::parse("Alt+F").unwrap()).unwrap(),
+        );
+        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let candidate_checked = Rc::new(Cell::new(false));
+        let checked = Rc::clone(&candidate_checked);
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Set {
+                scope_id: "apps".to_owned(),
+                spec: new_spec,
+            },
+            fake_scope_registrar(&backend),
+            |candidate| {
+                checked.set(candidate.scope_hotkeys.get("apps") == Some(&new_spec));
+                Err("disk full".to_owned())
+            },
+        );
+        let failure = match result {
+            Ok(_) => panic!("save failure must be reported"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.error,
+            ScopeHotkeyEditError::Save(ref message) if message == "disk full"
+        ));
+        let message = scope_hotkey_failure_feedback(HotkeyPlatform::Windows, &failure);
+        assert!(message.contains("disk full"));
+        assert!(message.contains("保留"));
+        assert!(candidate_checked.get());
+        assert_eq!(settings, before);
+        assert_eq!(
+            settings
+                .scope_hotkeys
+                .get("files")
+                .map(|spec| spec.canonical()),
+            Some("Alt+F".to_owned())
+        );
+        assert!(!settings.scope_hotkeys.contains_key("apps"));
+        assert!(guards.contains_key("files"));
+        assert_eq!(guards.len(), 1);
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+F").map(String::as_str),
+            Some("files")
+        );
+        assert!(!backend.active.contains_key("Alt+Q"));
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 1);
+    }
+
+    #[test]
+    fn scope_hotkey_rebind_success_replaces_old_guard_and_saves() {
+        let old_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", old_spec).unwrap(),
+        );
+        let saved = Rc::new(RefCell::new(None));
+        let saved_candidate = Rc::clone(&saved);
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Set {
+                scope_id: "files".to_owned(),
+                spec: new_spec,
+            },
+            fake_scope_registrar(&backend),
+            |candidate| {
+                *saved_candidate.borrow_mut() = Some(candidate.clone());
+                Ok(())
+            },
+        );
+        let success = match result {
+            Ok(success) => success,
+            Err(_) => panic!("valid rebind must succeed"),
+        };
+        assert!(success.changed);
+        assert_eq!(success.spec, Some(new_spec));
+        let message = scope_hotkey_edit_feedback(HotkeyPlatform::Windows, &success);
+        assert!(message.contains("已绑定作用域热键 Alt+Q"));
+        assert_eq!(settings.scope_hotkeys.get("files"), Some(&new_spec));
+        assert_eq!(saved_candidate.borrow().as_ref(), Some(&settings));
+        assert_eq!(
+            guards.get("files").map(FakeScopeGuard::spec),
+            Some(new_spec)
+        );
+        assert_eq!(guards.len(), 1);
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+Q").map(String::as_str),
+            Some("files")
+        );
+        assert!(!backend.active.contains_key("Alt+F"));
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 1);
+    }
+
+    #[test]
+    fn scope_hotkey_clear_save_failure_keeps_old_guard_active() {
+        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let before = settings.clone();
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", files_spec).unwrap(),
+        );
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Clear {
+                scope_id: "files".to_owned(),
+            },
+            fake_scope_registrar(&backend),
+            |_| Err("read-only".to_owned()),
+        );
+        let failure = match result {
+            Ok(_) => panic!("clear save failure must be reported"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.error,
+            ScopeHotkeyEditError::Save(ref message) if message == "read-only"
+        ));
+        assert_eq!(settings, before);
+        assert_eq!(settings.scope_hotkeys.get("files"), Some(&files_spec));
+        assert!(guards.contains_key("files"));
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+F").map(String::as_str),
+            Some("files")
+        );
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 0);
+    }
+
+    #[test]
+    fn scope_hotkey_clear_success_releases_old_guard() {
+        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", files_spec).unwrap(),
+        );
+        let saved_empty = Rc::new(Cell::new(false));
+        let saved_flag = Rc::clone(&saved_empty);
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Clear {
+                scope_id: "files".to_owned(),
+            },
+            fake_scope_registrar(&backend),
+            |candidate| {
+                saved_flag.set(candidate.scope_hotkeys.is_empty());
+                Ok(())
+            },
+        );
+        let success = match result {
+            Ok(success) => success,
+            Err(_) => panic!("clear must succeed"),
+        };
+        assert!(success.changed);
+        assert_eq!(success.spec, None);
+        assert_eq!(
+            scope_hotkey_edit_feedback(HotkeyPlatform::Windows, &success),
+            "已清除作用域热键"
+        );
+        assert!(saved_empty.get());
+        assert!(settings.scope_hotkeys.is_empty());
+        assert!(guards.is_empty());
+        let backend = backend.borrow();
+        assert!(backend.active.is_empty());
+        assert_eq!(backend.dropped, 1);
+    }
+
+    #[test]
+    fn scope_hotkey_same_spec_is_idempotent_without_reregister_or_save() {
+        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let mut settings = settings_with_scope("files", "Alt+F");
+        let before = settings.clone();
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut guards = HashMap::new();
+        guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", files_spec).unwrap(),
+        );
+        let result = apply_scope_hotkey_edit(
+            &mut settings,
+            &mut guards,
+            |guard| guard.spec(),
+            ScopeHotkeyEdit::Set {
+                scope_id: "files".to_owned(),
+                spec: files_spec,
+            },
+            |_, _| -> Result<FakeScopeGuard, HotkeyRegistrationError> {
+                panic!("idempotent set must not re-register")
+            },
+            |_| -> Result<(), String> { panic!("idempotent set must not save") },
+        );
+        let success = match result {
+            Ok(success) => success,
+            Err(_) => panic!("same spec must be idempotent"),
+        };
+        assert!(!success.changed);
+        assert_eq!(success.spec, Some(files_spec));
+        let message = scope_hotkey_edit_feedback(HotkeyPlatform::Windows, &success);
+        assert!(message.contains("已是"));
+        assert_eq!(settings, before);
+        assert!(guards.contains_key("files"));
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+F").map(String::as_str),
+            Some("files")
+        );
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 0);
+    }
+
+    #[test]
+    fn scope_hotkey_main_conflict_and_rebuild_warnings_are_visible() {
+        let mut settings = AppSettings::default();
+        settings.hotkey = HotkeySpec::parse("Command+Space").unwrap();
+        assert!(scope_hotkey_conflicts_with_main(
+            &settings,
+            HotkeySpec::parse("Meta+Space").unwrap()
+        ));
+        assert!(!scope_hotkey_conflicts_with_main(
+            &settings,
+            HotkeySpec::parse("Option+Space").unwrap()
+        ));
+
+        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
+        let mut old_guards = HashMap::new();
+        old_guards.insert(
+            "files".to_owned(),
+            fake_scope_registrar(&backend)("files", files_spec).unwrap(),
+        );
+        let (new_guards, warnings) = sync_scope_hotkeys(
+            old_guards,
+            vec![
+                ("apps".to_owned(), files_spec),
+                ("files".to_owned(), files_spec),
+            ],
+            |guard| guard.spec(),
+            fake_scope_registrar(&backend),
+            HotkeyPlatform::Windows,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].0, "apps");
+        assert!(warnings[0].1.contains("作用域 apps"));
+        assert!(warnings[0].1.contains("Alt+F"));
+        assert!(new_guards.contains_key("files"));
+        assert!(!new_guards.contains_key("apps"));
+        let backend = backend.borrow();
+        assert_eq!(
+            backend.active.get("Alt+F").map(String::as_str),
+            Some("files")
+        );
+        assert_eq!(backend.active.len(), 1);
+        assert_eq!(backend.dropped, 0);
     }
 }
