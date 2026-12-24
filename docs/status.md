@@ -9,6 +9,13 @@
 - `pipit-platform` 在 Windows 目标只引入 `pipit-platform-windows`，在 macOS 目标只引入 `pipit-platform-macos`；Linux 仍使用显式未实现适配器。启动器和 UI 无需因平台选择增加条件编译。
 - 验证（Windows 主机）：`cargo fmt --all -- --check`、workspace Clippy、workspace 378 项测试、macOS `aarch64-apple-darwin` 目标检查与定向 Clippy 均通过；依赖树已确认两个目标不会同时引入对方的适配器。Swift 原生链接与真机运行由 macOS 打包工作流执行。
 
+## macOS 弹窗透明修复（2026-12-24，待真机验收）
+
+- 修复 macOS 弹窗外层黑色背景/黑色描边：根因是软件渲染器的 `softbuffer 0.4.8` CoreGraphics 呈现丢弃 alpha，使透明边距与半透明阴影变成不透明黑块。macOS 现改用 Slint Skia/WGPU 渲染器，保留透明、无边框和关闭原生阴影的 winit 属性钩子；Windows 继续使用软件渲染器，插件协议、SDK、权限、Worker 与宿主通信均未改动（ADR-0036）。
+- 依赖按目标隔离：`crates/ui` 与 `apps/launcher` 在 macOS 启用 `renderer-skia`、其他平台启用 `renderer-software`；`render_preview` 的软件渲染器只在 dev-dependency 中启用，macOS normal/release 依赖树仅含 Skia。`Cargo.lock` 仅新增 Skia 解析所需的 `gbm 0.18.0`、`gbm-sys 0.4.0` 及依赖边，无既有版本升级。
+- 验证（Windows 主机）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 及 `git diff --check` 通过；特性树确认 Windows 仅 `renderer-software`、macOS normal/release 仅 `renderer-skia`。
+- 残余验收：真实 Mac 上的透明合成、圆角/阴影、窗口焦点与拖拽、输入法和插件声明式页面视觉尚未人工验证；macOS Skia 包体/构建耗时、ad hoc 打包与 `macos-package.yml` 全流程需在 macOS runner 执行。未修改 `v0.6.0` 已发布资产，尚未创建新版本 tag。
+
 ## 原生插件多目标协议（已完成）
 
 - `runtime = native` 包改用 `native/<target-triple>/plugin[.exe]`，同一包最多携带 8 个原生目标；宿主按自身 Rust target 自动选择。旧根目录 `plugin.exe` 继续作为 Windows x86-64 legacy 包兼容。
@@ -21,7 +28,7 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-23（v0.6.0 发布收口）
+更新时间：2026-12-24（v0.6.0 之后修复）
 
 ## 当前阶段
 

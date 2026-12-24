@@ -1,5 +1,22 @@
 # 架构决策记录
 
+## ADR-0036：macOS 弹窗使用 Skia 渲染器并保持平台隔离
+
+**状态：** 已接受并合并（2026-12-24）；Windows 门禁与 macOS 交叉编译通过，真实 macOS 透明合成、打包和视觉验收待执行。
+
+**背景：** macOS 弹窗的透明边距与半透明外扩阴影会显示为不透明黑块。根因是当前 macOS 使用 Slint 软件渲染器，而锁定的 `softbuffer 0.4.8` CoreGraphics 呈现固定以 `CGImageAlphaInfo::NoneSkipFirst` 创建图像，丢弃透明通道；winit 的透明/无边框属性与 `with_has_shadow(false)` 只能关闭窗口外观，不能恢复内容像素的 alpha。Windows 的软件渲染路径不受影响，且插件功能不依赖 UI 渲染器。
+
+**决定：**
+
+- macOS 的 `pipit-ui`/launcher 启用 Slint `renderer-skia`，并在 `select_backend()` 明确选择 `"skia"`；Windows 与其他非 macOS 目标继续使用 `renderer-software` 和 `"software"`。共享 workspace 依赖不再统一启用软件渲染器，两个 Slint 直接依赖方按 `cfg(target_os = "macos")` 分平台声明 feature。
+- macOS 保留 winit 窗口属性钩子：透明表面、无边框并关闭 NSWindow 原生阴影，让 Skia/WGPU（Metal）对透明与半透明阴影进行合成。
+- `render_preview` 等 examples/tests 继续使用软件渲染器：仅在 `pipit-ui` 的 `dev-dependencies` 中启用 `renderer-software`。发布构建不激活 dev-dependency，因此 macOS normal/release 依赖树只含 Skia，Windows normal/release 依赖树只含 software。
+- 渲染器切换仅限宿主 UI 呈现层；插件清单、SDK、宿主/RPC、权限代理、WASM/原生 worker、动作与设置契约均不改变。
+
+**验证：** `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）通过；`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked` 与 `cargo clippy -p pipit-ui --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 通过。依赖树确认 Windows 仅启用 `renderer-software`、macOS normal/release 仅启用 `renderer-skia`；`Cargo.lock` 只新增 Skia 相关传递包 `gbm 0.18.0`、`gbm-sys 0.4.0` 与依赖边，无既有版本升级。
+
+**影响：** macOS 构建将编译并携带 Skia/WGPU 原生库，二进制与包体、构建时间和缓存需求需要在 macOS CI 衡量；当前没有 macOS 真机截图或完整 `macos-package.yml` 结果。macOS 的后端级 `has_shadow(false)` 钩子也会作用于 About 等窗口，与现有 Windows 全局窗口钩子同层级；后续如有需要可在各弹窗窗口创建后改为按窗口设置。该修复合并到 `main` 但尚未发布新 tag。
+
 ## ADR-0035：插件清单 V4 与静态上下文动作契约
 
 **状态：** 已接受并实现（2026-12-23，v0.6.0）。
