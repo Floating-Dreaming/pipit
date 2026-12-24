@@ -2,7 +2,7 @@
 
 ## ADR-0038：首方插件随应用打包、可信发现与启动同步
 
-**状态：** 已实现并纳入 `v0.6.2` 发布准备（2026-12-24，待真实 macOS 首启/插件中心交互与 Windows 安装器在干净 runner 上验收）；单元测试、Windows 本机脚本与工作流配置通过，真实 macOS 运行与 UI 人工验收仍待执行。
+**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，Windows 与 macOS clean runner 实际执行首方包打包/隔离验证及首次同步、停用持久化与安装器/资源布局验证）。单元测试、Windows 本机脚本与工作流配置通过，clean runner CI 已实跑通过；真实 macOS 上的首启同步、插件中心交互/视觉与 UI 人工验收仍待 Mac 真机完成；macOS 包仍为 ad hoc 临时签名、未公证。
 
 **背景：** 四个首方插件（`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`）已随 ZIP 附带在 `plugin-packages/` 或 `Pipit.app/Contents/Resources/plugin-packages/`，但运行时只扫描用户 `installed-plugins/`，安装后仍需手工 `pipit plugin install`。同时旧 `install_package_file()` 会清掉 `state.conf` 的 disabled 状态，原生 worker 物化会提前删除旧 worker，且没有原子替换、失败回滚或孤儿 worker 回收；插件中心也无法区分随附首方与用户插件，卸载操作可能删除随附模块。
 
@@ -14,15 +14,15 @@
 - **逐插件事务与 worker 安全。** 每个首方包独立处理，单包失败不阻塞其他包或主程序启动，返回有界报告（`installed`/`upgraded`/`kept`/`failed`，失败项含 ID 与裁剪错误）。原生包先在不删除旧包/旧 worker 的前提下物化新 `plugin-workers/<id>.<digest>[.exe]`；随后将包字节写入安装目录同文件系统临时文件并 `flush/sync_all`，再原子替换目标（Windows `ReplaceFileW` 回退 `MoveFileExW`，macOS 同目录 `rename`；目标不存在时同样安全 rename）；只有包提交成功后才清理该 ID 的旧内容寻址 worker。失败时清理新临时文件与新创建的 worker，旧包与旧 worker 保持可用；崩溃遗留的孤儿 worker 在后续加载/同步阶段按当前包引用摘要回收，清理仅针对该 ID，不影响其他插件。
 - **CLI 与 UI 可观测性。** `plugin list` 保留原列顺序，在末列追加 `source=bundled|user`；空列表输出 `No plugins installed.`。`plugin list/smoke/enable/disable/uninstall` 先同步并把同步失败警告写到 stderr 后继续列出/处理其他插件。`plugin uninstall <id>` 对可信随附插件返回非零错误且不删除任何文件；`plugin install <PATH>` 若目标 ID 属于当前可信随附目录，仅接受严格高于当前已安装版本，低于/等于或无法比较时返回非零错误，更新成功仍为 bundled 且保留 disabled。插件中心通过 `SettingsSnapshot.bundled_warning` 非阻塞提示同步失败；宿主 GUI 的插件安装/卸载 handler 也复用同一 bundled 策略。
 - **打包、安装与工作流。** `scripts/validate-first-party-plugins.ps1` 增加 `-PackOnly` 作为 Windows 首方包唯一打包入口（共享首方列表/构建/pack 逻辑）；`tools/install.ps1` 调用它并在安装目录创建 `plugin-packages/` 复制四个 `.pipitpkg`，`-SkipBuild` 缺少现成 release exe 或四个包时给出明确错误。`tools/build-macos.sh` 保留并在签名验证后检查 `Pipit.app/Contents/Resources/plugin-packages/` 四包。`release.yml` 增加隔离 `LOCALAPPDATA`/`APPDATA` 下 `dist\pipit.exe` 首次 `plugin list`（不执行 install）、disable 持久化与 `tools/install.ps1 -SkipBuild -NoLaunch -NoStartWithWindows` 安装后四包布局/首次同步验证；`macos-package.yml` 增加隔离 HOME 下 `.app` 首次同步、disable 持久化与裸 `dist/pipit` 不使用随附目录的验证。裸 exe 首方验证脚本（ps1/sh）继续 pack/validate/install/list/smoke/uninstall，检查 `source=user` 且卸载可用。
-- **约束不变。** 不修改 `.pipitpkg` 格式、插件协议/SDK/RPC/权限/沙箱/worker 协议、版本号、发布说明、tag/Release 或远程；不新增第三方依赖；不联网更新、不修改 macOS 系统设置、不内嵌包进 exe、不承诺 macOS 公证/Developer ID 签名。
+- **约束不变。** 本变更不修改 `.pipitpkg` 格式、插件协议/SDK/RPC/权限/沙箱/worker 协议；不新增第三方依赖；不联网更新、不修改 macOS 系统设置、不内嵌包进 exe、不承诺 macOS 公证/Developer ID 签名。实现与发布准备阶段未修改版本号、发布说明、tag/Release 或远程；后续由独立发布准备与工作流将本变更纳入并随 `v0.6.2` 正式发布。
 
 **验证：** `pipit-platform-api::paths` 覆盖 Windows exe 同目录、macOS `.app/Contents/MacOS` → `Contents/Resources/plugin-packages`、裸 macOS exe 无结果；`bundled_plugins` 覆盖数值点分版本比较、坏包/未知 ID/文件名不符/错误目标/非普通条目跳过且不删除、空/低/等/高/损坏本地包状态矩阵、disabled 保留、worker 旧文件物化期保活与提交后清理、失败回滚与重试、孤儿 worker 回收、单包失败隔离、`author=Pipit` 不授予 bundled、高本地版本仍 bundled、bundled 卸载拒绝与用户插件卸载；launcher CLI 测试覆盖同步触发边界、`plugin list` 的 `source=` 末列、disable/enable 持久化、bundled uninstall 错误、显式安装 bundled 仅接受更高版本并保留 disabled、普通用户插件重装保留 disabled；协议/UI 快照测试覆盖 `bundled` 字段传递与 `bundled_warning` 展示。Windows 本机通过首方打包/验证脚本与隔离安装/首次同步烟测（具体结果见 `docs/status.md`）。
 
-**影响：** 用户从完整安装包/安装脚本/完整 ZIP 启动后无需手工安装即可直接看到四个首方插件；停用状态跨升级/重启保留，高版本不降级，同版本不反复覆盖。插件中心 UI 能明确区分随附首方，但真实 macOS 上的首启同步、`.app` 资源路径、插件中心徽标/按钮与 fail 提示仍须在 Mac 主机/runner 人工验收；Windows 干净 runner 上的 `install.ps1` 与首次同步验证须由 CI 实际运行确认。该变更不涉及插件包格式或协议版本，也不表示新的版本发布。
+**影响：** 用户从完整安装包/安装脚本/完整 ZIP 启动后无需手工安装即可直接看到四个首方插件；停用状态跨升级/重启保留，高版本不降级，同版本不反复覆盖。插件中心 UI 能明确区分随附首方，但真实 macOS 上的首启同步、`.app` 资源路径、插件中心徽标/按钮与失败提示的视觉与人工交互仍须在 Mac 主机人工验收；Windows/macOS clean runner 上的 `install.ps1`、首次同步、停用持久化与安装器/资源布局验证已由最终 `v0.6.2` 工作流实际执行通过。该变更不涉及插件包格式或协议版本，已纳入并随 `v0.6.2` 正式发布（2026-12-24）。
 
 ## ADR-0037：平台中立热键语义与事务式注册
 
-**状态：** 已实现并纳入 `v0.6.2` 发布准备（2026-12-24，待 macOS 真机人工验收）；协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过，真实 Mac 上的 Carbon 注册与设置页交互仍待验收。
+**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，macOS clean runner 全量 518 项测试实测通过，含路径测试）。协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过；真实 Mac 上的 Carbon 注册、Spotlight 冲突提示与设置页交互仍待 Mac 真机人工验收；macOS 包仍为 ad hoc 临时签名、未公证。
 
 **背景：** 原 `HotkeySpec` 使用 `win` 位且 `label()` 固定输出 `Win`/`Alt`；macOS 设置页仍显示 `Win`，录制器把 `meta` 拼成 `Win+`，仅 `GlobalHotkey::shortcut()` 做字符串替换。启动与 macOS/Windows 注册层还会在默认键失败时自动改试 `Ctrl+Alt+Space`，导致 macOS 上无法准确设置 `Command+Space`、冲突后热键被静默改写为 `Ctrl` 组合，且失败原因未进入设置页状态。
 
@@ -36,7 +36,7 @@
 
 **验证：** 协议覆盖别名归并、canonical 顺序、`Win/Meta/Command` 等价、旧配置回读与非法组合；`pipit-platform-api`/`pipit-platform` 覆盖 Windows/macOS 显示与预设、冲突错误码到 `Conflict` 的纯映射及后端裁剪；宿主覆盖主热键事务重绑（新键冲突保留旧 guard/设置、保存失败回滚、同键重绑不自我冲突、仅保存成功后替换）、作用域热键 fake registrar 事务（跨作用域冲突保留旧 guard/设置且错误含 scope/热键、保存失败释放新 guard 并保留旧 guard/设置、成功替换释放旧 guard 并保存、清除保存失败保留旧 guard、清除成功释放旧 guard、同 spec 幂等不重注册不保存、重建路径逐项冲突产生警告）、启动失败不尝试 fallback、macOS 快照标签/预设与冲突提示；UI 覆盖 `Meta` 录制 token 及快照状态/预设渲染。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（506 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui -p pipit --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 与 `git diff --check` 通过。
 
-**影响：** Windows 既有显示与预设保持不变；macOS 显示/录制/注册统一到 Command/Option 语义，冲突失败不再被静默改成 Ctrl 组合。真实 macOS 上的 Spotlight 冲突提示、Carbon 注册冲突与设置页交互仍须在 Mac 主机/CI 人工验收；该变更不涉及插件协议/SDK/权限/模型、Windows 系统设置或版本号。
+**影响：** Windows 既有显示与预设保持不变；macOS 显示/录制/注册统一到 Command/Option 语义，冲突失败不再被静默改成 Ctrl 组合。真实 macOS 上的 Spotlight 冲突提示、Carbon 注册冲突与设置页交互仍须在 Mac 主机人工验收；该变更不涉及插件协议/SDK/权限/模型或 Windows 系统设置；发布版本号由独立发布准备提交更新，该变更随后已纳入并随 `v0.6.2` 正式发布（2026-12-24）。
 
 ## ADR-0036：macOS 弹窗使用 Skia 渲染器并保持平台隔离
 
