@@ -6,7 +6,7 @@ Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安�
 
 ## 当前版本
 
-当前是 **v0.6.0**（2026-12-23），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.6.1**（2026-12-24），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.6.1 修复 macOS 弹窗透明合成：macOS 改用 Slint Skia/WGPU 渲染器，Windows 继续使用软件渲染器；插件、协议、SDK 与权限不变。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -72,7 +72,7 @@ link remove docs
 
 ### Windows 11 x64
 
-从 GitHub Release 下载 `Pipit-v0.6.0-windows-x64.zip`，解压后运行 `pipit.exe`；压缩包内已包含 `pipit-plugin-host.exe`、四个首方插件包、README、第三方声明、许可证和插件文档。也可分别下载 `pipit.exe`、`pipit-plugin-host.exe` 与所需 `.pipitpkg` 放在同一目录，并用 `SHA256SUMS.txt` 核对（PowerShell 中执行 `Get-FileHash <文件> -Algorithm SHA256`）。Windows 当前未代码签名，SmartScreen 首次运行时可能显示提示。
+从 GitHub Release 下载 `Pipit-v0.6.1-windows-x64.zip`，解压后运行 `pipit.exe`；压缩包内已包含 `pipit-plugin-host.exe`、四个首方插件包、README、第三方声明、许可证和插件文档。也可分别下载 `pipit.exe`、`pipit-plugin-host.exe` 与所需 `.pipitpkg` 放在同一目录，并用 `SHA256SUMS.txt` 核对（PowerShell 中执行 `Get-FileHash <文件> -Algorithm SHA256`）。Windows 当前未代码签名，SmartScreen 首次运行时可能显示提示。
 
 也可在仓库目录运行本地安装脚本：
 
@@ -97,24 +97,24 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ### macOS Apple Silicon（实验性）
 
-从 GitHub Release 下载 `Pipit-v0.6.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`，在 macOS 终端中校验并解压：
+从 GitHub Release 下载 `Pipit-v0.6.1-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`，在 macOS 终端中校验并解压：
 
 ```bash
 shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
-unzip Pipit-v0.6.0-macOS-arm64.zip
+unzip Pipit-v0.6.1-macOS-arm64.zip
 ```
 
 打开解压目录中的 `Pipit.app`；系统要求 Apple Silicon（arm64），配置与历史位于 `~/Library/Application Support/Pipit`。该包仅使用 ad hoc 临时签名，未经 Developer ID 签名与 Apple 公证，首次打开可能触发 Gatekeeper 提示：可在 Finder 中右键 `Pipit.app` 选择「打开」，或到「系统设置 → 隐私与安全性」中允许打开；它不是正式签名或已通过 Apple 认证的发行版。macOS 上的窗口/辅助功能权限、终端与 IDE 打开等交互仍属实验性，插件 HTTP 与部分电源操作尚未适配。
 
 ### 插件与宿主升级顺序
 
-V4 上下文动作要求宿主先升级：请先退出旧版 Pipit 与 `pipit-plugin-host` 并安装 v0.6.0，再安装或更新 `com.pipit.ide-projects` 0.2.0（v0.6.0 的 Windows/macOS 发布 ZIP 已包含该插件包；单独下载时运行 `pipit plugin install <目录>/com.pipit.ide-projects.pipitpkg`）。v0.6.0 宿主仍兼容 V1–V3 插件，但旧宿主不能读取 V4 清单或执行 V4 上下文动作。IDE 静态动作不会按本机是否安装对应 IDE 动态隐藏；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配；JetBrains Toolbox 可能需要启用 Shell scripts；macOS 真机 GUI/IDE 聚焦与启动仍需人工验收。
+V4 上下文动作要求宿主先升级：请先退出旧版 Pipit 与 `pipit-plugin-host` 并安装支持 V4 的宿主（当前 v0.6.1；V4 自 v0.6.0 引入），再安装或更新 `com.pipit.ide-projects` 0.2.0（v0.6.0 及之后的 Windows/macOS 发布 ZIP 已包含该插件包；单独下载时运行 `pipit plugin install <目录>/com.pipit.ide-projects.pipitpkg`）。v0.6.0 起宿主仍兼容 V1–V3 插件，但旧宿主不能读取 V4 清单或执行 V4 上下文动作。IDE 静态动作不会按本机是否安装对应 IDE 动态隐藏；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配；JetBrains Toolbox 可能需要启用 Shell scripts；macOS 真机 GUI/IDE 聚焦与启动仍需人工验收。
 
 ## 从源码构建
 
 ### macOS（实验性，Apple Silicon）
 
-v0.6.0 提供 macOS Apple Silicon 实验性构建。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.6.0-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64 与 macOS arm64，并在两个构建都成功后统一发布资产（含 `Pipit-v0.6.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
+v0.6.1 提供 macOS Apple Silicon 实验性构建（使用 Slint Skia/WGPU 渲染器修复弹窗透明合成）。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.6.1-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64 与 macOS arm64，并在两个构建都成功后统一发布资产（含 `Pipit-v0.6.1-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
 
 - 用 Option + 空格显示或隐藏。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
@@ -153,7 +153,7 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - macOS Apple Silicon 仍为实验性支持：ad hoc 临时签名且未公证，真实 GUI/IDE 窗口聚焦与启动仍需人工验收。
 - `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆分；`kernel` / `storage` 仍未独立。
 
-设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0035），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
+设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0036），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
 
 ## 许可证
 

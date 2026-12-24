@@ -2,7 +2,7 @@
 
 ## ADR-0036：macOS 弹窗使用 Skia 渲染器并保持平台隔离
 
-**状态：** 已接受并合并（2026-12-24）；Windows 门禁与 macOS 交叉编译通过，真实 macOS 透明合成、打包和视觉验收待执行。
+**状态：** 已接受并合并（2026-12-24，纳入 `v0.6.1` 发布准备）；Windows 门禁、macOS 交叉编译与 Windows 本机 UI 基准烟测/四首方插件包隔离验证通过，真实 macOS 透明合成、打包和视觉验收待执行。
 
 **背景：** macOS 弹窗的透明边距与半透明外扩阴影会显示为不透明黑块。根因是当前 macOS 使用 Slint 软件渲染器，而锁定的 `softbuffer 0.4.8` CoreGraphics 呈现固定以 `CGImageAlphaInfo::NoneSkipFirst` 创建图像，丢弃透明通道；winit 的透明/无边框属性与 `with_has_shadow(false)` 只能关闭窗口外观，不能恢复内容像素的 alpha。Windows 的软件渲染路径不受影响，且插件功能不依赖 UI 渲染器。
 
@@ -15,7 +15,7 @@
 
 **验证：** `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）通过；`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked` 与 `cargo clippy -p pipit-ui --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 通过。依赖树确认 Windows 仅启用 `renderer-software`、macOS normal/release 仅启用 `renderer-skia`；`Cargo.lock` 只新增 Skia 相关传递包 `gbm 0.18.0`、`gbm-sys 0.4.0` 与依赖边，无既有版本升级。
 
-**影响：** macOS 构建将编译并携带 Skia/WGPU 原生库，二进制与包体、构建时间和缓存需求需要在 macOS CI 衡量；当前没有 macOS 真机截图或完整 `macos-package.yml` 结果。macOS 的后端级 `has_shadow(false)` 钩子也会作用于 About 等窗口，与现有 Windows 全局窗口钩子同层级；后续如有需要可在各弹窗窗口创建后改为按窗口设置。该修复合并到 `main` 但尚未发布新 tag。
+**影响：** macOS 构建将编译并携带 Skia/WGPU 原生库，二进制与包体、构建时间和缓存需求需要在 macOS CI 衡量；当前没有 macOS 真机截图或完整 `macos-package.yml` 结果。macOS 的后端级 `has_shadow(false)` 钩子也会作用于 About 等窗口，与现有 Windows 全局窗口钩子同层级；后续如有需要可在各弹窗窗口创建后改为按窗口设置。该修复已合并到 `main` 并纳入 `v0.6.1` 发布准备；`v0.6.1` tag、双平台构建/发布工作流与真实 macOS 人工视觉验收仍待完成。
 
 ## ADR-0035：插件清单 V4 与静态上下文动作契约
 

@@ -14,7 +14,7 @@
 - 修复 macOS 弹窗外层黑色背景/黑色描边：根因是软件渲染器的 `softbuffer 0.4.8` CoreGraphics 呈现丢弃 alpha，使透明边距与半透明阴影变成不透明黑块。macOS 现改用 Slint Skia/WGPU 渲染器，保留透明、无边框和关闭原生阴影的 winit 属性钩子；Windows 继续使用软件渲染器，插件协议、SDK、权限、Worker 与宿主通信均未改动（ADR-0036）。
 - 依赖按目标隔离：`crates/ui` 与 `apps/launcher` 在 macOS 启用 `renderer-skia`、其他平台启用 `renderer-software`；`render_preview` 的软件渲染器只在 dev-dependency 中启用，macOS normal/release 依赖树仅含 Skia。`Cargo.lock` 仅新增 Skia 解析所需的 `gbm 0.18.0`、`gbm-sys 0.4.0` 及依赖边，无既有版本升级。
 - 验证（Windows 主机）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 及 `git diff --check` 通过；特性树确认 Windows 仅 `renderer-software`、macOS normal/release 仅 `renderer-skia`。
-- 残余验收：真实 Mac 上的透明合成、圆角/阴影、窗口焦点与拖拽、输入法和插件声明式页面视觉尚未人工验证；macOS Skia 包体/构建耗时、ad hoc 打包与 `macos-package.yml` 全流程需在 macOS runner 执行。未修改 `v0.6.0` 已发布资产，尚未创建新版本 tag。
+- 残余验收：真实 Mac 上的透明合成、圆角/阴影、窗口焦点与拖拽、输入法和插件声明式页面视觉尚未人工验证；macOS Skia 包体/构建耗时、ad hoc 打包与 `macos-package.yml` 全流程需在 macOS runner 执行。未修改 `v0.6.0` 已发布资产；本修复已纳入 `v0.6.1` 发布准备（本轮不创建或推送 tag）。
 
 ## 原生插件多目标协议（已完成）
 
@@ -28,19 +28,35 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-24（v0.6.0 之后修复）
+更新时间：2026-12-24（v0.6.1 发布准备）
 
 ## 当前阶段
 
-**当前版本 0.6.0（发布日期：2026-12-23；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；发布 tag `v0.6.0`）。**
+**当前版本 0.6.1（发布日期：2026-12-24；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；发布 tag `v0.6.1`）。**
 
-`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.0`；版本说明见 `docs/release-notes/v0.6.0.md`，插件与升级契约见 ADR-0035。
+`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.1`；版本说明见 `docs/release-notes/v0.6.1.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036。
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe
 ```
 
 登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 `Alt + Space` 显示或隐藏。
+
+## v0.6.1 发布准备（2026-12-24）
+
+### 版本与范围
+
+- 工作区包版本从 `0.6.0` 升至 `0.6.1`：`Cargo.toml` 的 `[workspace.package] version = "0.6.1"`，`Cargo.lock` 仅同步 15 个继承 workspace 版本的包条目，第三方依赖版本未变化。`THIRD_PARTY_NOTICES.md` 当前版本文字更新为 v0.6.1，第三方许可与归属正文保持不变。
+- macOS 的 `pipit-ui`/launcher 使用 Slint Skia/WGPU 渲染器（`renderer-skia` / `"skia"`），修复软件渲染器 CoreGraphics 呈现丢弃 alpha 导致的弹窗透明黑底与黑色描边；Windows 与其他非 macOS 目标继续使用 `renderer-software` / `"software"`。`render_preview` 的软件渲染器只在 `pipit-ui` dev-dependency 中启用于 examples/tests，不进入 macOS normal/release 依赖树。
+- 插件、协议、SDK、权限、Worker、热键与宿主通信路径均未改动：首方插件包保持 `com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.2.0、`com.pipit.system-tools` 0.1.0；V4 上下文动作与 settings 行为不变。
+- 新增 `docs/release-notes/v0.6.1.md`：首行为 `**Pipit {{TAG}}**` 并标注 2026-12-24，包含 `Release package` 所需的全部 9 个且仅这 9 个校验占位符；未修改已发布的 `v0.6.0.md` 与 v0.5.x 说明。
+
+### Windows 本机真实启动/UI 基准烟测与首方插件包验证
+
+- 已完成 Windows 本机真实启动/UI 基准烟测（隔离 profile 启动基于 `b0a0a0c` 的本地候选 `dist\pipit.exe`；`run-info.txt` 记录 `package_version=0.6.0`、`renderer=software`、`backend=winit`、`target_os=windows`、`target_arch=x86_64`、`items=10`、`target_samples=10`、`idle_ms=500`）：`visible_warm` 私有工作集 7,352,320 bytes（约 7.01 MiB）、工作集 29,057,024 bytes（约 27.71 MiB）；10 次查询从注入到模型提交 45–263 µs；`visible_event_loop_probe` 131,193 µs（约 131 ms）。该烟测在版本号升至 0.6.1 之前对同一提交的二进制执行。
+- 四个首方插件包在隔离 profile 中完成 pack、validate、install、smoke 查询与 uninstall：`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.2.0、`com.pipit.system-tools` 0.1.0（脚本结论 `VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`）。
+- 本轮发布准备门禁：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 通过。
+- 当前仅完成本地发布准备 commit：未 push、未创建 tag、未创建或更新 GitHub Release。真实 Mac 上的弹窗透明合成、圆角/阴影、窗口焦点/拖拽、输入法与声明式页面视觉仍属发布后人工验收项；macOS 包仍为 ad hoc 临时签名、未公证，`macos-package.yml` 全流程需在 macOS runner 执行。
 
 ## v0.6.0 发布收口（2026-12-23）
 
@@ -286,6 +302,10 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-24 v0.6.1 发布准备（分支 `release/v0.6.1`）：
+  - `Cargo.toml`、`Cargo.lock`（仅 15 个 workspace 包版本）与 `THIRD_PARTY_NOTICES.md` 更新到 0.6.1；README 当前版本、Windows/macOS 资产名、源码构建和发布标签说明更新到 v0.6.1；新增 `docs/release-notes/v0.6.1.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-24），已发布的 v0.6.0/v0.5.x 说明保持原文。
+  - ADR-0036 更新为已纳入 `v0.6.1` 发布准备；记录 Windows 本机真实启动/UI 基准烟测与四首方插件包隔离验证；真实 Mac 视觉/IME/窗口交互仍待人工验收，ad hoc 签名与未公证边界不变。
+  - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 通过；未 push、未创建 tag 或 GitHub Release。
 - 2026-12-23 v0.6.0 文档与发布收口（分支 `release/docs-v0.6.0`）：
   - `Cargo.toml`、`Cargo.lock`（仅 15 个 workspace 包版本）与 `THIRD_PARTY_NOTICES.md` 更新到 0.6.0；新增 `docs/release-notes/v0.6.0.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-23，包含全部 9 个发布占位符），已发布的 `v0.5.0.md`、`v0.5.1.md` 保持原文。
   - 新增 ADR-0035（插件清单 V4 与静态上下文动作契约），同步 `docs/plugin-package-spec.md`、`docs/plugin-sdk-guide.md`、`plugins/first-party/ide-projects/README.md`、README 与 `docs/status.md`；版本、能力、升级顺序、风险披露与限制均按合入实现核对。
