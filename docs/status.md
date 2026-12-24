@@ -14,7 +14,7 @@
 - 修复 macOS 弹窗外层黑色背景/黑色描边：根因是软件渲染器的 `softbuffer 0.4.8` CoreGraphics 呈现丢弃 alpha，使透明边距与半透明阴影变成不透明黑块。macOS 现改用 Slint Skia/WGPU 渲染器，保留透明、无边框和关闭原生阴影的 winit 属性钩子；Windows 继续使用软件渲染器，插件协议、SDK、权限、Worker 与宿主通信均未改动（ADR-0036）。
 - 依赖按目标隔离：`crates/ui` 与 `apps/launcher` 在 macOS 启用 `renderer-skia`、其他平台启用 `renderer-software`；`render_preview` 的软件渲染器只在 dev-dependency 中启用，macOS normal/release 依赖树仅含 Skia。`Cargo.lock` 仅新增 Skia 解析所需的 `gbm 0.18.0`、`gbm-sys 0.4.0` 及依赖边，无既有版本升级。
 - 验证（Windows 主机）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 及 `git diff --check` 通过；特性树确认 Windows 仅 `renderer-software`、macOS normal/release 仅 `renderer-skia`。
-- 残余验收：真实 Mac 上的透明合成、圆角/阴影、窗口焦点与拖拽、输入法和插件声明式页面视觉尚未人工验证；macOS Skia 包体/构建耗时、ad hoc 打包与 `macos-package.yml` 全流程需在 macOS runner 执行。未修改 `v0.6.0` 已发布资产；本修复已纳入 `v0.6.1` 发布准备（本轮不创建或推送 tag）。
+- 残余验收：真实 Mac 上的透明合成、圆角/阴影、窗口焦点与拖拽、输入法和插件声明式页面视觉尚未人工验证；macOS Skia 包体/构建耗时、ad hoc 打包与 `macos-package.yml` 全流程已随 `v0.6.1` 正式工作流在 macOS runner 执行，但真实 Mac GUI 人工验收仍未完成。未修改 `v0.6.0` 已发布资产；该修复已随 `v0.6.1` 正式发布（2026-12-24）。
 
 ## 原生插件多目标协议（已完成）
 
@@ -28,7 +28,7 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-24（v0.6.1 发布准备）
+更新时间：2026-12-24（v0.6.1 正式发布收口）
 
 ## 当前阶段
 
@@ -42,7 +42,37 @@
 
 登录后由当前用户开机自启项（Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，参数 `--hidden`）在托盘常驻；按 `Alt + Space` 显示或隐藏。
 
-## v0.6.1 发布准备（2026-12-24）
+## v0.6.1 正式发布收口（2026-12-24）
+
+### 发布与工作流
+
+- `v0.6.1` tag 指向 `aeb69a80909e94b1254c9a6cb69e49089765b58f`。
+- 正式工作流 `Release package` run `51508548795`（https://github.com/Floating-Dreaming/pipit/actions/runs/51508548795）完成：`windows-x64` 成功（12m29s）、`macos-arm64 / macos-arm64` 成功（8m48s）、`publish-release` 成功（16s）。
+- GitHub Release：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.1，`publishedAt` 为 `2026-12-24T04:37:14Z`；正式版本、非草稿、非 prerelease，10 个资产齐全，发布正文无 `{{...}}` 占位符。
+
+### 正式发布资产（已下载复核）
+
+- Windows x64：
+  - `Pipit-v0.6.1-windows-x64.zip`：10,077,545 bytes，SHA-256 `c51d24741fdfc2ca174da9ebbbeb89366fdfe6a719b05fd81f962fe100733c4b`
+  - `pipit.exe`：17,277,440 bytes，SHA-256 `5c4d14cf273a6d717eca3de5b70b6c4ba27b68e32dda596a666d6d77c8166255`
+  - `pipit-plugin-host.exe`：1,448,960 bytes，SHA-256 `ed0c2d6f146b778d9a4b9d571914a432399909efc7866d9c3015f21c155ad5ec`
+  - `com.pipit.agent-sessions.pipitpkg`：501,775 bytes，SHA-256 `9b6be102cb9811f9a8a6b37e9350e11fadff9306d9d50e5cfb8d53d80fce5a56`
+  - `com.pipit.developer-tools.pipitpkg`：431,708 bytes，SHA-256 `6b0a0d7430d5f76193d000fe99b3950a1e7645afa6545f6be6f78ef0d98cf4a9`
+  - `com.pipit.ide-projects.pipitpkg`：552,816 bytes，SHA-256 `4fe2b09ebc0257d89d7fb773300f8b5ce0e2bc3da807199354aeda1bd5b837d5`
+  - `com.pipit.system-tools.pipitpkg`：467,140 bytes，SHA-256 `521472e7ce001f8ebdf2457f8bf29a0bd89704c36fbe0f2648aad64d150302cf`
+  - `SHA256SUMS.txt`：663 bytes，SHA-256 `8a3c8cb3e29f6eb53b8e7f5d64252a63dc8d423bff0e2d505df978f160baaa51`
+- macOS Apple Silicon（实验性，ad hoc 临时签名、未公证）：
+  - `Pipit-v0.6.1-macOS-arm64.zip`：12,515,466 bytes，SHA-256 `316da93a1bb07ca94eeeab2ccd4c378572dc9f59681e2aea7a6e220cc0dbaebf`
+  - `SHA256SUMS-macOS-arm64.txt`：95 bytes，SHA-256 `6226cc3d5b895333ffd35d4643479ef599b9497c3d2d525597766e38c0484dbe`
+
+### 下载后复核与验收边界
+
+- Windows `SHA256SUMS.txt` 7 项全部匹配；macOS 校验清单与正式 ZIP 匹配。
+- Windows ZIP 含 15 个文件条目，包内 `pipit.exe`、`pipit-plugin-host.exe` 与四个插件包哈希同外层资产一致。macOS ZIP 含 31 个文件条目，`Pipit.app`、两个 Mach-O、四个插件包、文档和许可证齐全。
+- 正式 `pipit.exe --version` 输出 `pipit 0.6.1 (Slint 1.19.1)`；正式 Windows 资产在隔离 profile 完成 UI benchmark（`package_version=0.6.1`、`renderer=software`、退出码 0）及四个插件 validate/install/list/代表性 smoke/uninstall（17 条命令全部退出码 0）。
+- 真实 Mac 上的弹窗透明合成、圆角/阴影、窗口焦点/拖拽、中文输入法与声明式页面视觉仍未人工验收；macOS 包仍为 ad hoc 临时签名、未公证。CI 成功不等同于真实 Mac GUI 人工验收。
+
+## v0.6.1 发布准备（2026-12-24，tag 前阶段）
 
 ### 版本与范围
 
@@ -56,7 +86,7 @@
 - 已完成 Windows 本机真实启动/UI 基准烟测（隔离 profile 启动基于 `b0a0a0c` 的本地候选 `dist\pipit.exe`；`run-info.txt` 记录 `package_version=0.6.0`、`renderer=software`、`backend=winit`、`target_os=windows`、`target_arch=x86_64`、`items=10`、`target_samples=10`、`idle_ms=500`）：`visible_warm` 私有工作集 7,352,320 bytes（约 7.01 MiB）、工作集 29,057,024 bytes（约 27.71 MiB）；10 次查询从注入到模型提交 45–263 µs；`visible_event_loop_probe` 131,193 µs（约 131 ms）。该烟测在版本号升至 0.6.1 之前对同一提交的二进制执行。
 - 四个首方插件包在隔离 profile 中完成 pack、validate、install、smoke 查询与 uninstall：`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.2.0、`com.pipit.system-tools` 0.1.0（脚本结论 `VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`）。
 - 本轮发布准备门禁：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 通过。
-- 当前仅完成本地发布准备 commit：未 push、未创建 tag、未创建或更新 GitHub Release。真实 Mac 上的弹窗透明合成、圆角/阴影、窗口焦点/拖拽、输入法与声明式页面视觉仍属发布后人工验收项；macOS 包仍为 ad hoc 临时签名、未公证，`macos-package.yml` 全流程需在 macOS runner 执行。
+- Tag 前阶段仅完成本地发布准备 commit（当时未 push、未创建 tag、未创建或更新 GitHub Release）；后续 `v0.6.1` tag 已成功触发 `Release package` 并完成正式发布，见上方「v0.6.1 正式发布收口（2026-12-24）」。真实 Mac 上的弹窗透明合成、圆角/阴影、窗口焦点/拖拽、输入法与声明式页面视觉仍属发布后人工验收项；macOS 包仍为 ad hoc 临时签名、未公证，正式工作流已成功完成 macOS runner 构建与打包，但真实 Mac GUI 人工验收仍未完成。
 
 ## v0.6.0 发布收口（2026-12-23）
 
@@ -302,10 +332,14 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
-- 2026-12-24 v0.6.1 发布准备（分支 `release/v0.6.1`）：
+- 2026-12-24 v0.6.1 正式发布收口（分支 `record/v0.6.1-release`）：
+  - 新增 v0.6.1 正式发布记录：tag `v0.6.1` 指向 `aeb69a8`，`Release package` run `51508548795`（`windows-x64`、`macos-arm64`、`publish-release` 均成功），GitHub Release 正式发布、10 项资产齐全；记录 Windows/macOS 正式资产字节数与 SHA-256，以及独立下载复核、正式 Windows 资产隔离 profile 烟测与四插件验证结果。
+  - 将 v0.6.1 发布准备段标为 tag 前阶段；ADR-0036 更新为已随 `v0.6.1` 正式发布；真实 Mac 弹窗透明/视觉/IME/窗口交互仍待人工验收，ad hoc 签名与未公证边界不变。
+  - 验证：`git diff --check`、`cargo fmt --all -- --check` 通过；未修改 release notes、tag、Release 或任何资产。
+- 2026-12-24 v0.6.1 发布准备（分支 `release/v0.6.1`，tag 前阶段）：
   - `Cargo.toml`、`Cargo.lock`（仅 15 个 workspace 包版本）与 `THIRD_PARTY_NOTICES.md` 更新到 0.6.1；README 当前版本、Windows/macOS 资产名、源码构建和发布标签说明更新到 v0.6.1；新增 `docs/release-notes/v0.6.1.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-24），已发布的 v0.6.0/v0.5.x 说明保持原文。
-  - ADR-0036 更新为已纳入 `v0.6.1` 发布准备；记录 Windows 本机真实启动/UI 基准烟测与四首方插件包隔离验证；真实 Mac 视觉/IME/窗口交互仍待人工验收，ad hoc 签名与未公证边界不变。
-  - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 通过；未 push、未创建 tag 或 GitHub Release。
+  - ADR-0036 更新为已纳入 `v0.6.1` 发布准备（现已正式发布，见上）；记录 Windows 本机真实启动/UI 基准烟测与四首方插件包隔离验证；真实 Mac 视觉/IME/窗口交互仍待人工验收，ad hoc 签名与未公证边界不变。
+  - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（482 passed / 0 failed）与 `git diff --check` 通过；当时未 push、未创建 tag 或 GitHub Release（现已随 `v0.6.1` 发布）。
 - 2026-12-23 v0.6.0 文档与发布收口（分支 `release/docs-v0.6.0`）：
   - `Cargo.toml`、`Cargo.lock`（仅 15 个 workspace 包版本）与 `THIRD_PARTY_NOTICES.md` 更新到 0.6.0；新增 `docs/release-notes/v0.6.0.md`（首行 `**Pipit {{TAG}}**`，日期 2026-12-23，包含全部 9 个发布占位符），已发布的 `v0.5.0.md`、`v0.5.1.md` 保持原文。
   - 新增 ADR-0035（插件清单 V4 与静态上下文动作契约），同步 `docs/plugin-package-spec.md`、`docs/plugin-sdk-guide.md`、`plugins/first-party/ide-projects/README.md`、README 与 `docs/status.md`；版本、能力、升级顺序、风险披露与限制均按合入实现核对。
