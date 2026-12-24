@@ -27,5 +27,6 @@ slint = { workspace = true, features = ["renderer-software"] }
 slint-build.workspace = true
 
 [dev-dependencies]
+slint = { workspace = true, features = ["renderer-software"] }
 i-slint-backend-testing = "=1.19.1"
 image.workspace = true
