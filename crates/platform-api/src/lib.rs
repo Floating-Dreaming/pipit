@@ -3,7 +3,13 @@
 //! Platform-neutral host contracts shared by Pipit applications and adapters.
 
 pub mod capabilities;
+pub mod hotkey;
 pub mod paths;
 
 pub use capabilities::{Capability, CapabilityStatus};
+pub use hotkey::{
+    HotkeyModifier, HotkeyPlatform, HotkeyPresetDef, HotkeyRegistrationError,
+    MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
+    classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
+};
 pub use paths::{AppPaths, home_dir};

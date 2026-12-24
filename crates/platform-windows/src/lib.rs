@@ -17,17 +17,21 @@ pub mod windows_shell;
 pub use autostart::{is_auto_start_enabled, set_auto_start_enabled};
 pub use http::send_http_request;
 pub use notify::show_notification;
+pub use pipit_platform_api::hotkey::HotkeyRegistrationError;
 pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};
 
 #[cfg(windows)]
-fn hotkey_virtual_key(key: HotkeyKey) -> u32 {
+fn hotkey_virtual_key(key: HotkeyKey) -> Option<u32> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_OEM_3, VK_SPACE};
     match key {
-        HotkeyKey::Space => u32::from(VK_SPACE),
-        HotkeyKey::Backquote => u32::from(VK_OEM_3),
-        HotkeyKey::Letter(ch) => u32::from(ch.to_ascii_uppercase() as u8),
-        HotkeyKey::Digit(ch) => u32::from(ch as u8),
-        HotkeyKey::F(num) => u32::from(VK_F1) + u32::from(num.saturating_sub(1)),
+        HotkeyKey::Space => Some(u32::from(VK_SPACE)),
+        HotkeyKey::Backquote => Some(u32::from(VK_OEM_3)),
+        HotkeyKey::Letter(ch) if ch.is_ascii_alphabetic() => {
+            Some(u32::from(ch.to_ascii_uppercase() as u8))
+        }
+        HotkeyKey::Digit(ch) if ch.is_ascii_digit() => Some(u32::from(ch as u8)),
+        HotkeyKey::F(num) if (1..=12).contains(&num) => Some(u32::from(VK_F1) + u32::from(num - 1)),
+        _ => None,
     }
 }
 
@@ -46,7 +50,7 @@ fn hotkey_modifiers(spec: HotkeySpec) -> u32 {
     if spec.shift {
         flags |= MOD_SHIFT;
     }
-    if spec.win {
+    if spec.meta {
         flags |= MOD_WIN;
     }
     flags
@@ -80,6 +84,9 @@ mod windows {
     };
 
     use super::HotkeySpec;
+    use pipit_platform_api::hotkey::{
+        HotkeyPlatform, HotkeyRegistrationError, classify_windows_error, format_hotkey,
+    };
 
     const HOTKEY_ID: i32 = 0x4D30;
     const HOTKEY_ID_AS_WPARAM: usize = 0x4D30;
@@ -140,46 +147,37 @@ mod windows {
         spec: HotkeySpec,
     }
 
-    /// Registers `Alt+Space`, falling back to `Ctrl+Alt+Space`.
+    /// Registers the explicit default hotkey without automatic fallback.
     ///
     /// Returns only after the worker thread owns a registered hotkey and a
     /// message queue that can accept `WM_QUIT`.
-    pub fn register<F>(callback: F) -> Result<GlobalHotkey, String>
+    pub fn register<F>(callback: F) -> Result<GlobalHotkey, HotkeyRegistrationError>
     where
         F: Fn() + Send + 'static,
     {
-        register_candidates(
-            vec![
-                HotkeySpec::default_alt_space(),
-                HotkeySpec::fallback_ctrl_alt_space(),
-            ],
-            callback,
-        )
+        register_spec(HotkeySpec::default_alt_space(), callback)
     }
 
     /// Registers a specific global hotkey chord without falling back.
-    pub fn register_spec<F>(spec: HotkeySpec, callback: F) -> Result<GlobalHotkey, String>
-    where
-        F: Fn() + Send + 'static,
-    {
-        if !spec.is_valid() {
-            return Err("快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned());
-        }
-        register_candidates(vec![spec], callback)
-    }
-
-    fn register_candidates<F>(
-        candidates: Vec<HotkeySpec>,
+    pub fn register_spec<F>(
+        spec: HotkeySpec,
         callback: F,
-    ) -> Result<GlobalHotkey, String>
+    ) -> Result<GlobalHotkey, HotkeyRegistrationError>
     where
         F: Fn() + Send + 'static,
     {
+        if !spec.is_valid() || super::hotkey_virtual_key(spec.key).is_none() {
+            return Err(HotkeyRegistrationError::Invalid);
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name(HOTKEY_THREAD_NAME.to_owned())
-            .spawn(move || hotkey_thread(candidates, callback, sender))
-            .map_err(|error| format!("failed to start global hotkey thread: {error}"))?;
+            .spawn(move || hotkey_thread(spec, callback, sender))
+            .map_err(|error| {
+                HotkeyRegistrationError::backend(format!(
+                    "failed to start global hotkey thread: {error}"
+                ))
+            })?;
 
         match receiver.recv() {
             Ok(Ok(registration)) => Ok(GlobalHotkey {
@@ -194,27 +192,24 @@ mod windows {
             }
             Err(error) => {
                 let _ = worker.join();
-                Err(format!(
+                Err(HotkeyRegistrationError::backend(format!(
                     "global hotkey thread stopped before reporting registration: {error}"
-                ))
+                )))
             }
         }
     }
 
     fn hotkey_thread<F>(
-        candidates: Vec<HotkeySpec>,
+        spec: HotkeySpec,
         callback: F,
-        sender: SyncSender<Result<RegisteredHotkey, String>>,
+        sender: SyncSender<Result<RegisteredHotkey, HotkeyRegistrationError>>,
     ) where
         F: Fn() + 'static,
     {
-        let spec = match register_first_available(&candidates) {
-            Ok(spec) => spec,
-            Err(error) => {
-                let _ = sender.send(Err(error));
-                return;
-            }
-        };
+        if let Err(error) = register_spec_native(spec) {
+            let _ = sender.send(Err(error));
+            return;
+        }
 
         let _registration = HotkeyRegistrationGuard;
 
@@ -230,7 +225,14 @@ mod windows {
 
         let registration = RegisteredHotkey {
             thread_id: current_thread_id(),
-            shortcut: spec.label(),
+            shortcut: format_hotkey(
+                HotkeyPlatform::Windows,
+                spec.ctrl,
+                spec.alt,
+                spec.shift,
+                spec.meta,
+                &spec.key.label(),
+            ),
             spec,
         };
         if sender.send(Ok(registration)).is_err() {
@@ -260,36 +262,21 @@ mod windows {
         }
     }
 
-    fn register_first_available(candidates: &[HotkeySpec]) -> Result<HotkeySpec, String> {
-        let mut failures = Vec::with_capacity(candidates.len());
-        for &spec in candidates {
-            match register_spec_native(spec) {
-                Ok(()) => return Ok(spec),
-                Err(error) => failures.push(format!("{} (Win32 error {error})", spec.label())),
-            }
-        }
-
-        Err(format!("无法注册全局热键：{}", failures.join("；")))
-    }
-
-    fn register_spec_native(spec: HotkeySpec) -> Result<(), u32> {
+    fn register_spec_native(spec: HotkeySpec) -> Result<(), HotkeyRegistrationError> {
         register_spec_native_id(HOTKEY_ID, spec)
     }
 
-    fn register_spec_native_id(id: i32, spec: HotkeySpec) -> Result<(), u32> {
+    fn register_spec_native_id(id: i32, spec: HotkeySpec) -> Result<(), HotkeyRegistrationError> {
+        let Some(virtual_key) = super::hotkey_virtual_key(spec.key) else {
+            return Err(HotkeyRegistrationError::Invalid);
+        };
         // SAFETY: A null HWND associates the hotkey with the calling thread.
         // RegisterHotKey validates the ID, modifier flags, and virtual-key code;
         // all are passed by value.
-        let registered = unsafe {
-            RegisterHotKey(
-                null_mut(),
-                id,
-                super::hotkey_modifiers(spec),
-                super::hotkey_virtual_key(spec.key),
-            )
-        };
+        let registered =
+            unsafe { RegisterHotKey(null_mut(), id, super::hotkey_modifiers(spec), virtual_key) };
         if registered == 0 {
-            Err(last_windows_error())
+            Err(classify_windows_error(last_windows_error()))
         } else {
             Ok(())
         }
@@ -376,7 +363,7 @@ mod windows {
     pub fn register_bindings<F>(
         bindings: Vec<(String, HotkeySpec)>,
         callback: F,
-    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), String>
+    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), HotkeyRegistrationError>
     where
         F: Fn(&str) + Send + 'static,
     {
@@ -395,7 +382,11 @@ mod windows {
         let worker = thread::Builder::new()
             .name(SCOPE_HOTKEY_THREAD_NAME.to_owned())
             .spawn(move || hotkey_set_thread(bindings, callback, sender))
-            .map_err(|error| format!("failed to start scope hotkey thread: {error}"))?;
+            .map_err(|error| {
+                HotkeyRegistrationError::backend(format!(
+                    "failed to start scope hotkey thread: {error}"
+                ))
+            })?;
 
         match receiver.recv() {
             Ok(registration) => {
@@ -421,9 +412,9 @@ mod windows {
             }
             Err(error) => {
                 let _ = worker.join();
-                Err(format!(
+                Err(HotkeyRegistrationError::backend(format!(
                     "scope hotkey thread stopped before reporting registration: {error}"
-                ))
+                )))
             }
         }
     }
@@ -439,10 +430,18 @@ mod windows {
         let mut warnings: Vec<(String, String)> = Vec::new();
 
         for (binding_id, spec) in bindings {
+            let label = format_hotkey(
+                HotkeyPlatform::Windows,
+                spec.ctrl,
+                spec.alt,
+                spec.shift,
+                spec.meta,
+                &spec.key.label(),
+            );
             if !spec.is_valid() {
                 warnings.push((
                     binding_id,
-                    "快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_owned(),
+                    HotkeyRegistrationError::Invalid.user_message(HotkeyPlatform::Windows, &label),
                 ));
                 continue;
             }
@@ -457,7 +456,7 @@ mod windows {
                 Ok(()) => registered.push((native_id, binding_id)),
                 Err(error) => warnings.push((
                     binding_id,
-                    format!("{} 注册失败 (Win32 error {error})", spec.label()),
+                    error.user_message(HotkeyPlatform::Windows, &label),
                 )),
             }
         }
@@ -764,11 +763,29 @@ mod windows {
         };
 
         #[test]
-        fn fallback_order_prefers_alt_space_then_ctrl_alt_space() {
-            assert_eq!(HotkeySpec::default_alt_space().label(), "Alt+Space");
+        fn hotkey_formatting_uses_windows_modifier_names() {
+            assert_eq!(HotkeySpec::default_alt_space().canonical(), "Alt+Space");
             assert_eq!(
-                HotkeySpec::fallback_ctrl_alt_space().label(),
-                "Ctrl+Alt+Space"
+                format_hotkey(
+                    HotkeyPlatform::Windows,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &HotkeyKey::Space.label()
+                ),
+                "Alt+Space"
+            );
+            assert_eq!(
+                format_hotkey(
+                    HotkeyPlatform::Windows,
+                    true,
+                    true,
+                    true,
+                    true,
+                    &HotkeyKey::Letter('F').label()
+                ),
+                "Ctrl+Alt+Shift+Win+F"
             );
         }
 
@@ -781,49 +798,75 @@ mod windows {
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(alt_space.key),
-                u32::from(VK_SPACE)
+                Some(u32::from(VK_SPACE))
             );
 
-            let ctrl_alt_space = HotkeySpec::fallback_ctrl_alt_space();
+            let ctrl_alt_space = HotkeySpec::parse("Ctrl+Alt+Space").unwrap();
             assert_eq!(
                 super::super::hotkey_modifiers(ctrl_alt_space),
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
             );
 
             let custom = HotkeySpec::parse("ctrl + shift + win + F8").unwrap();
-            assert_eq!(custom.label(), "Ctrl+Shift+Win+F8");
+            assert_eq!(custom.canonical(), "Ctrl+Shift+Meta+F8");
             assert_eq!(
                 super::super::hotkey_modifiers(custom),
                 MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(custom.key),
-                u32::from(VK_F8)
+                Some(u32::from(VK_F8))
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(HotkeyKey::Backquote),
-                u32::from(VK_OEM_3)
+                Some(u32::from(VK_OEM_3))
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(HotkeyKey::Letter('k')),
-                u32::from(b'K')
+                Some(u32::from(b'K'))
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(HotkeyKey::Digit('5')),
-                u32::from(b'5')
+                Some(u32::from(b'5'))
+            );
+            assert_eq!(super::super::hotkey_virtual_key(HotkeyKey::F(0)), None);
+            assert_eq!(super::super::hotkey_virtual_key(HotkeyKey::F(13)), None);
+            assert_eq!(
+                super::super::hotkey_virtual_key(HotkeyKey::Letter('1')),
+                None
             );
         }
 
         #[test]
         fn hotkey_spec_parsing_validates_modifiers_and_keys() {
             let parsed = HotkeySpec::parse("alt + q").unwrap();
-            assert_eq!(parsed.label(), "Alt+Q");
+            assert_eq!(parsed.canonical(), "Alt+Q");
             assert!(parsed.is_valid());
             assert!(HotkeySpec::parse("Space").is_err());
             assert!(HotkeySpec::parse("Ctrl+Alt").is_err());
             assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
             assert!(HotkeySpec::parse("Ctrl+F13").is_err());
-            assert_eq!(HotkeySpec::parse("Ctrl+`").unwrap().label(), "Ctrl+`");
+            assert_eq!(HotkeySpec::parse("Ctrl+`").unwrap().canonical(), "Ctrl+`");
+            assert_eq!(
+                HotkeySpec::parse("Win+Space").unwrap(),
+                HotkeySpec::parse("Meta+Space").unwrap()
+            );
+        }
+
+        #[test]
+        fn windows_conflict_code_maps_to_typed_conflict() {
+            assert_eq!(
+                classify_windows_error(1409),
+                HotkeyRegistrationError::Conflict
+            );
+            assert_eq!(
+                classify_windows_error(5),
+                HotkeyRegistrationError::Backend("Win32 error 5".to_owned())
+            );
+            assert_eq!(
+                HotkeyRegistrationError::Invalid.user_message(HotkeyPlatform::Windows, "Alt+Space"),
+                "快捷键 Alt+Space 无效：至少需要一个修饰键，且主键必须在当前系统可用。"
+            );
         }
 
         #[test]
@@ -905,6 +948,7 @@ pub use windows::{
 #[cfg(not(windows))]
 mod stub {
     use super::HotkeySpec;
+    use pipit_platform_api::hotkey::HotkeyRegistrationError;
 
     /// Placeholder for the unavailable Windows global hotkey on other targets.
     pub struct GlobalHotkey;
@@ -919,18 +963,25 @@ mod stub {
         }
     }
 
-    pub fn register<F>(_callback: F) -> Result<GlobalHotkey, String>
+    pub fn register<F>(_callback: F) -> Result<GlobalHotkey, HotkeyRegistrationError>
     where
         F: Fn() + Send + 'static,
     {
-        Err("global hotkeys are only available on Windows".to_owned())
+        Err(HotkeyRegistrationError::backend(
+            "global hotkeys are only available on Windows",
+        ))
     }
 
-    pub fn register_spec<F>(_spec: HotkeySpec, _callback: F) -> Result<GlobalHotkey, String>
+    pub fn register_spec<F>(
+        _spec: HotkeySpec,
+        _callback: F,
+    ) -> Result<GlobalHotkey, HotkeyRegistrationError>
     where
         F: Fn() + Send + 'static,
     {
-        Err("global hotkeys are only available on Windows".to_owned())
+        Err(HotkeyRegistrationError::backend(
+            "global hotkeys are only available on Windows",
+        ))
     }
 
     /// Placeholder for the unavailable Windows global hotkey set on other targets.
@@ -945,11 +996,13 @@ mod stub {
     pub fn register_bindings<F>(
         _bindings: Vec<(String, HotkeySpec)>,
         _callback: F,
-    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), String>
+    ) -> Result<(GlobalHotkeySet, Vec<(String, String)>), HotkeyRegistrationError>
     where
         F: Fn(&str) + Send + 'static,
     {
-        Err("global hotkeys are only available on Windows".to_owned())
+        Err(HotkeyRegistrationError::backend(
+            "global hotkeys are only available on Windows",
+        ))
     }
 }
 

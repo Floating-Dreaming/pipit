@@ -1,5 +1,23 @@
 # 架构决策记录
 
+## ADR-0037：平台中立热键语义与事务式注册
+
+**状态：** 已实现（2026-12-24，待 macOS 真机人工验收）；协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过，真实 Mac 上的 Carbon 注册与设置页交互仍待验收。
+
+**背景：** 原 `HotkeySpec` 使用 `win` 位且 `label()` 固定输出 `Win`/`Alt`；macOS 设置页仍显示 `Win`，录制器把 `meta` 拼成 `Win+`，仅 `GlobalHotkey::shortcut()` 做字符串替换。启动与 macOS/Windows 注册层还会在默认键失败时自动改试 `Ctrl+Alt+Space`，导致 macOS 上无法准确设置 `Command+Space`、冲突后热键被静默改写为 `Ctrl` 组合，且失败原因未进入设置页状态。
+
+**决定：**
+
+- **协议与持久化。** `HotkeySpec` 的 `win` 改为 `meta`（Command/Win/Super 语义）；`parse` 接受 `Ctrl/Control`、`Alt/Option/Opt`、`Shift` 与 `Win/Windows/Super/Meta/Cmd/Command`，主键规则不变；`canonical()` 固定输出 `Ctrl → Alt → Shift → Meta → Key`（如 `Command+Space` → `Meta+Space`）。`settings.conf` 的 `hotkey` 与 `scope_hotkey.*` 统一以 canonical 形式保存；旧 `Alt+Space`/`Ctrl+Alt+Space`/`Win+Space` 配置继续可读。删除平台文案 `HotkeySpec::label()` 与 `fallback_ctrl_alt_space()`。
+- **平台显示与预设。** `pipit-platform-api` 的纯函数按平台生成显示名与预设：Windows `Ctrl/Alt/Shift/Win`，预设 `Alt+Space`、`Ctrl+Space`、`Ctrl+Alt+Space`、`Alt+Q`；macOS `Control/Option/Shift/Command`，预设 `Option+Space`（canonical `Alt+Space`）、`Control+Option+Space`（`Ctrl+Alt+Space`）、`Option+Q`（`Alt+Q`）、`Control+Option+Q`（`Ctrl+Alt+Q`）。不以 `Command+Space` 或 `Control+Space` 作为 macOS 默认预设，但两者仍可录制、解析并尝试注册。`pipit-platform` 暴露当前平台标签/修饰键提示/预设列表；设置页当前热键、作用域热键、状态栏、成功/失败提示与各平台 `GlobalHotkey::shortcut()` 都经同一规则生成，不再各自替换字符串。
+- **类型化错误与冲突说明。** 注册 API（`register`、`register_spec`、`register_bindings`）返回 `HotkeyRegistrationError::{Conflict, Invalid, Backend(String)}`；Windows `1409` 与 macOS Carbon `-9878` 映射为 `Conflict`，无效修饰/按键映射为 `Invalid`，其余后端详情裁剪到 240 字符。macOS 的 `Command+Space` 冲突说明会提示它已被系统或其他应用占用（macOS 默认通常使用 Spotlight），说明 Pipit 不修改系统设置，并引导用户到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改后重试，或改用 `Option+Space` / `Control+Option+Space`；其他冲突仅用通用占用提示。不做占用预查询，也不修改 macOS 系统快捷键设置。
+- **录制器与设置页快照。** UI 录制器输出中立 token（`Ctrl+/Alt+/Shift+/Meta+`，Space 为 `Space`）；单独按修饰键不提交，Esc 继续取消。设置页预设按钮改由宿主快照提供（canonical spec + 平台标签），激活态按 canonical spec 或平台标签比较；快照包含当前 canonical spec、是否已注册、状态文案、非阻塞警告/错误文案与预设列表，启动或重绑失败时设置页持续显示原因，而非只依赖临时反馈条。
+- **启动与事务式重绑。** 启动时只尝试用户保存（或默认 `Alt+Space`）的精确热键：失败不写 `settings.conf`、不改内存热键、不切换到 `Ctrl+Alt+Space` 或任何其他键，`hotkey_guard` 保持空并记录可见错误。即时重绑先解析；若新 spec 与当前已注册 guard 相同则直接成功且不释放/不重复注册；否则在旧 guard 存活时注册新键，只有注册成功且 `settings.save()` 成功后才替换 guard、更新设置与状态。注册失败时旧 guard 与旧设置原样保留（原本无 guard 则保持无 guard）；保存失败时丢弃新 guard 并保留旧 guard 与旧设置。作用域热键共用类型化错误与平台显示；`rebuild_scopes_and_hotkeys` 保留既有逐项警告/回滚路径，不静默替换用户键位。
+
+**验证：** 协议覆盖别名归并、canonical 顺序、`Win/Meta/Command` 等价、旧配置回读与非法组合；`pipit-platform-api`/`pipit-platform` 覆盖 Windows/macOS 显示与预设、冲突错误码到 `Conflict` 的纯映射及后端裁剪；宿主覆盖事务重绑（新键冲突保留旧 guard/设置、保存失败回滚、同键重绑不自我冲突、仅保存成功后替换）、启动失败不尝试 fallback、macOS 快照标签/预设与冲突提示；UI 覆盖 `Meta` 录制 token 及快照状态/预设渲染。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（499 passed / 0 failed）、`cargo check --workspace --target aarch64-apple-darwin --all-targets --locked`、`cargo clippy -p pipit-ui -p pipit --target aarch64-apple-darwin --all-targets --locked -- -D warnings` 与 `git diff --check` 通过。
+
+**影响：** Windows 既有显示与预设保持不变；macOS 显示/录制/注册统一到 Command/Option 语义，冲突失败不再被静默改成 Ctrl 组合。真实 macOS 上的 Spotlight 冲突提示、Carbon 注册冲突与设置页交互仍须在 Mac 主机/CI 人工验收；该变更不涉及插件协议/SDK/权限/模型、Windows 系统设置或版本号。
+
 ## ADR-0036：macOS 弹窗使用 Skia 渲染器并保持平台隔离
 
 **状态：** 已接受、合并并随 `v0.6.1` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.1）；正式 `Release package` 工作流 `51508548795` 的 Windows x64（12m29s）、macOS arm64（8m48s）与 `publish-release`（16s）均成功。Windows 门禁、macOS 交叉编译、Windows 本机 UI 基准烟测与四首方插件包隔离验证通过；真实 macOS 透明合成与视觉验收仍待人工执行。

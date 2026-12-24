@@ -2,7 +2,7 @@
 
 **轻快一步，即刻抵达。**
 
-Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持（ad hoc 临时签名、未公证，可能触发 Gatekeeper 提示）。
+Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `Option + Space` 作为全局唤起快捷键：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持（ad hoc 临时签名、未公证，可能触发 Gatekeeper 提示）。
 
 ## 当前版本
 
@@ -15,7 +15,7 @@ Pipit 是一个以 `Alt + Space` 唤起的桌面键盘启动器：搜索已安�
 - 搜索匹配顺序可在设置中调整（完全匹配、精确关键词、拼音、前缀、分词首字母、包含、关键词、分类说明）；文件细分文件夹 / 名称 / 内容，超出预览条数时显示“查看全部”，方向键可在输入框、分类栏与结果区之间往返，`←`/`→` 在当前所在分类层级切换。
 - 设置页按“常规 / 外观 / 搜索 / 插件 / 性能监控”分区，并在常规与搜索页提供页内 Tab；液态玻璃、磨砂与动态高光会跟随主题，关闭动效后保持静态可读层次。
 - 图标缓存按格式版本隔离并自动迁移旧缓存，容量满时淘汰旧项；升级后不再因旧格式占满配额而反复调用 Shell 提取图标，隐藏驻留内存显著降低。
-- `Alt + Space` 在任意应用中显示或隐藏；失焦自动隐藏。
+- `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由 Spotlight 占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v4（兼容 v1–v3）、Rust SDK（含 `pipit_plugin_sdk::context` 固定 JSON 上下文动作参数与严格解码）、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。V4 静态上下文动作仅 `native`/`wasm` 可声明，每插件最多 16 个，不启动 worker。
@@ -116,7 +116,7 @@ V4 上下文动作要求宿主先升级：请先退出旧版 Pipit 与 `pipit-pl
 
 v0.6.1 提供 macOS Apple Silicon 实验性构建（使用 Slint Skia/WGPU 渲染器修复弹窗透明合成）。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件，在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.6.1-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64 与 macOS arm64，并在两个构建都成功后统一发布资产（含 `Pipit-v0.6.1-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
 
-- 用 Option + 空格显示或隐藏。失焦自动隐藏默认关闭，可在设置中开启。
+- 用 Option + 空格显示或隐藏。macOS 上 `Command + Space` 通常默认由 Spotlight 占用；若在设置中录制该组合键，Pipit 不会修改系统设置或做占用预查询，注册冲突时会保留原热键并提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
 - 配置与历史位于 `~/Library/Application Support/Pipit`。原生插件只选择与当前 Rust target 匹配的执行文件，不能运行 Windows 的 `plugin.exe`；插件 HTTP 和部分电源操作仍未适配。当前仅是 ad hoc 临时签名，未进行 Developer ID 签名与 Apple 公证，真机上的交互与权限行为仍属实验性。详见[功能和验证记录](docs/status.md#本地-macos-arm64-构建)。
 

@@ -20,6 +20,30 @@ slint::include_modules!();
 pub use pipit_protocol::view::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsHotkeyPreset {
+    /// Canonical platform-neutral token sent back when the preset is clicked.
+    pub spec: String,
+    /// Platform-specific display label for the preset button.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsHotkeySnapshot {
+    pub canonical: String,
+    pub registered: bool,
+    pub status_text: String,
+    pub warning: String,
+    pub presets: Vec<SettingsHotkeyPreset>,
+}
+
+/// UI-facing settings snapshot with hotkey registration state and presets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub base: pipit_protocol::view::SettingsSnapshot,
+    pub hotkey: SettingsHotkeySnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiEvent {
     QueryEdited {
         text: String,
@@ -2571,7 +2595,10 @@ fn wire_settings_callbacks(
     settings.on_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
 }
 
-fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot) {
+fn apply_base_settings_snapshot(
+    settings: &PipitSettings,
+    snapshot: pipit_protocol::view::SettingsSnapshot,
+) {
     settings.set_compact_mode(snapshot.compact_mode);
     settings.set_color_mode(snapshot.color_mode.into());
     settings.set_liquid_glass(snapshot.liquid_glass);
@@ -2641,7 +2668,7 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
     settings.set_mod_ctrl(snapshot.mod_ctrl);
     settings.set_mod_alt(snapshot.mod_alt);
     settings.set_mod_shift(snapshot.mod_shift);
-    settings.set_mod_win(snapshot.mod_win);
+    settings.set_mod_meta(snapshot.mod_win);
     settings.set_hotkey_key(snapshot.hotkey_key.into());
 
     let plugin_rows = snapshot
@@ -2780,6 +2807,28 @@ fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot)
         })
         .collect::<Vec<_>>();
     settings.set_quicklinks(ModelRc::new(VecModel::from(quicklink_rows)));
+}
+
+fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot) {
+    let SettingsSnapshot { base, hotkey } = snapshot;
+    apply_base_settings_snapshot(settings, base);
+    apply_hotkey_settings_snapshot(settings, hotkey);
+}
+
+fn apply_hotkey_settings_snapshot(settings: &PipitSettings, hotkey: SettingsHotkeySnapshot) {
+    settings.set_current_hotkey_spec(hotkey.canonical.into());
+    settings.set_hotkey_registered(hotkey.registered);
+    settings.set_hotkey_status_text(hotkey.status_text.into());
+    settings.set_hotkey_warning(hotkey.warning.into());
+    let preset_rows = hotkey
+        .presets
+        .into_iter()
+        .map(|preset| SettingsHotkeyPresetRow {
+            spec: preset.spec.into(),
+            label: preset.label.into(),
+        })
+        .collect::<Vec<_>>();
+    settings.set_hotkey_presets(ModelRc::new(VecModel::from(preset_rows)));
 }
 
 fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
@@ -3458,133 +3507,151 @@ mod tests {
         apply_settings_snapshot(
             &settings,
             SettingsSnapshot {
-                compact_mode: true,
-                color_mode: "dark".into(),
-                liquid_glass: true,
-                frosted: true,
-                shadow: true,
-                active_theme: "builtin.default".into(),
-                themes: vec![SettingsThemeItem {
-                    id: "builtin.default".into(),
-                    name: "Pipit 默认".into(),
-                    description: "默认".into(),
-                    source: "内置".into(),
-                    accent: 0xFF4C8DFF,
-                    preview_bg: 0xFF1B1B1F,
-                    is_light: false,
-                    active: true,
-                    icon_kind: "theme".into(),
-                    icon_text: "主".into(),
-                }],
-                suggestions: SettingsSuggestionsState {
-                    installed_apps: true,
-                    builtin_tools: false,
-                    system_commands: true,
-                    folders: false,
-                    pipit_commands: true,
-                    recent_files: true,
-                    clipboard: false,
-                    limit: 8,
+                base: pipit_protocol::view::SettingsSnapshot {
+                    compact_mode: true,
+                    color_mode: "dark".into(),
+                    liquid_glass: true,
+                    frosted: true,
+                    shadow: true,
+                    active_theme: "builtin.default".into(),
+                    themes: vec![SettingsThemeItem {
+                        id: "builtin.default".into(),
+                        name: "Pipit 默认".into(),
+                        description: "默认".into(),
+                        source: "内置".into(),
+                        accent: 0xFF4C8DFF,
+                        preview_bg: 0xFF1B1B1F,
+                        is_light: false,
+                        active: true,
+                        icon_kind: "theme".into(),
+                        icon_text: "主".into(),
+                    }],
+                    suggestions: SettingsSuggestionsState {
+                        installed_apps: true,
+                        builtin_tools: false,
+                        system_commands: true,
+                        folders: false,
+                        pipit_commands: true,
+                        recent_files: true,
+                        clipboard: false,
+                        limit: 8,
+                    },
+                    result_limit: 20,
+                    section_limit: 5,
+                    match_priority: vec![],
+                    single_click_open: true,
+                    hide_on_focus_lost: false,
+                    preserve_session: true,
+                    auto_start: true,
+                    tray_items: vec![TrayQuickItem {
+                        id: "builtin.clipboard".into(),
+                        title: "剪贴板历史".into(),
+                        source: "内置".into(),
+                        enabled: true,
+                    }],
+                    search_history_enabled: true,
+                    search_history_count: 3,
+                    builtin_extensions_count: 6,
+                    functional_plugins_count: 1,
+                    wechat_focus_existing: true,
+                    qq_focus_existing: false,
+                    default_focus_existing: true,
+                    apps_enabled: true,
+                    files_enabled: true,
+                    web_search: SettingsWebSearchState {
+                        enabled: true,
+                        show_in_results: true,
+                        edge_bing: true,
+                        google: true,
+                        baidu: false,
+                        github: false,
+                        wiki: false,
+                    },
+                    current_hotkey: "Ctrl+Shift+Space".into(),
+                    mod_ctrl: true,
+                    mod_alt: false,
+                    mod_shift: true,
+                    mod_win: false,
+                    hotkey_key: "Space".into(),
+                    plugins: vec![SettingsPluginItem {
+                        id: "builtin.apps".into(),
+                        name: "应用搜索".into(),
+                        description: "搜索并启动应用".into(),
+                        runtime: "内置原生".into(),
+                        keywords: "应用".into(),
+                        enabled: true,
+                        icon_kind: "app".into(),
+                        icon_text: "应".into(),
+                        accent: 0,
+                    }],
+                    installed_plugins: vec![SettingsInstalledPluginItem {
+                        id: "com.example.demo".into(),
+                        name: "Demo Plugin".into(),
+                        version: "1.0.0".into(),
+                        author: "Tester".into(),
+                        description: "Example package".into(),
+                        kind: "command".into(),
+                        kind_label: "命令插件".into(),
+                        runtime: "declarative".into(),
+                        host_api: "^1".into(),
+                        permissions_summary: "无额外权限".into(),
+                        commands_summary: "Open Docs (rs)".into(),
+                        scopes_summary: String::new(),
+                        pages_summary: String::new(),
+                        has_theme: false,
+                        enabled: true,
+                        icon_kind: "plugin".into(),
+                        icon_text: "D".into(),
+                        accent: 4,
+                        icon: None,
+                    }],
+                    plugin_settings: vec![],
+                    clipboard_enabled: false,
+                    clipboard_persist: false,
+                    clipboard_page: true,
+                    transforms_enabled: true,
+                    calculator_enabled: true,
+                    units_enabled: true,
+                    windows_enabled: true,
+                    processes_enabled: true,
+                    system_enabled: true,
+                    system_settings_enabled: true,
+                    system_settings_plugin_id: "builtin.system_settings.windows".into(),
+                    folders: vec!["D:\\code".into()],
+                    hide_empty_tabs: true,
+                    scopes: vec![SettingsScopeItem {
+                        id: "files".into(),
+                        label: "文件".into(),
+                        source_label: "内置".into(),
+                        keywords: "file / wj / 文件".into(),
+                        icon_kind: "file".into(),
+                        icon_accent: 2,
+                        pinned: true,
+                        hotkey: "Alt+F".into(),
+                    }],
+                    quicklinks: vec![SettingsQuickLinkItem {
+                        keyword: "gh".into(),
+                        title: "GitHub".into(),
+                        url_template: "https://github.com/search?q={query}".into(),
+                    }],
+                    keyword_conflicts_summary: String::new(),
                 },
-                result_limit: 20,
-                section_limit: 5,
-                match_priority: vec![],
-                single_click_open: true,
-                hide_on_focus_lost: false,
-                preserve_session: true,
-                auto_start: true,
-                tray_items: vec![TrayQuickItem {
-                    id: "builtin.clipboard".into(),
-                    title: "剪贴板历史".into(),
-                    source: "内置".into(),
-                    enabled: true,
-                }],
-                search_history_enabled: true,
-                search_history_count: 3,
-                builtin_extensions_count: 6,
-                functional_plugins_count: 1,
-                wechat_focus_existing: true,
-                qq_focus_existing: false,
-                default_focus_existing: true,
-                apps_enabled: true,
-                files_enabled: true,
-                web_search: SettingsWebSearchState {
-                    enabled: true,
-                    show_in_results: true,
-                    edge_bing: true,
-                    google: true,
-                    baidu: false,
-                    github: false,
-                    wiki: false,
+                hotkey: SettingsHotkeySnapshot {
+                    canonical: "Ctrl+Shift+Space".into(),
+                    registered: true,
+                    status_text: "当前已注册".into(),
+                    warning: String::new(),
+                    presets: vec![
+                        SettingsHotkeyPreset {
+                            spec: "Ctrl+Shift+Space".into(),
+                            label: "Ctrl+Shift+Space".into(),
+                        },
+                        SettingsHotkeyPreset {
+                            spec: "Alt+Space".into(),
+                            label: "Alt+Space".into(),
+                        },
+                    ],
                 },
-                current_hotkey: "Ctrl+Shift+Space".into(),
-                mod_ctrl: true,
-                mod_alt: false,
-                mod_shift: true,
-                mod_win: false,
-                hotkey_key: "Space".into(),
-                plugins: vec![SettingsPluginItem {
-                    id: "builtin.apps".into(),
-                    name: "应用搜索".into(),
-                    description: "搜索并启动应用".into(),
-                    runtime: "内置原生".into(),
-                    keywords: "应用".into(),
-                    enabled: true,
-                    icon_kind: "app".into(),
-                    icon_text: "应".into(),
-                    accent: 0,
-                }],
-                installed_plugins: vec![SettingsInstalledPluginItem {
-                    id: "com.example.demo".into(),
-                    name: "Demo Plugin".into(),
-                    version: "1.0.0".into(),
-                    author: "Tester".into(),
-                    description: "Example package".into(),
-                    kind: "command".into(),
-                    kind_label: "命令插件".into(),
-                    runtime: "declarative".into(),
-                    host_api: "^1".into(),
-                    permissions_summary: "无额外权限".into(),
-                    commands_summary: "Open Docs (rs)".into(),
-                    scopes_summary: String::new(),
-                    pages_summary: String::new(),
-                    has_theme: false,
-                    enabled: true,
-                    icon_kind: "plugin".into(),
-                    icon_text: "D".into(),
-                    accent: 4,
-                    icon: None,
-                }],
-                plugin_settings: vec![],
-                clipboard_enabled: false,
-                clipboard_persist: false,
-                clipboard_page: true,
-                transforms_enabled: true,
-                calculator_enabled: true,
-                units_enabled: true,
-                windows_enabled: true,
-                processes_enabled: true,
-                system_enabled: true,
-                system_settings_enabled: true,
-                system_settings_plugin_id: "builtin.system_settings.windows".into(),
-                folders: vec!["D:\\code".into()],
-                hide_empty_tabs: true,
-                scopes: vec![SettingsScopeItem {
-                    id: "files".into(),
-                    label: "文件".into(),
-                    source_label: "内置".into(),
-                    keywords: "file / wj / 文件".into(),
-                    icon_kind: "file".into(),
-                    icon_accent: 2,
-                    pinned: true,
-                    hotkey: "Alt+F".into(),
-                }],
-                quicklinks: vec![SettingsQuickLinkItem {
-                    keyword: "gh".into(),
-                    title: "GitHub".into(),
-                    url_template: "https://github.com/search?q={query}".into(),
-                }],
-                keyword_conflicts_summary: String::new(),
             },
         );
         assert_eq!(settings.get_suggestion_limit(), 8);
@@ -3592,12 +3659,116 @@ mod tests {
         assert_eq!(settings.get_section_limit(), 5);
         assert_eq!(settings.get_functional_plugins_count(), 1);
         assert_eq!(settings.get_current_hotkey().as_str(), "Ctrl+Shift+Space");
+        assert_eq!(
+            settings.get_current_hotkey_spec().as_str(),
+            "Ctrl+Shift+Space"
+        );
+        assert!(settings.get_hotkey_registered());
+        assert_eq!(settings.get_hotkey_status_text().as_str(), "当前已注册");
+        assert!(settings.get_hotkey_warning().is_empty());
+        assert_eq!(settings.get_hotkey_presets().row_count(), 2);
+        assert_eq!(
+            settings
+                .get_hotkey_presets()
+                .row_data(1)
+                .unwrap()
+                .label
+                .as_str(),
+            "Alt+Space"
+        );
         assert_eq!(settings.get_plugins().row_count(), 1);
         assert_eq!(settings.get_installed_plugins().row_count(), 1);
         assert_eq!(settings.get_folders().row_count(), 1);
         assert!(settings.get_hide_empty_tabs());
         assert_eq!(settings.get_scopes().row_count(), 1);
         assert_eq!(settings.get_quicklinks().row_count(), 1);
+    }
+
+    #[test]
+    fn hotkey_recorder_composes_meta_tokens() {
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = PipitSettings::new().unwrap();
+        assert_eq!(
+            settings
+                .invoke_compose_hotkey(false, false, false, true, " ".into())
+                .as_str(),
+            "Meta+Space"
+        );
+        assert_eq!(
+            settings
+                .invoke_compose_hotkey(true, true, true, true, "K".into())
+                .as_str(),
+            "Ctrl+Alt+Shift+Meta+K"
+        );
+        assert_eq!(
+            settings
+                .invoke_compose_hotkey(false, true, false, false, " ".into())
+                .as_str(),
+            "Alt+Space"
+        );
+    }
+
+    #[test]
+    fn macos_hotkey_snapshot_props_show_labels_presets_and_warning() {
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = PipitSettings::new().unwrap();
+        apply_hotkey_settings_snapshot(
+            &settings,
+            SettingsHotkeySnapshot {
+                canonical: "Meta+Space".into(),
+                registered: false,
+                status_text: "当前未注册 · 热键不可用".into(),
+                warning:
+                    "Command+Space 已被系统或其他应用占用；macOS 默认通常使用 Spotlight 快捷键。"
+                        .into(),
+                presets: vec![
+                    SettingsHotkeyPreset {
+                        spec: "Alt+Space".into(),
+                        label: "Option+Space".into(),
+                    },
+                    SettingsHotkeyPreset {
+                        spec: "Ctrl+Alt+Space".into(),
+                        label: "Control+Option+Space".into(),
+                    },
+                    SettingsHotkeyPreset {
+                        spec: "Alt+Q".into(),
+                        label: "Option+Q".into(),
+                    },
+                    SettingsHotkeyPreset {
+                        spec: "Ctrl+Alt+Q".into(),
+                        label: "Control+Option+Q".into(),
+                    },
+                ],
+            },
+        );
+        assert_eq!(settings.get_current_hotkey_spec().as_str(), "Meta+Space");
+        assert!(!settings.get_hotkey_registered());
+        assert_eq!(
+            settings.get_hotkey_status_text().as_str(),
+            "当前未注册 · 热键不可用"
+        );
+        let warning = settings.get_hotkey_warning();
+        assert!(warning.contains("Command+Space"));
+        assert!(warning.contains("Spotlight"));
+        let presets = settings.get_hotkey_presets();
+        assert_eq!(presets.row_count(), 4);
+        let labels: Vec<String> = (0..presets.row_count())
+            .map(|index| presets.row_data(index).unwrap().label.to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Option+Space",
+                "Control+Option+Space",
+                "Option+Q",
+                "Control+Option+Q"
+            ]
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains("Win") && !label.contains("Ctrl"))
+        );
     }
 
     #[test]

@@ -57,6 +57,11 @@ export struct SettingsTrayRow {
     enabled: bool,
 }
 
+export struct SettingsHotkeyPresetRow {
+    spec: string,
+    label: string,
+}
+
 export struct SettingsThemeRow {
     id: string,
     name: string,
@@ -795,10 +800,15 @@ export component PipitSettings inherits Window {
 
     // Hotkey
     in property <string> current-hotkey: "Alt+Space";
+    in property <string> current-hotkey-spec: "";
+    in property <bool> hotkey-registered: false;
+    in property <string> hotkey-status-text: "";
+    in property <string> hotkey-warning: "";
+    in property <[SettingsHotkeyPresetRow]> hotkey-presets;
     in-out property <bool> mod-ctrl: false;
     in-out property <bool> mod-alt: true;
     in-out property <bool> mod-shift: false;
-    in-out property <bool> mod-win: false;
+    in-out property <bool> mod-meta: false;
     in-out property <string> hotkey-key: "Space";
 
     // Home recent fallback
@@ -920,6 +930,10 @@ export component PipitSettings inherits Window {
     callback reset-frecency();
     callback open-about();
 
+    public function compose-hotkey(ctrl: bool, alt: bool, shift: bool, meta: bool, key: string) -> string {
+        return (ctrl ? "Ctrl+" : "") + (alt ? "Alt+" : "") + (shift ? "Shift+" : "") + (meta ? "Meta+" : "") + (key == " " ? "Space" : key);
+    }
+
     key-scope := FocusScope {
         width: 100%;
         height: 100%;
@@ -951,13 +965,7 @@ export component PipitSettings inherits Window {
                 }
                 if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) {
                     root.recording-hotkey = false;
-                    root.apply-hotkey(
-                        (event.modifiers.control ? "Ctrl+" : "")
-                        + (event.modifiers.alt ? "Alt+" : "")
-                        + (event.modifiers.shift ? "Shift+" : "")
-                        + (event.modifiers.meta ? "Win+" : "")
-                        + (event.text == " " ? "Space" : event.text)
-                    );
+                    root.apply-hotkey(root.compose-hotkey(event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, event.text));
                     return accept;
                 }
                 return accept;
@@ -1658,14 +1666,31 @@ export component PipitSettings inherits Window {
                             }
                         }
 
+                        Text {
+                            text: root.hotkey-status-text;
+                            color: root.hotkey-registered ? Theme.text-muted : Theme.danger-text;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        if !root.hotkey-warning.is-empty : Text {
+                            text: root.hotkey-warning;
+                            color: Theme.danger-text;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
 
-                            PillButton { label: "Alt+Space"; active: root.current-hotkey == "Alt+Space"; clicked => { root.apply-hotkey("Alt+Space"); } }
-                            PillButton { label: "Ctrl+Space"; active: root.current-hotkey == "Ctrl+Space"; clicked => { root.apply-hotkey("Ctrl+Space"); } }
-                            PillButton { label: "Ctrl+Alt+Space"; active: root.current-hotkey == "Ctrl+Alt+Space"; clicked => { root.apply-hotkey("Ctrl+Alt+Space"); } }
-                            PillButton { label: "Alt+Q"; active: root.current-hotkey == "Alt+Q"; clicked => { root.apply-hotkey("Alt+Q"); } }
+                            for preset in root.hotkey-presets : PillButton {
+                                label: preset.label;
+                                active: root.current-hotkey-spec == preset.spec || root.current-hotkey == preset.label;
+                                clicked => { root.apply-hotkey(preset.spec); }
+                            }
                         }
                         }
 

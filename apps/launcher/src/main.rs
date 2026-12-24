@@ -57,13 +57,17 @@ use context_actions::{
 };
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
-use pipit_platform_windows::{GlobalHotkey, GlobalHotkeySet, HotkeySpec};
+use pipit_platform_windows::{
+    GlobalHotkey, GlobalHotkeySet, HotkeyPlatform, HotkeyRegistrationError, HotkeySpec,
+    hotkey_label, hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
+};
+use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
 use pipit_ui::{
     LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
-    PageActionItem, PageDiffLineItem, PageRowItem, SettingsInstalledPluginItem, SettingsPluginItem,
-    SettingsPluginSettingItem, SettingsPriorityItem, SettingsQuickLinkItem, SettingsScopeItem,
-    SettingsSnapshot, SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState,
-    UiAction, UiEvent,
+    PageActionItem, PageDiffLineItem, PageRowItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
+    SettingsInstalledPluginItem, SettingsPluginItem, SettingsPluginSettingItem,
+    SettingsPriorityItem, SettingsQuickLinkItem, SettingsScopeItem, SettingsSnapshot,
+    SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState, UiAction, UiEvent,
 };
 use plugins::{BuiltinPluginId, builtin_plugins};
 use quicklinks::QuickLink;
@@ -104,6 +108,7 @@ struct AppState {
     settings: AppSettings,
     perf: perf_monitor::PerfMonitor,
     hotkey_guard: Option<GlobalHotkey>,
+    hotkey_warning: Option<String>,
     scope_hotkeys_guard: Option<GlobalHotkeySet>,
     activation_handle: LauncherActivationHandle,
     content_generation: Arc<AtomicU64>,
@@ -440,7 +445,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             SearchBackend::Commands(Box::new(catalog)),
             rows,
             results,
-            format!("{} 唤起 · Esc 隐藏", settings.hotkey.label()),
+            format!("{} 唤起 · Esc 隐藏", hotkey_label(settings.hotkey)),
         )
     };
     let mut initial_selection = demo_data::selected_key(&rows, None);
@@ -491,6 +496,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         settings,
         perf: perf_monitor::PerfMonitor::new(),
         hotkey_guard: None,
+        hotkey_warning: None,
         scope_hotkeys_guard: None,
         activation_handle,
         content_generation: Arc::new(AtomicU64::new(0)),
@@ -578,44 +584,43 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
 
     if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
         let desired_hotkey = state.borrow().settings.hotkey;
-        let activation = view.activation_handle();
+        let platform = HotkeyPlatform::current();
+        let desired_label = hotkey_label_for(platform, desired_hotkey);
         let registration = match pipit_platform_windows::capability_status(
             pipit_platform_windows::Capability::GlobalHotkey,
         ) {
             pipit_platform_windows::CapabilityStatus::Available => {
-                pipit_platform_windows::register_spec(desired_hotkey, move || activation.toggle())
-                    .or_else(|first_err| {
-                        if desired_hotkey == HotkeySpec::default_alt_space() {
-                            let activation = view.activation_handle();
-                            pipit_platform_windows::register_spec(
-                                HotkeySpec::fallback_ctrl_alt_space(),
-                                move || activation.toggle(),
-                            )
-                        } else {
-                            Err(first_err)
-                        }
-                    })
+                let activation = view.activation_handle();
+                register_startup_hotkey(desired_hotkey, move |spec| {
+                    pipit_platform_windows::register_spec(spec, move || activation.toggle())
+                })
             }
             pipit_platform_windows::CapabilityStatus::RequiresPermission(reason)
             | pipit_platform_windows::CapabilityStatus::Unavailable(reason) => {
-                Err(reason.to_owned())
+                Err(HotkeyRegistrationError::backend(reason))
             }
         };
         match registration {
             Ok(hotkey) => {
                 let status = format!("{} 唤起 · Esc 隐藏", hotkey.shortcut());
-                let mut state_ref = state.borrow_mut();
-                state_ref.settings.hotkey = hotkey.spec();
-                state_ref.status_hint = status.clone();
-                state_ref.hotkey_guard = Some(hotkey);
-                drop(state_ref);
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.hotkey_guard = Some(hotkey);
+                    state_ref.hotkey_warning = None;
+                    state_ref.status_hint = status.clone();
+                }
                 view.set_status(&status);
             }
             Err(error) => {
-                eprintln!("pipit: global hotkey unavailable: {error}");
-                let status = "热键不可用 · 仅窗口模式".to_owned();
-                state.borrow_mut().status_hint = status.clone();
-                view.set_status(&status);
+                let message = error.user_message(platform, &desired_label);
+                eprintln!("pipit: global hotkey unavailable: {message}");
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.hotkey_guard = None;
+                    state_ref.hotkey_warning = Some(message);
+                    state_ref.status_hint = "热键不可用 · 仅窗口模式".to_owned();
+                }
+                view.set_status("热键不可用 · 仅窗口模式");
             }
         }
         for (id, warn) in rebuild_scopes_and_hotkeys(&state, true) {
@@ -1543,7 +1548,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     state.status_hint = match (&state.clipboard_watcher, state.clipboard_persist) {
                         (Some(_), true) => "剪贴板历史已开启 · 加密保存".to_owned(),
                         (Some(_), false) => "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned(),
-                        (None, _) => format!("{} 唤起 · Esc 隐藏", state.settings.hotkey.label()),
+                        (None, _) => {
+                            format!("{} 唤起 · Esc 隐藏", hotkey_label(state.settings.hotkey))
+                        }
                     };
                 }
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
@@ -2708,13 +2715,13 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Ok(s) if s.is_valid() => s,
                     Ok(_) => {
                         view.set_settings_feedback(
-                            "快捷键至少需要一个修饰键（Ctrl / Alt / Shift / Win）",
+                            &format!("快捷键至少需要一个修饰键（{}）", hotkey_modifier_hint()),
                             true,
                         );
                         return;
                     }
                     Err(e) => {
-                        view.set_settings_feedback(&e, true);
+                        view.set_settings_feedback(&hotkey_parse_feedback(&e), true);
                         return;
                     }
                 };
@@ -2746,7 +2753,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     save_settings_with_feedback(
                         &view,
                         &state_ref.settings,
-                        &format!("已绑定作用域热键 {}", parsed.label()),
+                        &format!("已绑定作用域热键 {}", hotkey_label(parsed)),
                     );
                 }
                 view.update_settings(build_settings_snapshot(&state.borrow()));
@@ -3205,7 +3212,10 @@ fn rebuild_scopes_and_hotkeys(
             state.borrow_mut().scope_hotkeys_guard = Some(guard);
             warnings
         }
-        Err(err) => vec![("*".to_owned(), err)],
+        Err(error) => vec![(
+            "*".to_owned(),
+            error.user_message(HotkeyPlatform::current(), "作用域热键"),
+        )],
     }
 }
 
@@ -6930,6 +6940,36 @@ fn open_settings_window(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn hotkey_snapshot_for(
+    platform: HotkeyPlatform,
+    spec: HotkeySpec,
+    registered: bool,
+    warning: Option<&str>,
+) -> SettingsHotkeySnapshot {
+    let warning_text = warning.unwrap_or_default().to_owned();
+    let status_text = if registered {
+        "当前已注册".to_owned()
+    } else if warning_text.is_empty() {
+        "当前未注册".to_owned()
+    } else {
+        "当前未注册 · 热键不可用".to_owned()
+    };
+    let presets = hotkey_presets_for(platform)
+        .into_iter()
+        .map(|preset| SettingsHotkeyPreset {
+            spec: preset.spec.canonical(),
+            label: preset.label,
+        })
+        .collect();
+    SettingsHotkeySnapshot {
+        canonical: spec.canonical(),
+        registered,
+        status_text,
+        warning: warning_text,
+        presets,
+    }
+}
+
 fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
     let quicklinks = match &state.backend {
         SearchBackend::Commands(catalog) => catalog
@@ -7103,105 +7143,117 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         .filter(|p| p.kind != "theme")
         .count();
     let hotkey = state.settings.hotkey;
+    let platform = HotkeyPlatform::current();
     SettingsSnapshot {
-        compact_mode: state.settings.display_mode == DisplayMode::Compact,
-        color_mode: state.settings.color_mode.as_str().to_owned(),
-        liquid_glass: state.settings.liquid_glass,
-        frosted: state.settings.frosted,
-        shadow: state.settings.shadow,
-        active_theme: state.settings.active_theme.clone(),
-        themes,
-        suggestions: SettingsSuggestionsState {
-            installed_apps: state.settings.suggestions.installed_apps,
-            builtin_tools: state.settings.suggestions.builtin_tools,
-            system_commands: state.settings.suggestions.system_commands,
-            folders: state.settings.suggestions.folders,
-            pipit_commands: state.settings.suggestions.pipit_commands,
-            recent_files: state.settings.suggestions.recent_files,
-            clipboard: state.settings.suggestions.clipboard,
-            limit: state.settings.suggestions.limit,
+        base: BaseSettingsSnapshot {
+            compact_mode: state.settings.display_mode == DisplayMode::Compact,
+            color_mode: state.settings.color_mode.as_str().to_owned(),
+            liquid_glass: state.settings.liquid_glass,
+            frosted: state.settings.frosted,
+            shadow: state.settings.shadow,
+            active_theme: state.settings.active_theme.clone(),
+            themes,
+            suggestions: SettingsSuggestionsState {
+                installed_apps: state.settings.suggestions.installed_apps,
+                builtin_tools: state.settings.suggestions.builtin_tools,
+                system_commands: state.settings.suggestions.system_commands,
+                folders: state.settings.suggestions.folders,
+                pipit_commands: state.settings.suggestions.pipit_commands,
+                recent_files: state.settings.suggestions.recent_files,
+                clipboard: state.settings.suggestions.clipboard,
+                limit: state.settings.suggestions.limit,
+            },
+            result_limit: state.settings.results.limit,
+            section_limit: state.settings.results.section_limit,
+            match_priority: state
+                .settings
+                .match_priority
+                .iter()
+                .map(|rule| SettingsPriorityItem {
+                    id: rule.as_str().to_owned(),
+                    label: rule.label().to_owned(),
+                    description: rule.description().to_owned(),
+                })
+                .collect(),
+            single_click_open: state.settings.single_click_open,
+            hide_on_focus_lost: state.settings.hide_on_focus_lost,
+            preserve_session: state.settings.preserve_session,
+            auto_start: pipit_platform_windows::is_auto_start_enabled(),
+            tray_items: tray_menu::build_tray_quick_items(
+                &state.settings,
+                &state.installed_plugins,
+            ),
+            search_history_enabled: state.settings.search_history_enabled,
+            search_history_count: state.search_history.len(),
+            builtin_extensions_count: 6,
+            functional_plugins_count,
+            wechat_focus_existing: state.settings.wechat_launch_behavior
+                == LaunchBehavior::FocusExisting,
+            qq_focus_existing: state.settings.qq_launch_behavior == LaunchBehavior::FocusExisting,
+            default_focus_existing: state.settings.default_launch_behavior
+                == LaunchBehavior::FocusExisting,
+            apps_enabled: state.settings.plugins.apps,
+            files_enabled: state.settings.plugins.files,
+            web_search: SettingsWebSearchState {
+                enabled: state.settings.plugins.web_search,
+                show_in_results: state.settings.web_search.show_in_results,
+                edge_bing: state.settings.web_search.edge_bing,
+                google: state.settings.web_search.google,
+                baidu: state.settings.web_search.baidu,
+                github: state.settings.web_search.github,
+                wiki: state.settings.web_search.wiki,
+            },
+            current_hotkey: hotkey_label_for(platform, hotkey),
+            mod_ctrl: hotkey.ctrl,
+            mod_alt: hotkey.alt,
+            mod_shift: hotkey.shift,
+            mod_win: hotkey.meta,
+            hotkey_key: hotkey.key.label(),
+            plugins,
+            installed_plugins,
+            plugin_settings,
+            clipboard_enabled: state.clipboard_watcher.is_some(),
+            clipboard_persist: state.clipboard_persist,
+            clipboard_page: state.settings.plugins.clipboard_page,
+            transforms_enabled: state.settings.plugins.transforms,
+            calculator_enabled: state.settings.plugins.calculator,
+            units_enabled: state.settings.plugins.units,
+            windows_enabled: state.settings.plugins.windows,
+            processes_enabled: state.settings.plugins.processes,
+            system_enabled: state.settings.plugins.system,
+            system_settings_enabled: state.settings.plugins.system_settings,
+            system_settings_plugin_id: pipit_system_settings::active()
+                .map_or_else(String::new, |spec| spec.id.to_owned()),
+            folders: file_index::list_custom_folders(),
+            hide_empty_tabs: state.settings.hide_empty_tabs,
+            scopes: state
+                .scope_registry
+                .configurable_primary_scopes()
+                .into_iter()
+                .map(|sc| SettingsScopeItem {
+                    id: sc.id.clone(),
+                    label: sc.label.clone(),
+                    source_label: sc.source.display_label().to_owned(),
+                    keywords: sc.keywords.join(" / "),
+                    icon_kind: sc.icon_kind.clone(),
+                    icon_accent: sc.icon_accent,
+                    pinned: sc.pinned,
+                    hotkey: state
+                        .settings
+                        .scope_hotkeys
+                        .get(&sc.id)
+                        .map_or_else(String::new, |spec| hotkey_label_for(platform, *spec)),
+                })
+                .collect(),
+            quicklinks,
+            keyword_conflicts_summary: state.scope_registry.keyword_conflicts_summary(),
         },
-        result_limit: state.settings.results.limit,
-        section_limit: state.settings.results.section_limit,
-        match_priority: state
-            .settings
-            .match_priority
-            .iter()
-            .map(|rule| SettingsPriorityItem {
-                id: rule.as_str().to_owned(),
-                label: rule.label().to_owned(),
-                description: rule.description().to_owned(),
-            })
-            .collect(),
-        single_click_open: state.settings.single_click_open,
-        hide_on_focus_lost: state.settings.hide_on_focus_lost,
-        preserve_session: state.settings.preserve_session,
-        auto_start: pipit_platform_windows::is_auto_start_enabled(),
-        tray_items: tray_menu::build_tray_quick_items(&state.settings, &state.installed_plugins),
-        search_history_enabled: state.settings.search_history_enabled,
-        search_history_count: state.search_history.len(),
-        builtin_extensions_count: 6,
-        functional_plugins_count,
-        wechat_focus_existing: state.settings.wechat_launch_behavior
-            == LaunchBehavior::FocusExisting,
-        qq_focus_existing: state.settings.qq_launch_behavior == LaunchBehavior::FocusExisting,
-        default_focus_existing: state.settings.default_launch_behavior
-            == LaunchBehavior::FocusExisting,
-        apps_enabled: state.settings.plugins.apps,
-        files_enabled: state.settings.plugins.files,
-        web_search: SettingsWebSearchState {
-            enabled: state.settings.plugins.web_search,
-            show_in_results: state.settings.web_search.show_in_results,
-            edge_bing: state.settings.web_search.edge_bing,
-            google: state.settings.web_search.google,
-            baidu: state.settings.web_search.baidu,
-            github: state.settings.web_search.github,
-            wiki: state.settings.web_search.wiki,
-        },
-        current_hotkey: hotkey.label(),
-        mod_ctrl: hotkey.ctrl,
-        mod_alt: hotkey.alt,
-        mod_shift: hotkey.shift,
-        mod_win: hotkey.win,
-        hotkey_key: hotkey.key.label(),
-        plugins,
-        installed_plugins,
-        plugin_settings,
-        clipboard_enabled: state.clipboard_watcher.is_some(),
-        clipboard_persist: state.clipboard_persist,
-        clipboard_page: state.settings.plugins.clipboard_page,
-        transforms_enabled: state.settings.plugins.transforms,
-        calculator_enabled: state.settings.plugins.calculator,
-        units_enabled: state.settings.plugins.units,
-        windows_enabled: state.settings.plugins.windows,
-        processes_enabled: state.settings.plugins.processes,
-        system_enabled: state.settings.plugins.system,
-        system_settings_enabled: state.settings.plugins.system_settings,
-        system_settings_plugin_id: pipit_system_settings::active()
-            .map_or_else(String::new, |spec| spec.id.to_owned()),
-        folders: file_index::list_custom_folders(),
-        hide_empty_tabs: state.settings.hide_empty_tabs,
-        scopes: state
-            .scope_registry
-            .configurable_primary_scopes()
-            .into_iter()
-            .map(|sc| SettingsScopeItem {
-                id: sc.id.clone(),
-                label: sc.label.clone(),
-                source_label: sc.source.display_label().to_owned(),
-                keywords: sc.keywords.join(" / "),
-                icon_kind: sc.icon_kind.clone(),
-                icon_accent: sc.icon_accent,
-                pinned: sc.pinned,
-                hotkey: state
-                    .settings
-                    .scope_hotkeys
-                    .get(&sc.id)
-                    .map_or_else(String::new, HotkeySpec::label),
-            })
-            .collect(),
-        quicklinks,
-        keyword_conflicts_summary: state.scope_registry.keyword_conflicts_summary(),
+        hotkey: hotkey_snapshot_for(
+            platform,
+            hotkey,
+            state.hotkey_guard.is_some(),
+            state.hotkey_warning.as_deref(),
+        ),
     }
 }
 
@@ -7319,16 +7371,100 @@ fn save_settings_with_feedback(view: &LauncherWindow, settings: &AppSettings, ok
     }
 }
 
+fn hotkey_parse_feedback(error: &str) -> String {
+    if error == "快捷键至少需要一个修饰键" {
+        format!("{error}（{}）", hotkey_modifier_hint())
+    } else {
+        error.to_owned()
+    }
+}
+
+fn register_startup_hotkey<G>(
+    desired: HotkeySpec,
+    register: impl FnOnce(HotkeySpec) -> Result<G, HotkeyRegistrationError>,
+) -> Result<G, HotkeyRegistrationError> {
+    register(desired)
+}
+
+enum HotkeyRebindError {
+    Register(HotkeyRegistrationError),
+    Save(String),
+}
+
+struct HotkeyRebindSuccess<G> {
+    spec: HotkeySpec,
+    guard: G,
+    changed: bool,
+}
+
+struct HotkeyRebindFailure<G> {
+    spec: HotkeySpec,
+    guard: Option<G>,
+    error: HotkeyRebindError,
+}
+
+fn transactional_rebind_hotkey<G>(
+    current_spec: HotkeySpec,
+    current_guard: Option<G>,
+    guard_spec: impl Fn(&G) -> HotkeySpec,
+    new_spec: HotkeySpec,
+    register: impl FnOnce(HotkeySpec) -> Result<G, HotkeyRegistrationError>,
+    save: impl FnOnce(HotkeySpec) -> Result<(), String>,
+) -> Result<HotkeyRebindSuccess<G>, HotkeyRebindFailure<G>> {
+    if current_guard
+        .as_ref()
+        .is_some_and(|guard| guard_spec(guard) == new_spec)
+    {
+        return Ok(HotkeyRebindSuccess {
+            spec: current_spec,
+            guard: current_guard.expect("guard checked above"),
+            changed: false,
+        });
+    }
+    let new_guard = match register(new_spec) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return Err(HotkeyRebindFailure {
+                spec: current_spec,
+                guard: current_guard,
+                error: HotkeyRebindError::Register(error),
+            });
+        }
+    };
+    if let Err(error) = save(new_spec) {
+        drop(new_guard);
+        return Err(HotkeyRebindFailure {
+            spec: current_spec,
+            guard: current_guard,
+            error: HotkeyRebindError::Save(error),
+        });
+    }
+    drop(current_guard);
+    Ok(HotkeyRebindSuccess {
+        spec: new_spec,
+        guard: new_guard,
+        changed: true,
+    })
+}
+
 fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, spec_text: &str) {
     let new_spec = match HotkeySpec::parse(spec_text) {
-        Ok(spec) => spec,
+        Ok(spec) if spec.is_valid() => spec,
+        Ok(_) => {
+            view.set_settings_feedback(
+                &format!("快捷键至少需要一个修饰键（{}）", hotkey_modifier_hint()),
+                true,
+            );
+            return;
+        }
         Err(error) => {
-            view.set_settings_feedback(&error, true);
+            view.set_settings_feedback(&hotkey_parse_feedback(&error), true);
             return;
         }
     };
-
-    let (old_spec, old_guard, activation) = {
+    let platform = HotkeyPlatform::current();
+    let requested_label = hotkey_label_for(platform, new_spec);
+    let (current_spec, current_guard, activation) = {
         let mut state_ref = state.borrow_mut();
         (
             state_ref.settings.hotkey,
@@ -7336,40 +7472,68 @@ fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, sp
             state_ref.activation_handle.clone(),
         )
     };
-    drop(old_guard);
-
-    let activation_new = activation.clone();
-    match pipit_platform_windows::register_spec(new_spec, move || activation_new.toggle()) {
-        Ok(guard) => {
-            let label = guard.shortcut().to_owned();
+    let result = transactional_rebind_hotkey(
+        current_spec,
+        current_guard,
+        |guard| guard.spec(),
+        new_spec,
+        |spec| {
+            let activation = activation.clone();
+            pipit_platform_windows::register_spec(spec, move || activation.toggle())
+        },
+        |spec| {
+            let mut updated = state.borrow().settings.clone();
+            updated.hotkey = spec;
+            updated.save()
+        },
+    );
+    match result {
+        Ok(success) => {
+            let HotkeyRebindSuccess {
+                spec,
+                guard,
+                changed,
+            } = success;
+            let label = hotkey_label_for(platform, spec);
             let status = format!("{label} 唤起 · Esc 隐藏");
             {
                 let mut state_ref = state.borrow_mut();
-                state_ref.settings.hotkey = new_spec;
+                state_ref.settings.hotkey = spec;
                 state_ref.hotkey_guard = Some(guard);
+                state_ref.hotkey_warning = None;
                 state_ref.status_hint = status.clone();
-                save_settings_with_feedback(
-                    view,
-                    &state_ref.settings,
-                    &format!("热键已更新为 {label}"),
-                );
             }
             view.set_status(&status);
+            let message = if changed {
+                format!("热键已更新为 {label}")
+            } else {
+                format!("热键已是 {label}")
+            };
+            view.set_settings_feedback(&message, false);
             view.update_settings(build_settings_snapshot(&state.borrow()));
         }
-        Err(error) => {
-            if let Ok(restored) =
-                pipit_platform_windows::register_spec(old_spec, move || activation.toggle())
+        Err(failure) => {
+            let HotkeyRebindFailure {
+                spec: active_spec,
+                guard: active_guard,
+                error,
+            } = failure;
+            let active_label = hotkey_label_for(platform, active_spec);
+            let message = match error {
+                HotkeyRebindError::Register(error) => {
+                    error.user_message(platform, &requested_label)
+                }
+                HotkeyRebindError::Save(error) => {
+                    format!("无法保存热键设置：{error}；已保留原热键 {active_label}")
+                }
+            };
             {
-                state.borrow_mut().hotkey_guard = Some(restored);
+                let mut state_ref = state.borrow_mut();
+                state_ref.hotkey_guard = active_guard;
+                state_ref.settings.hotkey = active_spec;
+                state_ref.hotkey_warning = Some(message.clone());
             }
-            view.set_settings_feedback(
-                &format!(
-                    "无法注册 {}（可能与其他软件冲突）：{error}",
-                    new_spec.label()
-                ),
-                true,
-            );
+            view.set_settings_feedback(&message, true);
             view.update_settings(build_settings_snapshot(&state.borrow()));
         }
     }
@@ -7794,10 +7958,11 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, accept_plugin_query_result, action_options_for,
-        action_options_for_panel, context_action_option, host_action_options_for,
-        paginated_action_options, push_clipboard_entry, search_history_rows, select_result_key,
-        should_close_action_overlay, tool_prefix_label,
+        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, HotkeyRebindError, accept_plugin_query_result,
+        action_options_for, action_options_for_panel, context_action_option,
+        host_action_options_for, hotkey_snapshot_for, paginated_action_options,
+        push_clipboard_entry, register_startup_hotkey, search_history_rows, select_result_key,
+        should_close_action_overlay, tool_prefix_label, transactional_rebind_hotkey,
     };
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::context_actions::{
@@ -7807,7 +7972,9 @@ mod tests {
         ContextActionPlatform, ContextActionTargetKind, PluginContextActionSpec, PluginPermissions,
     };
     use crate::search_history::SearchHistory;
+    use pipit_platform_windows::{HotkeyPlatform, HotkeyRegistrationError, HotkeySpec};
     use pipit_ui::{LauncherItem, UiAction};
+    use std::{cell::Cell, rc::Rc};
 
     fn result(action: Action, title: &str) -> SearchResult {
         SearchResult {
@@ -8515,5 +8682,257 @@ mod tests {
         assert_eq!(selected_key, Some(43));
         assert!(action_options.is_empty());
         assert!(action_panel.is_none());
+    }
+
+    struct FakeHotkeyGuard {
+        spec: HotkeySpec,
+        dropped: Rc<Cell<bool>>,
+    }
+
+    impl FakeHotkeyGuard {
+        fn new(spec: HotkeySpec) -> Self {
+            Self {
+                spec,
+                dropped: Rc::new(Cell::new(false)),
+            }
+        }
+    }
+
+    impl Drop for FakeHotkeyGuard {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+
+    #[test]
+    fn startup_hotkey_failure_does_not_try_a_fallback_or_rewrite_settings() {
+        let saved = HotkeySpec::parse("Alt+Space").unwrap();
+        let settings_hotkey = saved;
+        let attempts = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = Rc::clone(&attempts);
+        let result = register_startup_hotkey(saved, move |spec| -> Result<FakeHotkeyGuard, _> {
+            log.borrow_mut().push(spec.canonical());
+            Err(HotkeyRegistrationError::Conflict)
+        });
+        assert!(matches!(result, Err(HotkeyRegistrationError::Conflict)));
+        assert_eq!(attempts.borrow().as_slice(), ["Alt+Space"]);
+        assert_eq!(settings_hotkey, HotkeySpec::default_alt_space());
+    }
+
+    #[test]
+    fn transactional_rebind_keeps_old_guard_and_settings_when_register_fails() {
+        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
+        let new_spec = HotkeySpec::parse("Ctrl+Alt+Q").unwrap();
+        let old_guard = FakeHotkeyGuard::new(old_spec);
+        let old_dropped = Rc::clone(&old_guard.dropped);
+        let saves = Rc::new(Cell::new(0));
+        let save_counter = Rc::clone(&saves);
+        let result = transactional_rebind_hotkey(
+            old_spec,
+            Some(old_guard),
+            |guard| guard.spec,
+            new_spec,
+            |spec| {
+                assert_eq!(spec, new_spec);
+                assert!(!old_dropped.get());
+                Err(HotkeyRegistrationError::Conflict)
+            },
+            |_| {
+                save_counter.set(save_counter.get() + 1);
+                Ok(())
+            },
+        );
+        let failure = match result {
+            Ok(_) => panic!("registration must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.error,
+            HotkeyRebindError::Register(HotkeyRegistrationError::Conflict)
+        ));
+        assert_eq!(failure.spec, old_spec);
+        let guard = failure.guard.expect("old guard must remain active");
+        assert_eq!(guard.spec, old_spec);
+        assert!(!old_dropped.get());
+        assert_eq!(saves.get(), 0);
+    }
+
+    #[test]
+    fn transactional_rebind_keeps_old_guard_when_save_fails() {
+        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
+        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let old_guard = FakeHotkeyGuard::new(old_spec);
+        let old_dropped = Rc::clone(&old_guard.dropped);
+        let new_dropped = Rc::new(Cell::new(false));
+        let new_dropped_in_register = Rc::clone(&new_dropped);
+        let result = transactional_rebind_hotkey(
+            old_spec,
+            Some(old_guard),
+            |guard| guard.spec,
+            new_spec,
+            move |spec| {
+                Ok(FakeHotkeyGuard {
+                    spec,
+                    dropped: new_dropped_in_register,
+                })
+            },
+            |spec| {
+                assert_eq!(spec, new_spec);
+                assert!(!old_dropped.get());
+                Err("disk full".to_owned())
+            },
+        );
+        let failure = match result {
+            Ok(_) => panic!("saving must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.error,
+            HotkeyRebindError::Save(ref message) if message == "disk full"
+        ));
+        assert_eq!(failure.spec, old_spec);
+        let guard = failure.guard.expect("old guard must remain active");
+        assert_eq!(guard.spec, old_spec);
+        assert!(!old_dropped.get());
+        assert!(new_dropped.get());
+    }
+
+    #[test]
+    fn transactional_rebind_same_active_spec_is_idempotent() {
+        let spec = HotkeySpec::parse("Meta+Space").unwrap();
+        let guard = FakeHotkeyGuard::new(spec);
+        let dropped = Rc::clone(&guard.dropped);
+        let register_called = Rc::new(Cell::new(false));
+        let register_flag = Rc::clone(&register_called);
+        let save_called = Rc::new(Cell::new(false));
+        let save_flag = Rc::clone(&save_called);
+        let result = transactional_rebind_hotkey(
+            spec,
+            Some(guard),
+            |guard| guard.spec,
+            spec,
+            move |_| -> Result<FakeHotkeyGuard, _> {
+                register_flag.set(true);
+                Err(HotkeyRegistrationError::Conflict)
+            },
+            |_| {
+                save_flag.set(true);
+                Ok(())
+            },
+        );
+        let success = match result {
+            Ok(success) => success,
+            Err(_) => panic!("same active spec must succeed"),
+        };
+        assert!(!success.changed);
+        assert_eq!(success.spec, spec);
+        assert_eq!(success.guard.spec, spec);
+        assert!(!register_called.get());
+        assert!(!save_called.get());
+        assert!(!dropped.get());
+        drop(success.guard);
+        assert!(dropped.get());
+    }
+
+    #[test]
+    fn transactional_rebind_replaces_guard_only_after_save_succeeds() {
+        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
+        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let old_guard = FakeHotkeyGuard::new(old_spec);
+        let old_dropped = Rc::clone(&old_guard.dropped);
+        let old_dropped_for_register = Rc::clone(&old_dropped);
+        let new_dropped = Rc::new(Cell::new(false));
+        let new_dropped_in_register = Rc::clone(&new_dropped);
+        let result = transactional_rebind_hotkey(
+            old_spec,
+            Some(old_guard),
+            |guard| guard.spec,
+            new_spec,
+            move |spec| {
+                assert!(!old_dropped_for_register.get());
+                Ok(FakeHotkeyGuard {
+                    spec,
+                    dropped: new_dropped_in_register,
+                })
+            },
+            |spec| {
+                assert_eq!(spec, new_spec);
+                assert!(!old_dropped.get());
+                assert!(!new_dropped.get());
+                Ok(())
+            },
+        );
+        let success = match result {
+            Ok(success) => success,
+            Err(_) => panic!("valid rebind must succeed"),
+        };
+        assert!(success.changed);
+        assert_eq!(success.spec, new_spec);
+        assert_eq!(success.guard.spec, new_spec);
+        assert!(old_dropped.get());
+        assert!(!new_dropped.get());
+    }
+
+    #[test]
+    fn hotkey_snapshot_uses_platform_labels_presets_and_warning() {
+        let mac_spec = HotkeySpec::parse("Command+Space").unwrap();
+        let warning =
+            HotkeyRegistrationError::Conflict.user_message(HotkeyPlatform::MacOs, "Command+Space");
+        let mac = hotkey_snapshot_for(
+            HotkeyPlatform::MacOs,
+            mac_spec,
+            false,
+            Some(warning.as_str()),
+        );
+        assert_eq!(mac.canonical, "Meta+Space");
+        assert!(!mac.registered);
+        assert!(mac.status_text.contains("未注册"));
+        assert!(mac.warning.contains("Command+Space"));
+        assert!(mac.warning.contains("Spotlight"));
+        assert!(mac.warning.contains("系统设置 → 键盘 → 键盘快捷键 → 聚焦"));
+        let mac_presets: Vec<_> = mac
+            .presets
+            .iter()
+            .map(|preset| (preset.spec.as_str(), preset.label.as_str()))
+            .collect();
+        assert_eq!(
+            mac_presets,
+            [
+                ("Alt+Space", "Option+Space"),
+                ("Ctrl+Alt+Space", "Control+Option+Space"),
+                ("Alt+Q", "Option+Q"),
+                ("Ctrl+Alt+Q", "Control+Option+Q"),
+            ]
+        );
+        assert!(
+            mac.presets
+                .iter()
+                .all(|preset| !preset.label.contains("Win") && !preset.label.contains("Ctrl"))
+        );
+
+        let windows = hotkey_snapshot_for(
+            HotkeyPlatform::Windows,
+            HotkeySpec::default_alt_space(),
+            true,
+            None,
+        );
+        assert_eq!(windows.canonical, "Alt+Space");
+        assert!(windows.registered);
+        assert_eq!(windows.status_text, "当前已注册");
+        assert!(windows.warning.is_empty());
+        let windows_presets: Vec<_> = windows
+            .presets
+            .iter()
+            .map(|preset| (preset.spec.as_str(), preset.label.as_str()))
+            .collect();
+        assert_eq!(
+            windows_presets,
+            [
+                ("Alt+Space", "Alt+Space"),
+                ("Ctrl+Space", "Ctrl+Space"),
+                ("Ctrl+Alt+Space", "Ctrl+Alt+Space"),
+                ("Alt+Q", "Alt+Q"),
+            ]
+        );
     }
 }

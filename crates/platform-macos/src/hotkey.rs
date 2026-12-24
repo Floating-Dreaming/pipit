@@ -1,6 +1,9 @@
 //! Carbon delivers registered shortcuts through the Cocoa application event loop.
 //! Registration and guard destruction must both run on the main thread.
 use super::{HotkeyKey, HotkeySpec};
+use pipit_platform_api::hotkey::{
+    HotkeyPlatform, HotkeyRegistrationError, classify_macos_error, format_hotkey,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -133,17 +136,23 @@ impl Drop for GlobalHotkey {
     }
 }
 
-fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, String> {
+fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, HotkeyRegistrationError> {
     // SAFETY: pthread_main_np takes no arguments and can be called from any thread.
     if unsafe { pthread_main_np() } == 0 {
-        return Err("必须在主线程注册快捷键".into());
+        return Err(HotkeyRegistrationError::backend("必须在主线程注册快捷键"));
     }
-    let code = keycode(spec.key).ok_or("无效的快捷键")?;
-    let mods = (u32::from(spec.win) << 8)
+    if !spec.is_valid() {
+        return Err(HotkeyRegistrationError::Invalid);
+    }
+    let code = keycode(spec.key).ok_or(HotkeyRegistrationError::Invalid)?;
+    let mods = (u32::from(spec.meta) << 8)
         | (u32::from(spec.shift) << 9)
         | (u32::from(spec.alt) << 11)
         | (u32::from(spec.ctrl) << 12);
-    let id = NEXT.get().checked_add(1).ok_or("快捷键 ID 已耗尽")?;
+    let id = NEXT
+        .get()
+        .checked_add(1)
+        .ok_or_else(|| HotkeyRegistrationError::backend("快捷键 ID 已耗尽"))?;
     let mut handle = null_mut();
     // SAFETY: Install one process-lifetime handler with no borrowed context.
     // Carbon copies the event list and writes the registration handle on success.
@@ -156,7 +165,9 @@ fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, String> {
             };
             let status = InstallEventHandler(target, pressed, 1, &ty, null_mut(), null_mut());
             if status != 0 {
-                return Err(format!("InstallEventHandler: {status}"));
+                return Err(HotkeyRegistrationError::backend(format!(
+                    "InstallEventHandler: {status}"
+                )));
             }
         }
         NEXT.set(id);
@@ -172,7 +183,7 @@ fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, String> {
             &mut handle,
         );
         if status != 0 {
-            return Err(format!("RegisterEventHotKey: {status}"));
+            return Err(classify_macos_error(status));
         }
     }
     CALLBACKS.with(|map| map.borrow_mut().insert(id, callback));
@@ -180,22 +191,27 @@ fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, String> {
         handle,
         id,
         spec,
-        label: spec
-            .label()
-            .replace("Alt", "Option")
-            .replace("Win", "Command"),
+        label: format_hotkey(
+            HotkeyPlatform::MacOs,
+            spec.ctrl,
+            spec.alt,
+            spec.shift,
+            spec.meta,
+            &spec.key.label(),
+        ),
     })
 }
 
-pub fn register(callback: impl Fn() + Send + 'static) -> Result<GlobalHotkey, String> {
-    let callback: Callback = Rc::new(callback);
-    bind(HotkeySpec::default_alt_space(), callback.clone())
-        .or_else(|_| bind(HotkeySpec::fallback_ctrl_alt_space(), callback))
+pub fn register(
+    callback: impl Fn() + Send + 'static,
+) -> Result<GlobalHotkey, HotkeyRegistrationError> {
+    bind(HotkeySpec::default_alt_space(), Rc::new(callback))
 }
+
 pub fn register_spec(
     spec: HotkeySpec,
     callback: impl Fn() + Send + 'static,
-) -> Result<GlobalHotkey, String> {
+) -> Result<GlobalHotkey, HotkeyRegistrationError> {
     bind(spec, Rc::new(callback))
 }
 
@@ -209,7 +225,7 @@ type BindingResult = (GlobalHotkeySet, Vec<(String, String)>);
 pub fn register_bindings(
     bindings: Vec<(String, HotkeySpec)>,
     callback: impl Fn(&str) + Send + 'static,
-) -> Result<BindingResult, String> {
+) -> Result<BindingResult, HotkeyRegistrationError> {
     let callback = Rc::new(callback);
     let mut guards = Vec::new();
     let mut warnings = Vec::new();
@@ -218,11 +234,19 @@ pub fn register_bindings(
             warnings.push((name, "最多 16 个作用域快捷键".into()));
             continue;
         }
+        let label = format_hotkey(
+            HotkeyPlatform::MacOs,
+            spec.ctrl,
+            spec.alt,
+            spec.shift,
+            spec.meta,
+            &spec.key.label(),
+        );
         let id = name.clone();
         let cb = callback.clone();
         match bind(spec, Rc::new(move || cb(&id))) {
             Ok(guard) => guards.push(guard),
-            Err(e) => warnings.push((name, e)),
+            Err(error) => warnings.push((name, error.user_message(HotkeyPlatform::MacOs, &label))),
         }
     }
     Ok((GlobalHotkeySet(guards), warnings))

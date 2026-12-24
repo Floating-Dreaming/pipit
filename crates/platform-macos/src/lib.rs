@@ -75,6 +75,8 @@ pub use macos::{
 #[cfg(target_os = "macos")]
 pub use notify::show_notification;
 #[cfg(target_os = "macos")]
+pub use pipit_platform_api::hotkey::HotkeyRegistrationError;
+#[cfg(target_os = "macos")]
 pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};
 #[cfg(target_os = "macos")]
 pub use windows_shell::{

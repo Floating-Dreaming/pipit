@@ -645,7 +645,7 @@ pub fn parse(text: &str) -> AppSettings {
 pub fn serialize(settings: &AppSettings) -> String {
     let mut lines = vec![
         "# Pipit settings (key=value)".to_owned(),
-        format!("hotkey={}", settings.hotkey.label()),
+        format!("hotkey={}", settings.hotkey.canonical()),
         format!("ui.display_mode={}", settings.display_mode.as_str()),
         format!("appearance.color_mode={}", settings.color_mode.as_str()),
         format!("appearance.liquid_glass={}", settings.liquid_glass),
@@ -808,7 +808,7 @@ pub fn serialize(settings: &AppSettings) -> String {
     for key in hotkey_keys.into_iter().take(MAX_SCOPE_HOTKEYS) {
         lines.push(format!(
             "scope_hotkey.{key}={}",
-            settings.scope_hotkeys[key].label()
+            settings.scope_hotkeys[key].canonical()
         ));
     }
     let mut kw_keys: Vec<&String> = settings.scope_keyword_overrides.keys().collect();
@@ -913,6 +913,38 @@ mod tests {
         let encoded = serialize(&settings);
         let decoded = parse(&encoded);
         assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn hotkey_settings_read_platform_aliases_and_persist_canonical_tokens() {
+        let parsed = parse(
+            "hotkey=Option+Space\nscope_hotkey.files=Control+Shift+P\nscope_hotkey.apps=Win+Q\nscope_hotkey.content=Command+Shift+F\n",
+        );
+        assert_eq!(parsed.hotkey, HotkeySpec::parse("Alt+Space").unwrap());
+        assert_eq!(
+            parsed.scope_hotkeys["files"],
+            HotkeySpec::parse("Ctrl+Shift+P").unwrap()
+        );
+        assert_eq!(
+            parsed.scope_hotkeys["apps"],
+            HotkeySpec::parse("Meta+Q").unwrap()
+        );
+        assert_eq!(
+            parsed.scope_hotkeys["content"],
+            HotkeySpec::parse("Meta+Shift+F").unwrap()
+        );
+
+        let encoded = serialize(&parsed);
+        assert!(encoded.contains("hotkey=Alt+Space\n"));
+        assert!(encoded.contains("scope_hotkey.content=Shift+Meta+F\n"));
+        assert!(encoded.contains("scope_hotkey.files=Ctrl+Shift+P\n"));
+        assert!(encoded.contains("scope_hotkey.apps=Meta+Q\n"));
+        assert!(
+            !encoded.contains("Command+")
+                && !encoded.contains("Option+")
+                && !encoded.contains("Win+")
+        );
+        assert_eq!(parse(&encoded), parsed);
     }
 
     #[test]
