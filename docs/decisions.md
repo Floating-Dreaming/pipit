@@ -2,7 +2,7 @@
 
 ## ADR-0038：首方插件随应用打包、可信发现与启动同步
 
-**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，Windows 与 macOS clean runner 实际执行首方包打包/隔离验证及首次同步、停用持久化与安装器/资源布局验证）。单元测试、Windows 本机脚本与工作流配置通过，clean runner CI 已实跑通过；真实 macOS 上的首启同步、插件中心交互/视觉与 UI 人工验收仍待 Mac 真机完成；macOS 包仍为 ad hoc 临时签名、未公证。
+**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，Windows clean runner 的 `install.ps1` 安装器布局验证，Windows/macOS clean runner 的首方包打包/隔离、首次同步与停用持久化验证，以及 macOS clean runner 的 `.app` 资源布局验证均已实际执行通过）。单元测试、Windows 本机脚本与工作流配置通过，clean runner CI 已实跑通过；真实 macOS 上的首启同步、插件中心交互/视觉与 UI 人工验收仍待 Mac 真机完成；macOS 包仍为 ad hoc 临时签名、未公证。
 
 **背景：** 四个首方插件（`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`）已随 ZIP 附带在 `plugin-packages/` 或 `Pipit.app/Contents/Resources/plugin-packages/`，但运行时只扫描用户 `installed-plugins/`，安装后仍需手工 `pipit plugin install`。同时旧 `install_package_file()` 会清掉 `state.conf` 的 disabled 状态，原生 worker 物化会提前删除旧 worker，且没有原子替换、失败回滚或孤儿 worker 回收；插件中心也无法区分随附首方与用户插件，卸载操作可能删除随附模块。
 
@@ -18,11 +18,11 @@
 
 **验证：** `pipit-platform-api::paths` 覆盖 Windows exe 同目录、macOS `.app/Contents/MacOS` → `Contents/Resources/plugin-packages`、裸 macOS exe 无结果；`bundled_plugins` 覆盖数值点分版本比较、坏包/未知 ID/文件名不符/错误目标/非普通条目跳过且不删除、空/低/等/高/损坏本地包状态矩阵、disabled 保留、worker 旧文件物化期保活与提交后清理、失败回滚与重试、孤儿 worker 回收、单包失败隔离、`author=Pipit` 不授予 bundled、高本地版本仍 bundled、bundled 卸载拒绝与用户插件卸载；launcher CLI 测试覆盖同步触发边界、`plugin list` 的 `source=` 末列、disable/enable 持久化、bundled uninstall 错误、显式安装 bundled 仅接受更高版本并保留 disabled、普通用户插件重装保留 disabled；协议/UI 快照测试覆盖 `bundled` 字段传递与 `bundled_warning` 展示。Windows 本机通过首方打包/验证脚本与隔离安装/首次同步烟测（具体结果见 `docs/status.md`）。
 
-**影响：** 用户从完整安装包/安装脚本/完整 ZIP 启动后无需手工安装即可直接看到四个首方插件；停用状态跨升级/重启保留，高版本不降级，同版本不反复覆盖。插件中心 UI 能明确区分随附首方，但真实 macOS 上的首启同步、`.app` 资源路径、插件中心徽标/按钮与失败提示的视觉与人工交互仍须在 Mac 主机人工验收；Windows/macOS clean runner 上的 `install.ps1`、首次同步、停用持久化与安装器/资源布局验证已由最终 `v0.6.2` 工作流实际执行通过。该变更不涉及插件包格式或协议版本，已纳入并随 `v0.6.2` 正式发布（2026-12-24）。
+**影响：** 用户从完整安装包/安装脚本/完整 ZIP 启动后无需手工安装即可直接看到四个首方插件；停用状态跨升级/重启保留，高版本不降级，同版本不反复覆盖。插件中心 UI 能明确区分随附首方，但真实 macOS 上的首启同步、`.app` 资源路径、插件中心徽标/按钮与失败提示的视觉与人工交互仍须在 Mac 主机人工验收；Windows clean runner 的 `install.ps1` 安装器布局验证，Windows/macOS clean runner 的首次同步与停用持久化验证，以及 macOS clean runner 的 `.app` 资源布局验证已由最终 `v0.6.2` 工作流实际执行通过。该变更不涉及插件包格式或协议版本，已纳入并随 `v0.6.2` 正式发布（2026-12-24）。
 
 ## ADR-0037：平台中立热键语义与事务式注册
 
-**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，macOS clean runner 全量 518 项测试实测通过，含路径测试）。协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过；真实 Mac 上的 Carbon 注册、Spotlight 冲突提示与设置页交互仍待 Mac 真机人工验收；macOS 包仍为 ad hoc 临时签名、未公证。
+**状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，macOS clean runner `cargo test --workspace --locked` 508 passed / 0 failed（平台门控后的全部适用 workspace 测试），含 `paths::tests::bundled_plugins_are_resolved_only_from_the_host_executable_layout` 实测通过）。协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过；真实 Mac 上的 Carbon 注册、Spotlight 冲突提示与设置页交互仍待 Mac 真机人工验收；macOS 包仍为 ad hoc 临时签名、未公证。
 
 **背景：** 原 `HotkeySpec` 使用 `win` 位且 `label()` 固定输出 `Win`/`Alt`；macOS 设置页仍显示 `Win`，录制器把 `meta` 拼成 `Win+`，仅 `GlobalHotkey::shortcut()` 做字符串替换。启动与 macOS/Windows 注册层还会在默认键失败时自动改试 `Ctrl+Alt+Space`，导致 macOS 上无法准确设置 `Command+Space`、冲突后热键被静默改写为 `Ctrl` 组合，且失败原因未进入设置页状态。
 
