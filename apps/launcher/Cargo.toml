@@ -23,7 +23,12 @@ pipit-processes = { path = "../../crates/processes" }
 pipit-protocol = { path = "../../crates/protocol" }
 pipit-system-settings = { path = "../../crates/system-settings" }
 pipit-ui = { path = "../../crates/ui" }
-slint.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+slint = { workspace = true, features = ["renderer-skia"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+slint = { workspace = true, features = ["renderer-software"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

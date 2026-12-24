@@ -33,7 +33,6 @@ publish = false
 slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "backend-winit",
-    "renderer-software",
     "compat-1-2",
     "raw-window-handle-06",
     "system-tray",

@@ -1855,9 +1855,13 @@ fn refresh_action_rows(ui: &LauncherUi, state: &LauncherState) {
 }
 
 fn select_backend() -> Result<(), slint::PlatformError> {
+    #[cfg(target_os = "macos")]
+    let renderer_name = "skia";
+    #[cfg(not(target_os = "macos"))]
+    let renderer_name = "software";
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("software".into());
+        .renderer_name(renderer_name.into());
 
     #[cfg(windows)]
     let selector = {
