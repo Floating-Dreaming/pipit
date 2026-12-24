@@ -225,6 +225,8 @@ mod tests {
 
     #[test]
     fn bundled_plugins_are_resolved_only_from_the_host_executable_layout() {
+        // Backslashes are path separators only under Windows `Path` semantics.
+        #[cfg(windows)]
         assert_eq!(
             bundled_plugin_packages_dir(
                 HostOs::Windows,
