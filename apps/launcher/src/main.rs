@@ -3,6 +3,7 @@
 extern crate pipit_platform as pipit_platform_windows;
 
 mod benchmark;
+mod bundled_plugins;
 mod cli;
 mod commands;
 mod content_search;
@@ -125,6 +126,7 @@ struct AppState {
     runtime_error: Option<String>,
     active_page: Option<ActivePage>,
     installed_plugins: Vec<plugin_packages::InstalledPlugin>,
+    bundled_warning: Option<String>,
     plugin_settings_cache: plugin_packages::PluginSettingsCache,
     plugin_runtime: plugin_runtime::PluginRuntimeManager,
     plugin_service: plugin_runtime::PluginServiceHandle,
@@ -356,6 +358,16 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         LauncherWindow::new_product()?
     };
+    let bundled_warning = if demo_mode {
+        None
+    } else {
+        let report = bundled_plugins::sync_bundled_plugins();
+        let warning = report.warning_message();
+        if let Some(warning) = &warning {
+            eprintln!("pipit: {warning}");
+        }
+        warning
+    };
     let installed_plugins = if demo_mode {
         Vec::new()
     } else {
@@ -517,6 +529,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         runtime_error: None,
         active_page: None,
         installed_plugins,
+        bundled_warning,
         plugin_settings_cache,
         plugin_runtime,
         plugin_service,
@@ -2446,7 +2459,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     view.set_settings_feedback("请输入 .pipitpkg 插件包文件路径", true);
                     return;
                 }
-                match plugin_packages::install_package_file(std::path::Path::new(trimmed)) {
+                match bundled_plugins::install_package_for_current_profile(std::path::Path::new(
+                    trimmed,
+                )) {
                     Ok(pkg) => {
                         reload_installed_plugins(&view, state);
                         sync_tray_items(&view, state);
@@ -2502,7 +2517,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         }
         UiEvent::SettingsUninstallThirdPartyPlugin(id) => {
             if let Some(view) = weak_view.upgrade() {
-                match plugin_packages::uninstall_package(&id) {
+                match bundled_plugins::uninstall_plugin_for_current_profile(&id) {
                     Ok(()) => {
                         {
                             let mut state_ref = state.borrow_mut();
@@ -7293,6 +7308,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         .into_iter()
         .map(|installed| {
             let (icon_kind, icon_text, accent) = plugin_packages::plugin_visual(&installed.package);
+            let bundled = installed.bundled;
             let pkg = installed.package;
             let saved = state
                 .plugin_settings_cache
@@ -7377,6 +7393,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 pages_summary,
                 has_theme: pkg.theme.is_some(),
                 enabled: installed.enabled,
+                bundled,
                 icon_kind,
                 icon_text,
                 accent,
@@ -7500,10 +7517,68 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             state.hotkey_guard.is_some(),
             state.hotkey_warning.as_deref(),
         ),
+        bundled_warning: state.bundled_warning.clone().unwrap_or_default(),
+    }
+}
+
+fn plugin_subcommand_triggers_sync(subcmd: &PluginSubcommand) -> bool {
+    !matches!(
+        subcmd,
+        PluginSubcommand::Validate(_)
+            | PluginSubcommand::Pack { .. }
+            | PluginSubcommand::Init { .. }
+    )
+}
+
+fn format_plugin_list_entry(item: &plugin_packages::InstalledPlugin) -> String {
+    let status = if item.enabled { "enabled" } else { "disabled" };
+    let source = if item.bundled { "bundled" } else { "user" };
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{} commands\tsource={}",
+        item.package.id,
+        item.package.version,
+        status,
+        item.package.kind.label(),
+        item.package.runtime.label(),
+        item.package.commands.len(),
+        source
+    )
+}
+
+fn warn_bundled_sync(report: &bundled_plugins::BundledSyncReport) {
+    if let Some(warning) = report.warning_message() {
+        eprintln!("pipit: {warning}");
     }
 }
 
 fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
+    let bundled_dir = pipit_platform_windows::bundled_plugin_packages_dir();
+    let installed_dir = plugin_packages::installed_plugins_dir()
+        .ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
+    let worker_dir = plugin_packages::plugin_worker_dir()
+        .ok_or_else(|| "找不到 Pipit 插件 worker 目录".to_owned())?;
+    let data_dir = pipit_platform_windows::paths::current().map(|paths| paths.plugin_data_dir());
+    run_plugin_cli_with_paths(
+        subcmd,
+        bundled_dir.as_deref(),
+        &installed_dir,
+        &worker_dir,
+        data_dir.as_deref(),
+    )
+}
+
+fn run_plugin_cli_with_paths(
+    subcmd: PluginSubcommand,
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    if plugin_subcommand_triggers_sync(&subcmd) {
+        let report =
+            bundled_plugins::sync_bundled_plugins_in(bundled_dir, installed_dir, worker_dir);
+        warn_bundled_sync(&report);
+    }
     match subcmd {
         PluginSubcommand::Validate(path) => {
             let (pkg, _) = plugin_packages::validate_package_file(&path)?;
@@ -7520,7 +7595,13 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
             Ok(())
         }
         PluginSubcommand::Install(path) => {
-            let pkg = plugin_packages::install_package_file(&path)?;
+            let bundled_ids = bundled_plugins::trusted_bundled_ids_in(bundled_dir);
+            let pkg = bundled_plugins::install_package_with_bundled_policy(
+                &path,
+                installed_dir,
+                worker_dir,
+                &bundled_ids,
+            )?;
             println!(
                 "INSTALLED {} ({} v{}, {} commands)",
                 pkg.id,
@@ -7551,22 +7632,17 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
             Ok(())
         }
         PluginSubcommand::List => {
-            let installed = plugin_packages::load_installed();
+            let installed = bundled_plugins::load_installed_with_bundled_dir(
+                bundled_dir,
+                installed_dir,
+                worker_dir,
+            );
             if installed.is_empty() {
-                println!("No third-party plugins installed.");
+                println!("No plugins installed.");
                 return Ok(());
             }
             for item in installed {
-                let status = if item.enabled { "enabled" } else { "disabled" };
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{} commands",
-                    item.package.id,
-                    item.package.version,
-                    status,
-                    item.package.kind.label(),
-                    item.package.runtime.label(),
-                    item.package.commands.len()
-                );
+                println!("{}", format_plugin_list_entry(&item));
             }
             Ok(())
         }
@@ -7576,10 +7652,14 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
             query,
             limit,
         } => {
-            let plugin = plugin_packages::load_installed()
-                .into_iter()
-                .find(|item| item.enabled && item.package.id == id)
-                .ok_or_else(|| format!("enabled plugin `{id}` is not installed"))?;
+            let plugin = bundled_plugins::load_installed_with_bundled_dir(
+                bundled_dir,
+                installed_dir,
+                worker_dir,
+            )
+            .into_iter()
+            .find(|item| item.enabled && item.package.id == id)
+            .ok_or_else(|| format!("enabled plugin `{id}` is not installed"))?;
             let items = plugin_runtime::smoke_query(&plugin, &scope, &query, limit)?;
             println!("QUERIED {id} scope={scope} count={}", items.len());
             for item in items {
@@ -7591,17 +7671,24 @@ fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
             Ok(())
         }
         PluginSubcommand::Enable(id) => {
-            plugin_packages::set_plugin_enabled(&id, true)?;
+            plugin_packages::set_plugin_enabled_in(installed_dir, &id, true)?;
             println!("ENABLED {id}");
             Ok(())
         }
         PluginSubcommand::Disable(id) => {
-            plugin_packages::set_plugin_enabled(&id, false)?;
+            plugin_packages::set_plugin_enabled_in(installed_dir, &id, false)?;
             println!("DISABLED {id}");
             Ok(())
         }
         PluginSubcommand::Uninstall(id) => {
-            plugin_packages::uninstall_package(&id)?;
+            let bundled_ids = bundled_plugins::trusted_bundled_ids_in(bundled_dir);
+            bundled_plugins::uninstall_plugin_with_bundled_policy(
+                &id,
+                installed_dir,
+                worker_dir,
+                data_dir,
+                &bundled_ids,
+            )?;
             println!("UNINSTALLED {id}");
             Ok(())
         }
@@ -8207,12 +8294,14 @@ mod tests {
         ActionKind, CONTEXT_ACTION_STALE_MESSAGE, HotkeyRebindError, ScopeHotkeyEdit,
         ScopeHotkeyEditError, accept_plugin_query_result, action_options_for,
         action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
-        host_action_options_for, hotkey_snapshot_for, paginated_action_options,
-        push_clipboard_entry, register_startup_hotkey, scope_hotkey_conflicts_with_main,
+        format_plugin_list_entry, host_action_options_for, hotkey_snapshot_for,
+        paginated_action_options, plugin_subcommand_triggers_sync, push_clipboard_entry,
+        register_startup_hotkey, run_plugin_cli_with_paths, scope_hotkey_conflicts_with_main,
         scope_hotkey_edit_feedback, scope_hotkey_failure_feedback, search_history_rows,
         select_result_key, should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
         transactional_rebind_hotkey,
     };
+    use crate::cli::PluginSubcommand;
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::context_actions::{
         ContextActionChoice, ContextActionSnapshot, HostContextKind, HostContextTarget,
@@ -9583,5 +9672,311 @@ mod tests {
         );
         assert_eq!(backend.active.len(), 1);
         assert_eq!(backend.dropped, 0);
+    }
+
+    fn cli_temp_root(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("pipit-cli-{label}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn cli_package_bytes(id: &str, version: &str) -> Vec<u8> {
+        let manifest = format!(
+            "PIPIT-PLUGIN-V3\n[plugin]\nid = {id}\nname = {id}\nversion = {version}\nauthor = Pipit\nruntime = declarative\n\n[command.run]\ntitle = Run\nkeywords = run\naction = copy_text\nvalue = ok\n"
+        );
+        crate::plugin_packages::create_stored_zip(&[("manifest.pipit", manifest.as_bytes())])
+    }
+
+    fn cli_write_package(
+        dir: &std::path::Path,
+        name: &str,
+        id: &str,
+        version: &str,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{name}.pipitpkg"));
+        std::fs::write(&path, cli_package_bytes(id, version)).unwrap();
+        path
+    }
+
+    #[test]
+    fn plugin_cli_syncs_bundled_plugins_and_enforces_policies() {
+        let root = cli_temp_root("bundled");
+        let bundled = root.join("bundled");
+        let installed = root.join("installed");
+        let workers = root.join("workers");
+        let data = root.join("data");
+        let id = "com.pipit.agent-sessions";
+        let bundled_path = cli_write_package(&bundled, id, id, "1.0.0");
+
+        assert!(!plugin_subcommand_triggers_sync(
+            &PluginSubcommand::Validate(bundled_path.clone())
+        ));
+        let pack_dir = root.join("pack-dir");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        assert!(!plugin_subcommand_triggers_sync(&PluginSubcommand::Pack {
+            dir: pack_dir,
+            out: None,
+        }));
+        assert!(!plugin_subcommand_triggers_sync(&PluginSubcommand::Init {
+            dir: root.join("init-dir"),
+            wasm: false,
+        }));
+        assert!(plugin_subcommand_triggers_sync(&PluginSubcommand::List));
+        assert!(plugin_subcommand_triggers_sync(&PluginSubcommand::Smoke {
+            id: id.to_owned(),
+            scope: "agent-sessions".to_owned(),
+            query: String::new(),
+            limit: 5,
+        }));
+        assert!(plugin_subcommand_triggers_sync(&PluginSubcommand::Enable(
+            id.to_owned()
+        )));
+        assert!(plugin_subcommand_triggers_sync(&PluginSubcommand::Disable(
+            id.to_owned()
+        )));
+        assert!(plugin_subcommand_triggers_sync(&PluginSubcommand::Install(
+            bundled_path.clone()
+        )));
+        assert!(plugin_subcommand_triggers_sync(
+            &PluginSubcommand::Uninstall(id.to_owned())
+        ));
+
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Validate(bundled_path),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        assert!(!installed.exists(), "validate must not trigger sync");
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Init {
+                dir: root.join("init-dir"),
+                wasm: false,
+            },
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        assert!(!installed.exists(), "init must not trigger sync");
+
+        run_plugin_cli_with_paths(
+            PluginSubcommand::List,
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        let installed_file = installed.join(format!("{id}.pipitpkg"));
+        assert!(installed_file.exists());
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].enabled);
+        assert!(loaded[0].bundled);
+        let list_line = format_plugin_list_entry(&loaded[0]);
+        assert!(list_line.ends_with("\tsource=bundled"));
+        assert!(list_line.contains("\t1.0.0\tenabled\t"));
+
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Disable(id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        let disabled = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        assert!(!disabled[0].enabled);
+        assert!(disabled[0].bundled);
+        run_plugin_cli_with_paths(
+            PluginSubcommand::List,
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        assert!(
+            !crate::bundled_plugins::load_installed_with_bundled_dir(
+                Some(&bundled),
+                &installed,
+                &workers
+            )[0]
+            .enabled
+        );
+        assert!(
+            std::fs::read_to_string(installed.join("state.conf"))
+                .unwrap()
+                .contains("com.pipit.agent-sessions=disabled")
+        );
+
+        let worker_count = std::fs::read_dir(&workers)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        let error = run_plugin_cli_with_paths(
+            PluginSubcommand::Uninstall(id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap_err();
+        assert!(error.contains("不能卸载"));
+        assert!(installed_file.exists());
+        assert_eq!(
+            std::fs::read_dir(&workers)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            worker_count
+        );
+        let error = run_plugin_cli_with_paths(
+            PluginSubcommand::Smoke {
+                id: id.to_owned(),
+                scope: "agent-sessions".to_owned(),
+                query: String::new(),
+                limit: 5,
+            },
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap_err();
+        assert!(error.contains("enabled plugin"));
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Enable(id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        assert!(
+            crate::bundled_plugins::load_installed_with_bundled_dir(
+                Some(&bundled),
+                &installed,
+                &workers
+            )[0]
+            .enabled
+        );
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Disable(id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+
+        let higher = cli_write_package(&root, "higher", id, "2.0.0");
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Install(higher),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        let updated = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        assert_eq!(updated[0].package.version, "2.0.0");
+        assert!(updated[0].bundled);
+        assert!(
+            !updated[0].enabled,
+            "explicit bundled update keeps disabled state"
+        );
+        for (name, version) in [("low", "1.0.0"), ("equal", "2.0.0")] {
+            let candidate = cli_write_package(&root, name, id, version);
+            let error = run_plugin_cli_with_paths(
+                PluginSubcommand::Install(candidate),
+                Some(&bundled),
+                &installed,
+                &workers,
+                Some(&data),
+            )
+            .unwrap_err();
+            assert!(error.contains("拒绝安装随附插件"), "{error}");
+            assert_eq!(
+                crate::bundled_plugins::load_installed_with_bundled_dir(
+                    Some(&bundled),
+                    &installed,
+                    &workers
+                )[0]
+                .package
+                .version,
+                "2.0.0"
+            );
+        }
+
+        let user_id = "com.example.user";
+        let user_package = cli_write_package(&root, "user", user_id, "1.0.0");
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Install(user_package.clone()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Disable(user_id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Install(user_package),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        let user = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == user_id)
+            .expect("user plugin");
+        assert!(!user.bundled);
+        assert!(!user.enabled, "reinstall preserves disabled state");
+        assert!(format_plugin_list_entry(user).ends_with("\tsource=user"));
+        run_plugin_cli_with_paths(
+            PluginSubcommand::Uninstall(user_id.to_owned()),
+            Some(&bundled),
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
+        assert!(!installed.join(format!("{user_id}.pipitpkg")).exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

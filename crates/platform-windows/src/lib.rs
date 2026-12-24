@@ -939,6 +939,70 @@ pub fn make_executable(_path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+pub fn atomic_replace_file(
+    replacement: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+            REPLACEFILE_IGNORE_MERGE_ERRORS, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
+        },
+    };
+
+    let wide = |path: &std::path::Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let replacement_wide = wide(replacement);
+    let target_wide = wide(target);
+    if std::fs::symlink_metadata(target).is_ok() {
+        // SAFETY: Both paths are live NUL-terminated UTF-16 buffers for the call.
+        let replaced = unsafe {
+            ReplaceFileW(
+                target_wide.as_ptr(),
+                replacement_wide.as_ptr(),
+                ptr::null(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_WRITE_THROUGH,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if replaced != 0 {
+            return Ok(());
+        }
+    }
+    // SAFETY: Both paths are live NUL-terminated UTF-16 buffers for the call.
+    let moved = unsafe {
+        MoveFileExW(
+            replacement_wide.as_ptr(),
+            target_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved != 0 {
+        Ok(())
+    } else {
+        // SAFETY: Called immediately after the failed Win32 operation.
+        Err(format!("atomic replace failed: Win32 error {}", unsafe {
+            GetLastError()
+        }))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn atomic_replace_file(
+    _replacement: &std::path::Path,
+    _target: &std::path::Path,
+) -> Result<(), String> {
+    Err("atomic replace is only available on Windows".to_owned())
+}
+
+#[cfg(windows)]
 pub use windows::{
     GlobalHotkey, GlobalHotkeySet, activate_window, configure_frameless_window, pick_pipitpkg_file,
     pick_text_file, register, register_bindings, register_spec, shell_open,

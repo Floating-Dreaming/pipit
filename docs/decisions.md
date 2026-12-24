@@ -1,5 +1,25 @@
 # 架构决策记录
 
+## ADR-0038：首方插件随应用打包、可信发现与启动同步
+
+**状态：** 已实现（2026-12-24，待真实 macOS 首启/插件中心交互与 Windows 安装器在干净 runner 上验收）；单元测试、Windows 本机脚本与工作流配置通过，真实 macOS 运行与 UI 人工验收仍待执行。
+
+**背景：** 四个首方插件（`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`）已随 ZIP 附带在 `plugin-packages/` 或 `Pipit.app/Contents/Resources/plugin-packages/`，但运行时只扫描用户 `installed-plugins/`，安装后仍需手工 `pipit plugin install`。同时旧 `install_package_file()` 会清掉 `state.conf` 的 disabled 状态，原生 worker 物化会提前删除旧 worker，且没有原子替换、失败回滚或孤儿 worker 回收；插件中心也无法区分随附首方与用户插件，卸载操作可能删除随附模块。
+
+**决定：**
+
+- **固定发现路径与可信目录。** `pipit-platform-api` 的纯函数 `bundled_plugin_packages_dir(HostOs, exe)` 是唯一发现入口：Windows 为 `<pipit.exe 目录>\plugin-packages`；macOS 仅当可执行文件严格位于 `.../<名称>.app/Contents/MacOS/<exe>` 时解析为 `.../<名称>.app/Contents/Resources/plugin-packages`，裸 `target/release/pipit`、`dist/pipit` 或任意其他路径返回 `None`。不扫描 CWD、PATH、环境变量或候选目录；目录不存在视为正常空结果。只读取直接子条目、最多 8 个；仅接受普通文件、非符号链接、`.pipitpkg` 扩展名、文件名 stem 等于包 ID、且包 ID 属于上述四个固定首方 ID 的包；必须通过 archive/manifest/当前 `NativeTarget` 匹配校验。未知 ID、文件名不符、重复 ID、坏包、非当前目标三元组、符号链接/非普通文件均跳过并写入报告，不删除未知文件，不在宿主内执行不可信包。
+- **可信 `bundled` 身份。** `InstalledPlugin.bundled` 仅由“当前应用随附目录中通过校验的首方包 ID 集合”计算，非持久化；不依赖清单 `author = Pipit` 或配置。用户目录已有更高版本时仍标记 bundled；无随附目录的便携/开发 exe 下所有插件 `bundled = false`；用户手工安装同 ID 包不会变成 bundled，除非当前随附目录确实提供该可信 ID。`SettingsInstalledPluginItem`、`SettingsInstalledPluginRow` 与 Slint 行同步 `bundled` 字段；插件中心列表显示“随附首方”徽标（用户插件仍为“第三方”）、详情显示“随应用提供，可停用，不随用户卸载”，且 bundled 插件不显示卸载按钮。宿主 handler 与 CLI 卸载入口同样拒绝 bundled（返回可见错误，不删除包、worker、state、设置或数据）；无随附目录的裸 exe 与普通用户插件卸载语义不变。
+- **启动/CLI 自动同步与状态规则。** GUI 正常启动在 `load_installed()` / catalog / plugin runtime 初始化前同步一次；CLI 的 `list`、`smoke`、`enable`、`disable`、`install`、`uninstall` 在动作前同步，`validate`、`pack`、`init` 不触发同步。按固定首方 ID 处理：无同 ID 包或已有文件无法解析时安装随附包；已有有效版本低于随附版本时升级；版本相等即使字节/摘要不同也保留现有包；已有更高版本保留用户版本；版本号仅接受数值点分比较（`0.10.0 > 0.9.0`），无法识别时因不能证明更新而保留现有有效包。`state.conf` 的 disabled 集合在安装/升级/显式安装中永久保留（只有用户显式 `enable` 清除 disabled）；新装未列 disabled 默认 enabled。同步不调用会清 disabled 的旧 `install_package_file()` 语义；`install_package_file_in`/CLI 显式安装遵守同一状态保留规则。
+- **逐插件事务与 worker 安全。** 每个首方包独立处理，单包失败不阻塞其他包或主程序启动，返回有界报告（`installed`/`upgraded`/`kept`/`failed`，失败项含 ID 与裁剪错误）。原生包先在不删除旧包/旧 worker 的前提下物化新 `plugin-workers/<id>.<digest>[.exe]`；随后将包字节写入安装目录同文件系统临时文件并 `flush/sync_all`，再原子替换目标（Windows `ReplaceFileW` 回退 `MoveFileExW`，macOS 同目录 `rename`；目标不存在时同样安全 rename）；只有包提交成功后才清理该 ID 的旧内容寻址 worker。失败时清理新临时文件与新创建的 worker，旧包与旧 worker 保持可用；崩溃遗留的孤儿 worker 在后续加载/同步阶段按当前包引用摘要回收，清理仅针对该 ID，不影响其他插件。
+- **CLI 与 UI 可观测性。** `plugin list` 保留原列顺序，在末列追加 `source=bundled|user`；空列表输出 `No plugins installed.`。`plugin list/smoke/enable/disable/uninstall` 先同步并把同步失败警告写到 stderr 后继续列出/处理其他插件。`plugin uninstall <id>` 对可信随附插件返回非零错误且不删除任何文件；`plugin install <PATH>` 若目标 ID 属于当前可信随附目录，仅接受严格高于当前已安装版本，低于/等于或无法比较时返回非零错误，更新成功仍为 bundled 且保留 disabled。插件中心通过 `SettingsSnapshot.bundled_warning` 非阻塞提示同步失败；宿主 GUI 的插件安装/卸载 handler 也复用同一 bundled 策略。
+- **打包、安装与工作流。** `scripts/validate-first-party-plugins.ps1` 增加 `-PackOnly` 作为 Windows 首方包唯一打包入口（共享首方列表/构建/pack 逻辑）；`tools/install.ps1` 调用它并在安装目录创建 `plugin-packages/` 复制四个 `.pipitpkg`，`-SkipBuild` 缺少现成 release exe 或四个包时给出明确错误。`tools/build-macos.sh` 保留并在签名验证后检查 `Pipit.app/Contents/Resources/plugin-packages/` 四包。`release.yml` 增加隔离 `LOCALAPPDATA`/`APPDATA` 下 `dist\pipit.exe` 首次 `plugin list`（不执行 install）、disable 持久化与 `tools/install.ps1 -SkipBuild -NoLaunch -NoStartWithWindows` 安装后四包布局/首次同步验证；`macos-package.yml` 增加隔离 HOME 下 `.app` 首次同步、disable 持久化与裸 `dist/pipit` 不使用随附目录的验证。裸 exe 首方验证脚本（ps1/sh）继续 pack/validate/install/list/smoke/uninstall，检查 `source=user` 且卸载可用。
+- **约束不变。** 不修改 `.pipitpkg` 格式、插件协议/SDK/RPC/权限/沙箱/worker 协议、版本号、发布说明、tag/Release 或远程；不新增第三方依赖；不联网更新、不修改 macOS 系统设置、不内嵌包进 exe、不承诺 macOS 公证/Developer ID 签名。
+
+**验证：** `pipit-platform-api::paths` 覆盖 Windows exe 同目录、macOS `.app/Contents/MacOS` → `Contents/Resources/plugin-packages`、裸 macOS exe 无结果；`bundled_plugins` 覆盖数值点分版本比较、坏包/未知 ID/文件名不符/错误目标/非普通条目跳过且不删除、空/低/等/高/损坏本地包状态矩阵、disabled 保留、worker 旧文件物化期保活与提交后清理、失败回滚与重试、孤儿 worker 回收、单包失败隔离、`author=Pipit` 不授予 bundled、高本地版本仍 bundled、bundled 卸载拒绝与用户插件卸载；launcher CLI 测试覆盖同步触发边界、`plugin list` 的 `source=` 末列、disable/enable 持久化、bundled uninstall 错误、显式安装 bundled 仅接受更高版本并保留 disabled、普通用户插件重装保留 disabled；协议/UI 快照测试覆盖 `bundled` 字段传递与 `bundled_warning` 展示。Windows 本机通过首方打包/验证脚本与隔离安装/首次同步烟测（具体结果见 `docs/status.md`）。
+
+**影响：** 用户从完整安装包/安装脚本/完整 ZIP 启动后无需手工安装即可直接看到四个首方插件；停用状态跨升级/重启保留，高版本不降级，同版本不反复覆盖。插件中心 UI 能明确区分随附首方，但真实 macOS 上的首启同步、`.app` 资源路径、插件中心徽标/按钮与 fail 提示仍须在 Mac 主机/runner 人工验收；Windows 干净 runner 上的 `install.ps1` 与首次同步验证须由 CI 实际运行确认。该变更不涉及插件包格式或协议版本，也不表示新的版本发布。
+
 ## ADR-0037：平台中立热键语义与事务式注册
 
 **状态：** 已实现（2026-12-24，待 macOS 真机人工验收）；协议/平台/宿主/UI 单元测试、Windows 工作区门禁与 `aarch64-apple-darwin` 交叉检查通过，真实 Mac 上的 Carbon 注册与设置页交互仍待验收。

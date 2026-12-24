@@ -6,7 +6,16 @@
 //! operating-system adapter. Unsupported operations are explicit errors or
 //! capability states, never silently successful empty results.
 
+pub use pipit_platform_api::paths::{
+    HostOs, bundled_plugin_packages_dir as bundled_plugin_packages_dir_for,
+};
 pub use pipit_platform_api::{AppPaths, Capability, CapabilityStatus, home_dir, paths};
+
+/// Resolves the fixed bundled-plugin directory beside the running executable.
+pub fn bundled_plugin_packages_dir() -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    bundled_plugin_packages_dir_for(HostOs::current(), &executable)
+}
 pub use pipit_platform_api::{
     HotkeyModifier, HotkeyPlatform, HotkeyPresetDef, HotkeyRegistrationError,
     MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
@@ -52,6 +61,14 @@ where
     F: Fn(&str) + Send + 'static,
 {
     linux::register_bindings(bindings, callback).map_err(HotkeyRegistrationError::backend)
+}
+
+#[cfg(target_os = "linux")]
+pub fn atomic_replace_file(
+    replacement: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::rename(replacement, target).map_err(|error| format!("atomic replace failed: {error}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

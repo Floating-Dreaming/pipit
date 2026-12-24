@@ -75,6 +75,44 @@ pub enum HostOs {
     Linux,
 }
 
+impl HostOs {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Resolves the fixed directory of first-party plugin packages shipped beside
+/// the running executable. Only executable-derived locations are accepted.
+pub fn bundled_plugin_packages_dir(os: HostOs, executable: &Path) -> Option<PathBuf> {
+    executable.file_name()?;
+    match os {
+        HostOs::Windows => Some(executable.parent()?.join("plugin-packages")),
+        HostOs::MacOs => {
+            let macos = executable.parent()?;
+            if macos.file_name()?.to_str()? != "MacOS" {
+                return None;
+            }
+            let contents = macos.parent()?;
+            if contents.file_name()?.to_str()? != "Contents" {
+                return None;
+            }
+            let app = contents.parent()?;
+            let app_name = app.file_name()?.to_str()?;
+            if app_name.len() <= 4 || !app_name.to_ascii_lowercase().ends_with(".app") {
+                return None;
+            }
+            Some(contents.join("Resources").join("plugin-packages"))
+        }
+        HostOs::Linux => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathEnvironment {
     pub home: Option<OsString>,
@@ -182,7 +220,58 @@ fn absolute(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostOs, PathEnvironment, resolve};
+    use super::{HostOs, PathEnvironment, bundled_plugin_packages_dir, resolve};
+    use std::path::Path;
+
+    #[test]
+    fn bundled_plugins_are_resolved_only_from_the_host_executable_layout() {
+        assert_eq!(
+            bundled_plugin_packages_dir(
+                HostOs::Windows,
+                Path::new(r"C:\Users\demo\AppData\Local\Programs\Pipit\pipit.exe")
+            ),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\demo\AppData\Local\Programs\Pipit\plugin-packages"
+            ))
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(
+                HostOs::MacOs,
+                Path::new("/Applications/Pipit.app/Contents/MacOS/pipit")
+            ),
+            Some(std::path::PathBuf::from(
+                "/Applications/Pipit.app/Contents/Resources/plugin-packages"
+            ))
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(HostOs::MacOs, Path::new("dist/pipit")),
+            None
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(
+                HostOs::MacOs,
+                Path::new("/Applications/Other.app/Contents/MacOS/pipit")
+            ),
+            Some(std::path::PathBuf::from(
+                "/Applications/Other.app/Contents/Resources/plugin-packages"
+            ))
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(HostOs::MacOs, Path::new("/tmp/Pipit.app/Contents/pipit")),
+            None
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(
+                HostOs::MacOs,
+                Path::new("/tmp/Pipit/Contents/MacOS/pipit")
+            ),
+            None
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(HostOs::Linux, Path::new("/usr/bin/pipit")),
+            None
+        );
+    }
 
     #[cfg(target_os = "macos")]
     fn environment(home: &str) -> PathEnvironment {

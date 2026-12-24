@@ -12,4 +12,4 @@ pub use hotkey::{
     MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
     classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
 };
-pub use paths::{AppPaths, home_dir};
+pub use paths::{AppPaths, HostOs, bundled_plugin_packages_dir, home_dir};

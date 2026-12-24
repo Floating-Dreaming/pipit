@@ -91,6 +91,15 @@ for plugin_id in "${plugin_ids[@]}"; do
     "$pipit" plugin install "$package"
 done
 
+bare_list=$("$pipit" plugin list)
+for plugin_id in "${plugin_ids[@]}"; do
+    printf '%s\n' "$bare_list" | awk -F '\t' -v id="$plugin_id" '$1==id && $3=="enabled" && $7=="source=user"{ok=1} END{exit !ok}'
+done
+if printf '%s\n' "$bare_list" | grep -q "source=bundled"; then
+    echo "bare validation executable must not report bundled plugins" >&2
+    exit 1
+fi
+
 ide_projects=$(smoke com.pipit.ide-projects ide-projects "vscode-project")
 assert_contains "$ide_projects" "vscode-project"
 idea_projects=$(smoke com.pipit.ide-projects idea "fixture-idea")

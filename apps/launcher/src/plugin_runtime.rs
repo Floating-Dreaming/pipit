@@ -1080,6 +1080,7 @@ mod tests {
         InstalledPlugin {
             package,
             enabled: true,
+            bundled: false,
         }
     }
 

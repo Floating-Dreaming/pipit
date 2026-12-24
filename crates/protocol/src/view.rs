@@ -328,6 +328,7 @@ pub struct SettingsInstalledPluginItem {
     pub pages_summary: String,
     pub has_theme: bool,
     pub enabled: bool,
+    pub bundled: bool,
     pub icon_kind: String,
     pub icon_text: String,
     pub accent: u8,

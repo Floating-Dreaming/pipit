@@ -5,6 +5,15 @@
 //! this adapter only for macOS targets. The pure plugin launch helpers compile
 //! on every target so their path and quoting rules can be tested directly.
 
+/// Atomically replaces `target` with an already-written same-directory
+/// `replacement` file using macOS `rename(2)` semantics.
+pub fn atomic_replace_file(
+    replacement: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::rename(replacement, target).map_err(|error| format!("atomic replace failed: {error}"))
+}
+
 /// Cross-platform pure helpers for macOS plugin program resolution and launch
 /// argv construction. Only the macOS adapter calls them at runtime; the module
 /// still compiles on every target so its path, quoting, and invocation rules

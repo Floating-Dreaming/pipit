@@ -19,6 +19,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v4（兼容 v1–v3）、Rust SDK（含 `pipit_plugin_sdk::context` 固定 JSON 上下文动作参数与严格解码）、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。V4 静态上下文动作仅 `native`/`wasm` 可声明，每插件最多 16 个，不启动 worker。
+- **随附首方插件**：四个首方插件（Agent 会话、开发者工具、IDE 项目、系统工具）随 Windows 安装目录 `plugin-packages/` 与 macOS `Pipit.app/Contents/Resources/plugin-packages/` 提供；首次启动或运行 `pipit plugin list/smoke/install/uninstall` 等命令时自动同步到用户插件目录并默认启用，无需手工 `pipit plugin install`。插件中心标记“随附首方”，可停用但不可卸载；用户停用状态跨升级保留，已有更高本地版本或同版本文件不会被覆盖；`plugin list` 末列显示 `source=bundled|user`，显式 `plugin install` 对随附插件仅接受严格更高版本。裸开发 exe 不自动加载随附包。
 - **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
 - **IDE 项目插件**：`com.pipit.ide-projects` 0.2.0 独立原生 worker 覆盖 VS Code、VS Code Insiders、VSCodium 与 IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine 共 13 个 IDE，提供 `ide-projects`、`vscode`、`idea`、`jetbrains` 4 个 scope；支持本地最近项目搜索与 13 个静态文件夹上下文动作，优先聚焦唯一匹配的已打开窗口，否则按 provider 候选启动结构化 CLI；`vscode_program=auto` 默认按产品选择命令，`idea_program` 只影响 IntelliJ IDEA。
 - **文件/文件夹上下文动作**：动作面板固定按“宿主动作 → 插件上下文动作 → 辅助动作”排序，动作按优先级/插件/ID 排列；超过 9 项时分页（每页 8 项并带更多/返回），弹层列表可滚动且标题固定。执行前重新校验选中结果、目标、插件版本/名称/权限与动作声明快照，失效时提示“目标或插件已变化，请重试”；宿主只向受信文件/文件夹目标提供参数，目标路径 ≤2048 字节（协议字段上限 4096 字节）。
@@ -80,12 +81,12 @@ link remove docs
 powershell -ExecutionPolicy Bypass -File .\tools\install.ps1
 ```
 
-默认安装 `pipit.exe` 与 `pipit-plugin-host.exe` 到 `%LOCALAPPDATA%\Programs\Pipit\`，创建开始菜单快捷方式、配置开机隐藏驻留并启动。可选参数：
+默认安装 `pipit.exe`、`pipit-plugin-host.exe` 与 `plugin-packages/` 下四个 `.pipitpkg` 到 `%LOCALAPPDATA%\Programs\Pipit\`，创建开始菜单快捷方式、配置开机隐藏驻留并启动；首次启动会自动把四个随附首方插件同步到 `%LOCALAPPDATA%\Pipit\installed-plugins\` 并默认启用。可选参数：
 
 - `-NoStartWithWindows`：不创建当前用户的启动文件夹快捷方式。
 - `-DesktopShortcut`：创建桌面快捷方式。
 - `-NoLaunch`：安装后不立即启动。
-- `-SkipBuild`：直接安装已有的 `target\release\pipit.exe` 与 `pipit-plugin-host.exe`。
+- `-SkipBuild`：直接安装已有的 `target\release\pipit.exe`、`target\release\pipit-plugin-host.exe` 与 `artifacts\plugin-packages\` 中四个现成 `.pipitpkg`；缺少任一构建产物时会明确报错。
 
 卸载：
 
@@ -104,7 +105,7 @@ shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
 unzip Pipit-v0.6.1-macOS-arm64.zip
 ```
 
-打开解压目录中的 `Pipit.app`；系统要求 Apple Silicon（arm64），配置与历史位于 `~/Library/Application Support/Pipit`。该包仅使用 ad hoc 临时签名，未经 Developer ID 签名与 Apple 公证，首次打开可能触发 Gatekeeper 提示：可在 Finder 中右键 `Pipit.app` 选择「打开」，或到「系统设置 → 隐私与安全性」中允许打开；它不是正式签名或已通过 Apple 认证的发行版。macOS 上的窗口/辅助功能权限、终端与 IDE 打开等交互仍属实验性，插件 HTTP 与部分电源操作尚未适配。
+打开解压目录中的 `Pipit.app`；系统要求 Apple Silicon（arm64），配置与历史位于 `~/Library/Application Support/Pipit`。应用包内 `Contents/Resources/plugin-packages/` 随附四个首方插件，首次启动自动同步并默认启用；裸 `dist/pipit` 不加载随附包。该包仅使用 ad hoc 临时签名，未经 Developer ID 签名与 Apple 公证，首次打开可能触发 Gatekeeper 提示：可在 Finder 中右键 `Pipit.app` 选择「打开」，或到「系统设置 → 隐私与安全性」中允许打开；它不是正式签名或已通过 Apple 认证的发行版。macOS 上的窗口/辅助功能权限、终端与 IDE 打开等交互仍属实验性，插件 HTTP 与部分电源操作尚未适配。
 
 ### 插件与宿主升级顺序
 

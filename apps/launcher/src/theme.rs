@@ -619,6 +619,7 @@ mod tests {
         let installed = vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }];
         let p = resolve_theme(
             ColorMode::Dark,
@@ -644,6 +645,7 @@ mod tests {
         let installed = vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }];
         let p = resolve_theme(
             ColorMode::Dark,

@@ -43,6 +43,7 @@ export struct SettingsInstalledPluginRow {
     pages-summary: string,
     has-theme: bool,
     enabled: bool,
+    bundled: bool,
     icon-kind: string,
     icon-text: string,
     accent: int,
@@ -866,6 +867,7 @@ export component PipitSettings inherits Window {
     in property <[SettingsInstalledPluginRow]> installed-plugins;
     in property <[SettingsPluginSettingRow]> plugin-settings;
     in property <string> keyword-conflicts-summary: "";
+    in property <string> bundled-plugin-warning: "";
     in-out property <string> install-pkg-path: "";
 
     // Performance Monitor
@@ -2664,6 +2666,13 @@ export component PipitSettings inherits Window {
 
                         Text { text: "插件中心"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
                         Text { text: "统一管理内置能力与第三方功能插件（.pipitpkg V1/V2/V3）；主题插件请在「外观」中管理。"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+                        if !root.bundled-plugin-warning.is-empty : Text {
+                            text: root.bundled-plugin-warning;
+                            color: Theme.danger-text;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
 
                         HorizontalLayout {
                             spacing: 6px;
@@ -2779,7 +2788,7 @@ export component PipitSettings inherits Window {
                                     PluginCard {
                                         title: plugin.name;
                                         subtitle: plugin.description.is-empty ? plugin.id : plugin.description;
-                                        tag-label: "第三方";
+                                        tag-label: plugin.bundled ? "随附首方" : "第三方";
                                         tag-accent: true;
                                         icon-kind: plugin.icon-kind;
                                         icon-text: plugin.icon-text;
@@ -2788,7 +2797,7 @@ export component PipitSettings inherits Window {
                                         has-icon-image: plugin.has-icon;
                                         configurable: true;
                                         action-label: "详情 ›";
-                                        uninstallable: true;
+                                        uninstallable: !plugin.bundled;
                                         checked: plugin.enabled;
                                         configure => { root.selected-plugin-id = plugin.id; }
                                         uninstall => { root.uninstall-third-party-plugin(plugin.id); }
@@ -2921,8 +2930,13 @@ export component PipitSettings inherits Window {
                                                 alignment: center;
                                                 TagBadge { label: plugin.kind-label; accent: true; }
                                             }
+                                            if plugin.bundled : VerticalLayout {
+                                                alignment: center;
+                                                TagBadge { label: "随附首方"; accent: true; }
+                                            }
                                         }
 
+                                        if plugin.bundled : Text { text: "随应用提供，可停用，不随用户卸载。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
                                         Text { text: "ID：" + plugin.id + "    作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    模式：" + plugin.runtime + (plugin.host-api.is-empty ? "" : "    API：" + plugin.host-api); color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
                                         Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; wrap: word-wrap; }
 
@@ -2944,7 +2958,7 @@ export component PipitSettings inherits Window {
                                                 clicked => { root.select-theme(plugin.id); }
                                             }
                                             ActionButton { label: plugin.enabled ? "停用插件" : "启用插件"; clicked => { root.toggle-third-party-plugin(plugin.id, !plugin.enabled); } }
-                                            ActionButton {
+                                            if !plugin.bundled : ActionButton {
                                                 label: "卸载插件";
                                                 danger: true;
                                                 clicked => {

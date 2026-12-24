@@ -900,6 +900,7 @@ value = codex:{query}
         let installed = vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }];
         let mut settings = AppSettings::default();
         if pin_opencode {
@@ -1025,6 +1026,7 @@ parent = host:tools
             &[InstalledPlugin {
                 package: pkg,
                 enabled: true,
+                bundled: false,
             }],
             &AppSettings::default(),
         );
@@ -1070,6 +1072,7 @@ value = {setting.prefix} {query}
         let installed = vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }];
         let reg = ScopeRegistry::build(&installed, &AppSettings::default());
         let results = reg.build_plugin_scope_results("com.example.scope-defaults:convert", "");

@@ -359,6 +359,7 @@ mod tests {
             package: parse_package(&plugin_manifest(id, name, "native", actions))
                 .expect("valid v4 manifest"),
             enabled: true,
+            bundled: false,
         }
     }
 
@@ -613,6 +614,7 @@ mod tests {
                 package: parse_package(&plugin_manifest(&id, "Cap", "native", &action_refs))
                     .unwrap(),
                 enabled: true,
+                bundled: false,
             });
         }
         let capped = collect_context_actions(&target, &many, ContextActionPlatform::Windows);
@@ -631,6 +633,7 @@ mod tests {
         let disabled = InstalledPlugin {
             package: first.package,
             enabled: false,
+            bundled: false,
         };
         assert!(
             collect_context_actions(&target, &[disabled], ContextActionPlatform::Windows)

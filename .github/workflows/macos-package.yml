@@ -76,6 +76,42 @@ jobs:
           shasum -a 256 -c SHA256SUMS.txt
           unzip -l Pipit-*-macOS-arm64.zip
 
+      - name: Verify bundled first-party plugins on first run
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_exe="$PWD/dist/Pipit.app/Contents/MacOS/pipit"
+          test -x "$app_exe"
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+            test -f "$PWD/dist/Pipit.app/Contents/Resources/plugin-packages/$id.pipitpkg"
+            test -f "$PWD/dist/plugin-packages/$id.pipitpkg"
+          done
+          temporary=$(mktemp -d "${TMPDIR:-/tmp}/pipit-bundled-verify.XXXXXX")
+          cleanup() {
+            rm -rf "$temporary"
+          }
+          trap cleanup EXIT
+          app_home="$temporary/app-home"
+          mkdir -p "$app_home"
+          list=$(HOME="$app_home" "$app_exe" plugin list)
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+            printf '%s\n' "$list" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+          done
+          HOME="$app_home" "$app_exe" plugin disable com.pipit.agent-sessions
+          list_again=$(HOME="$app_home" "$app_exe" plugin list)
+          printf '%s\n' "$list_again" | awk -F '\t' '$1=="com.pipit.agent-sessions" && $3=="disabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+          for id in com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+            printf '%s\n' "$list_again" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+          done
+          bare_home="$temporary/bare-home"
+          mkdir -p "$bare_home"
+          bare_list=$(HOME="$bare_home" "$PWD/dist/pipit" plugin list)
+          printf '%s\n' "$bare_list" | grep -q "No plugins installed."
+          if printf '%s\n' "$bare_list" | grep -q "source=bundled"; then
+            echo "bare dist/pipit must not use bundled plugins" >&2
+            exit 1
+          fi
+
       - name: Prepare macOS release checksum
         shell: bash
         run: |

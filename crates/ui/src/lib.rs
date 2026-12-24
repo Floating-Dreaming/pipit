@@ -41,6 +41,7 @@ pub struct SettingsHotkeySnapshot {
 pub struct SettingsSnapshot {
     pub base: pipit_protocol::view::SettingsSnapshot,
     pub hotkey: SettingsHotkeySnapshot,
+    pub bundled_warning: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2714,6 +2715,7 @@ fn apply_base_settings_snapshot(
                 pages_summary: plugin.pages_summary.into(),
                 has_theme: plugin.has_theme,
                 enabled: plugin.enabled,
+                bundled: plugin.bundled,
                 icon_kind: plugin.icon_kind.into(),
                 icon_text: plugin.icon_text.into(),
                 accent: i32::from(plugin.accent),
@@ -2810,9 +2812,14 @@ fn apply_base_settings_snapshot(
 }
 
 fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot) {
-    let SettingsSnapshot { base, hotkey } = snapshot;
+    let SettingsSnapshot {
+        base,
+        hotkey,
+        bundled_warning,
+    } = snapshot;
     apply_base_settings_snapshot(settings, base);
     apply_hotkey_settings_snapshot(settings, hotkey);
+    settings.set_bundled_plugin_warning(bundled_warning.into());
 }
 
 fn apply_hotkey_settings_snapshot(settings: &PipitSettings, hotkey: SettingsHotkeySnapshot) {
@@ -3600,6 +3607,7 @@ mod tests {
                         pages_summary: String::new(),
                         has_theme: false,
                         enabled: true,
+                        bundled: true,
                         icon_kind: "plugin".into(),
                         icon_text: "D".into(),
                         accent: 4,
@@ -3652,6 +3660,7 @@ mod tests {
                         },
                     ],
                 },
+                bundled_warning: "随附插件同步警告：bad.pipitpkg（坏包）".into(),
             },
         );
         assert_eq!(settings.get_suggestion_limit(), 8);
@@ -3678,6 +3687,17 @@ mod tests {
         );
         assert_eq!(settings.get_plugins().row_count(), 1);
         assert_eq!(settings.get_installed_plugins().row_count(), 1);
+        assert!(
+            settings
+                .get_installed_plugins()
+                .row_data(0)
+                .unwrap()
+                .bundled
+        );
+        assert_eq!(
+            settings.get_bundled_plugin_warning().as_str(),
+            "随附插件同步警告：bad.pipitpkg（坏包）"
+        );
         assert_eq!(settings.get_folders().row_count(), 1);
         assert!(settings.get_hide_empty_tabs());
         assert_eq!(settings.get_scopes().row_count(), 1);

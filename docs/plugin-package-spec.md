@@ -117,6 +117,11 @@ pipit plugin disable <plugin-id>
 pipit plugin uninstall <plugin-id>
 ```
 
+- `plugin list` 保留原有列顺序（`id`、版本、`enabled|disabled`、`kind`、`runtime`、命令数），在末列增加 `source=bundled|user`；空列表输出 `No plugins installed.`。
+- `plugin list/smoke/enable/disable/install/uninstall` 会先执行随附首方插件同步；`validate`、`pack`、`init` 不同步。同步警告写入 stderr 后继续。
+- 随附首方插件（当前固定四个固定 ID）来自应用随附目录：Windows 为 `<pipit.exe 目录>\plugin-packages`，macOS 仅当可执行文件为 `.../<名称>.app/Contents/MacOS/<exe>` 时的 `.../<名称>.app/Contents/Resources/plugin-packages`；裸开发/便携 exe 无随附目录，所有插件 `source=user`，可正常卸载。
+- 随附插件在插件中心显示“随附首方”，可停用，不可卸载（CLI `plugin uninstall` 返回非零错误且不删除包、worker、state、设置或数据）；显式 `plugin install` 对随附 ID 仅接受严格高于当前已安装版本，低于/等于/无法比较返回非零错误；停用状态（`state.conf` 的 disabled）在自动同步、升级及显式安装中永久保留，只有显式 `enable` 清除。
+
 开发动态 WASM 插件请参阅 [plugin-sdk-guide.md](file:///d:/code/pipit/docs/plugin-sdk-guide.md)。
 ## 原生 worker 与协议 v3 增补
 
@@ -239,3 +244,11 @@ priority = 70
 - 插件不得从 `selection.item_key`、`selection.source`、结果标题或窗口标题反推目标路径；需要路径时只信任 `target.path`，并在执行前按自身业务再校验（例如 IDE 插件只接受 `folder` 目标、本地绝对路径且 ≤2048 字节）。`selection` 仅可作为宿主提供的关联元数据，不得持久化用于权限判断。
 
 SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](plugin-sdk-guide.md)。
+
+## 随附首方插件与启动同步（bundled）
+
+- **发现来源与校验：** 仅从可执行文件推导随附目录（规则与 CLI 章节一致），不扫描 CWD、PATH 或环境变量；目录不存在视为空。只检查最多 8 个直接条目，仅接受普通文件、非符号链接、`.pipitpkg`、文件名 stem 等于包 ID、包 ID 属于 `com.pipit.agent-sessions` / `com.pipit.developer-tools` / `com.pipit.ide-projects` / `com.pipit.system-tools` 且通过 archive、manifest 与当前 `NativeTarget` 校验的包。未知 ID、文件名不符、重复 ID、坏包、错误目标、符号链接或非普通文件一律跳过并报告，不删除未知文件，不在宿主中执行不可信包。
+- **可信身份：** `InstalledPlugin.bundled` 仅由当前应用随附目录中通过校验的上述 ID 计算（非持久化）；不依据 `author = Pipit` 或 `state.conf` 判断。用户目录已有更高版本仍为 bundled；裸 exe 下全部 `bundled=false`；卸载 bundled 插件在 CLI 与宿主 UI handler 均被拒绝，普通用户插件卸载保持原语义。
+- **同步规则：** GUI 正常启动在插件目录扫描/catalog/runtime 之前同步一次；CLI 管理命令在动作前同步。无同 ID 安装或既有文件无法解析时安装随附包；已有有效版本低于随附版本时升级；版本相等保留现有包（即使字节/摘要不同）；已有更高版本或版本号无法按数值点分比较时保留现有有效包。`state.conf` 的 disabled 集合在安装/升级/显式安装中保留；新装默认 enabled。
+- **原子性与 worker：** 原生包先物化新 `plugin-workers/<id>.<digest>[.exe]` 而不删除旧 worker；包写入安装目录同文件系统临时文件并 `sync_all`，随后原子替换目标（Windows `ReplaceFileW`/`MoveFileExW`，macOS 同目录 `rename`），成功后才清理该 ID 的旧 worker。失败时清理新临时文件与新 worker，保留旧包与旧 worker；单包失败不阻塞其他包。加载/同步时按当前包引用摘要回收该 ID 的孤儿 worker，清理不影响其他插件。
+- **可观测性：** 同步返回有界报告（installed/upgraded/kept/failed，失败项含插件 ID 与裁剪错误）；CLI 将警告写到 stderr 后继续，GUI 在插件中心通过 `SettingsSnapshot.bundled_warning` 非阻塞显示。`validate`、`pack`、`init` 不触发同步。

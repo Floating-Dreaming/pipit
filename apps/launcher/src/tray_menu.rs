@@ -119,6 +119,7 @@ default_enabled = true
         let installed = vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }];
         let items = build_tray_quick_items(&settings, &installed);
         let json = items.iter().find(|i| i.id == "builtin.json").unwrap();

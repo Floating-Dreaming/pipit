@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +20,7 @@ const MAX_PLUGIN_SETTINGS_BYTES: usize = 32 * 1024;
 const MAX_SECRETS_FILE_BYTES: usize = 64 * 1024;
 const SECRETS_MAGIC: &[u8; 8] = b"PIPITS01";
 static NEXT_WORKER_TEMP: AtomicU64 = AtomicU64::new(1);
+static NEXT_PACKAGE_TEMP: AtomicU64 = AtomicU64::new(1);
 
 /// In-memory cache of resolved plugin settings (`plugin_id -> key -> value`),
 /// combining manifest defaults, non-secret `.conf`, and DPAPI-decrypted secrets.
@@ -28,6 +30,12 @@ pub type PluginSettingsCache = HashMap<String, HashMap<String, String>>;
 pub struct InstalledPlugin {
     pub package: PluginPackage,
     pub enabled: bool,
+    pub bundled: bool,
+}
+
+pub(crate) struct MaterializedWorker {
+    pub path: PathBuf,
+    pub created: bool,
 }
 
 pub fn installed_plugins_dir() -> Option<PathBuf> {
@@ -38,11 +46,11 @@ fn plugin_data_dir() -> Option<PathBuf> {
     pipit_platform_windows::paths::current().map(|paths| paths.plugin_data_dir())
 }
 
-fn plugin_worker_dir() -> Option<PathBuf> {
+pub(crate) fn plugin_worker_dir() -> Option<PathBuf> {
     pipit_platform_windows::paths::current().map(|paths| paths.plugin_workers_dir())
 }
 
-fn native_worker_digest(bytes: &[u8]) -> String {
+pub(crate) fn native_worker_digest(bytes: &[u8]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -52,7 +60,7 @@ fn native_worker_digest(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn native_worker_file_name(id: &str, digest: &str, target: NativeTarget) -> String {
+pub(crate) fn native_worker_file_name(id: &str, digest: &str, target: NativeTarget) -> String {
     if target.is_windows() {
         format!("{id}.{digest}.exe")
     } else {
@@ -68,14 +76,11 @@ fn is_native_worker_file_name(name: &str, id: &str) -> bool {
     candidate_id == id && digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn native_worker_paths(id: &str) -> Vec<PathBuf> {
+fn native_worker_paths_in(worker_dir: &Path, id: &str) -> Vec<PathBuf> {
     if !is_valid_plugin_id(id) {
         return Vec::new();
     }
-    let Some(dir) = plugin_worker_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(worker_dir) else {
         return Vec::new();
     };
     entries
@@ -89,15 +94,18 @@ fn native_worker_paths(id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn remove_old_native_workers(id: &str, keep: &Path) {
-    for path in native_worker_paths(id) {
+pub(crate) fn remove_stale_native_workers_in(worker_dir: &Path, id: &str, keep: &Path) {
+    for path in native_worker_paths_in(worker_dir, id) {
         if path != keep {
             let _ = fs::remove_file(path);
         }
     }
 }
 
-pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, String> {
+pub(crate) fn materialize_native_worker_in(
+    worker_dir: &Path,
+    package: &PluginPackage,
+) -> Result<MaterializedWorker, String> {
     if !is_valid_plugin_id(&package.id) {
         return Err("invalid plugin id for native worker".to_owned());
     }
@@ -124,40 +132,45 @@ pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, Str
         .as_deref()
         .ok_or_else(|| "native plugin executable is missing".to_owned())?;
     let digest = native_worker_digest(bytes);
-    let path = plugin_worker_dir()
-        .ok_or_else(|| "plugin worker directory is unavailable".to_owned())?
-        .join(native_worker_file_name(&package.id, &digest, target));
+    let path = worker_dir.join(native_worker_file_name(&package.id, &digest, target));
     if fs::read(&path).ok().as_deref() == Some(bytes) {
         pipit_platform_windows::make_executable(&path)?;
-        remove_old_native_workers(&package.id, &path);
-        return Ok(path);
+        return Ok(MaterializedWorker {
+            path,
+            created: false,
+        });
     }
-    let dir = path
-        .parent()
-        .ok_or_else(|| "native worker path has no parent".to_owned())?;
-    fs::create_dir_all(dir).map_err(|e| format!("create native worker directory: {e}"))?;
+    fs::create_dir_all(worker_dir).map_err(|e| format!("create native worker directory: {e}"))?;
     let sequence = NEXT_WORKER_TEMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
+    let tmp = worker_dir.join(format!(
         "{}.{}.{}.tmp",
         package.id,
         std::process::id(),
         sequence
     ));
-    fs::write(&tmp, bytes).map_err(|e| format!("write native worker: {e}"))?;
-    pipit_platform_windows::make_executable(&tmp)?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
+    if let Err(error) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write native worker: {error}"));
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("activate native worker: {e}"))?;
-    remove_old_native_workers(&package.id, &path);
-    Ok(path)
+    if let Err(error) = pipit_platform_windows::make_executable(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    let existed = fs::symlink_metadata(&path).is_ok();
+    if let Err(error) = pipit_platform_windows::atomic_replace_file(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("activate native worker: {error}"));
+    }
+    Ok(MaterializedWorker {
+        path,
+        created: !existed,
+    })
 }
 
-pub fn package_file_path(id: &str) -> Option<PathBuf> {
-    if !is_valid_plugin_id(id) {
-        return None;
-    }
-    Some(installed_plugins_dir()?.join(format!("{id}.{PACKAGE_EXTENSION}")))
+pub fn materialize_native_worker(package: &PluginPackage) -> Result<PathBuf, String> {
+    let worker_dir =
+        plugin_worker_dir().ok_or_else(|| "plugin worker directory is unavailable".to_owned())?;
+    materialize_native_worker_in(&worker_dir, package).map(|worker| worker.path)
 }
 
 fn has_valid_extension(path: &Path) -> bool {
@@ -480,11 +493,8 @@ pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, Vec<u8>), St
     Ok((bundle.package, bytes))
 }
 
-fn load_disabled_set() -> HashSet<String> {
-    let Some(dir) = installed_plugins_dir() else {
-        return HashSet::new();
-    };
-    let path = dir.join(STATE_FILE_NAME);
+pub(crate) fn load_disabled_set_in(installed_dir: &Path) -> HashSet<String> {
+    let path = installed_dir.join(STATE_FILE_NAME);
     let Ok(meta) = fs::metadata(&path) else {
         return HashSet::new();
     };
@@ -506,9 +516,11 @@ fn load_disabled_set() -> HashSet<String> {
     disabled
 }
 
-fn save_disabled_set(disabled: &HashSet<String>) -> Result<(), String> {
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
+pub(crate) fn save_disabled_set_in(
+    installed_dir: &Path,
+    disabled: &HashSet<String>,
+) -> Result<(), String> {
+    fs::create_dir_all(installed_dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
     let mut ids: Vec<&String> = disabled.iter().collect();
     ids.sort();
     let mut out = String::new();
@@ -516,24 +528,33 @@ fn save_disabled_set(disabled: &HashSet<String>) -> Result<(), String> {
         out.push_str(id);
         out.push_str("=disabled\n");
     }
-    let target = dir.join(STATE_FILE_NAME);
-    let tmp = dir.join(format!("{STATE_FILE_NAME}.tmp"));
+    let target = installed_dir.join(STATE_FILE_NAME);
+    let tmp = installed_dir.join(format!("{STATE_FILE_NAME}.tmp"));
     fs::write(&tmp, out).map_err(|e| format!("写入插件状态失败: {e}"))?;
-    if fs::rename(&tmp, &target).is_err() {
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target).map_err(|e| format!("提交插件状态失败: {e}"))?;
+    let synced = fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|file| file.sync_all());
+    if let Err(error) = synced {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("同步插件状态失败: {error}"));
+    }
+    if let Err(error) = pipit_platform_windows::atomic_replace_file(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("提交插件状态失败: {error}"));
     }
     Ok(())
 }
 
-pub fn load_installed() -> Vec<InstalledPlugin> {
-    let Some(dir) = installed_plugins_dir() else {
+pub(crate) fn load_installed_from(
+    installed_dir: &Path,
+    worker_dir: &Path,
+    bundled_ids: &HashSet<String>,
+) -> Vec<InstalledPlugin> {
+    let Ok(entries) = fs::read_dir(installed_dir) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let disabled = load_disabled_set();
+    let disabled = load_disabled_set_in(installed_dir);
     let mut plugins = Vec::new();
 
     for entry in entries.flatten() {
@@ -547,13 +568,18 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
         let Ok((pkg, _)) = validate_package_file(&path) else {
             continue;
         };
-        if pkg.runtime == PluginRuntime::Native && materialize_native_worker(&pkg).is_err() {
-            continue;
+        if pkg.runtime == PluginRuntime::Native {
+            let Ok(worker) = materialize_native_worker_in(worker_dir, &pkg) else {
+                continue;
+            };
+            remove_stale_native_workers_in(worker_dir, &pkg.id, &worker.path);
         }
         let enabled = !disabled.contains(&pkg.id);
+        let bundled = bundled_ids.contains(&pkg.id);
         plugins.push(InstalledPlugin {
             package: pkg,
             enabled,
+            bundled,
         });
     }
 
@@ -561,7 +587,59 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
     plugins
 }
 
-pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
+pub fn load_installed() -> Vec<InstalledPlugin> {
+    let Some(dir) = installed_plugins_dir() else {
+        return Vec::new();
+    };
+    let Some(worker_dir) = plugin_worker_dir() else {
+        return Vec::new();
+    };
+    let bundled_ids = crate::bundled_plugins::trusted_bundled_ids();
+    load_installed_from(&dir, &worker_dir, &bundled_ids)
+}
+
+pub(crate) fn package_file_path_in(installed_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !is_valid_plugin_id(id) {
+        return None;
+    }
+    Some(installed_dir.join(format!("{id}.{PACKAGE_EXTENSION}")))
+}
+
+pub(crate) fn write_package_file_atomic_in(
+    installed_dir: &Path,
+    id: &str,
+    raw_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if !is_valid_plugin_id(id) {
+        return Err(format!("invalid plugin id: {id}"));
+    }
+    fs::create_dir_all(installed_dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
+    let target = installed_dir.join(format!("{id}.{PACKAGE_EXTENSION}"));
+    let sequence = NEXT_PACKAGE_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = installed_dir.join(format!(".{id}.{}.{}.tmp", std::process::id(), sequence));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("创建插件包临时文件失败: {e}"))?;
+    let written = file.write_all(raw_bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入插件包失败: {error}"));
+    }
+    if let Err(error) = pipit_platform_windows::atomic_replace_file(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存插件包失败: {error}"));
+    }
+    Ok(target)
+}
+
+pub(crate) fn install_package_file_in(
+    path: &Path,
+    installed_dir: &Path,
+    worker_dir: &Path,
+) -> Result<PluginPackage, String> {
     let (pkg, raw_bytes) = validate_package_file(path)?;
     if pkg.runtime == PluginRuntime::Wasm && pkg.wasm_bytes.is_none() {
         return Err(
@@ -569,16 +647,11 @@ pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
                 .to_owned(),
         );
     }
-    let dir = installed_plugins_dir().ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
+    fs::create_dir_all(installed_dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
 
-    if pkg.runtime == PluginRuntime::Native {
-        materialize_native_worker(&pkg)?;
-    }
-
-    let target = dir.join(format!("{}.{PACKAGE_EXTENSION}", pkg.id));
+    let target = installed_dir.join(format!("{}.{PACKAGE_EXTENSION}", pkg.id));
     if !target.exists() {
-        let count = fs::read_dir(&dir)
+        let count = fs::read_dir(installed_dir)
             .map(|rd| {
                 rd.flatten()
                     .filter(|e| has_valid_extension(&e.path()))
@@ -590,38 +663,49 @@ pub fn install_package_file(path: &Path) -> Result<PluginPackage, String> {
         }
     }
 
-    let tmp = dir.join(format!("{}.{PACKAGE_EXTENSION}.tmp", pkg.id));
-    fs::write(&tmp, &raw_bytes).map_err(|e| format!("写入插件包失败: {e}"))?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    let worker = if pkg.runtime == PluginRuntime::Native {
+        Some(materialize_native_worker_in(worker_dir, &pkg)?)
+    } else {
+        None
+    };
+    if let Err(error) = write_package_file_atomic_in(installed_dir, &pkg.id, &raw_bytes) {
+        if let Some(worker) = &worker
+            && worker.created
+        {
+            let _ = fs::remove_file(&worker.path);
+        }
+        return Err(error);
     }
-    fs::rename(&tmp, &target).map_err(|e| format!("保存插件包失败: {e}"))?;
-
-    let mut disabled = load_disabled_set();
-    if disabled.remove(&pkg.id) {
-        let _ = save_disabled_set(&disabled);
+    if let Some(worker) = &worker {
+        remove_stale_native_workers_in(worker_dir, &pkg.id, &worker.path);
     }
-
+    // Disabled state is intentionally preserved across installs and upgrades.
     Ok(pkg)
 }
 
-pub fn uninstall_package(id: &str) -> Result<(), String> {
-    let path = package_file_path(id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
+pub(crate) fn uninstall_package_in(
+    id: &str,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    let path =
+        package_file_path_in(installed_dir, id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
     if !path.exists() {
         return Err(format!("未找到已安装的插件 `{id}`"));
     }
     fs::remove_file(&path).map_err(|e| format!("卸载插件失败: {e}"))?;
-    for worker in native_worker_paths(id) {
+    for worker in native_worker_paths_in(worker_dir, id) {
         let _ = fs::remove_file(worker);
     }
-    let mut disabled = load_disabled_set();
+    let mut disabled = load_disabled_set_in(installed_dir);
     if disabled.remove(id) {
-        let _ = save_disabled_set(&disabled);
+        let _ = save_disabled_set_in(installed_dir, &disabled);
     }
-    if let Some(dir) = plugin_data_dir() {
+    if let Some(dir) = data_dir {
         let _ = fs::remove_file(dir.join(format!("{id}.conf")));
-        let _ = fs::remove_file(secrets_path(&dir, id));
-        pipit_capability_broker::purge_plugin_storage(&dir, id);
+        let _ = fs::remove_file(secrets_path(dir, id));
+        pipit_capability_broker::purge_plugin_storage(dir, id);
     }
     Ok(())
 }
@@ -803,18 +887,29 @@ default_enabled = false\n"
     Ok(manifest_path)
 }
 
-pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
-    let path = package_file_path(id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
+pub(crate) fn set_plugin_enabled_in(
+    installed_dir: &Path,
+    id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let path =
+        package_file_path_in(installed_dir, id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
     if !path.exists() {
         return Err(format!("未找到已安装的插件 `{id}`"));
     }
-    let mut disabled = load_disabled_set();
+    let mut disabled = load_disabled_set_in(installed_dir);
     if enabled {
         disabled.remove(id);
     } else {
         disabled.insert(id.to_owned());
     }
-    save_disabled_set(&disabled)
+    save_disabled_set_in(installed_dir, &disabled)
+}
+
+pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
+    let installed_dir =
+        installed_plugins_dir().ok_or_else(|| "找不到 Pipit 插件目录".to_owned())?;
+    set_plugin_enabled_in(&installed_dir, id, enabled)
 }
 
 #[cfg(test)]

@@ -4193,6 +4193,7 @@ mod tests {
         catalog.set_installed_plugins(vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }]);
 
         let by_kw = catalog.search("rust");
@@ -4341,6 +4342,7 @@ mod tests {
         catalog.set_installed_plugins(vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }]);
 
         let discovered = catalog.search("opencode");
@@ -4393,6 +4395,7 @@ value = https://example.com/?q={setting.tag}-{query}
         catalog.set_installed_plugins(vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }]);
 
         let discovered = catalog.search("b64demo");
@@ -4508,6 +4511,7 @@ value = ok
         catalog.set_installed_plugins(vec![InstalledPlugin {
             package: pkg,
             enabled: true,
+            bundled: false,
         }]);
         let result = catalog
             .search("icontool")
@@ -4639,6 +4643,7 @@ title = Main Page
             vec![InstalledPlugin {
                 package: pkg,
                 enabled: true,
+                bundled: false,
             }],
             &cache,
         );

@@ -86,6 +86,10 @@ plutil -lint "$contents/Info.plist"
 codesign -f -s - "$contents/MacOS/pipit-plugin-host"
 codesign -f -s - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+for spec in "${packages[@]}"; do
+    IFS='|' read -r crate id source binary <<<"$spec"
+    test -f "$resources/plugin-packages/$id.pipitpkg"
+done
 "$contents/MacOS/pipit" --version
 package_name="Pipit-$label-macOS-$arch"
 package_root="$stage/$package_name"

@@ -12,7 +12,7 @@ PLUGIN SUBCOMMANDS:
     plugin install <PATH>   Validate and install a .pipitpkg plugin package
     plugin pack <DIR> [--out <PATH>]  Pack a plugin directory into .pipitpkg
     plugin init <DIR> [--wasm]        Scaffold a new plugin directory
-    plugin list             List installed third-party plugins
+    plugin list             List installed plugins (bundled and user)
     plugin smoke <ID> <SCOPE> [--query <TEXT>] [--limit <N>]
                             Run a read-only query against an installed plugin
     plugin enable <ID>      Enable an installed plugin

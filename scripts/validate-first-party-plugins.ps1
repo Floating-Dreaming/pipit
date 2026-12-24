@@ -1,6 +1,7 @@
 param(
     [string]$OutputDirectory = "artifacts\plugin-packages",
-    [switch]$KeepTemporary
+    [switch]$KeepTemporary,
+    [switch]$PackOnly
 )
 
 Set-StrictMode -Version Latest
@@ -146,6 +147,12 @@ try {
         $stage = Join-Path $stageRoot $package.Id
         $archive = Join-Path $output "$($package.Id).pipitpkg"
         Invoke-Checked $pipit @("plugin", "pack", $stage, "--out", $archive)
+        Invoke-Checked $pipit @("plugin", "validate", $archive)
+    }
+
+    if ($PackOnly) {
+        Write-Output "PACKED $($packages.Count) first-party plugin packages into $output"
+        return
     }
 
     $temporary = Join-Path ([System.IO.Path]::GetTempPath()) "pipit-plugin-validation-$([Guid]::NewGuid().ToString('N'))"
@@ -206,6 +213,31 @@ try {
             $archive = Join-Path $output "$($package.Id).pipitpkg"
             Invoke-Checked $pipit @("plugin", "validate", $archive)
             Invoke-Checked $pipit @("plugin", "install", $archive)
+        }
+
+        $bareList = Invoke-Native $pipit @("plugin", "list")
+        if ($bareList.ExitCode -ne 0) {
+            throw "Bare exe plugin list failed: $($bareList.StdErr)"
+        }
+        foreach ($package in $packages) {
+            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=user$"
+            if ($bareList.StdOut -notmatch $pattern) {
+                throw "Bare exe plugin list missing user plugin $($package.Id): $($bareList.StdOut)"
+            }
+        }
+
+        $bareList = Invoke-Native $pipit @("plugin", "list")
+        if ($bareList.ExitCode -ne 0) {
+            throw "Bare exe plugin list failed: $($bareList.StdErr)"
+        }
+        foreach ($package in $packages) {
+            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=user$"
+            if ($bareList.StdOut -notmatch $pattern) {
+                throw "Bare exe plugin list missing user plugin $($package.Id): $($bareList.StdOut)"
+            }
+        }
+        if ($bareList.StdOut -match "source=bundled") {
+            throw "Bare exe unexpectedly reported bundled plugins: $($bareList.StdOut)"
         }
 
         Invoke-Smoke $pipit "com.pipit.ide-projects" "ide-projects" "vscode-project" 10 "vscode-project" | Out-Null

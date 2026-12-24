@@ -164,6 +164,96 @@ jobs:
           "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
+      - name: Verify bundled first-party plugins on first run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Invoke-Pipit {
+              param([string]$Exe, [string[]]$Arguments)
+              $stdout = [System.IO.Path]::GetTempFileName()
+              $stderr = [System.IO.Path]::GetTempFileName()
+              try {
+                  $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+                      -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+                  return [pscustomobject]@{
+                      ExitCode = $process.ExitCode
+                      StdOut = [System.IO.File]::ReadAllText($stdout)
+                      StdErr = [System.IO.File]::ReadAllText($stderr)
+                  }
+              } finally {
+                  Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+              }
+          }
+          $ids = @(
+              "com.pipit.agent-sessions",
+              "com.pipit.developer-tools",
+              "com.pipit.ide-projects",
+              "com.pipit.system-tools"
+          )
+          $root = Join-Path ([System.IO.Path]::GetTempPath()) "pipit-bundled-verify-$([Guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $oldLocal = $env:LOCALAPPDATA
+          $oldAppData = $env:APPDATA
+          try {
+              $distLocal = Join-Path $root "dist-local"
+              $distRoaming = Join-Path $root "dist-roaming"
+              $env:LOCALAPPDATA = $distLocal
+              $env:APPDATA = $distRoaming
+              New-Item -ItemType Directory -Force -Path $distLocal, $distRoaming | Out-Null
+              $distExe = Join-Path $PWD "dist\pipit.exe"
+              $list = Invoke-Pipit $distExe @("plugin", "list")
+              if ($list.ExitCode -ne 0) { throw "dist pipit plugin list failed: $($list.StdErr)" }
+              foreach ($id in $ids) {
+                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
+                  if ($list.StdOut -notmatch $pattern) {
+                      throw "First-run bundled sync missing enabled $id`n$($list.StdOut)"
+                  }
+              }
+              $disable = Invoke-Pipit $distExe @("plugin", "disable", "com.pipit.agent-sessions")
+              if ($disable.ExitCode -ne 0) { throw "plugin disable failed: $($disable.StdErr)" }
+              $listAgain = Invoke-Pipit $distExe @("plugin", "list")
+              if ($listAgain.ExitCode -ne 0) { throw "plugin list after disable failed: $($listAgain.StdErr)" }
+              if ($listAgain.StdOut -notmatch "(?m)^com\.pipit\.agent-sessions\t[^\r\n]*\tdisabled\t[^\r\n]*\tsource=bundled$") {
+                  throw "disable state was not preserved after sync`n$($listAgain.StdOut)"
+              }
+              foreach ($id in $ids) {
+                  if ($id -eq "com.pipit.agent-sessions") { continue }
+                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
+                  if ($listAgain.StdOut -notmatch $pattern) {
+                      throw "other bundled plugin not enabled after disable: $id`n$($listAgain.StdOut)"
+                  }
+              }
+
+              $installLocal = Join-Path $root "install-local"
+              $installRoaming = Join-Path $root "install-roaming"
+              $env:LOCALAPPDATA = $installLocal
+              $env:APPDATA = $installRoaming
+              New-Item -ItemType Directory -Force -Path $installLocal, $installRoaming | Out-Null
+              & "$PWD\tools\install.ps1" -SkipBuild -NoLaunch -NoStartWithWindows
+              if (-not $?) { throw "tools/install.ps1 -SkipBuild failed" }
+              $installedDir = Join-Path $installLocal "Programs\Pipit"
+              $bundledDir = Join-Path $installedDir "plugin-packages"
+              $installedPackages = @(Get-ChildItem -LiteralPath $bundledDir -Filter "*.pipitpkg" -File -ErrorAction SilentlyContinue)
+              if ($installedPackages.Count -ne 4) {
+                  throw "Installed plugin-packages directory does not contain 4 packages: $bundledDir"
+              }
+              $installedExe = Join-Path $installedDir "pipit.exe"
+              $installedList = Invoke-Pipit $installedExe @("plugin", "list")
+              if ($installedList.ExitCode -ne 0) { throw "installed pipit plugin list failed: $($installedList.StdErr)" }
+              foreach ($id in $ids) {
+                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
+                  if ($installedList.StdOut -notmatch $pattern) {
+                      throw "Installed app first-run sync missing $id`n$($installedList.StdOut)"
+                  }
+              }
+          } finally {
+              $env:LOCALAPPDATA = $oldLocal
+              $env:APPDATA = $oldAppData
+              if (Test-Path -LiteralPath $root) {
+                  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
