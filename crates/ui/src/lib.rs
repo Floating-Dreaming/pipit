@@ -3752,6 +3752,46 @@ mod tests {
     }
 
     #[test]
+    fn applying_preset_while_recording_cancels_capture_before_apply() {
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = Rc::new(PipitSettings::new().unwrap());
+        let state = Rc::new(LauncherState::new());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorder = Rc::clone(&events);
+        state.set_event_handler(move |event| recorder.borrow_mut().push(event));
+        let slot = Rc::new(RefCell::new(Some(Rc::clone(&settings))));
+        let last_tab = Rc::new(RefCell::new(0));
+        wire_settings_callbacks(&settings, &state, &slot, &last_tab);
+
+        settings.set_recording_hotkey(true);
+        settings.invoke_apply_hotkey_preset("Command+Space".into());
+        {
+            let recorded = events.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(
+                recorded[0],
+                UiEvent::SettingsCancelHotkeyRecording
+            ));
+            assert!(matches!(
+                &recorded[1],
+                UiEvent::SettingsApplyHotkey(spec) if spec == "Command+Space"
+            ));
+        }
+
+        events.borrow_mut().clear();
+        settings.set_recording_hotkey(false);
+        settings.invoke_apply_hotkey_preset("Option+Space".into());
+        {
+            let recorded = events.borrow();
+            assert_eq!(recorded.len(), 1);
+            assert!(matches!(
+                &recorded[0],
+                UiEvent::SettingsApplyHotkey(spec) if spec == "Option+Space"
+            ));
+        }
+    }
+
+    #[test]
     fn settings_hotkey_recording_emits_start_and_cancel_on_close() {
         i_slint_backend_testing::init_no_event_loop();
         let settings = Rc::new(PipitSettings::new().unwrap());

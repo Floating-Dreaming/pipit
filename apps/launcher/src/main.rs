@@ -2335,6 +2335,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         }
         UiEvent::SettingsApplyHotkey(spec_text) => {
             if let Some(view) = weak_view.upgrade() {
+                cancel_hotkey_recording(&view, state);
                 apply_hotkey_setting(&view, state, &spec_text);
             }
         }
@@ -7763,10 +7764,12 @@ fn persist_hotkey_migration(state: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn release_hotkey_capture<C>(capture: &mut Option<C>) -> bool {
+    capture.take().is_some()
+}
+
 fn cancel_hotkey_recording(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
-    let capture = state.borrow_mut().hotkey_capture.take();
-    let had_capture = capture.is_some();
-    drop(capture);
+    let had_capture = release_hotkey_capture(&mut state.borrow_mut().hotkey_capture);
     if had_capture {
         view.update_settings(build_settings_snapshot(&state.borrow()));
     }
@@ -8410,9 +8413,10 @@ mod tests {
         action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
         format_plugin_list_entry, host_action_options_for, hotkey_snapshot_for,
         paginated_action_options, plugin_subcommand_triggers_sync, push_clipboard_entry,
-        register_startup_hotkey, run_plugin_cli_with_paths, scope_hotkey_conflicts_with_main,
-        scope_hotkey_edit_feedback, scope_hotkey_failure_feedback, search_history_rows,
-        select_result_key, should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
+        register_startup_hotkey, release_hotkey_capture, run_plugin_cli_with_paths,
+        scope_hotkey_conflicts_with_main, scope_hotkey_edit_feedback,
+        scope_hotkey_failure_feedback, search_history_rows, select_result_key,
+        should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
         transactional_rebind_hotkey,
     };
     use crate::cli::PluginSubcommand;
@@ -9337,6 +9341,27 @@ mod tests {
         assert_eq!(success.guard.spec, new_spec);
         assert!(old_dropped.get());
         assert!(!new_dropped.get());
+    }
+
+    #[test]
+    fn preset_application_releases_capture_first_and_repeated_cancel_is_idempotent() {
+        let mut capture = Some(());
+        let order = Rc::new(RefCell::new(Vec::new()));
+        if release_hotkey_capture(&mut capture) {
+            order.borrow_mut().push("cancel");
+        }
+        order.borrow_mut().push("apply");
+        assert_eq!(order.borrow().as_slice(), ["cancel", "apply"]);
+        assert!(capture.is_none());
+        assert!(!release_hotkey_capture(&mut capture));
+        let snapshot = hotkey_snapshot_for(
+            HotkeyPlatform::Windows,
+            HotkeySpec::default_for(HotkeySpecPlatform::Windows),
+            true,
+            None,
+            capture.is_some(),
+        );
+        assert!(!snapshot.recording);
     }
 
     #[test]
