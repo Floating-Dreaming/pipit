@@ -170,8 +170,11 @@ try {
         $claudeDirectory = Join-Path $env:USERPROFILE ".claude\projects\demo"
         $opencodeDirectory = Join-Path $env:USERPROFILE ".local\share\opencode\storage\session\demo"
         $vscodeStorageDirectory = Join-Path $env:USERPROFILE "AppData\Roaming\Code\User\globalStorage"
+        $vscodeProjectDirectory = Join-Path $env:USERPROFILE "projects\vscode-project"
         $ideaOptionsDirectory = Join-Path $env:USERPROFILE "AppData\Roaming\JetBrains\IntelliJIdea2025.3\options"
-        New-Item -ItemType Directory -Force -Path $codexDirectory, $claudeDirectory, $opencodeDirectory, $vscodeStorageDirectory, $ideaOptionsDirectory | Out-Null
+        $ideaProjectDirectory = Join-Path $env:USERPROFILE "IdeaProjects\fixture-idea"
+        New-Item -ItemType Directory -Force -Path $codexDirectory, $claudeDirectory, $opencodeDirectory, $vscodeStorageDirectory, $vscodeProjectDirectory, $ideaOptionsDirectory, $ideaProjectDirectory | Out-Null
+        $vscodeProjectUri = [System.Uri]::new($vscodeProjectDirectory).AbsoluteUri
         $longCodexTitle = "修复插件协议" * 40
         Write-Utf8NoBom (Join-Path $codexDirectory "fixture.jsonl") @(
             '{"type":"session_meta","payload":{"id":"fixture-codex","cwd":"D:\\fixture\\codex"}}',
@@ -203,7 +206,7 @@ try {
             '{"id":"fixture-opencode","title":"Inspect native workers","directory":"D:\\fixture\\opencode","time":{"updated":1797780000000}}'
         )
         Write-Utf8NoBom (Join-Path $vscodeStorageDirectory "storage.json") @(
-            '{"windowsState":{"lastActiveWindow":{"folder":"file:///d%3A/fixture%2Fvscode-project"},"openedWindows":[]},"profileAssociations":{"workspaces":{"file:///d%3A/fixture%2Fvscode-project":{}}}}'
+            ('{"windowsState":{"lastActiveWindow":{"folder":"' + $vscodeProjectUri + '"},"openedWindows":[]},"profileAssociations":{"workspaces":{"' + $vscodeProjectUri + '":{}}}}')
         )
         Write-Utf8NoBom (Join-Path $ideaOptionsDirectory "recentProjects.xml") @(
             '<application><component name="RecentProjectsManager"><option name="recentPaths"><list><option value="$USER_HOME$/IdeaProjects/fixture-idea" /></list></option></component></application>'

@@ -1,21 +1,39 @@
 //! On-demand project discovery from IDE-owned recent-project state.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::ProjectHost;
 use crate::providers::{
     IdeProvider, JetBrainsConfigPrefix, compare_jetbrains_versions, jetbrains_config_match,
     providers,
 };
+use crate::sublime_session::{self, ParsedArray, SUBLIME_MAX_ENTRIES};
 use crate::vscdb::{self, DbReadOutcome};
+use crate::zed_db::{self, ParsedPathList, ZedReadOutcome};
+use crate::{EntryMetadata, ProjectHost};
 
 pub(crate) const MAX_PROJECTS: usize = 400;
+pub(crate) const MAX_CANDIDATE_CHECKS: usize = 500;
+pub(crate) const SCAN_TTL: Duration = Duration::from_secs(5);
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_JETBRAINS_XML_FILES: usize = 32;
 const MAX_JETBRAINS_XML_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VSCODE_DB_ENTRIES: usize = 500;
 const VSCODE_DB_SCAN_BUDGET: Duration = Duration::from_millis(150);
+
+const ZED_WINDOWS_DATABASE: &str = "~/AppData/Local/Zed/db/0-stable/db.sqlite";
+const ZED_MACOS_DATABASE: &str = "~/Library/Application Support/Zed/db/0-stable/db.sqlite";
+
+const SUBLIME_WINDOWS_ST4: &str = "~/AppData/Roaming/Sublime Text";
+const SUBLIME_WINDOWS_ST3: &str = "~/AppData/Roaming/Sublime Text 3";
+const SUBLIME_MACOS_ST4: &str = "~/Library/Application Support/Sublime Text";
+const SUBLIME_MACOS_ST3: &str = "~/Library/Application Support/Sublime Text 3";
+const SUBLIME_SESSION_RELATIVE: &str = "Local/Session.sublime_session";
+const SUBLIME_HEAD_BYTES: u64 = 64 * 1024;
+const SUBLIME_TAIL_BYTES: u64 = 1024 * 1024;
+const SUBLIME_READ_CHUNK: u32 = 256 * 1024;
 
 const VSCODE_STORAGE_ROOTS: &[&str] = &["~/AppData/Roaming", "~/Library/Application Support"];
 
@@ -23,6 +41,13 @@ const JETBRAINS_ROOTS: &[&str] = &[
     "~/AppData/Roaming/JetBrains",
     "~/Library/Application Support/JetBrains",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectEntryKind {
+    Directory,
+    VsCodeWorkspace,
+    SublimeProject,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Project {
@@ -32,6 +57,42 @@ pub(crate) struct Project {
     pub source: String,
     pub active_rank: u8,
     pub recent_order: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidatePath {
+    pub path: String,
+    pub kind: ProjectEntryKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidateGroup {
+    pub provider: &'static IdeProvider,
+    pub paths: Vec<CandidatePath>,
+    pub source: String,
+    pub active_rank: u8,
+    pub recent_order: Option<u16>,
+    pub multi_root: bool,
+}
+
+impl CandidateGroup {
+    fn single(
+        provider: &'static IdeProvider,
+        path: String,
+        kind: ProjectEntryKind,
+        source: String,
+        active_rank: u8,
+        recent_order: Option<u16>,
+    ) -> Self {
+        Self {
+            provider,
+            paths: vec![CandidatePath { path, kind }],
+            source,
+            active_rank,
+            recent_order,
+            multi_root: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +116,29 @@ pub(crate) struct ScanDiagnostics {
     pub db_oversize: usize,
     pub db_invalid: usize,
     pub db_budget: usize,
+    pub metadata_checks: usize,
+    pub metadata_missing: usize,
+    pub metadata_denied: usize,
+    pub metadata_other: usize,
+    pub metadata_kind: usize,
+    pub metadata_limited: usize,
+    pub zed_ok: usize,
+    pub zed_missing: usize,
+    pub zed_denied: usize,
+    pub zed_locked: usize,
+    pub zed_corrupt: usize,
+    pub zed_oversize: usize,
+    pub zed_timeout: usize,
+    pub zed_schema: usize,
+    pub zed_rejected: usize,
+    pub sublime_ok: usize,
+    pub sublime_missing: usize,
+    pub sublime_denied: usize,
+    pub sublime_corrupt: usize,
+    pub sublime_truncated: usize,
+    pub sublime_unsupported: usize,
+    pub sublime_read_errors: usize,
+    pub sublime_rejected: usize,
 }
 
 impl ScanDiagnostics {
@@ -63,24 +147,63 @@ impl ScanDiagnostics {
     }
 
     fn record_read_error(&mut self, error: &str) {
-        let lower = error.to_ascii_lowercase();
-        if lower.contains("filesystem_read")
-            || lower.contains("permission")
-            || lower.contains("denied")
-            || lower.contains("not allowed")
-        {
-            Self::inc(&mut self.permission_denied);
-        } else if lower.contains("does not exist")
-            || lower.contains("not found")
-            || lower.contains("missing")
-            || lower.contains("not a file")
-            || lower.contains("not a directory")
-            || lower.contains("inaccessible")
-        {
-            Self::inc(&mut self.candidates_missing);
-        } else {
-            Self::inc(&mut self.read_errors);
+        match classify_host_error(error) {
+            HostErrorKind::Denied => Self::inc(&mut self.permission_denied),
+            HostErrorKind::Missing => Self::inc(&mut self.candidates_missing),
+            HostErrorKind::Other => Self::inc(&mut self.read_errors),
         }
+    }
+
+    fn merge(&mut self, other: &ScanDiagnostics) {
+        macro_rules! merge_fields {
+            ($($field:ident),* $(,)?) => {
+                $(self.$field = self.$field.saturating_add(other.$field);)*
+            };
+        }
+        merge_fields!(
+            candidate_files,
+            candidates_missing,
+            permission_denied,
+            read_errors,
+            unrecognized_format,
+            parsed_zero,
+            parsed_paths,
+            rejected_paths,
+            projects,
+            db_missing,
+            db_denied,
+            db_no_key,
+            db_ok,
+            db_locked,
+            db_timeout,
+            db_corrupt,
+            db_oversize,
+            db_invalid,
+            db_budget,
+            metadata_checks,
+            metadata_missing,
+            metadata_denied,
+            metadata_other,
+            metadata_kind,
+            metadata_limited,
+            zed_ok,
+            zed_missing,
+            zed_denied,
+            zed_locked,
+            zed_corrupt,
+            zed_oversize,
+            zed_timeout,
+            zed_schema,
+            zed_rejected,
+            sublime_ok,
+            sublime_missing,
+            sublime_denied,
+            sublime_corrupt,
+            sublime_truncated,
+            sublime_unsupported,
+            sublime_read_errors,
+            sublime_rejected,
+        );
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -88,7 +211,14 @@ impl ScanDiagnostics {
             "candidate_files={} candidates_missing={} permission_denied={} read_errors={} \
              unrecognized_format={} parsed_zero={} parsed_paths={} rejected_paths={} projects={} \
              db_missing={} db_denied={} db_no_key={} db_ok={} db_locked={} db_timeout={} \
-             db_corrupt={} db_oversize={} db_invalid={} db_budget={}",
+             db_corrupt={} db_oversize={} db_invalid={} db_budget={} \
+             metadata_checks={} metadata_missing={} metadata_denied={} metadata_other={} \
+             metadata_kind={} metadata_limited={} \
+             zed_ok={} zed_missing={} zed_denied={} zed_locked={} zed_corrupt={} zed_oversize={} \
+             zed_timeout={} zed_schema={} zed_rejected={} \
+             sublime_ok={} sublime_missing={} sublime_denied={} sublime_corrupt={} \
+             sublime_truncated={} sublime_unsupported={} sublime_read_errors={} \
+             sublime_rejected={}",
             self.candidate_files,
             self.candidates_missing,
             self.permission_denied,
@@ -107,8 +237,59 @@ impl ScanDiagnostics {
             self.db_corrupt,
             self.db_oversize,
             self.db_invalid,
-            self.db_budget
+            self.db_budget,
+            self.metadata_checks,
+            self.metadata_missing,
+            self.metadata_denied,
+            self.metadata_other,
+            self.metadata_kind,
+            self.metadata_limited,
+            self.zed_ok,
+            self.zed_missing,
+            self.zed_denied,
+            self.zed_locked,
+            self.zed_corrupt,
+            self.zed_oversize,
+            self.zed_timeout,
+            self.zed_schema,
+            self.zed_rejected,
+            self.sublime_ok,
+            self.sublime_missing,
+            self.sublime_denied,
+            self.sublime_corrupt,
+            self.sublime_truncated,
+            self.sublime_unsupported,
+            self.sublime_read_errors,
+            self.sublime_rejected
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostErrorKind {
+    Missing,
+    Denied,
+    Other,
+}
+
+fn classify_host_error(error: &str) -> HostErrorKind {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("filesystem_read")
+        || lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("not allowed")
+    {
+        HostErrorKind::Denied
+    } else if lower.contains("does not exist")
+        || lower.contains("not found")
+        || lower.contains("missing")
+        || lower.contains("not a file")
+        || lower.contains("not a directory")
+        || lower.contains("inaccessible")
+    {
+        HostErrorKind::Missing
+    } else {
+        HostErrorKind::Other
     }
 }
 
@@ -130,26 +311,360 @@ impl QueryDiagnostics {
 
 pub(crate) type ProjectMap = std::collections::BTreeMap<(&'static str, String), Project>;
 
-pub(crate) fn scan_projects_with_diagnostics(
-    host: &impl ProjectHost,
-) -> (Vec<Project>, ScanDiagnostics) {
-    let home = host.home();
-    scan_projects_with_home_and_diagnostics(host, home.as_deref())
+pub(crate) fn selected_source_ids(scope_id: &str) -> Vec<&'static str> {
+    providers()
+        .filter(|provider| provider.scope_matches(scope_id))
+        .map(|provider| provider.id)
+        .collect()
 }
 
-pub(crate) fn scan_projects_with_home_and_diagnostics(
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedSource {
+    pub candidates: Vec<CandidateGroup>,
+    pub diagnostics: ScanDiagnostics,
+}
+
+#[derive(Clone, Debug)]
+struct CachedSource {
+    candidates: Vec<CandidateGroup>,
+    diagnostics: ScanDiagnostics,
+    loaded_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct MaterializedScope {
+    source_ids: Vec<&'static str>,
+    projects: Vec<Project>,
+    diagnostics: ScanDiagnostics,
+}
+
+#[derive(Default)]
+pub(crate) struct ScopeCache {
+    sources: BTreeMap<&'static str, CachedSource>,
+    materialized: Option<MaterializedScope>,
+}
+
+impl ScopeCache {
+    pub(crate) fn projects_for_scope(
+        &mut self,
+        host: &impl ProjectHost,
+        scope_id: &str,
+        now: Instant,
+    ) -> &[Project] {
+        let selected = selected_source_ids(scope_id);
+        let stale: Vec<&'static str> = selected
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.sources.get(id).is_none_or(|source| {
+                    now.saturating_duration_since(source.loaded_at) >= SCAN_TTL
+                })
+            })
+            .collect();
+        if !stale.is_empty() {
+            let home = host.home();
+            let loaded = load_sources(host, home.as_deref(), &stale);
+            for id in &stale {
+                let source = loaded.get(id).cloned().unwrap_or(LoadedSource {
+                    candidates: Vec::new(),
+                    diagnostics: ScanDiagnostics::default(),
+                });
+                self.sources.insert(
+                    id,
+                    CachedSource {
+                        candidates: source.candidates,
+                        diagnostics: source.diagnostics,
+                        loaded_at: now,
+                    },
+                );
+            }
+        }
+        let needs_materialize = match &self.materialized {
+            Some(materialized) => materialized.source_ids != selected || !stale.is_empty(),
+            None => true,
+        };
+        if needs_materialize {
+            let loaded: BTreeMap<&'static str, LoadedSource> = selected
+                .iter()
+                .filter_map(|id| {
+                    self.sources.get(id).map(|source| {
+                        (
+                            *id,
+                            LoadedSource {
+                                candidates: source.candidates.clone(),
+                                diagnostics: source.diagnostics,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            let (projects, diagnostics) = materialize_candidates(host, &selected, &loaded);
+            self.materialized = Some(MaterializedScope {
+                source_ids: selected,
+                projects,
+                diagnostics,
+            });
+        }
+        &self.materialized.as_ref().expect("materialized").projects
+    }
+
+    pub(crate) fn diagnostics(&self) -> ScanDiagnostics {
+        self.materialized
+            .as_ref()
+            .map(|materialized| materialized.diagnostics)
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn load_sources(
     host: &impl ProjectHost,
     home: Option<&str>,
+    ids: &[&'static str],
+) -> BTreeMap<&'static str, LoadedSource> {
+    let mut loaded = BTreeMap::new();
+
+    let vscode_ids: Vec<&'static str> = providers()
+        .filter(|provider| provider.is_vscode() && ids.contains(&provider.id))
+        .map(|provider| provider.id)
+        .collect();
+    if !vscode_ids.is_empty() {
+        let budget = DbScanBudget::new(VSCODE_DB_SCAN_BUDGET);
+        for provider in
+            providers().filter(|provider| provider.is_vscode() && ids.contains(&provider.id))
+        {
+            let mut projects = ProjectMap::new();
+            let mut diagnostics = ScanDiagnostics::default();
+            scan_vscode_provider(host, provider, &mut projects, &mut diagnostics, &budget);
+            loaded.insert(
+                provider.id,
+                LoadedSource {
+                    candidates: projects_to_candidates(projects),
+                    diagnostics,
+                },
+            );
+        }
+    }
+
+    let jetbrains_ids: Vec<&'static str> = providers()
+        .filter(|provider| provider.is_jetbrains() && ids.contains(&provider.id))
+        .map(|provider| provider.id)
+        .collect();
+    if !jetbrains_ids.is_empty() {
+        load_jetbrains_sources(host, home, &jetbrains_ids, &mut loaded);
+    }
+
+    if ids.contains(&"zed") {
+        loaded.insert("zed", load_zed_source(host));
+    }
+    if ids.contains(&"sublime") {
+        loaded.insert("sublime", load_sublime_source(host));
+    }
+
+    for id in ids {
+        loaded.entry(*id).or_insert_with(|| LoadedSource {
+            candidates: Vec::new(),
+            diagnostics: ScanDiagnostics::default(),
+        });
+    }
+    loaded
+}
+
+fn projects_to_candidates(projects: ProjectMap) -> Vec<CandidateGroup> {
+    projects
+        .into_values()
+        .map(|project| {
+            let kind = project_entry_kind(project.provider, &project.path);
+            CandidateGroup::single(
+                project.provider,
+                project.path,
+                kind,
+                project.source,
+                project.active_rank,
+                project.recent_order,
+            )
+        })
+        .collect()
+}
+
+fn group_order(left: &CandidateGroup, right: &CandidateGroup) -> Ordering {
+    let left_path = left
+        .paths
+        .first()
+        .map(|path| path.path.as_str())
+        .unwrap_or("");
+    let right_path = right
+        .paths
+        .first()
+        .map(|path| path.path.as_str())
+        .unwrap_or("");
+    let left_name = project_name(left_path).unwrap_or_else(|| left_path.to_owned());
+    let right_name = project_name(right_path).unwrap_or_else(|| right_path.to_owned());
+    right
+        .active_rank
+        .cmp(&left.active_rank)
+        .then_with(|| {
+            recent_order_key_value(left.recent_order)
+                .cmp(&recent_order_key_value(right.recent_order))
+        })
+        .then_with(|| left_name.cmp(&right_name))
+        .then_with(|| left_path.cmp(right_path))
+        .then_with(|| left.provider.id.cmp(right.provider.id))
+}
+
+fn recent_order_key_value(value: Option<u16>) -> u16 {
+    value.unwrap_or(u16::MAX)
+}
+
+fn materialize_candidates(
+    host: &impl ProjectHost,
+    ids: &[&'static str],
+    loaded: &BTreeMap<&'static str, LoadedSource>,
 ) -> (Vec<Project>, ScanDiagnostics) {
     let mut diagnostics = ScanDiagnostics::default();
-    let mut projects = ProjectMap::new();
-    scan_vscode(host, &mut projects, &mut diagnostics);
-    scan_jetbrains(host, home, &mut projects, &mut diagnostics);
-    let mut projects: Vec<_> = projects.into_values().collect();
+    let mut groups: Vec<&CandidateGroup> = Vec::new();
+    for id in ids {
+        if let Some(source) = loaded.get(id) {
+            diagnostics.merge(&source.diagnostics);
+            groups.extend(source.candidates.iter());
+        }
+    }
+    groups.sort_by(|left, right| group_order(left, right));
+
+    let mut accepted = ProjectMap::new();
+    let mut probed: BTreeMap<String, EntryMetadata> = BTreeMap::new();
+    let mut checks = 0usize;
+    'groups: for group in groups {
+        if accepted.len() >= MAX_PROJECTS {
+            break;
+        }
+        if group.paths.is_empty() {
+            continue;
+        }
+        let mut metadata = Vec::with_capacity(group.paths.len());
+        for candidate in &group.paths {
+            let key = project_identity_path(&candidate.path);
+            let meta = match probed.get(&key) {
+                Some(meta) => *meta,
+                None => {
+                    if checks >= MAX_CANDIDATE_CHECKS {
+                        ScanDiagnostics::inc(&mut diagnostics.metadata_limited);
+                        break 'groups;
+                    }
+                    let meta = host.metadata(&candidate.path);
+                    checks += 1;
+                    ScanDiagnostics::inc(&mut diagnostics.metadata_checks);
+                    match meta {
+                        EntryMetadata::Missing => {
+                            ScanDiagnostics::inc(&mut diagnostics.metadata_missing)
+                        }
+                        EntryMetadata::Denied => {
+                            ScanDiagnostics::inc(&mut diagnostics.metadata_denied)
+                        }
+                        EntryMetadata::Other => {
+                            ScanDiagnostics::inc(&mut diagnostics.metadata_other)
+                        }
+                        EntryMetadata::Directory | EntryMetadata::File { .. } => {}
+                    }
+                    probed.insert(key, meta);
+                    meta
+                }
+            };
+            metadata.push(meta);
+        }
+
+        if group.multi_root {
+            let all_exist = metadata.iter().all(|meta| meta.exists());
+            if !all_exist {
+                continue;
+            }
+            let has_directory = metadata
+                .iter()
+                .any(|meta| matches!(meta, EntryMetadata::Directory));
+            if !has_directory {
+                continue;
+            }
+            for (candidate, meta) in group.paths.iter().zip(metadata.iter()) {
+                if !matches!(meta, EntryMetadata::Directory)
+                    || candidate.kind != ProjectEntryKind::Directory
+                {
+                    continue;
+                }
+                insert_accepted(&mut accepted, group, candidate);
+            }
+        } else {
+            let candidate = &group.paths[0];
+            let meta = metadata[0];
+            let matches_kind = match candidate.kind {
+                ProjectEntryKind::Directory => matches!(meta, EntryMetadata::Directory),
+                ProjectEntryKind::VsCodeWorkspace | ProjectEntryKind::SublimeProject => {
+                    matches!(meta, EntryMetadata::File { .. })
+                }
+            };
+            if !matches_kind {
+                if meta.exists() {
+                    ScanDiagnostics::inc(&mut diagnostics.metadata_kind);
+                }
+                continue;
+            }
+            insert_accepted(&mut accepted, group, candidate);
+        }
+    }
+
+    let mut projects: Vec<_> = accepted.into_values().collect();
     projects.sort_by(project_order);
     projects.truncate(MAX_PROJECTS);
     diagnostics.projects = projects.len();
     (projects, diagnostics)
+}
+
+fn insert_accepted(accepted: &mut ProjectMap, group: &CandidateGroup, candidate: &CandidatePath) {
+    insert_project(
+        accepted,
+        Project {
+            provider: group.provider,
+            name: project_name(&candidate.path).unwrap_or_else(|| candidate.path.clone()),
+            path: candidate.path.clone(),
+            source: group.source.clone(),
+            active_rank: group.active_rank,
+            recent_order: group.recent_order,
+        },
+    );
+}
+
+pub(crate) fn project_entry_kind(provider: &IdeProvider, path: &str) -> ProjectEntryKind {
+    let lower = path.to_ascii_lowercase();
+    match provider.family {
+        crate::providers::IdeFamily::VSCode if lower.ends_with(".code-workspace") => {
+            ProjectEntryKind::VsCodeWorkspace
+        }
+        crate::providers::IdeFamily::Sublime if lower.ends_with(".sublime-project") => {
+            ProjectEntryKind::SublimeProject
+        }
+        _ => ProjectEntryKind::Directory,
+    }
+}
+
+pub(crate) fn stat_metadata(path: &Path) -> EntryMetadata {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => EntryMetadata::Directory,
+        Ok(metadata) if metadata.is_file() => EntryMetadata::File {
+            len: metadata.len(),
+        },
+        Ok(_) => EntryMetadata::Other,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => EntryMetadata::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => EntryMetadata::Denied,
+        Err(_) => EntryMetadata::Other,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn scan_projects_with_home_and_diagnostics(
+    host: &impl ProjectHost,
+    home: Option<&str>,
+) -> (Vec<Project>, ScanDiagnostics) {
+    let ids = selected_source_ids("ide-projects");
+    let loaded = load_sources(host, home, &ids);
+    materialize_candidates(host, &ids, &loaded)
 }
 
 #[cfg(test)]
@@ -184,15 +699,7 @@ enum DbCandidateOutcome {
     Unavailable,
 }
 
-fn scan_vscode(
-    host: &impl ProjectHost,
-    projects: &mut ProjectMap,
-    diagnostics: &mut ScanDiagnostics,
-) {
-    let budget = DbScanBudget::new(VSCODE_DB_SCAN_BUDGET);
-    scan_vscode_with_budget(host, projects, diagnostics, &budget);
-}
-
+#[cfg(test)]
 fn scan_vscode_with_budget(
     host: &impl ProjectHost,
     projects: &mut ProjectMap,
@@ -200,25 +707,35 @@ fn scan_vscode_with_budget(
     budget: &DbScanBudget,
 ) {
     for provider in providers().filter(|provider| provider.is_vscode()) {
-        let db_authoritative =
-            scan_vscode_database_history(host, provider, projects, diagnostics, budget);
-        let include_legacy_history = !db_authoritative;
-        for root in VSCODE_STORAGE_ROOTS {
-            for directory in provider.vscode_storage_dirs {
-                let path = format!("{root}/{directory}/User/globalStorage/storage.json");
-                match host.read_file(&path) {
-                    Ok(bytes) => {
-                        ScanDiagnostics::inc(&mut diagnostics.candidate_files);
-                        parse_vscode_storage_contents(
-                            &bytes,
-                            provider,
-                            include_legacy_history,
-                            projects,
-                            diagnostics,
-                        );
-                    }
-                    Err(error) => diagnostics.record_read_error(&error),
+        scan_vscode_provider(host, provider, projects, diagnostics, budget);
+    }
+}
+
+fn scan_vscode_provider(
+    host: &impl ProjectHost,
+    provider: &'static IdeProvider,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+    budget: &DbScanBudget,
+) {
+    let db_authoritative =
+        scan_vscode_database_history(host, provider, projects, diagnostics, budget);
+    let include_legacy_history = !db_authoritative;
+    for root in VSCODE_STORAGE_ROOTS {
+        for directory in provider.vscode_storage_dirs {
+            let path = format!("{root}/{directory}/User/globalStorage/storage.json");
+            match host.read_file(&path) {
+                Ok(bytes) => {
+                    ScanDiagnostics::inc(&mut diagnostics.candidate_files);
+                    parse_vscode_storage_contents(
+                        &bytes,
+                        provider,
+                        include_legacy_history,
+                        projects,
+                        diagnostics,
+                    );
                 }
+                Err(error) => diagnostics.record_read_error(&error),
             }
         }
     }
@@ -358,12 +875,10 @@ fn scan_vscode_database_candidate(
     }
 }
 
-fn scan_jetbrains(
+fn collect_jetbrains_candidates(
     host: &impl ProjectHost,
-    home: Option<&str>,
-    projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
-) {
+) -> Vec<JetBrainsCandidate> {
     let mut candidates = Vec::new();
     for root in JETBRAINS_ROOTS {
         let entries = match host.list_files(root) {
@@ -393,10 +908,34 @@ fn scan_jetbrains(
             });
         }
     }
+    candidates
+}
+
+fn load_jetbrains_sources(
+    host: &impl ProjectHost,
+    home: Option<&str>,
+    provider_ids: &[&'static str],
+    loaded: &mut BTreeMap<&'static str, LoadedSource>,
+) {
+    let mut listing_diagnostics = ScanDiagnostics::default();
+    let candidates = collect_jetbrains_candidates(host, &mut listing_diagnostics);
+    let mut projects_by_provider: BTreeMap<&'static str, ProjectMap> = provider_ids
+        .iter()
+        .map(|id| (*id, ProjectMap::new()))
+        .collect();
+    let mut diagnostics_by_provider: BTreeMap<&'static str, ScanDiagnostics> = provider_ids
+        .iter()
+        .map(|id| (*id, ScanDiagnostics::default()))
+        .collect();
+    if let Some(first) = provider_ids.first()
+        && let Some(diagnostics) = diagnostics_by_provider.get_mut(first)
+    {
+        diagnostics.merge(&listing_diagnostics);
+    }
 
     let mut accepted_versions: Vec<AcceptedJetBrainsVersion> = Vec::new();
     let mut bytes_budget = MAX_JETBRAINS_XML_TOTAL_BYTES;
-    for candidate in plan_jetbrains_scans(candidates) {
+    for candidate in plan_jetbrains_scans_for(candidates, provider_ids) {
         if bytes_budget == 0 {
             break;
         }
@@ -407,6 +946,12 @@ fn scan_jetbrains(
         {
             continue;
         }
+        let (Some(diagnostics), Some(projects)) = (
+            diagnostics_by_provider.get_mut(candidate.provider.id),
+            projects_by_provider.get_mut(candidate.provider.id),
+        ) else {
+            continue;
+        };
         let bytes = match host.read_file(&candidate.path) {
             Ok(bytes) => {
                 ScanDiagnostics::inc(&mut diagnostics.candidate_files);
@@ -449,6 +994,18 @@ fn scan_jetbrains(
             }),
         }
     }
+
+    for id in provider_ids {
+        let projects = projects_by_provider.remove(id).unwrap_or_default();
+        let diagnostics = diagnostics_by_provider.remove(id).unwrap_or_default();
+        loaded.insert(
+            *id,
+            LoadedSource {
+                candidates: projects_to_candidates(projects),
+                diagnostics,
+            },
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,9 +1038,21 @@ impl AcceptedJetBrainsVersion {
 /// any provider receives an additional slot. Within a provider, newer numeric
 /// versions come first and `recentProjects.xml` precedes
 /// `recentProjectDirectories.xml` in the same configuration directory.
+#[cfg(test)]
 fn plan_jetbrains_scans(candidates: Vec<JetBrainsCandidate>) -> Vec<JetBrainsCandidate> {
-    let jetbrains_providers: Vec<_> = providers()
+    let all_ids: Vec<&'static str> = providers()
         .filter(|provider| provider.is_jetbrains())
+        .map(|provider| provider.id)
+        .collect();
+    plan_jetbrains_scans_for(candidates, &all_ids)
+}
+
+fn plan_jetbrains_scans_for(
+    candidates: Vec<JetBrainsCandidate>,
+    provider_ids: &[&'static str],
+) -> Vec<JetBrainsCandidate> {
+    let jetbrains_providers: Vec<_> = providers()
+        .filter(|provider| provider.is_jetbrains() && provider_ids.contains(&provider.id))
         .collect();
     let mut groups: Vec<Vec<JetBrainsCandidate>> =
         jetbrains_providers.iter().map(|_| Vec::new()).collect();
@@ -563,6 +1132,340 @@ fn jetbrains_config_for_path(
         }
     }
     None
+}
+
+fn zed_database_path_for_platform(windows: bool) -> &'static str {
+    if windows {
+        ZED_WINDOWS_DATABASE
+    } else {
+        ZED_MACOS_DATABASE
+    }
+}
+
+fn load_zed_source(host: &impl ProjectHost) -> LoadedSource {
+    let provider = providers()
+        .find(|provider| provider.id == "zed")
+        .expect("zed provider");
+    let mut diagnostics = ScanDiagnostics::default();
+    let mut candidates = Vec::new();
+    if !host.path_service_available() {
+        return LoadedSource {
+            candidates,
+            diagnostics,
+        };
+    }
+    let resolved = match host.resolve_read_path(zed_database_path_for_platform(cfg!(windows))) {
+        Ok(path) => path,
+        Err(error) => {
+            match classify_host_error(&error) {
+                HostErrorKind::Missing => ScanDiagnostics::inc(&mut diagnostics.zed_missing),
+                HostErrorKind::Denied | HostErrorKind::Other => {
+                    ScanDiagnostics::inc(&mut diagnostics.zed_denied)
+                }
+            }
+            return LoadedSource {
+                candidates,
+                diagnostics,
+            };
+        }
+    };
+    match zed_db::read_recent_workspaces(Path::new(&resolved)) {
+        ZedReadOutcome::Rows(rows) => {
+            ScanDiagnostics::inc(&mut diagnostics.zed_ok);
+            for (row_index, row) in rows.iter().enumerate() {
+                let listed = match zed_db::parse_path_list(&row.paths, row.paths_order.as_deref()) {
+                    ParsedPathList::Paths(listed) => listed,
+                    ParsedPathList::TooMany => {
+                        ScanDiagnostics::inc(&mut diagnostics.zed_oversize);
+                        ScanDiagnostics::inc(&mut diagnostics.zed_rejected);
+                        continue;
+                    }
+                };
+                if listed.is_empty() {
+                    ScanDiagnostics::inc(&mut diagnostics.zed_rejected);
+                    continue;
+                }
+                let mut paths = Vec::with_capacity(listed.len());
+                let mut valid_row = true;
+                for raw_path in listed {
+                    match validate_local_project_path(&raw_path) {
+                        Some(path) => paths.push(CandidatePath {
+                            path,
+                            kind: ProjectEntryKind::Directory,
+                        }),
+                        None => {
+                            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+                            ScanDiagnostics::inc(&mut diagnostics.zed_rejected);
+                            valid_row = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid_row || paths.is_empty() {
+                    continue;
+                }
+                candidates.push(CandidateGroup {
+                    provider,
+                    paths,
+                    source: provider.label.to_owned(),
+                    active_rank: 1,
+                    recent_order: u16::try_from(row_index).ok(),
+                    multi_root: true,
+                });
+            }
+        }
+        ZedReadOutcome::Missing => ScanDiagnostics::inc(&mut diagnostics.zed_missing),
+        ZedReadOutcome::Denied => ScanDiagnostics::inc(&mut diagnostics.zed_denied),
+        ZedReadOutcome::Locked => ScanDiagnostics::inc(&mut diagnostics.zed_locked),
+        ZedReadOutcome::Corrupt => ScanDiagnostics::inc(&mut diagnostics.zed_corrupt),
+        ZedReadOutcome::Oversize => ScanDiagnostics::inc(&mut diagnostics.zed_oversize),
+        ZedReadOutcome::Timeout => ScanDiagnostics::inc(&mut diagnostics.zed_timeout),
+        ZedReadOutcome::Schema => ScanDiagnostics::inc(&mut diagnostics.zed_schema),
+    }
+    LoadedSource {
+        candidates,
+        diagnostics,
+    }
+}
+
+struct SessionWindows {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+fn read_file_range_bounded(
+    host: &impl ProjectHost,
+    path: &str,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, String> {
+    let end = offset.saturating_add(len);
+    let mut position = offset;
+    let mut bytes = Vec::new();
+    let capacity = usize::try_from(len.min(SUBLIME_HEAD_BYTES + SUBLIME_TAIL_BYTES)).unwrap_or(0);
+    bytes.reserve(capacity);
+    while position < end {
+        let remaining = end - position;
+        let want = remaining.min(u64::from(SUBLIME_READ_CHUNK)) as u32;
+        let chunk = host.read_file_range(path, position, want)?;
+        if chunk.is_empty() {
+            break;
+        }
+        let remaining_usize = usize::try_from(remaining).unwrap_or(usize::MAX);
+        let take = chunk.len().min(remaining_usize);
+        bytes.extend_from_slice(&chunk[..take]);
+        position += take as u64;
+    }
+    Ok(bytes)
+}
+
+fn read_sublime_windows(
+    host: &impl ProjectHost,
+    path: &str,
+    len: u64,
+) -> Result<SessionWindows, String> {
+    if len <= SUBLIME_HEAD_BYTES + SUBLIME_TAIL_BYTES {
+        let all = read_file_range_bounded(host, path, 0, len)?;
+        if all.len() as u64 != len {
+            return Err("read file failed: truncated".to_owned());
+        }
+        let head_len = all.len().min(SUBLIME_HEAD_BYTES as usize);
+        let tail_start = all.len().saturating_sub(SUBLIME_TAIL_BYTES as usize);
+        return Ok(SessionWindows {
+            head: all[..head_len].to_vec(),
+            tail: all[tail_start..].to_vec(),
+        });
+    }
+    let head = read_file_range_bounded(host, path, 0, SUBLIME_HEAD_BYTES)?;
+    if head.len() as u64 != SUBLIME_HEAD_BYTES {
+        return Err("read file failed: truncated".to_owned());
+    }
+    let tail_start = len - SUBLIME_TAIL_BYTES;
+    let tail = read_file_range_bounded(host, path, tail_start, SUBLIME_TAIL_BYTES)?;
+    if tail.len() as u64 != SUBLIME_TAIL_BYTES {
+        return Err("read file failed: truncated".to_owned());
+    }
+    Ok(SessionWindows { head, tail })
+}
+
+fn select_sublime_session(
+    host: &impl ProjectHost,
+    st4_directory: &str,
+    st3_directory: &str,
+) -> Option<String> {
+    let session = |directory: &str| format!("{directory}/{SUBLIME_SESSION_RELATIVE}");
+    if matches!(host.metadata(st4_directory), EntryMetadata::Directory) {
+        return Some(session(st4_directory));
+    }
+    if matches!(host.metadata(st3_directory), EntryMetadata::Directory) {
+        return Some(session(st3_directory));
+    }
+    None
+}
+
+fn sublime_platform_directories(windows: bool) -> (&'static str, &'static str, bool) {
+    if windows {
+        (SUBLIME_WINDOWS_ST4, SUBLIME_WINDOWS_ST3, true)
+    } else {
+        (SUBLIME_MACOS_ST4, SUBLIME_MACOS_ST3, false)
+    }
+}
+
+fn load_sublime_source(host: &impl ProjectHost) -> LoadedSource {
+    let (st4, st3, windows_style) = sublime_platform_directories(cfg!(windows));
+    load_sublime_pair(host, st4, st3, windows_style)
+}
+
+fn load_sublime_pair(
+    host: &impl ProjectHost,
+    st4_directory: &str,
+    st3_directory: &str,
+    windows_style: bool,
+) -> LoadedSource {
+    let provider = providers()
+        .find(|provider| provider.id == "sublime")
+        .expect("sublime provider");
+    let mut diagnostics = ScanDiagnostics::default();
+    let mut candidates = Vec::new();
+    let Some(session_path) = select_sublime_session(host, st4_directory, st3_directory) else {
+        return LoadedSource {
+            candidates,
+            diagnostics,
+        };
+    };
+    let len = match host.metadata(&session_path) {
+        EntryMetadata::File { len } => len,
+        EntryMetadata::Missing => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_missing);
+            return LoadedSource {
+                candidates,
+                diagnostics,
+            };
+        }
+        EntryMetadata::Denied => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_denied);
+            return LoadedSource {
+                candidates,
+                diagnostics,
+            };
+        }
+        EntryMetadata::Directory | EntryMetadata::Other => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_corrupt);
+            return LoadedSource {
+                candidates,
+                diagnostics,
+            };
+        }
+    };
+    if len == 0 {
+        ScanDiagnostics::inc(&mut diagnostics.sublime_corrupt);
+        return LoadedSource {
+            candidates,
+            diagnostics,
+        };
+    }
+    let windows = match read_sublime_windows(host, &session_path, len) {
+        Ok(windows) => windows,
+        Err(error) => {
+            match classify_host_error(&error) {
+                HostErrorKind::Missing => ScanDiagnostics::inc(&mut diagnostics.sublime_missing),
+                HostErrorKind::Denied => ScanDiagnostics::inc(&mut diagnostics.sublime_denied),
+                HostErrorKind::Other => ScanDiagnostics::inc(&mut diagnostics.sublime_read_errors),
+            }
+            return LoadedSource {
+                candidates,
+                diagnostics,
+            };
+        }
+    };
+    ScanDiagnostics::inc(&mut diagnostics.sublime_ok);
+
+    let folder_history = match sublime_session::extract_folder_history(&windows.head) {
+        ParsedArray::Values(values) => values,
+        ParsedArray::MissingKey | ParsedArray::Unsupported => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_unsupported);
+            Vec::new()
+        }
+        ParsedArray::Truncated => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_truncated);
+            Vec::new()
+        }
+        ParsedArray::Corrupt => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_corrupt);
+            Vec::new()
+        }
+    };
+    let recent_workspaces = match sublime_session::extract_recent_workspaces(&windows.tail) {
+        ParsedArray::Values(values) => values,
+        ParsedArray::MissingKey | ParsedArray::Unsupported => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_unsupported);
+            Vec::new()
+        }
+        ParsedArray::Truncated => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_truncated);
+            Vec::new()
+        }
+        ParsedArray::Corrupt => {
+            ScanDiagnostics::inc(&mut diagnostics.sublime_corrupt);
+            Vec::new()
+        }
+    };
+
+    for (index, raw) in recent_workspaces
+        .iter()
+        .take(SUBLIME_MAX_ENTRIES)
+        .enumerate()
+    {
+        let Some(path) = normalize_sublime_session_path(raw, windows_style) else {
+            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+            ScanDiagnostics::inc(&mut diagnostics.sublime_rejected);
+            continue;
+        };
+        let lower = path.to_ascii_lowercase();
+        let project_path = if lower.ends_with(".sublime-project") {
+            path
+        } else if lower.ends_with(".sublime-workspace") {
+            let stem = &path[..path.len() - ".sublime-workspace".len()];
+            if stem.is_empty() {
+                ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+                ScanDiagnostics::inc(&mut diagnostics.sublime_rejected);
+                continue;
+            }
+            format!("{stem}.sublime-project")
+        } else {
+            continue;
+        };
+        candidates.push(CandidateGroup::single(
+            provider,
+            project_path,
+            ProjectEntryKind::SublimeProject,
+            provider.label.to_owned(),
+            1,
+            u16::try_from(index).ok(),
+        ));
+    }
+
+    for (index, raw) in folder_history.iter().take(SUBLIME_MAX_ENTRIES).enumerate() {
+        let Some(path) = normalize_sublime_session_path(raw, windows_style) else {
+            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+            ScanDiagnostics::inc(&mut diagnostics.sublime_rejected);
+            continue;
+        };
+        let recent_order = u16::try_from(SUBLIME_MAX_ENTRIES + index).ok();
+        candidates.push(CandidateGroup::single(
+            provider,
+            path,
+            ProjectEntryKind::Directory,
+            provider.label.to_owned(),
+            1,
+            recent_order,
+        ));
+    }
+
+    LoadedSource {
+        candidates,
+        diagnostics,
+    }
 }
 
 #[cfg(test)]
@@ -731,7 +1634,8 @@ fn insert_vscode_database_uri(
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
-    let Some(path) = file_uri_to_path(uri).and_then(|path| validate_project_path(&path)) else {
+    let Some(path) = file_uri_to_path(uri).and_then(|path| validate_local_project_path(&path))
+    else {
         ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
         return;
     };
@@ -879,7 +1783,8 @@ fn insert_vscode_uri(
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
-    let Some(path) = file_uri_to_path(uri).and_then(|path| validate_project_path(&path)) else {
+    let Some(path) = file_uri_to_path(uri).and_then(|path| validate_local_project_path(&path))
+    else {
         ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
         return;
     };
@@ -935,8 +1840,8 @@ fn parse_jetbrains_xml_with_diagnostics(
 
     let mut inserted = false;
     for raw_path in paths {
-        let Some(path) =
-            expand_jetbrains_path(&raw_path, home).and_then(|path| validate_project_path(&path))
+        let Some(path) = expand_jetbrains_path(&raw_path, home)
+            .and_then(|path| validate_local_project_path(&path))
         else {
             ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
             continue;
@@ -1214,7 +2119,7 @@ fn is_windows_drive_path(bytes: &[u8]) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-fn join_home_path(home: &str, rest: &str) -> Option<String> {
+pub(crate) fn join_home_path(home: &str, rest: &str) -> Option<String> {
     let home = home.trim_end_matches(['/', '\\']);
     let rest = rest.trim_start_matches(['/', '\\']);
     if home.is_empty() || rest.is_empty() {
@@ -1260,6 +2165,66 @@ pub(crate) fn validate_project_path(path: &str) -> Option<String> {
     (drive_path || unc_path || posix_path).then_some(normalized)
 }
 
+/// Strict local-only project path validation used for every discovered
+/// candidate before metadata materialization. Rejects UNC, WSL, verbatim,
+/// URI, relative, `..`, control, replacement-character and overlong paths.
+pub(crate) fn validate_local_project_path(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || path.chars().any(char::is_control)
+        || path.contains('\u{FFFD}')
+        || path.contains("://")
+        || path.split(['/', '\\']).any(|part| part == "..")
+    {
+        return None;
+    }
+    let normalized = normalize_path(path);
+    if normalized.starts_with("\\\\") || normalized.starts_with("//") {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    let drive_path =
+        bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let posix_path = normalized.starts_with('/') && normalized.len() > 1;
+    (drive_path || posix_path).then_some(normalized)
+}
+
+pub(crate) fn normalize_sublime_session_path(raw: &str, windows_style: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\u{FFFD}') {
+        return None;
+    }
+    let candidate = if windows_style {
+        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+            return None;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b'/'
+        {
+            let drive = bytes[1] as char;
+            format!("{drive}:\\{}", &trimmed[3..])
+        } else if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            trimmed.to_owned()
+        } else {
+            return None;
+        }
+    } else {
+        if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+            return None;
+        }
+        trimmed.to_owned()
+    };
+    validate_local_project_path(&candidate)
+}
+
 pub(crate) fn project_name(path: &str) -> Option<String> {
     let leaf = path
         .rsplit(['/', '\\'])
@@ -1271,6 +2236,8 @@ pub(crate) fn project_name(path: &str) -> Option<String> {
     let lower = leaf.to_ascii_lowercase();
     let name = if lower.ends_with(".code-workspace") {
         &leaf[..leaf.len() - ".code-workspace".len()]
+    } else if lower.ends_with(".sublime-project") {
+        &leaf[..leaf.len() - ".sublime-project".len()]
     } else {
         leaf
     };
@@ -1513,6 +2480,10 @@ mod tests {
         db_files: HashMap<String, String>,
         db_errors: HashMap<String, String>,
         db_resolutions: RefCell<Vec<String>>,
+        metadata: HashMap<String, EntryMetadata>,
+        metadata_calls: RefCell<usize>,
+        reads: RefCell<Vec<String>>,
+        range_reads: RefCell<Vec<(String, u64, u32)>>,
     }
 
     impl TestHost {
@@ -1535,12 +2506,58 @@ mod tests {
                 return Err(error.clone());
             }
             if let Some(bytes) = self.files.get(path) {
+                self.reads.borrow_mut().push(path.to_owned());
                 return Ok(bytes.clone());
             }
             if let Some(error) = &self.fallback_error {
                 return Err(error.clone());
             }
             Err("missing".to_owned())
+        }
+
+        fn read_file_range(
+            &self,
+            path: &str,
+            offset: u64,
+            max_bytes: u32,
+        ) -> Result<Vec<u8>, String> {
+            self.range_reads
+                .borrow_mut()
+                .push((path.to_owned(), offset, max_bytes));
+            if let Some(error) = self.read_errors.get(path) {
+                return Err(error.clone());
+            }
+            if let Some(bytes) = self.files.get(path) {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= bytes.len() {
+                    return Ok(Vec::new());
+                }
+                let end = start
+                    .saturating_add(usize::try_from(max_bytes).unwrap_or(usize::MAX))
+                    .min(bytes.len());
+                return Ok(bytes[start..end].to_vec());
+            }
+            if let Some(error) = &self.fallback_error {
+                return Err(error.clone());
+            }
+            Err("missing".to_owned())
+        }
+
+        fn metadata(&self, path: &str) -> EntryMetadata {
+            *self.metadata_calls.borrow_mut() += 1;
+            if let Some(metadata) = self.metadata.get(path) {
+                return *metadata;
+            }
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".sublime_session") {
+                EntryMetadata::File {
+                    len: self.files.get(path).map_or(0, |bytes| bytes.len() as u64),
+                }
+            } else if lower.ends_with(".code-workspace") || lower.ends_with(".sublime-project") {
+                EntryMetadata::File { len: 64 }
+            } else {
+                EntryMetadata::Directory
+            }
         }
 
         fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String> {
@@ -1608,6 +2625,15 @@ mod tests {
             .iter()
             .map(|project| project.path.clone())
             .collect()
+    }
+
+    fn file_entry(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.to_owned(),
+            is_directory: false,
+            size: 128,
+            modified_unix_ms: 0,
+        }
     }
 
     fn vscode_storage_host(entries: impl IntoIterator<Item = (String, String)>) -> TestHost {
@@ -2408,7 +3434,7 @@ mod tests {
         for summary in [&scan_summary, &query_summary] {
             assert!(!summary.contains("Secret"));
             assert!(!summary.contains("/Users/alice"));
-            assert!(summary.len() < 400, "{summary}");
+            assert!(summary.len() < 1024, "{summary}");
         }
     }
 
@@ -2433,7 +3459,9 @@ mod tests {
                 modified_unix_ms: 0,
             }],
         );
-        let (projects, diagnostics) = scan_projects_with_diagnostics(&host);
+        let home = host.home();
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, home.as_deref());
         assert_eq!(projects.len(), 1, "{diagnostics:?}");
         assert_eq!(projects[0].path, "/Users/host-home/Projects/From Host");
     }
@@ -3195,8 +4223,9 @@ mod tests {
             .map(|root| root.trim().to_owned())
             .collect();
         let actual: BTreeSet<String> = entries.iter().cloned().collect();
-        assert_eq!(entries.len(), 17);
-        assert_eq!(actual.len(), 17, "filesystem_read roots must be unique");
+        assert_eq!(entries.len(), 23);
+        assert!(entries.len() <= 24);
+        assert_eq!(actual.len(), 23, "filesystem_read roots must be unique");
 
         let mut expected = BTreeSet::new();
         for provider in providers().filter(|provider| provider.is_vscode()) {
@@ -3215,14 +4244,30 @@ mod tests {
             expected.insert((*root).to_owned());
         }
         assert_eq!(expected.len(), 17);
+        expected.insert(ZED_WINDOWS_DATABASE.to_owned());
+        expected.insert(ZED_MACOS_DATABASE.to_owned());
+        for (st4, st3) in [
+            (SUBLIME_WINDOWS_ST4, SUBLIME_WINDOWS_ST3),
+            (SUBLIME_MACOS_ST4, SUBLIME_MACOS_ST3),
+        ] {
+            for directory in [st4, st3] {
+                expected.insert(format!("{directory}/{SUBLIME_SESSION_RELATIVE}"));
+            }
+        }
+        assert_eq!(expected.len(), 23);
         assert_eq!(actual, expected);
         for entry in &entries {
             assert!(!entry.contains(['*', '?', '[']), "wildcard root: {entry}");
+            assert!(!entry.contains("0-preview"));
+            assert!(!entry.ends_with("-wal") && !entry.ends_with("-shm"));
             if JETBRAINS_ROOTS.contains(&entry.as_str()) {
                 continue;
             }
             assert!(
-                entry.ends_with("/storage.json") || entry.ends_with("/state.vscdb"),
+                entry.ends_with("/storage.json")
+                    || entry.ends_with("/state.vscdb")
+                    || entry.ends_with("/0-stable/db.sqlite")
+                    || entry.ends_with("/Local/Session.sublime_session"),
                 "not an exact storage file: {entry}"
             );
             assert!(!entry.contains("workspaceStorage"));
@@ -3240,5 +4285,1090 @@ mod tests {
         assert!(!manifest.contains("auth.json"));
         assert!(!manifest.contains("workspaceStorage"));
         assert!(!manifest.contains("globalStorage/*"));
+    }
+
+    fn create_zed_database(
+        dir: &TempDir,
+        name: &str,
+        schema: &str,
+        rows: &[(i64, &str, &str, Option<i64>, &str)],
+    ) -> String {
+        let path = dir.path().join(name);
+        let connection = Connection::open(&path).expect("create zed database");
+        connection.execute_batch(schema).expect("create zed schema");
+        for (id, paths, order, remote, timestamp) in rows {
+            connection
+                .execute(
+                    "INSERT INTO workspaces \
+                     (workspace_id, paths, paths_order, remote_connection_id, timestamp) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![id, paths, order, remote, timestamp],
+                )
+                .expect("insert zed row");
+        }
+        drop(connection);
+        path.to_string_lossy().into_owned()
+    }
+
+    fn zed_host(path: &str) -> TestHost {
+        TestHost::with_db_paths([(
+            zed_database_path_for_platform(cfg!(windows)).to_owned(),
+            path.to_owned(),
+        )])
+    }
+
+    const ZED_TEST_SCHEMA: &str = "CREATE TABLE workspaces (\
+        workspace_id INTEGER PRIMARY KEY, paths TEXT, paths_order TEXT, \
+        remote_connection_id INTEGER, timestamp TEXT);";
+
+    fn current_sublime_pair() -> (&'static str, &'static str, bool) {
+        sublime_platform_directories(cfg!(windows))
+    }
+
+    fn session_path_for(windows_style: bool, leaf: &str) -> String {
+        if windows_style {
+            format!("C:/Users/alice/{leaf}")
+        } else {
+            format!("/Users/alice/{leaf}")
+        }
+    }
+
+    fn normalized_test_path(windows_style: bool, leaf: &str) -> String {
+        if windows_style {
+            format!("C:\\Users\\alice\\{leaf}")
+        } else {
+            format!("/Users/alice/{leaf}")
+        }
+    }
+
+    fn install_macos_sublime_session(host: &mut TestHost, bytes: &[u8]) -> String {
+        install_sublime_session(host, SUBLIME_MACOS_ST4, bytes)
+    }
+
+    fn load_macos_sublime_pair(host: &impl ProjectHost) -> LoadedSource {
+        load_sublime_pair(host, SUBLIME_MACOS_ST4, SUBLIME_MACOS_ST3, false)
+    }
+
+    fn materialize_macos_sublime(host: &impl ProjectHost) -> (Vec<Project>, ScanDiagnostics) {
+        let loaded = std::collections::BTreeMap::from([("sublime", load_macos_sublime_pair(host))]);
+        materialize_candidates(host, &["sublime"], &loaded)
+    }
+
+    fn install_sublime_session(host: &mut TestHost, directory: &str, bytes: &[u8]) -> String {
+        let path = format!("{directory}/{SUBLIME_SESSION_RELATIVE}");
+        host.metadata
+            .insert(directory.to_owned(), EntryMetadata::Directory);
+        host.metadata.insert(
+            path.clone(),
+            EntryMetadata::File {
+                len: bytes.len() as u64,
+            },
+        );
+        host.files.insert(path.clone(), bytes.to_vec());
+        path
+    }
+
+    #[test]
+    fn scope_cache_loads_only_selected_sources_and_respects_per_source_ttl() {
+        let dir = TempDir::new("scope-cache");
+        let zed_db = create_zed_database(
+            &dir,
+            "zed.sqlite",
+            ZED_TEST_SCHEMA,
+            &[(1, "/Users/alice/zed-app", "0", None, "2026-01-01 00:00:00")],
+        );
+        let (st4, _st3, windows_style) = current_sublime_pair();
+        let mut host = zed_host(&zed_db);
+        host.home_override = Some("/Users/alice".to_owned());
+        host.files.insert(
+            "~/AppData/Roaming/Code/User/globalStorage/storage.json".to_owned(),
+            br#"{"windowsState":{"lastActiveWindow":{"folder":"file:///Users/alice/vscode-app"}}}"#
+                .to_vec(),
+        );
+        let idea_xml = format!(
+            "{}/IntelliJIdea2025.3/options/recentProjects.xml",
+            JETBRAINS_ROOTS[0]
+        );
+        let pycharm_xml = format!(
+            "{}/PyCharm2025.1/options/recentProjects.xml",
+            JETBRAINS_ROOTS[0]
+        );
+        host.files.insert(
+            idea_xml.clone(),
+            jetbrains_xml_bytes("$USER_HOME$/Projects/idea-app"),
+        );
+        host.files.insert(
+            pycharm_xml.clone(),
+            jetbrains_xml_bytes("$USER_HOME$/Projects/pycharm-app"),
+        );
+        for root in JETBRAINS_ROOTS {
+            let entries = [&idea_xml, &pycharm_xml]
+                .into_iter()
+                .filter(|path| path.starts_with(root))
+                .map(|path| file_entry(path.as_str()))
+                .collect();
+            host.listings.insert((*root).to_owned(), entries);
+        }
+        let sublime_app = session_path_for(windows_style, "sublime-app");
+        let session_json = format!(
+            r#"{{"folder_history":["{sublime_app}"],"workspaces":{{"recent_workspaces":[]}}}}"#
+        );
+        let session_path = install_sublime_session(&mut host, st4, session_json.as_bytes());
+
+        let mut cache = ScopeCache::default();
+        let base = Instant::now();
+        let projects = cache.projects_for_scope(&host, "vscode", base);
+        assert_eq!(
+            project_paths(projects),
+            BTreeSet::from(["/Users/alice/vscode-app".to_owned()])
+        );
+        assert!(
+            projects
+                .iter()
+                .all(|project| project.provider.id == "vscode")
+        );
+        assert!(
+            !host
+                .resolved_db_candidates()
+                .contains(&zed_database_path_for_platform(cfg!(windows)).to_owned())
+        );
+        assert!(host.range_reads.borrow().is_empty());
+        let vscode_reads = host.reads.borrow().len();
+        assert!(vscode_reads >= 1);
+        assert_eq!(cache.diagnostics().zed_ok, 0);
+        assert_eq!(cache.diagnostics().sublime_ok, 0);
+
+        let projects = cache.projects_for_scope(&host, "zed", base);
+        assert_eq!(
+            project_paths(projects),
+            BTreeSet::from(["/Users/alice/zed-app".to_owned()])
+        );
+        assert_eq!(cache.diagnostics().zed_ok, 1);
+        assert_eq!(cache.diagnostics().sublime_ok, 0);
+        assert!(host.reads.borrow().len() == vscode_reads);
+        assert!(host.range_reads.borrow().is_empty());
+        let zed_resolutions = host
+            .resolved_db_candidates()
+            .iter()
+            .filter(|path| *path == &zed_database_path_for_platform(cfg!(windows)).to_owned())
+            .count();
+        assert_eq!(zed_resolutions, 1);
+
+        let before_reads = host.reads.borrow().len();
+        let before_resolutions = host.resolved_db_candidates().len();
+        let projects = cache.projects_for_scope(&host, "sublime", base);
+        assert_eq!(
+            project_paths(projects),
+            BTreeSet::from([normalized_test_path(windows_style, "sublime-app")])
+        );
+        assert_eq!(cache.diagnostics().sublime_ok, 1);
+        assert!(host.reads.borrow().len() == before_reads);
+        assert!(host.resolved_db_candidates().len() == before_resolutions);
+        let range_reads = host.range_reads.borrow().clone();
+        assert!(!range_reads.is_empty());
+        assert!(range_reads.iter().all(|(path, _, _)| path == &session_path));
+
+        let before_reads = host.reads.borrow().len();
+        let before_resolutions = host.resolved_db_candidates().len();
+        let before_ranges = host.range_reads.borrow().len();
+        let projects = cache.projects_for_scope(&host, "idea", base);
+        assert_eq!(
+            project_paths(projects),
+            BTreeSet::from(["/Users/alice/Projects/idea-app".to_owned()])
+        );
+        let idea_reads: Vec<_> = host
+            .reads
+            .borrow()
+            .iter()
+            .skip(before_reads)
+            .cloned()
+            .collect();
+        assert_eq!(idea_reads, vec![idea_xml.clone()]);
+        assert!(host.resolved_db_candidates().len() == before_resolutions);
+        assert!(host.range_reads.borrow().len() == before_ranges);
+
+        let before_reads = host.reads.borrow().len();
+        let before_resolutions = host.resolved_db_candidates().len();
+        let projects = cache.projects_for_scope(&host, "jetbrains", base);
+        assert_eq!(projects.len(), 2);
+        let jetbrains_reads: Vec<_> = host
+            .reads
+            .borrow()
+            .iter()
+            .skip(before_reads)
+            .cloned()
+            .collect();
+        assert_eq!(jetbrains_reads, vec![pycharm_xml.clone()]);
+        assert!(!jetbrains_reads.contains(&idea_xml));
+        assert!(host.resolved_db_candidates().len() == before_resolutions);
+
+        let before_reads = host.reads.borrow().len();
+        let before_resolutions = host.resolved_db_candidates().len();
+        let before_ranges = host.range_reads.borrow().len();
+        let projects = cache.projects_for_scope(&host, "ide-projects", base);
+        assert_eq!(projects.len(), 5, "{projects:?}");
+        assert!(host.reads.borrow().len() == before_reads);
+        assert!(host.resolved_db_candidates().len() == before_resolutions);
+        assert!(host.range_reads.borrow().len() == before_ranges);
+
+        // Per-source TTL: vscode loaded at t0 expires at t0+5s while zed
+        // loaded at t0+3s stays cached; zed expires independently at t0+8s.
+        let mut ttl_host = zed_host(&zed_db);
+        ttl_host.files.insert(
+            "~/AppData/Roaming/Code/User/globalStorage/storage.json".to_owned(),
+            br#"{"windowsState":{"lastActiveWindow":{"folder":"file:///Users/alice/vscode-app"}}}"#
+                .to_vec(),
+        );
+        let zed_path = zed_database_path_for_platform(cfg!(windows)).to_owned();
+        let zed_resolution_count = |host: &TestHost| {
+            host.resolved_db_candidates()
+                .iter()
+                .filter(|path| **path == zed_path)
+                .count()
+        };
+        let mut ttl_cache = ScopeCache::default();
+        ttl_cache.projects_for_scope(&ttl_host, "vscode", base);
+        let vscode_reads = ttl_host.reads.borrow().len();
+        assert_eq!(zed_resolution_count(&ttl_host), 0);
+        ttl_cache.projects_for_scope(&ttl_host, "zed", base + Duration::from_secs(3));
+        let zed_resolutions = zed_resolution_count(&ttl_host);
+        assert_eq!(zed_resolutions, 1);
+
+        ttl_cache.projects_for_scope(&ttl_host, "vscode", base + Duration::from_secs(4));
+        assert!(ttl_host.reads.borrow().len() == vscode_reads);
+        ttl_cache.projects_for_scope(&ttl_host, "zed", base + Duration::from_secs(4));
+        assert_eq!(zed_resolution_count(&ttl_host), zed_resolutions);
+
+        ttl_cache.projects_for_scope(&ttl_host, "vscode", base + Duration::from_secs(5));
+        assert!(ttl_host.reads.borrow().len() > vscode_reads);
+        assert_eq!(zed_resolution_count(&ttl_host), zed_resolutions);
+        ttl_cache.projects_for_scope(&ttl_host, "zed", base + Duration::from_secs(5));
+        assert_eq!(
+            zed_resolution_count(&ttl_host),
+            zed_resolutions,
+            "zed was loaded at t0+3s and must still be fresh at t0+5s"
+        );
+        let refreshed_vscode_reads = ttl_host.reads.borrow().len();
+        ttl_cache.projects_for_scope(&ttl_host, "vscode", base + Duration::from_secs(7));
+        assert!(ttl_host.reads.borrow().len() == refreshed_vscode_reads);
+
+        ttl_cache.projects_for_scope(&ttl_host, "zed", base + Duration::from_secs(8));
+        assert!(zed_resolution_count(&ttl_host) > zed_resolutions);
+    }
+
+    #[test]
+    fn bad_sources_do_not_pollute_other_sources() {
+        let dir = TempDir::new("bad-source");
+        let corrupt_zed = dir.path().join("zed-corrupt.sqlite");
+        fs::write(&corrupt_zed, b"not a sqlite database").unwrap();
+        let corrupt_vscode = dir.path().join("vscode-corrupt.vscdb");
+        fs::write(&corrupt_vscode, b"not a sqlite database").unwrap();
+        let insiders = recent_db(
+            &dir,
+            "insiders.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/insiders-app"}]}"#,
+        );
+        let (st4, _st3, windows_style) = current_sublime_pair();
+        let mut host = zed_host(&corrupt_zed.to_string_lossy());
+        host.db_files.insert(
+            shared_candidate("vscode"),
+            corrupt_vscode.to_string_lossy().into_owned(),
+        );
+        host.db_files
+            .insert(shared_candidate("vscode-insiders"), insiders);
+        let sublime_app = session_path_for(windows_style, "sublime-app");
+        let session_json = format!(
+            r#"{{"folder_history":["{sublime_app}"],"workspaces":{{"recent_workspaces":[]}}}}"#
+        );
+        install_sublime_session(&mut host, st4, session_json.as_bytes());
+        let mut cache = ScopeCache::default();
+        let now = Instant::now();
+        let projects = cache.projects_for_scope(&host, "ide-projects", now);
+        let paths = project_paths(projects);
+        assert!(paths.contains("/Users/alice/insiders-app"), "{paths:?}");
+        assert!(
+            paths.contains(&normalized_test_path(windows_style, "sublime-app")),
+            "{paths:?}"
+        );
+        assert!(!paths.contains("/Users/alice/vscode-app"));
+        assert_eq!(cache.diagnostics().zed_corrupt, 1);
+        assert_eq!(cache.diagnostics().db_corrupt, 1);
+        let resolutions = host.resolved_db_candidates().len();
+        cache.projects_for_scope(&host, "zed", now + Duration::from_secs(1));
+        assert!(host.resolved_db_candidates().len() == resolutions);
+    }
+
+    #[test]
+    fn zed_rows_apply_existence_remote_and_multi_root_rules() {
+        let dir = TempDir::new("zed-scan");
+        let db = create_zed_database(
+            &dir,
+            "zed.sqlite",
+            ZED_TEST_SCHEMA,
+            &[
+                (
+                    9,
+                    "/Users/alice/multi\n/Users/alice/newer-missing",
+                    "1,0",
+                    None,
+                    "2026-01-09 00:00:00",
+                ),
+                (
+                    4,
+                    "/Users/alice/only-file.txt",
+                    "0",
+                    None,
+                    "2026-01-08 00:00:00",
+                ),
+                (
+                    3,
+                    "/Users/alice/one-missing\n/Users/alice/other-dir",
+                    "1,0",
+                    None,
+                    "2026-01-07 00:00:00",
+                ),
+                (
+                    2,
+                    "/Users/alice/dir-with-file\n/Users/alice/some-file.txt",
+                    "1,0",
+                    None,
+                    "2026-01-06 00:00:00",
+                ),
+                (
+                    1,
+                    "/Users/alice/multi\n/Users/alice/second",
+                    "1,0",
+                    None,
+                    "2026-01-05 00:00:00",
+                ),
+                (8, "/Users/alice/multi", "0", None, "2026-01-01 00:00:00"),
+                (
+                    7,
+                    "/Users/alice/remote-dir",
+                    "0",
+                    Some(42),
+                    "2026-01-10 00:00:00",
+                ),
+                (
+                    5,
+                    "\\\\wsl$\\Ubuntu\\home\n/Users/alice/wsl-other",
+                    "0,1",
+                    None,
+                    "2026-01-11 00:00:00",
+                ),
+                (
+                    6,
+                    "\\\\server\\share\\proj",
+                    "0",
+                    None,
+                    "2026-01-12 00:00:00",
+                ),
+                (
+                    10,
+                    "/Users/alice/zeta\n/Users/alice/alpha",
+                    "not-an-order",
+                    None,
+                    "2025-12-01 00:00:00",
+                ),
+            ],
+        );
+        let mut host = zed_host(&db);
+        host.metadata.insert(
+            "/Users/alice/one-missing".to_owned(),
+            EntryMetadata::Missing,
+        );
+        host.metadata.insert(
+            "/Users/alice/newer-missing".to_owned(),
+            EntryMetadata::Missing,
+        );
+        host.metadata.insert(
+            "/Users/alice/some-file.txt".to_owned(),
+            EntryMetadata::File { len: 12 },
+        );
+        host.metadata.insert(
+            "/Users/alice/only-file.txt".to_owned(),
+            EntryMetadata::File { len: 12 },
+        );
+
+        let loaded = load_sources(&host, Some("/Users/alice"), &["zed"]);
+        let source = loaded.get("zed").expect("zed loaded");
+        assert_eq!(source.diagnostics.zed_ok, 1);
+        assert!(source.diagnostics.zed_rejected >= 2);
+        let (projects, diagnostics) = materialize_candidates(&host, &["zed"], &loaded);
+        assert_eq!(
+            project_paths(&projects),
+            BTreeSet::from([
+                "/Users/alice/multi".to_owned(),
+                "/Users/alice/second".to_owned(),
+                "/Users/alice/dir-with-file".to_owned(),
+                "/Users/alice/alpha".to_owned(),
+                "/Users/alice/zeta".to_owned(),
+            ]),
+            "{projects:?}"
+        );
+        assert!(
+            projects
+                .iter()
+                .all(|project| project.provider.id == "zed" && project.source == "Zed")
+        );
+        let multi = projects
+            .iter()
+            .find(|project| project.path == "/Users/alice/multi")
+            .unwrap();
+        assert_eq!(multi.recent_order, Some(6));
+        assert!(diagnostics.metadata_missing >= 2);
+        assert!(diagnostics.projects <= MAX_PROJECTS);
+        let summary = diagnostics.summary();
+        assert!(!summary.contains("/Users/alice"));
+        assert!(!summary.contains("SELECT"));
+
+        let mut old_host = zed_host(&db);
+        old_host.path_service = false;
+        let old_loaded = load_sources(&old_host, Some("/Users/alice"), &["zed"]);
+        let old_source = old_loaded.get("zed").unwrap();
+        assert!(old_source.candidates.is_empty());
+        assert_eq!(old_source.diagnostics.zed_ok, 0);
+        assert_eq!(old_source.diagnostics.zed_missing, 0);
+        assert!(old_host.resolved_db_candidates().is_empty());
+    }
+
+    #[test]
+    fn zed_failures_map_to_stable_diagnostics() {
+        let dir = TempDir::new("zed-failures");
+        let corrupt = dir.path().join("corrupt.sqlite");
+        fs::write(&corrupt, b"not sqlite").unwrap();
+        let corrupt_host = zed_host(&corrupt.to_string_lossy());
+        let loaded = load_sources(&corrupt_host, Some("/Users/alice"), &["zed"]);
+        assert_eq!(loaded["zed"].diagnostics.zed_corrupt, 1);
+
+        let missing_host = zed_host(&dir.path().join("missing.sqlite").to_string_lossy());
+        let loaded = load_sources(&missing_host, Some("/Users/alice"), &["zed"]);
+        assert_eq!(loaded["zed"].diagnostics.zed_missing, 1);
+
+        let schema = create_zed_database(
+            &dir,
+            "schema.sqlite",
+            "CREATE TABLE workspaces (workspace_id INTEGER PRIMARY KEY);",
+            &[],
+        );
+        let schema_host = zed_host(&schema);
+        let loaded = load_sources(&schema_host, Some("/Users/alice"), &["zed"]);
+        assert_eq!(loaded["zed"].diagnostics.zed_schema, 1);
+
+        let locked_path = dir.path().join("locked.sqlite");
+        let writer = Connection::open(&locked_path).unwrap();
+        writer.execute_batch(ZED_TEST_SCHEMA).unwrap();
+        writer
+            .execute(
+                "INSERT INTO workspaces VALUES (1, '/Users/alice/p', '0', NULL, '2026-01-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let locked_host = zed_host(&locked_path.to_string_lossy());
+        let started = Instant::now();
+        let loaded = load_sources(&locked_host, Some("/Users/alice"), &["zed"]);
+        let elapsed = started.elapsed();
+        assert_eq!(loaded["zed"].diagnostics.zed_locked, 1);
+        assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+
+        let slow_path = dir.path().join("slow.sqlite");
+        let slow = Connection::open(&slow_path).unwrap();
+        slow.execute_batch(
+            "CREATE VIEW workspaces AS \
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) \
+             SELECT 1 AS workspace_id, \
+                    CASE WHEN x = 1000000000 THEN '/Users/alice/p' ELSE '/Users/alice/q' END AS paths, \
+                    '0' AS paths_order, NULL AS remote_connection_id, \
+                    '2026-01-01 00:00:00' AS timestamp FROM cnt;",
+        )
+        .unwrap();
+        drop(slow);
+        let slow_host = zed_host(&slow_path.to_string_lossy());
+        let started = Instant::now();
+        let loaded = load_sources(&slow_host, Some("/Users/alice"), &["zed"]);
+        let elapsed = started.elapsed();
+        assert_eq!(loaded["zed"].diagnostics.zed_timeout, 1);
+        assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn sublime_st4_st3_selection_and_no_fallback_after_st4_selected() {
+        let (st4, st3, windows_style) = current_sublime_pair();
+        let st4_session = format!("{st4}/{SUBLIME_SESSION_RELATIVE}");
+        let st3_session = format!("{st3}/{SUBLIME_SESSION_RELATIVE}");
+        let session = |leaf: &str| {
+            format!(
+                r#"{{"folder_history":["{}"]}}"#,
+                session_path_for(windows_style, leaf)
+            )
+            .into_bytes()
+        };
+        let expected = |leaf: &str| normalized_test_path(windows_style, leaf);
+        let candidate_paths = |source: &LoadedSource| -> BTreeSet<String> {
+            source
+                .candidates
+                .iter()
+                .flat_map(|group| group.paths.iter().map(|path| path.path.clone()))
+                .collect()
+        };
+
+        let mut host = TestHost::default();
+        let st4_bytes = session("st4-app");
+        let st3_bytes = session("st3-app");
+        install_sublime_session(&mut host, st4, &st4_bytes);
+        host.metadata
+            .insert(st3.to_owned(), EntryMetadata::Directory);
+        host.files.insert(st3_session.clone(), st3_bytes.clone());
+        host.metadata.insert(
+            st3_session.clone(),
+            EntryMetadata::File {
+                len: st3_bytes.len() as u64,
+            },
+        );
+        let source = load_sublime_source(&host);
+        assert_eq!(
+            candidate_paths(&source),
+            BTreeSet::from([expected("st4-app")])
+        );
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path == &st4_session)
+        );
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .any(|(path, _, _)| path == &st4_session)
+        );
+
+        let mut host = TestHost::default();
+        host.metadata.insert(st4.to_owned(), EntryMetadata::Missing);
+        let st3_bytes = session("st3-app");
+        install_sublime_session(&mut host, st3, &st3_bytes);
+        let source = load_sublime_source(&host);
+        assert_eq!(
+            candidate_paths(&source),
+            BTreeSet::from([expected("st3-app")])
+        );
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path == &st3_session)
+        );
+
+        // ST4 directory exists but its selected session is corrupt: never fall
+        // back to the ST3 directory.
+        let mut host = TestHost::default();
+        install_sublime_session(&mut host, st4, br#"{"folder_history":["#);
+        host.metadata
+            .insert(st4.to_owned(), EntryMetadata::Directory);
+        host.metadata
+            .insert(st3.to_owned(), EntryMetadata::Directory);
+        host.files.insert(st3_session.clone(), st3_bytes.clone());
+        host.metadata.insert(
+            st3_session.clone(),
+            EntryMetadata::File {
+                len: st3_bytes.len() as u64,
+            },
+        );
+        let source = load_sublime_source(&host);
+        assert!(source.candidates.is_empty());
+        assert!(source.diagnostics.sublime_corrupt > 0 || source.diagnostics.sublime_truncated > 0);
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path == &st4_session)
+        );
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path != &st3_session)
+        );
+
+        // ST4 directory exists but its session is missing: no ST3 fallback.
+        let mut host = TestHost::default();
+        host.metadata
+            .insert(st4.to_owned(), EntryMetadata::Directory);
+        host.metadata
+            .insert(st4_session.clone(), EntryMetadata::Missing);
+        host.metadata
+            .insert(st3.to_owned(), EntryMetadata::Directory);
+        host.files.insert(st3_session.clone(), st3_bytes.clone());
+        host.metadata.insert(
+            st3_session.clone(),
+            EntryMetadata::File {
+                len: st3_bytes.len() as u64,
+            },
+        );
+        let source = load_sublime_source(&host);
+        assert!(source.candidates.is_empty());
+        assert_eq!(source.diagnostics.sublime_missing, 1);
+        assert!(host.range_reads.borrow().is_empty());
+
+        // Neither directory exists: empty result, no session read.
+        let mut host = TestHost::default();
+        host.metadata.insert(st4.to_owned(), EntryMetadata::Missing);
+        host.metadata.insert(st3.to_owned(), EntryMetadata::Missing);
+        let source = load_sublime_source(&host);
+        assert!(source.candidates.is_empty());
+        assert!(host.range_reads.borrow().is_empty());
+
+        // macOS pair selection is testable independently on Windows.
+        let mut host = TestHost::default();
+        host.metadata
+            .insert(SUBLIME_MACOS_ST4.to_owned(), EntryMetadata::Missing);
+        let mac_session = install_sublime_session(
+            &mut host,
+            SUBLIME_MACOS_ST3,
+            br#"{"folder_history":["/Users/alice/mac-app"]}"#,
+        );
+        let source = load_sublime_pair(&host, SUBLIME_MACOS_ST4, SUBLIME_MACOS_ST3, false);
+        assert_eq!(
+            candidate_paths(&source),
+            BTreeSet::from(["/Users/alice/mac-app".to_owned()])
+        );
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path == &mac_session)
+        );
+    }
+
+    #[test]
+    fn sublime_reads_only_head_and_tail_windows_and_never_middle_content() {
+        let mut session = Vec::new();
+        session.extend_from_slice(
+            br#"{"folder_history":["/Users/alice/head-app"],"windows":[{"buffer":""#,
+        );
+        let secret = "SECRET_MIDDLE_".repeat(100_000);
+        assert!(secret.len() > 1_200_000);
+        session.extend_from_slice(secret.as_bytes());
+        session.extend_from_slice(
+            br#""}],"workspaces":{"recent_workspaces":["/Users/alice/tail-app.sublime-project"]}}"#,
+        );
+        let len = session.len() as u64;
+        let mut host = TestHost::default();
+        let session_path = install_macos_sublime_session(&mut host, &session);
+        host.metadata.insert(
+            "/Users/alice/tail-app.sublime-project".to_owned(),
+            EntryMetadata::File { len: 64 },
+        );
+        let (projects, diagnostics) = materialize_macos_sublime(&host);
+        assert_eq!(
+            project_paths(&projects),
+            BTreeSet::from([
+                "/Users/alice/head-app".to_owned(),
+                "/Users/alice/tail-app.sublime-project".to_owned(),
+            ]),
+            "{projects:?} {diagnostics:?}"
+        );
+        let tail_start = len - SUBLIME_TAIL_BYTES;
+        let reads = host.range_reads.borrow().clone();
+        assert!(!reads.is_empty());
+        let mut saw_head = false;
+        let mut saw_tail = false;
+        for (path, offset, max_bytes) in &reads {
+            assert_eq!(path, &session_path);
+            assert!(*max_bytes <= SUBLIME_READ_CHUNK);
+            let end = offset + u64::from(*max_bytes);
+            if *offset == 0 {
+                saw_head = true;
+                assert!(end <= SUBLIME_HEAD_BYTES);
+            } else {
+                saw_tail = true;
+                assert!(*offset >= tail_start, "middle read at {offset}");
+            }
+            assert!(end <= SUBLIME_HEAD_BYTES || *offset >= tail_start);
+        }
+        assert!(saw_head && saw_tail);
+        let summary = diagnostics.summary();
+        assert!(!summary.contains("SECRET_MIDDLE"));
+        assert!(!summary.contains("/Users/alice"));
+        assert!(summary.len() < 1024);
+        assert!(host.reads.borrow().is_empty());
+
+        // Small files are read once as a merged overlapping window.
+        let small = br#"{"folder_history":["/Users/alice/small-head"],"workspaces":{"recent_workspaces":["/Users/alice/small-tail.sublime-project"]}}"#;
+        let mut host = TestHost::default();
+        let small_path = install_macos_sublime_session(&mut host, small);
+        host.metadata.insert(
+            "/Users/alice/small-tail.sublime-project".to_owned(),
+            EntryMetadata::File { len: 64 },
+        );
+        let (projects, _) = materialize_macos_sublime(&host);
+        assert_eq!(
+            project_paths(&projects),
+            BTreeSet::from([
+                "/Users/alice/small-head".to_owned(),
+                "/Users/alice/small-tail.sublime-project".to_owned(),
+            ])
+        );
+        let reads = host.range_reads.borrow().clone();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].0, small_path);
+        assert_eq!(reads[0].1, 0);
+    }
+
+    #[test]
+    fn sublime_handles_bad_format_keys_utf8_escapes_controls_and_privacy() {
+        let run = |session: &[u8]| {
+            let mut host = TestHost::default();
+            install_macos_sublime_session(&mut host, session);
+            let (projects, diagnostics) = materialize_macos_sublime(&host);
+            (projects, diagnostics, host)
+        };
+
+        // A corrupt recent_workspaces array must not suppress a valid
+        // folder_history array.
+        let (projects, diagnostics, _) = run(
+            br#"{"folder_history":["/Users/alice/ok"],"workspaces":{"recent_workspaces":["bad\q"]}}"#,
+        );
+        assert_eq!(
+            project_paths(&projects),
+            BTreeSet::from(["/Users/alice/ok".to_owned()])
+        );
+        assert!(diagnostics.sublime_corrupt >= 1);
+        assert!(diagnostics.sublime_rejected == 0);
+
+        let (projects, diagnostics, _) = run(br#"{"other":[]}"#);
+        assert!(projects.is_empty());
+        assert!(diagnostics.sublime_unsupported >= 1);
+
+        let (projects, diagnostics, _) = run(br#"{"folder_history":["/Users/alice/ok""#);
+        assert!(projects.is_empty());
+        assert!(diagnostics.sublime_truncated >= 1);
+
+        let (projects, diagnostics, _) = run(b"{\"folder_history\":[\"/Users/alice/\xff\"]}");
+        assert!(projects.is_empty());
+        assert!(diagnostics.sublime_corrupt >= 1);
+
+        let (projects, diagnostics, _) =
+            run(br#"{"folder_history":["/Users/alice/bad\u0007name"]}"#);
+        assert!(projects.is_empty());
+        assert!(diagnostics.sublime_rejected >= 1);
+        assert!(diagnostics.rejected_paths >= 1);
+
+        let (projects, diagnostics, host) = run(
+            br#"{"folder_history":["relative/path","file:///Users/alice/app","\\\\server\\share","\\\\wsl$\\Ubuntu\\home","/Users/alice/\uFFFD"],"workspaces":{"recent_workspaces":[]}}"#,
+        );
+        assert!(projects.is_empty(), "{projects:?}");
+        assert!(diagnostics.sublime_rejected >= 5);
+        let summary = diagnostics.summary();
+        assert!(!summary.contains("relative"));
+        assert!(!summary.contains("Ubuntu"));
+        assert!(host.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn sublime_project_workspace_mapping_never_reads_project_files() {
+        let session = br#"{"folder_history":["/Users/alice/folder","/Users/alice/file-entry"],"workspaces":{"recent_workspaces":["/Users/alice/direct.sublime-project","/Users/alice/derived.sublime-workspace","/Users/alice/missing.sublime-workspace","/Users/alice/readme.txt"]}}"#;
+        let mut host = TestHost::default();
+        let session_path = install_macos_sublime_session(&mut host, session);
+        host.metadata.insert(
+            "/Users/alice/direct.sublime-project".to_owned(),
+            EntryMetadata::File { len: 64 },
+        );
+        host.metadata.insert(
+            "/Users/alice/derived.sublime-project".to_owned(),
+            EntryMetadata::File { len: 64 },
+        );
+        host.metadata.insert(
+            "/Users/alice/missing.sublime-project".to_owned(),
+            EntryMetadata::Missing,
+        );
+        host.metadata.insert(
+            "/Users/alice/file-entry".to_owned(),
+            EntryMetadata::File { len: 12 },
+        );
+        // Even if project/workspace contents are present in the fake host,
+        // they must never be opened by the plugin.
+        host.files.insert(
+            "/Users/alice/direct.sublime-project".to_owned(),
+            b"SECRET_PROJECT_CONTENT".to_vec(),
+        );
+        host.files.insert(
+            "/Users/alice/derived.sublime-workspace".to_owned(),
+            b"SECRET_WORKSPACE_CONTENT".to_vec(),
+        );
+        let (projects, diagnostics) = materialize_macos_sublime(&host);
+        assert_eq!(
+            project_paths(&projects),
+            BTreeSet::from([
+                "/Users/alice/folder".to_owned(),
+                "/Users/alice/direct.sublime-project".to_owned(),
+                "/Users/alice/derived.sublime-project".to_owned(),
+            ]),
+            "{projects:?} {diagnostics:?}"
+        );
+        let direct = projects
+            .iter()
+            .find(|project| project.path == "/Users/alice/direct.sublime-project")
+            .unwrap();
+        assert_eq!(direct.name, "direct");
+        assert!(direct.source.contains("Sublime Text"));
+        assert!(host.reads.borrow().is_empty());
+        assert!(
+            host.range_reads
+                .borrow()
+                .iter()
+                .all(|(path, _, _)| path == &session_path)
+        );
+        let summary = diagnostics.summary();
+        assert!(!summary.contains("SECRET_PROJECT_CONTENT"));
+        assert!(!summary.contains("SECRET_WORKSPACE_CONTENT"));
+        assert!(diagnostics.metadata_kind >= 1);
+        assert!(diagnostics.metadata_missing >= 1);
+        assert_eq!(diagnostics.sublime_rejected, 0);
+    }
+
+    #[test]
+    fn sublime_limits_each_list_to_five_hundred_and_orders_recent_first() {
+        let recent: Vec<String> = (0..=SUBLIME_MAX_ENTRIES)
+            .map(|index| format!("\"/Users/alice/p{index:03}.sublime-project\""))
+            .collect();
+        let folders: Vec<String> = (0..=SUBLIME_MAX_ENTRIES)
+            .map(|index| format!("\"/Users/alice/d{index:03}\""))
+            .collect();
+        let session = format!(
+            r#"{{"folder_history":[{}],"workspaces":{{"recent_workspaces":[{}]}}}}"#,
+            folders.join(","),
+            recent.join(",")
+        );
+        let mut host = TestHost::default();
+        install_macos_sublime_session(&mut host, session.as_bytes());
+        let source = load_macos_sublime_pair(&host);
+        assert_eq!(source.candidates.len(), 1000);
+        assert_eq!(source.diagnostics.sublime_rejected, 0);
+        for (index, group) in source.candidates[..500].iter().enumerate() {
+            assert!(
+                group.paths[0]
+                    .path
+                    .ends_with(&format!("p{index:03}.sublime-project"))
+            );
+            assert_eq!(group.paths[0].kind, ProjectEntryKind::SublimeProject);
+            assert_eq!(group.recent_order, Some(index as u16));
+        }
+        for (index, group) in source.candidates[500..].iter().enumerate() {
+            assert!(group.paths[0].path.ends_with(&format!("d{index:03}")));
+            assert_eq!(group.paths[0].kind, ProjectEntryKind::Directory);
+            assert_eq!(
+                group.recent_order,
+                Some((SUBLIME_MAX_ENTRIES + index) as u16)
+            );
+        }
+    }
+
+    #[test]
+    fn sublime_normalizes_windows_and_posix_session_paths() {
+        assert_eq!(
+            normalize_sublime_session_path("C:/work/app", true).as_deref(),
+            Some("C:\\work\\app")
+        );
+        assert_eq!(
+            normalize_sublime_session_path("C:\\work\\app", true).as_deref(),
+            Some("C:\\work\\app")
+        );
+        assert_eq!(
+            normalize_sublime_session_path("/C/work/app", true).as_deref(),
+            Some("C:\\work\\app")
+        );
+        assert_eq!(
+            normalize_sublime_session_path("/d/work/app", true).as_deref(),
+            Some("d:\\work\\app")
+        );
+        for invalid in [
+            "",
+            "relative/path",
+            "C:relative",
+            "\\\\server\\share\\app",
+            "//server/share/app",
+            "\\\\wsl$\\Ubuntu\\home",
+            "file:///C:/work/app",
+            "/Users/alice/app",
+            "C:/work/bad\u{0007}",
+            "C:/work/bad\u{FFFD}",
+            "C:/work/../escape",
+        ] {
+            assert_eq!(
+                normalize_sublime_session_path(invalid, true),
+                None,
+                "{invalid}"
+            );
+        }
+        let too_long = format!("/{}", "a".repeat(1024));
+        assert!(normalize_sublime_session_path(&too_long, true).is_none());
+        assert!(normalize_sublime_session_path(&too_long, false).is_none());
+
+        assert_eq!(
+            normalize_sublime_session_path("/Users/alice/My App", false).as_deref(),
+            Some("/Users/alice/My App")
+        );
+        for invalid in [
+            "relative/path",
+            "C:/work/app",
+            "//server/share",
+            "file:///Users/alice/app",
+            "/Users/alice/../escape",
+            "/Users/alice/bad\u{0007}",
+            "/Users/alice/\u{FFFD}",
+        ] {
+            assert_eq!(
+                normalize_sublime_session_path(invalid, false),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn existence_checks_are_bounded_to_500_probes_and_400_projects() {
+        let entries = |count: usize| {
+            (0..count)
+                .map(|index| format!(r#"{{"folderUri":"file:///Users/alice/P{index:03}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let storage_path = "~/AppData/Roaming/Code/User/globalStorage/storage.json";
+
+        // First 200 candidates are missing; after 500 probes only 300 of the
+        // remaining existing candidates can be kept.
+        let mut host = TestHost {
+            home_override: Some("/Users/alice".to_owned()),
+            ..TestHost::default()
+        };
+        host.files.insert(
+            storage_path.to_owned(),
+            format!(r#"{{"openedPathsList":{{"entries":[{}]}}}}"#, entries(700)).into_bytes(),
+        );
+        for index in 0..200 {
+            host.metadata
+                .insert(format!("/Users/alice/P{index:03}"), EntryMetadata::Missing);
+        }
+        let loaded = load_sources(&host, Some("/Users/alice"), &["vscode"]);
+        let (projects, diagnostics) = materialize_candidates(&host, &["vscode"], &loaded);
+        assert_eq!(diagnostics.metadata_checks, MAX_CANDIDATE_CHECKS);
+        assert_eq!(diagnostics.metadata_limited, 1);
+        assert_eq!(diagnostics.metadata_missing, 200);
+        assert_eq!(projects.len(), 300, "{diagnostics:?}");
+        assert!(
+            projects
+                .iter()
+                .all(|project| project.path != "/Users/alice/P000")
+        );
+        assert!(
+            projects
+                .iter()
+                .any(|project| project.path == "/Users/alice/P200")
+        );
+        assert!(
+            projects
+                .iter()
+                .any(|project| project.path == "/Users/alice/P499")
+        );
+        assert!(
+            projects
+                .iter()
+                .all(|project| project.path != "/Users/alice/P500")
+        );
+        assert!(*host.metadata_calls.borrow() <= MAX_CANDIDATE_CHECKS);
+
+        // All existing: at most 400 projects and never more than 500 probes.
+        let mut host = TestHost {
+            home_override: Some("/Users/alice".to_owned()),
+            ..TestHost::default()
+        };
+        host.files.insert(
+            storage_path.to_owned(),
+            format!(r#"{{"openedPathsList":{{"entries":[{}]}}}}"#, entries(600)).into_bytes(),
+        );
+        let loaded = load_sources(&host, Some("/Users/alice"), &["vscode"]);
+        let (projects, diagnostics) = materialize_candidates(&host, &["vscode"], &loaded);
+        assert_eq!(projects.len(), MAX_PROJECTS);
+        assert!(diagnostics.metadata_checks <= MAX_CANDIDATE_CHECKS);
+        assert_eq!(diagnostics.metadata_checks, 400);
+
+        // Present entries with the wrong kind are rejected without reading.
+        let mut host = TestHost {
+            home_override: Some("/Users/alice".to_owned()),
+            ..TestHost::default()
+        };
+        host.files.insert(
+            storage_path.to_owned(),
+            br#"{"windowsState":{"lastActiveWindow":{"folder":"file:///Users/alice/folder"}},"openedPathsList":{"entries":[{"workspace":{"configPath":"file:///Users/alice/not-a-file.code-workspace"}},{"folderUri":"file:///Users/alice/a-file"}]}}"#.to_vec(),
+        );
+        host.metadata.insert(
+            "/Users/alice/folder".to_owned(),
+            EntryMetadata::File { len: 1 },
+        );
+        host.metadata.insert(
+            "/Users/alice/a-file".to_owned(),
+            EntryMetadata::File { len: 1 },
+        );
+        host.metadata.insert(
+            "/Users/alice/not-a-file.code-workspace".to_owned(),
+            EntryMetadata::Directory,
+        );
+        let loaded = load_sources(&host, Some("/Users/alice"), &["vscode"]);
+        let (projects, diagnostics) = materialize_candidates(&host, &["vscode"], &loaded);
+        assert!(projects.is_empty(), "{projects:?}");
+        assert_eq!(diagnostics.metadata_kind, 3);
+        assert!(*host.metadata_calls.borrow() <= 3);
+    }
+
+    #[test]
+    fn select_projects_filters_zed_and_sublime_scopes_and_diagnostics_stay_bounded() {
+        let projects = vec![
+            project("vscode", "shared", "/work/shared"),
+            project("zed", "shared", "/work/shared"),
+            project("sublime", "shared", "/work/shared"),
+            project("idea", "shared", "/work/shared"),
+        ];
+        assert_eq!(select_projects(&projects, "ide-projects", "", 20).len(), 4);
+        let zed = select_projects(&projects, "zed", "", 20);
+        assert_eq!(zed.len(), 1);
+        assert_eq!(zed[0].provider.id, "zed");
+        let sublime = select_projects(&projects, "sublime", "", 20);
+        assert_eq!(sublime.len(), 1);
+        assert_eq!(sublime[0].provider.id, "sublime");
+        let vscode = select_projects(&projects, "vscode", "", 20);
+        assert_eq!(vscode.len(), 1);
+        assert_eq!(vscode[0].provider.id, "vscode");
+
+        let diagnostics = ScanDiagnostics {
+            projects: 400,
+            metadata_checks: 500,
+            zed_corrupt: 2,
+            zed_locked: 1,
+            zed_timeout: 1,
+            zed_schema: 1,
+            sublime_truncated: 1,
+            sublime_corrupt: 2,
+            ..ScanDiagnostics::default()
+        };
+        let summary = diagnostics.summary();
+        for key in [
+            "metadata_checks=500",
+            "zed_corrupt=2",
+            "zed_locked=1",
+            "zed_timeout=1",
+            "zed_schema=1",
+            "sublime_truncated=1",
+            "sublime_corrupt=2",
+        ] {
+            assert!(summary.contains(key), "missing `{key}` in {summary}");
+        }
+        assert!(summary.len() < 1024, "{}", summary.len());
+        assert!(!summary.contains('/'));
     }
 }

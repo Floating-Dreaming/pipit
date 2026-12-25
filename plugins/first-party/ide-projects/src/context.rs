@@ -25,6 +25,8 @@ pub(crate) fn provider_for_context_action(action_id: &str) -> Option<&'static Id
         "open_phpstorm" => "phpstorm",
         "open_datagrip" => "datagrip",
         "open_rubymine" => "rubymine",
+        "open_zed" => "zed",
+        "open_sublime" => "sublime",
         _ => return None,
     };
     provider_by_id(provider_id)
@@ -95,6 +97,8 @@ mod tests {
         ("open_phpstorm", "phpstorm"),
         ("open_datagrip", "datagrip"),
         ("open_rubymine", "rubymine"),
+        ("open_zed", "zed"),
+        ("open_sublime", "sublime"),
     ];
 
     fn context_json(
@@ -120,8 +124,8 @@ mod tests {
     }
 
     #[test]
-    fn maps_all_thirteen_context_actions_exactly() {
-        assert_eq!(ACTIONS.len(), 13);
+    fn maps_all_fifteen_context_actions_exactly() {
+        assert_eq!(ACTIONS.len(), 15);
         for (action_id, provider_id) in ACTIONS {
             let provider = provider_for_context_action(action_id)
                 .unwrap_or_else(|| panic!("missing action {action_id}"));
@@ -129,7 +133,7 @@ mod tests {
         }
         for unknown in [
             "",
-            "open_sublime",
+            "open_unknown",
             "open_vscode_insider",
             "OPEN_VSCODE",
             "vscode",
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn rejects_unknown_mismatched_file_target_and_invalid_paths() {
         let unknown = context_json(
-            "open_sublime",
+            "open_unknown",
             ContextActionTargetKind::Folder,
             r"C:\work\shop",
             "42",

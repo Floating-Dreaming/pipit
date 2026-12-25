@@ -435,13 +435,13 @@ struct ProgressDeadline {
     deadline: Instant,
 }
 
-struct ProgressGuard {
+pub(crate) struct ProgressGuard {
     db: *mut c_void,
     argument: *mut ProgressDeadline,
 }
 
 impl ProgressGuard {
-    fn install(connection: &Connection, deadline: Instant) -> Self {
+    pub(crate) fn install(connection: &Connection, deadline: Instant) -> Self {
         let argument = Box::into_raw(Box::new(ProgressDeadline { deadline }));
         let db = unsafe { connection.handle().cast::<c_void>() };
         unsafe {
@@ -468,7 +468,7 @@ unsafe extern "C" fn progress_callback(argument: *mut c_void) -> c_int {
     c_int::from(Instant::now() >= deadline.deadline)
 }
 
-fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(DB_BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA query_only = ON;")?;

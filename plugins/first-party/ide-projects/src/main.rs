@@ -2,9 +2,11 @@ mod context;
 mod launch;
 mod providers;
 mod scan;
+mod sublime_session;
 mod vscdb;
+mod zed_db;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pipit_plugin_sdk::{
     ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest,
@@ -16,14 +18,28 @@ use context::{CONTEXT_COMMAND_ID, parse_context_action};
 use launch::open_project;
 use providers::{IdeProvider, provider_by_id};
 use scan::{
-    Project, QueryDiagnostics, ScanDiagnostics, project_name, scan_projects_with_diagnostics,
-    select_projects_with_diagnostics, validate_project_path,
+    Project, QueryDiagnostics, ScopeCache, project_name, select_projects_with_diagnostics,
+    validate_project_path,
 };
 
-const SCAN_TTL: Duration = Duration::from_secs(5);
 pub(crate) const MAX_CONFIG_BYTES: u32 = 256 * 1024;
 pub(crate) const MAX_WINDOWS: u16 = 300;
 const MAX_ACTION_ARGUMENT_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryMetadata {
+    Directory,
+    File { len: u64 },
+    Missing,
+    Denied,
+    Other,
+}
+
+impl EntryMetadata {
+    pub(crate) fn exists(self) -> bool {
+        matches!(self, Self::Directory | Self::File { .. })
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ProjectReference {
@@ -35,39 +51,18 @@ struct ProjectReference {
 }
 
 #[derive(Default)]
-struct ProjectCache {
-    projects: Vec<Project>,
-    diagnostics: ScanDiagnostics,
-    loaded_at: Option<Instant>,
-}
-
-#[derive(Default)]
 struct IdeProjectsPlugin {
-    cache: ProjectCache,
+    cache: ScopeCache,
 }
 
 impl IdeProjectsPlugin {
-    fn projects(&mut self, host: &impl ProjectHost) -> &[Project] {
-        let stale = self
-            .cache
-            .loaded_at
-            .is_none_or(|loaded_at| loaded_at.elapsed() >= SCAN_TTL);
-        if stale {
-            let (projects, diagnostics) = scan_projects_with_diagnostics(host);
-            self.cache.projects = projects;
-            self.cache.diagnostics = diagnostics;
-            self.cache.loaded_at = Some(Instant::now());
-        }
-        &self.cache.projects
-    }
-
     fn maybe_log_diagnostics(&self, query: &QueryDiagnostics) {
         if std::env::var_os("PIPIT_IDE_PROJECTS_DIAGNOSTICS").is_none() {
             return;
         }
         eprintln!(
             "pipit-ide-projects diagnostics: {} {}",
-            self.cache.diagnostics.summary(),
+            self.cache.diagnostics().summary(),
             query.summary()
         );
     }
@@ -76,7 +71,9 @@ impl IdeProjectsPlugin {
 impl PipitPlugin for IdeProjectsPlugin {
     fn query(&mut self, req: QueryRequest) -> Vec<QueryItem> {
         let (selected, query_diagnostics) = {
-            let projects = self.projects(&NativeProjectHost);
+            let projects =
+                self.cache
+                    .projects_for_scope(&NativeProjectHost, &req.scope_id, Instant::now());
             select_projects_with_diagnostics(projects, &req.scope_id, &req.query, req.limit)
         };
         self.maybe_log_diagnostics(&query_diagnostics);
@@ -126,6 +123,15 @@ fn open_action_target(
 
 pub(crate) trait ProjectHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String>;
+    fn read_file_range(
+        &self,
+        _path: &str,
+        _offset: u64,
+        _max_bytes: u32,
+    ) -> Result<Vec<u8>, String> {
+        Err("range read unavailable".to_owned())
+    }
+    fn metadata(&self, path: &str) -> EntryMetadata;
     fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, String>;
     fn control_window(&self, hwnd: i64, expected_title: &str) -> Result<(), String>;
@@ -161,6 +167,26 @@ struct NativeProjectHost;
 impl ProjectHost for NativeProjectHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
         host::read_file(path, 0, MAX_CONFIG_BYTES)
+    }
+
+    fn read_file_range(&self, path: &str, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+        host::read_file(path, offset, max_bytes)
+    }
+
+    fn metadata(&self, path: &str) -> EntryMetadata {
+        let native =
+            if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+                let Some(home) = self.home() else {
+                    return EntryMetadata::Missing;
+                };
+                let Some(expanded) = scan::join_home_path(&home, rest) else {
+                    return EntryMetadata::Missing;
+                };
+                expanded
+            } else {
+                path.to_owned()
+            };
+        scan::stat_metadata(std::path::Path::new(&native))
     }
 
     fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String> {
@@ -295,7 +321,19 @@ mod tests {
         settings: HashMap<String, String>,
         fail_focus: bool,
         fail_spawn: Vec<String>,
+        metadata: HashMap<String, EntryMetadata>,
         calls: RefCell<FakeCalls>,
+    }
+
+    fn test_metadata_fallback(path: &str) -> EntryMetadata {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".sublime_session") {
+            EntryMetadata::File { len: 0 }
+        } else if lower.ends_with(".code-workspace") || lower.ends_with(".sublime-project") {
+            EntryMetadata::File { len: 64 }
+        } else {
+            EntryMetadata::Directory
+        }
     }
 
     impl ProjectHost for FakeHost {
@@ -307,6 +345,30 @@ mod tests {
                 .ok_or_else(|| "missing".to_owned())?;
             self.calls.borrow_mut().reads.push(path.to_owned());
             Ok(bytes)
+        }
+
+        fn read_file_range(
+            &self,
+            path: &str,
+            offset: u64,
+            max_bytes: u32,
+        ) -> Result<Vec<u8>, String> {
+            let bytes = self.files.get(path).ok_or_else(|| "missing".to_owned())?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start >= bytes.len() {
+                return Ok(Vec::new());
+            }
+            let end = start
+                .saturating_add(usize::try_from(max_bytes).unwrap_or(usize::MAX))
+                .min(bytes.len());
+            Ok(bytes[start..end].to_vec())
+        }
+
+        fn metadata(&self, path: &str) -> EntryMetadata {
+            self.metadata
+                .get(path)
+                .copied()
+                .unwrap_or_else(|| test_metadata_fallback(path))
         }
 
         fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String> {
@@ -857,7 +919,7 @@ mod tests {
         );
     }
 
-    const CONTEXT_ACTION_PROVIDERS: [(&str, &str); 13] = [
+    const CONTEXT_ACTION_PROVIDERS: [(&str, &str); 15] = [
         ("open_vscode", "vscode"),
         ("open_idea", "idea"),
         ("open_vscode_insiders", "vscode-insiders"),
@@ -871,6 +933,8 @@ mod tests {
         ("open_phpstorm", "phpstorm"),
         ("open_datagrip", "datagrip"),
         ("open_rubymine", "rubymine"),
+        ("open_zed", "zed"),
+        ("open_sublime", "sublime"),
     ];
 
     #[derive(Default)]
@@ -1039,21 +1103,30 @@ mod tests {
             "phpstorm",
             "datagrip",
             "rubymine",
+            "zed",
+            "sublime text",
             "文件夹",
         ] {
             assert!(description.contains(term), "description missing `{term}`");
         }
 
         assert_eq!(manifest.permissions.len(), 3);
+        let filesystem_read = manifest.permissions["filesystem_read"].as_str();
         assert_eq!(
-            manifest
-                .permissions
-                .get("filesystem_read")
-                .map(String::as_str),
-            Some(
-                "~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb"
-            )
+            filesystem_read,
+            "~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb, ~/AppData/Local/Zed/db/0-stable/db.sqlite, ~/Library/Application Support/Zed/db/0-stable/db.sqlite, ~/AppData/Roaming/Sublime Text/Local/Session.sublime_session, ~/Library/Application Support/Sublime Text/Local/Session.sublime_session, ~/AppData/Roaming/Sublime Text 3/Local/Session.sublime_session, ~/Library/Application Support/Sublime Text 3/Local/Session.sublime_session"
         );
+        let read_entries: Vec<&str> = filesystem_read.split(',').map(str::trim).collect();
+        assert_eq!(read_entries.len(), 23);
+        assert!(read_entries.len() <= 24);
+        let read_set: std::collections::BTreeSet<&str> = read_entries.iter().copied().collect();
+        assert_eq!(read_set.len(), 23, "filesystem_read roots must be unique");
+        for entry in &read_entries {
+            assert!(!entry.contains(['*', '?', '[']), "wildcard root: {entry}");
+            assert!(!entry.ends_with("0-preview/db.sqlite"));
+            assert!(!entry.ends_with("-wal") && !entry.ends_with("-shm"));
+            assert!(!entry.contains("Sublime Text Dev"));
+        }
         assert_eq!(
             manifest
                 .permissions
@@ -1089,9 +1162,11 @@ mod tests {
                 "datagrip64",
                 "rubymine",
                 "rubymine64",
+                "zed",
+                "subl",
             ]
         );
-        assert_eq!(allowed.len(), 23);
+        assert_eq!(allowed.len(), 25);
         for program in &allowed {
             assert!(!program.is_empty());
             assert!(
@@ -1142,8 +1217,15 @@ mod tests {
         assert!(idea_setting["description"].contains("IntelliJ IDEA"));
         assert!(idea_setting["description"].contains("JetBrains"));
 
-        assert_eq!(manifest.scopes.len(), 4);
-        for scope_id in ["ide-projects", "vscode", "idea", "jetbrains"] {
+        assert_eq!(manifest.scopes.len(), 6);
+        for scope_id in [
+            "ide-projects",
+            "vscode",
+            "idea",
+            "jetbrains",
+            "zed",
+            "sublime",
+        ] {
             let scope = manifest
                 .scopes
                 .get(scope_id)
@@ -1159,10 +1241,16 @@ mod tests {
         assert_eq!(manifest.scopes["vscode"]["parent"], "ide-projects");
         assert_eq!(manifest.scopes["idea"]["parent"], "ide-projects");
         assert_eq!(manifest.scopes["jetbrains"]["parent"], "ide-projects");
+        assert_eq!(manifest.scopes["zed"]["parent"], "ide-projects");
+        assert_eq!(manifest.scopes["sublime"]["parent"], "ide-projects");
         let root_keywords = &manifest.scopes["ide-projects"]["keywords"];
         assert!(root_keywords.contains("vscode insiders"));
         assert!(root_keywords.contains("vscodium"));
         assert!(root_keywords.contains("jetbrains"));
+        assert!(root_keywords.contains("zed"));
+        assert!(root_keywords.contains("sublime text"));
+        assert!(manifest.scopes["zed"]["keywords"].contains("zed"));
+        assert!(manifest.scopes["sublime"]["keywords"].contains("sublime"));
         let vscode_keywords = &manifest.scopes["vscode"]["keywords"];
         assert!(vscode_keywords.contains("insiders"));
         assert!(vscode_keywords.contains("vscodium"));
@@ -1177,7 +1265,7 @@ mod tests {
             );
         }
 
-        let expected_actions: [(&str, &str, &str); 13] = [
+        let expected_actions: [(&str, &str, &str); 15] = [
             ("open_vscode", "Open in VS Code", "90"),
             ("open_idea", "Open in IntelliJ IDEA", "90"),
             ("open_vscode_insiders", "Open in VS Code Insiders", "70"),
@@ -1191,8 +1279,21 @@ mod tests {
             ("open_phpstorm", "Open in PhpStorm", "70"),
             ("open_datagrip", "Open in DataGrip", "70"),
             ("open_rubymine", "Open in RubyMine", "70"),
+            ("open_zed", "Open in Zed", "60"),
+            ("open_sublime", "Open in Sublime Text", "60"),
         ];
-        assert_eq!(manifest.context_actions.len(), 13);
+        assert_eq!(manifest.context_actions.len(), 15);
+        assert!(manifest.context_actions.len() <= 24);
+        let mut priorities: Vec<u8> = manifest
+            .context_actions
+            .values()
+            .map(|action| action["priority"].parse().expect("numeric priority"))
+            .collect();
+        priorities.sort_unstable_by(|left, right| right.cmp(left));
+        assert_eq!(
+            priorities,
+            [90, 90, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 70, 60, 60]
+        );
         for (action_id, label, priority) in expected_actions {
             let action = manifest
                 .context_actions
@@ -1512,7 +1613,7 @@ mod tests {
         for (argument, expected) in [
             (
                 context_argument(
-                    "open_sublime",
+                    "open_unknown",
                     ContextActionTargetKind::Folder,
                     r"D:\work\shop",
                 ),
@@ -1639,5 +1740,35 @@ mod tests {
             .as_deref(),
             Some("/local/home")
         );
+    }
+
+    #[test]
+    fn actions_recheck_existence_and_do_not_leak_missing_path() {
+        let path = r"D:\secret\shop";
+        let host = FakeHost {
+            metadata: HashMap::from([(path.to_owned(), EntryMetadata::Missing)]),
+            ..FakeHost::default()
+        };
+        for (command, argument) in [
+            (
+                CONTEXT_COMMAND_ID,
+                context_argument("open_zed", ContextActionTargetKind::Folder, path),
+            ),
+            (
+                CONTEXT_COMMAND_ID,
+                context_argument("open_sublime", ContextActionTargetKind::Folder, path),
+            ),
+            (
+                "open",
+                r#"{"provider_id":"zed","path":"D:\\secret\\shop"}"#.to_owned(),
+            ),
+        ] {
+            let response = execute_action_request(&action_request(command, &argument), &host);
+            assert!(response.status.contains("不存在"), "{}", response.status);
+            assert!(!response.status.contains(path), "{}", response.status);
+            assert!(host.calls.borrow().focused.is_empty());
+            assert!(host.calls.borrow().spawned.is_empty());
+            assert!(host.calls.borrow().reads.is_empty());
+        }
     }
 }

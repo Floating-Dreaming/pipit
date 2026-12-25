@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 pub(crate) enum IdeFamily {
     VSCode,
     JetBrains,
+    Zed,
+    Sublime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,8 +267,38 @@ const JETBRAINS_PROVIDERS: &[IdeProvider] = &[
     },
 ];
 
+const ZED_PROVIDERS: &[IdeProvider] = &[IdeProvider {
+    id: "zed",
+    label: "Zed",
+    family: IdeFamily::Zed,
+    vscode_storage_dirs: &[],
+    vscode_title_markers: &[],
+    jetbrains_prefixes: &[],
+    windows_programs: &["zed"],
+    macos_program: "zed",
+    windows_processes: &["zed.exe"],
+    macos_processes: &["zed"],
+}];
+
+const SUBLIME_PROVIDERS: &[IdeProvider] = &[IdeProvider {
+    id: "sublime",
+    label: "Sublime Text",
+    family: IdeFamily::Sublime,
+    vscode_storage_dirs: &[],
+    vscode_title_markers: &[],
+    jetbrains_prefixes: &[],
+    windows_programs: &["subl"],
+    macos_program: "subl",
+    windows_processes: &["sublime_text.exe"],
+    macos_processes: &["sublime text"],
+}];
+
 pub(crate) fn providers() -> impl Iterator<Item = &'static IdeProvider> {
-    VSCODE_PROVIDERS.iter().chain(JETBRAINS_PROVIDERS.iter())
+    VSCODE_PROVIDERS
+        .iter()
+        .chain(JETBRAINS_PROVIDERS.iter())
+        .chain(ZED_PROVIDERS.iter())
+        .chain(SUBLIME_PROVIDERS.iter())
 }
 
 pub(crate) fn provider_by_id(id: &str) -> Option<&'static IdeProvider> {
@@ -283,12 +315,40 @@ impl IdeProvider {
         self.family == IdeFamily::JetBrains
     }
 
+    pub(crate) fn is_zed(&self) -> bool {
+        self.family == IdeFamily::Zed
+    }
+
+    pub(crate) fn is_sublime(&self) -> bool {
+        self.family == IdeFamily::Sublime
+    }
+
     pub(crate) fn scope_matches(&self, scope_id: &str) -> bool {
         match scope_id {
             "vscode" => self.is_vscode(),
             "idea" => self.id == "idea",
             "jetbrains" => self.is_jetbrains(),
+            "zed" => self.is_zed(),
+            "sublime" => self.is_sublime(),
             _ => true,
+        }
+    }
+
+    /// Required product markers for title matching of the newer post-title
+    /// families. VS Code and JetBrains keep their family-specific rules.
+    pub(crate) fn product_title_markers(&self) -> &'static [&'static str] {
+        match self.family {
+            IdeFamily::Zed => &["Zed"],
+            IdeFamily::Sublime => &["Sublime Text"],
+            IdeFamily::VSCode | IdeFamily::JetBrains => &[],
+        }
+    }
+
+    /// Titles that must never match this provider (for example Zed Preview).
+    pub(crate) fn title_exclusions(&self) -> &'static [&'static str] {
+        match self.family {
+            IdeFamily::Zed => &["Zed Preview", "Zed Dev"],
+            IdeFamily::Sublime | IdeFamily::VSCode | IdeFamily::JetBrains => &[],
         }
     }
 
@@ -308,6 +368,9 @@ impl IdeProvider {
         }
         if process.ends_with(".exe") {
             return self.windows_processes.contains(&process.as_str());
+        }
+        if self.family == IdeFamily::Zed {
+            return process == "zed";
         }
         self.macos_processes
             .iter()
@@ -456,7 +519,7 @@ pub(crate) fn split_title_segments(title: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    const EXPECTED_PROVIDERS: [(&str, &str); 13] = [
+    const EXPECTED_PROVIDERS: [(&str, &str); 15] = [
         ("vscode", "VS Code"),
         ("vscode-insiders", "VS Code Insiders"),
         ("vscodium", "VSCodium"),
@@ -470,6 +533,8 @@ mod tests {
         ("phpstorm", "PhpStorm"),
         ("datagrip", "DataGrip"),
         ("rubymine", "RubyMine"),
+        ("zed", "Zed"),
+        ("sublime", "Sublime Text"),
     ];
 
     fn provider(id: &str) -> &'static IdeProvider {
@@ -477,19 +542,20 @@ mod tests {
     }
 
     #[test]
-    fn table_contains_the_thirteen_stable_providers() {
-        assert_eq!(providers().count(), 13);
+    fn table_contains_the_fifteen_stable_providers() {
+        assert_eq!(providers().count(), 15);
         for (id, label) in EXPECTED_PROVIDERS {
             let found = provider(id);
             assert_eq!(found.id, id);
             assert_eq!(found.label, label);
         }
         assert!(provider_by_id("unknown").is_none());
+        assert!(provider_by_id("zed-preview").is_none());
         assert!(provider_by_id("  pycharm  ").is_some());
         let mut ids = providers().map(|provider| provider.id).collect::<Vec<_>>();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 13);
+        assert_eq!(ids.len(), 15);
     }
 
     #[test]
@@ -602,6 +668,10 @@ mod tests {
             );
             assert_eq!(provider.programs_for_platform(false), [id]);
         }
+        assert_eq!(provider("zed").programs_for_platform(true), ["zed"]);
+        assert_eq!(provider("zed").programs_for_platform(false), ["zed"]);
+        assert_eq!(provider("sublime").programs_for_platform(true), ["subl"]);
+        assert_eq!(provider("sublime").programs_for_platform(false), ["subl"]);
     }
 
     #[test]
@@ -663,6 +733,17 @@ mod tests {
         assert!(!provider("webstorm").process_matches("WebStorm Helper.exe"));
         assert!(!provider("idea").process_matches("Safari"));
         assert!(!provider("idea").process_matches(""));
+
+        let zed = provider("zed");
+        assert!(zed.process_matches("zed.exe"));
+        assert!(zed.process_matches("Zed"));
+        assert!(!zed.process_matches("Zed Preview"));
+        assert!(!zed.process_matches("Code.exe"));
+        let sublime = provider("sublime");
+        assert!(sublime.process_matches("sublime_text.exe"));
+        assert!(sublime.process_matches("Sublime Text"));
+        assert!(!sublime.process_matches("Sublime Text Helper"));
+        assert!(!sublime.process_matches("Code.exe"));
     }
 
     #[test]
@@ -674,7 +755,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(ids_for("ide-projects").len(), 13);
+        assert_eq!(ids_for("ide-projects").len(), 15);
         assert_eq!(ids_for("vscode"), ["vscode", "vscode-insiders", "vscodium"]);
         assert_eq!(ids_for("idea"), ["idea"]);
         let jetbrains = ids_for("jetbrains");
@@ -683,6 +764,8 @@ mod tests {
         assert!(jetbrains.contains(&"rubymine"));
         assert!(!jetbrains.contains(&"vscode"));
         assert!(jetbrains.contains(&"idea"));
+        assert_eq!(ids_for("zed"), ["zed"]);
+        assert_eq!(ids_for("sublime"), ["sublime"]);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 
 use pipit_plugin_sdk::host::WindowInfo;
 
-use crate::ProjectHost;
 use crate::providers::{IdeFamily, IdeProvider, split_title_segments};
-use crate::scan::{Project, looks_like_windows_path};
+use crate::scan::{Project, ProjectEntryKind, looks_like_windows_path, project_entry_kind};
+use crate::{EntryMetadata, ProjectHost};
 
 const VSCODE_PROGRAM_SETTING: &str = "vscode_program";
 const IDEA_PROGRAM_SETTING: &str = "idea_program";
@@ -21,6 +21,19 @@ const REMOTE_TITLE_MARKERS: &[&str] = &[
 ];
 
 pub(crate) fn open_project(project: &Project, host: &impl ProjectHost) -> Result<String, String> {
+    let kind = project_entry_kind(project.provider, &project.path);
+    let exists = matches!(
+        (kind, host.metadata(&project.path)),
+        (ProjectEntryKind::Directory, EntryMetadata::Directory)
+            | (
+                ProjectEntryKind::VsCodeWorkspace | ProjectEntryKind::SublimeProject,
+                EntryMetadata::File { .. }
+            )
+    );
+    if !exists {
+        return Err(format!("{} 项目不存在或类型不匹配", project.provider.label));
+    }
+
     if let Ok(windows) = host.list_windows()
         && let Some(window) = find_open_window(project, &windows)
         && host.control_window(window.hwnd, &window.title).is_ok()
@@ -32,10 +45,10 @@ pub(crate) fn open_project(project: &Project, host: &impl ProjectHost) -> Result
     }
 
     let programs = launch_programs(project, host)?;
-    let args = std::slice::from_ref(&project.path);
+    let args = launch_arguments(project.provider, kind, &project.path, cfg!(windows));
     let mut last_error = None;
     for program in &programs {
-        match host.spawn_process(program, args) {
+        match host.spawn_process(program, &args) {
             Ok(()) => {
                 return Ok(format!(
                     "已用 {} 打开项目 {}",
@@ -55,10 +68,44 @@ fn launch_failure_message(provider: &IdeProvider, tried: &[String], detail: &str
         provider.label,
         tried.join(", ")
     );
-    if provider.is_jetbrains() {
-        message.push_str("；请在 JetBrains Toolbox 启用 Shell scripts");
+    match provider.family {
+        IdeFamily::JetBrains => {
+            message.push_str("；请在 JetBrains Toolbox 启用 Shell scripts");
+        }
+        IdeFamily::Zed => {
+            message.push_str("；请安装 Zed 官方 CLI（zed）并确保其在 PATH 中");
+        }
+        IdeFamily::Sublime => {
+            message.push_str("；请安装 Sublime Text 官方命令行工具（subl）并确保其在 PATH 中");
+        }
+        IdeFamily::VSCode => {}
     }
     message
+}
+
+pub(crate) fn launch_arguments(
+    provider: &IdeProvider,
+    kind: ProjectEntryKind,
+    path: &str,
+    windows: bool,
+) -> Vec<String> {
+    match provider.family {
+        IdeFamily::Zed => {
+            if windows {
+                vec![path.to_owned()]
+            } else {
+                vec!["--stable".to_owned(), path.to_owned()]
+            }
+        }
+        IdeFamily::Sublime => {
+            if kind == ProjectEntryKind::SublimeProject {
+                vec!["--project".to_owned(), path.to_owned()]
+            } else {
+                vec![path.to_owned()]
+            }
+        }
+        IdeFamily::VSCode | IdeFamily::JetBrains => vec![path.to_owned()],
+    }
 }
 
 fn launch_programs(project: &Project, host: &impl ProjectHost) -> Result<Vec<String>, String> {
@@ -137,6 +184,11 @@ pub(crate) fn resolve_launch_programs(
             );
             Ok(programs)
         }
+        IdeFamily::Zed | IdeFamily::Sublime => Ok(provider
+            .programs_for_platform(windows)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()),
     }
 }
 
@@ -180,6 +232,25 @@ pub(crate) fn window_match_score(project: &Project, title: &str) -> Option<u8> {
     if has_remote_marker(&title_lower) {
         return None;
     }
+    let marker_family = matches!(project.provider.family, IdeFamily::Zed | IdeFamily::Sublime);
+    if marker_family {
+        if project
+            .provider
+            .title_exclusions()
+            .iter()
+            .any(|exclusion| title_lower.contains(&exclusion.to_lowercase()))
+        {
+            return None;
+        }
+        let markers = project.provider.product_title_markers();
+        if markers.is_empty()
+            || !markers
+                .iter()
+                .any(|marker| title_lower.contains(&marker.to_lowercase()))
+        {
+            return None;
+        }
+    }
 
     let title_path = title.replace('\\', "/");
     let project_path = project.path.replace('\\', "/");
@@ -193,10 +264,14 @@ pub(crate) fn window_match_score(project: &Project, title: &str) -> Option<u8> {
     }
 
     let name = project.name.to_lowercase();
+    if marker_family {
+        return title_contains_project_name(&title_lower, &name).then_some(90);
+    }
     let segments = split_title_segments(title);
     let raw_candidate = match project.provider.family {
         IdeFamily::VSCode => project.provider.vscode_project_segment(&segments)?,
         IdeFamily::JetBrains => segments.first().copied()?,
+        IdeFamily::Zed | IdeFamily::Sublime => return None,
     };
     let segment = raw_candidate.trim().to_lowercase();
     if segment == name {
@@ -217,6 +292,34 @@ fn has_remote_marker(title_lower: &str) -> bool {
     REMOTE_TITLE_MARKERS
         .iter()
         .any(|marker| title_lower.contains(marker))
+}
+
+fn title_contains_project_name(title_lower: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(relative) = title_lower[offset..].find(name) {
+        let start = offset + relative;
+        let end = start + name.len();
+        let before_ok = title_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !is_title_continuation(character));
+        let after_ok = title_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !is_title_continuation(character));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn is_title_continuation(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-')
 }
 
 fn title_contains_path(title_path: &str, project_path: &str) -> bool {
@@ -268,12 +371,25 @@ mod tests {
         settings: HashMap<String, String>,
         fail_focus: bool,
         fail_spawn: Vec<String>,
+        metadata: HashMap<String, EntryMetadata>,
         calls: RefCell<FakeCalls>,
     }
 
     impl ProjectHost for FakeHost {
         fn read_file(&self, _path: &str) -> Result<Vec<u8>, String> {
             Err("unexpected read".to_owned())
+        }
+
+        fn metadata(&self, path: &str) -> EntryMetadata {
+            if let Some(metadata) = self.metadata.get(path) {
+                return *metadata;
+            }
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".code-workspace") || lower.ends_with(".sublime-project") {
+                EntryMetadata::File { len: 64 }
+            } else {
+                EntryMetadata::Directory
+            }
         }
 
         fn list_files(&self, _path: &str) -> Result<Vec<FileEntry>, String> {
@@ -847,5 +963,212 @@ mod tests {
             ),
             Some(100)
         );
+    }
+
+    #[test]
+    fn zed_and_sublime_launch_arguments_use_structured_argv() {
+        let zed = provider_by_id("zed").unwrap();
+        let sublime = provider_by_id("sublime").unwrap();
+        let path = r"D:\My Projects\a & b (1)";
+        assert_eq!(
+            launch_arguments(zed, ProjectEntryKind::Directory, path, true),
+            [path]
+        );
+        assert_eq!(
+            launch_arguments(zed, ProjectEntryKind::Directory, path, false),
+            ["--stable", path]
+        );
+        assert_eq!(
+            launch_arguments(sublime, ProjectEntryKind::Directory, path, true),
+            [path]
+        );
+        assert_eq!(
+            launch_arguments(sublime, ProjectEntryKind::Directory, path, false),
+            [path]
+        );
+        let project_file = r"D:\work\demo.sublime-project";
+        assert_eq!(
+            launch_arguments(
+                sublime,
+                ProjectEntryKind::SublimeProject,
+                project_file,
+                true
+            ),
+            ["--project", project_file]
+        );
+        assert_eq!(
+            launch_arguments(
+                sublime,
+                ProjectEntryKind::SublimeProject,
+                project_file,
+                false
+            ),
+            ["--project", project_file]
+        );
+        assert_eq!(
+            resolve_launch_programs(zed, Some("code"), Some("idea64"), true).unwrap(),
+            ["zed"]
+        );
+        assert_eq!(
+            resolve_launch_programs(sublime, Some("code"), Some("idea64"), false).unwrap(),
+            ["subl"]
+        );
+    }
+
+    #[test]
+    fn zed_and_sublime_window_matching_requires_product_marker_and_project_stem() {
+        let zed = project("zed", "shop", r"D:\work\shop");
+        assert_eq!(window_match_score(&zed, "shop — Zed"), Some(90));
+        assert_eq!(window_match_score(&zed, r"D:\work\shop — Zed"), Some(100));
+        assert_eq!(window_match_score(&zed, "shop2 — Zed"), None);
+        assert_eq!(window_match_score(&zed, "shop-old — Zed"), None);
+        assert_eq!(window_match_score(&zed, "shop — Zed Preview"), None);
+        assert_eq!(window_match_score(&zed, "shop — Zed Dev"), None);
+        assert_eq!(window_match_score(&zed, "shop — other editor"), None);
+        assert_eq!(window_match_score(&zed, "other — Zed"), None);
+        assert_eq!(window_match_score(&zed, r"D:\work\shop"), None);
+
+        let sublime = project("sublime", "shop", r"D:\work\shop");
+        assert_eq!(
+            window_match_score(&sublime, "shop - Sublime Text"),
+            Some(90)
+        );
+        assert_eq!(window_match_score(&sublime, "other - Sublime Text"), None);
+        assert_eq!(window_match_score(&sublime, "shop - Atom"), None);
+        assert_eq!(window_match_score(&sublime, "shop2 - Sublime Text"), None);
+
+        let mut project_file = project("sublime", "demo", r"D:\work\demo.sublime-project");
+        project_file.name = crate::scan::project_name(&project_file.path).unwrap();
+        assert_eq!(project_file.name, "demo");
+        assert_eq!(
+            window_match_score(&project_file, "demo.sublime-project - Sublime Text"),
+            Some(90)
+        );
+    }
+
+    #[test]
+    fn zed_and_sublime_focus_only_unique_identifiable_windows() {
+        let zed = project("zed", "shop", r"D:\work\shop");
+        let host = FakeHost {
+            windows: vec![window(
+                51,
+                if cfg!(windows) { "zed.exe" } else { "Zed" },
+                "shop — Zed",
+            )],
+            ..FakeHost::default()
+        };
+        let status = open_project(&zed, &host).expect("focus zed");
+        assert!(status.contains("已切换"), "{status}");
+        assert_eq!(host.calls.borrow().focused.len(), 1);
+        assert!(host.calls.borrow().spawned.is_empty());
+
+        let host = FakeHost {
+            windows: vec![window(
+                52,
+                if cfg!(windows) { "zed.exe" } else { "Zed" },
+                "shop — Zed Preview",
+            )],
+            ..FakeHost::default()
+        };
+        let status = open_project(&zed, &host).expect("launch zed preview fallback");
+        assert!(status.contains("已用"), "{status}");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned[0].0, "zed");
+
+        let host = FakeHost {
+            windows: vec![
+                window(53, "zed.exe", "shop — Zed"),
+                window(54, "zed.exe", "shop — Zed"),
+            ],
+            ..FakeHost::default()
+        };
+        open_project(&zed, &host).expect("launch tied zed");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned.len(), 1);
+
+        let sublime = project("sublime", "shop", r"D:\work\shop");
+        let host = FakeHost {
+            windows: vec![window(
+                55,
+                if cfg!(windows) {
+                    "sublime_text.exe"
+                } else {
+                    "Sublime Text"
+                },
+                "shop - Sublime Text",
+            )],
+            ..FakeHost::default()
+        };
+        let status = open_project(&sublime, &host).expect("focus sublime");
+        assert!(status.contains("已切换"), "{status}");
+        assert_eq!(host.calls.borrow().focused.len(), 1);
+        assert!(host.calls.borrow().spawned.is_empty());
+
+        let host = FakeHost {
+            windows: vec![window(56, "code.exe", "shop - Sublime Text")],
+            ..FakeHost::default()
+        };
+        open_project(&sublime, &host).expect("launch sublime wrong process");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert_eq!(host.calls.borrow().spawned[0].0, "subl");
+    }
+
+    #[test]
+    fn zed_and_sublime_failures_hint_cli_install_without_leaking_path() {
+        let secret_path = r"D:\secret\workspace\shop";
+        for (provider_id, expected_program, hint) in
+            [("zed", "zed", "Zed 官方 CLI"), ("sublime", "subl", "subl")]
+        {
+            let host = FakeHost {
+                fail_spawn: vec![expected_program.to_owned()],
+                ..FakeHost::default()
+            };
+            let error = open_project(&project(provider_id, "shop", secret_path), &host)
+                .expect_err("launch failure");
+            assert!(
+                error.contains(provider_by_id(provider_id).unwrap().label),
+                "{error}"
+            );
+            assert!(error.contains(expected_program), "{error}");
+            assert!(error.contains(hint), "{error}");
+            assert!(!error.contains(secret_path), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn open_project_rechecks_existence_and_kind_before_launch_or_focus() {
+        let secret_path = r"D:\secret\shop";
+        let host = FakeHost {
+            metadata: HashMap::from([(secret_path.to_owned(), EntryMetadata::Missing)]),
+            windows: vec![window(61, "code.exe", "shop - Visual Studio Code")],
+            ..FakeHost::default()
+        };
+        let error = open_project(&project("vscode", "shop", secret_path), &host)
+            .expect_err("missing project");
+        assert!(error.contains("不存在"), "{error}");
+        assert!(!error.contains(secret_path), "{error}");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert!(host.calls.borrow().spawned.is_empty());
+
+        let host = FakeHost {
+            metadata: HashMap::from([(secret_path.to_owned(), EntryMetadata::File { len: 4 })]),
+            ..FakeHost::default()
+        };
+        let error = open_project(&project("vscode", "shop", secret_path), &host)
+            .expect_err("directory candidate became file");
+        assert!(error.contains("不存在或类型不匹配"), "{error}");
+        assert!(host.calls.borrow().focused.is_empty());
+        assert!(host.calls.borrow().spawned.is_empty());
+
+        let project_path = r"D:\secret\demo.sublime-project";
+        let host = FakeHost {
+            metadata: HashMap::from([(project_path.to_owned(), EntryMetadata::Directory)]),
+            ..FakeHost::default()
+        };
+        let error = open_project(&project("sublime", "demo", project_path), &host)
+            .expect_err("project file candidate became directory");
+        assert!(error.contains("不存在或类型不匹配"), "{error}");
+        assert!(host.calls.borrow().spawned.is_empty());
     }
 }

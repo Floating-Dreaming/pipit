@@ -4,14 +4,14 @@ id = com.pipit.ide-projects
 name = IDE 项目
 version = 0.3.0
 author = Pipit
-description = 搜索 VS Code、VS Code Insiders、VSCodium 与 IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
+description = 搜索 VS Code、VS Code Insiders、VSCodium、IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine、Zed 与 Sublime Text 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
 icon = code
 runtime = native
 host_api = ^2
 
 [permissions]
-filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb
-process_spawn = code, code-insiders, codium, idea, idea64, pycharm, pycharm64, webstorm, webstorm64, goland, goland64, clion, clion64, rider, rider64, rustrover, rustrover64, phpstorm, phpstorm64, datagrip, datagrip64, rubymine, rubymine64
+filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb, ~/AppData/Local/Zed/db/0-stable/db.sqlite, ~/Library/Application Support/Zed/db/0-stable/db.sqlite, ~/AppData/Roaming/Sublime Text/Local/Session.sublime_session, ~/Library/Application Support/Sublime Text/Local/Session.sublime_session, ~/AppData/Roaming/Sublime Text 3/Local/Session.sublime_session, ~/Library/Application Support/Sublime Text 3/Local/Session.sublime_session
+process_spawn = code, code-insiders, codium, idea, idea64, pycharm, pycharm64, webstorm, webstorm64, goland, goland64, clion, clion64, rider, rider64, rustrover, rustrover64, phpstorm, phpstorm64, datagrip, datagrip64, rubymine, rubymine64, zed, subl
 window_control = list, focus
 
 [setting.vscode_program]
@@ -30,9 +30,9 @@ default = idea
 
 [scope.ide-projects]
 label = IDE 项目
-keywords = ide, ide projects, project, projects, vscode, vscode insiders, vscodium, intellij, idea, jetbrains, pycharm, webstorm, goland, clion, rider, rustrover
+keywords = ide, ide projects, vscode, vscode insiders, vscodium, intellij, idea, jetbrains, pycharm, webstorm, goland, clion, rider, rustrover, zed, sublime text
 pinned = true
-placeholder = 搜索 VS Code、Insiders、VSCodium 与 JetBrains IDE 的项目，回车打开或切换窗口
+placeholder = 搜索 VS Code、JetBrains、Zed 与 Sublime Text 的项目，回车打开或切换窗口
 
 [scope.vscode]
 label = VS Code 系列
@@ -51,6 +51,18 @@ label = JetBrains IDE
 parent = ide-projects
 keywords = jetbrains, intellij idea, idea, intellij, pycharm, webstorm, goland, clion, rider, rustrover, phpstorm, datagrip, rubymine, jb
 placeholder = 搜索 JetBrains 10 款 IDE 的最近项目（IDEA / PyCharm / WebStorm 等）
+
+[scope.zed]
+label = Zed
+parent = ide-projects
+keywords = zed, zed editor, zed stable
+placeholder = 搜索 Zed 稳定版的最近项目
+
+[scope.sublime]
+label = Sublime Text
+parent = ide-projects
+keywords = sublime, sublime text, st4, sublimetext
+placeholder = 搜索 Sublime Text 的最近项目
 
 [context_action.open_vscode]
 label = Open in VS Code
@@ -142,3 +154,17 @@ command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
+
+[context_action.open_zed]
+label = Open in Zed
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 60
+
+[context_action.open_sublime]
+label = Open in Sublime Text
+command = open_from_context
+targets = folder
+platforms = windows, macos
+priority = 60
