@@ -427,9 +427,25 @@ pub mod host {
         if path.is_empty() || path.len() > 1024 {
             return Err("invalid read path".to_owned());
         }
+        if !path_service_available() {
+            return Err("host path service unavailable".to_owned());
+        }
         let mut req = vec![16];
         push_str(&mut req, path);
-        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        parse_resolved_path(call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?)
+    }
+
+    /// Returns the host's canonical home directory for `$USER_HOME$` and `~/`
+    /// project paths. Older hosts return an error before the unknown call is
+    /// sent, so callers can fall back to their previous local behavior.
+    pub fn resolve_home_path() -> Result<String, String> {
+        if !path_service_available() {
+            return Err("host path service unavailable".to_owned());
+        }
+        parse_resolved_path(call_raw(&[17]).ok_or_else(|| "host call unavailable".to_owned())?)
+    }
+
+    fn parse_resolved_path(data: Vec<u8>) -> Result<String, String> {
         let mut reader = Reader::new(&data);
         match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
             10 => reader

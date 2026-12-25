@@ -4,7 +4,7 @@ use pipit_plugin_sdk::host::WindowInfo;
 
 use crate::ProjectHost;
 use crate::providers::{IdeFamily, IdeProvider, split_title_segments};
-use crate::scan::Project;
+use crate::scan::{Project, looks_like_windows_path};
 
 const VSCODE_PROGRAM_SETTING: &str = "vscode_program";
 const IDEA_PROGRAM_SETTING: &str = "idea_program";
@@ -181,9 +181,14 @@ pub(crate) fn window_match_score(project: &Project, title: &str) -> Option<u8> {
         return None;
     }
 
-    let title_path = title_lower.replace('\\', "/");
-    let project_path = project.path.to_lowercase().replace('\\', "/");
-    if title_contains_path(&title_path, &project_path) {
+    let title_path = title.replace('\\', "/");
+    let project_path = project.path.replace('\\', "/");
+    let (title_path_match, project_path_match) = if looks_like_windows_path(&project.path) {
+        (title_path.to_lowercase(), project_path.to_lowercase())
+    } else {
+        (title_path, project_path)
+    };
+    if title_contains_path(&title_path_match, &project_path_match) {
         return Some(100);
     }
 
@@ -813,5 +818,33 @@ mod tests {
                 .process_matches("PyCharm CE")
         );
         assert!(!provider_by_id("vscode").unwrap().process_matches("Safari"));
+    }
+
+    #[test]
+    fn posix_title_path_matching_preserves_case_while_windows_ignores_it() {
+        let mac_project = project("vscode", "App", "/Users/alice/App");
+        assert_eq!(
+            window_match_score(
+                &mac_project,
+                "main.rs - /Users/alice/App - Visual Studio Code"
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            window_match_score(
+                &mac_project,
+                "main.rs - /Users/alice/app - Visual Studio Code"
+            ),
+            None
+        );
+
+        let windows_project = project("vscode", "App", r"D:\work\App");
+        assert_eq!(
+            window_match_score(
+                &windows_project,
+                r"main.rs - d:\work\app - Visual Studio Code"
+            ),
+            Some(100)
+        );
     }
 }

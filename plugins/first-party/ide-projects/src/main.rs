@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use context::{CONTEXT_COMMAND_ID, parse_context_action};
 use launch::open_project;
 use providers::{IdeProvider, provider_by_id};
-use scan::{Project, project_name, scan_projects, select_projects, validate_project_path};
+use scan::{
+    Project, QueryDiagnostics, ScanDiagnostics, project_name, scan_projects_with_diagnostics,
+    select_projects_with_diagnostics, validate_project_path,
+};
 
 const SCAN_TTL: Duration = Duration::from_secs(5);
 pub(crate) const MAX_CONFIG_BYTES: u32 = 256 * 1024;
@@ -33,6 +36,7 @@ struct ProjectReference {
 #[derive(Default)]
 struct ProjectCache {
     projects: Vec<Project>,
+    diagnostics: ScanDiagnostics,
     loaded_at: Option<Instant>,
 }
 
@@ -48,20 +52,34 @@ impl IdeProjectsPlugin {
             .loaded_at
             .is_none_or(|loaded_at| loaded_at.elapsed() >= SCAN_TTL);
         if stale {
-            self.cache.projects = scan_projects(host);
+            let (projects, diagnostics) = scan_projects_with_diagnostics(host);
+            self.cache.projects = projects;
+            self.cache.diagnostics = diagnostics;
             self.cache.loaded_at = Some(Instant::now());
         }
         &self.cache.projects
+    }
+
+    fn maybe_log_diagnostics(&self, query: &QueryDiagnostics) {
+        if std::env::var_os("PIPIT_IDE_PROJECTS_DIAGNOSTICS").is_none() {
+            return;
+        }
+        eprintln!(
+            "pipit-ide-projects diagnostics: {} {}",
+            self.cache.diagnostics.summary(),
+            query.summary()
+        );
     }
 }
 
 impl PipitPlugin for IdeProjectsPlugin {
     fn query(&mut self, req: QueryRequest) -> Vec<QueryItem> {
-        let projects = self.projects(&NativeProjectHost);
-        select_projects(projects, &req.scope_id, &req.query, req.limit)
-            .into_iter()
-            .filter_map(query_item)
-            .collect()
+        let (selected, query_diagnostics) = {
+            let projects = self.projects(&NativeProjectHost);
+            select_projects_with_diagnostics(projects, &req.scope_id, &req.query, req.limit)
+        };
+        self.maybe_log_diagnostics(&query_diagnostics);
+        selected.into_iter().filter_map(query_item).collect()
     }
 
     fn execute(&mut self, req: ActionRequest) -> ActionResponse {
@@ -111,6 +129,23 @@ pub(crate) trait ProjectHost {
     fn control_window(&self, hwnd: i64, expected_title: &str) -> Result<(), String>;
     fn spawn_process(&self, program: &str, args: &[String]) -> Result<(), String>;
     fn setting(&self, key: &str) -> Option<String>;
+    fn home(&self) -> Option<String> {
+        scan::local_home_dir()
+    }
+}
+
+fn resolve_host_home(
+    available: bool,
+    resolve: impl FnOnce() -> Result<String, String>,
+    local: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if available
+        && let Ok(home) = resolve()
+        && !home.trim().is_empty()
+    {
+        return Some(home);
+    }
+    local()
 }
 
 struct NativeProjectHost;
@@ -138,6 +173,11 @@ impl ProjectHost for NativeProjectHost {
 
     fn setting(&self, key: &str) -> Option<String> {
         host::get_setting(key).ok().flatten()
+    }
+
+    fn home(&self) -> Option<String> {
+        let available = host::path_service_available();
+        resolve_host_home(available, host::resolve_home_path, scan::local_home_dir)
     }
 }
 
@@ -220,7 +260,7 @@ mod tests {
     };
     use pipit_plugin_sdk::host::FileEntry;
 
-    use super::scan::scan_projects_with_home;
+    use super::scan::{scan_projects_with_home, select_projects};
     use super::*;
     use crate::providers::providers;
 
@@ -1501,5 +1541,81 @@ mod tests {
             assert_eq!(calls.spawned[0].0, expected_program);
             assert_eq!(calls.spawned[0].1.len(), 1);
         }
+    }
+
+    #[test]
+    fn same_name_posix_projects_stay_distinct_in_query_items() {
+        let vscode = provider_by_id("vscode").unwrap();
+        let projects = vec![
+            Project {
+                provider: vscode,
+                name: "App".to_owned(),
+                path: "/Users/alice/App".to_owned(),
+                source: vscode.label.to_owned(),
+                active_rank: 1,
+            },
+            Project {
+                provider: vscode,
+                name: "app".to_owned(),
+                path: "/Users/alice/app".to_owned(),
+                source: vscode.label.to_owned(),
+                active_rank: 1,
+            },
+        ];
+        let selected = select_projects(&projects, "ide-projects", "APP", 10);
+        assert_eq!(selected.len(), 2);
+        let items: Vec<_> = selected.into_iter().filter_map(query_item).collect();
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0].id, items[1].id);
+        assert!(
+            items
+                .iter()
+                .any(|item| item.subtitle.contains("/Users/alice/App"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.subtitle.contains("/Users/alice/app"))
+        );
+    }
+
+    #[test]
+    fn host_home_wins_for_new_hosts_and_old_hosts_fall_back_locally() {
+        assert_eq!(
+            resolve_host_home(
+                false,
+                || panic!("old host must not receive ResolveHome"),
+                || Some("/local/home".to_owned()),
+            )
+            .as_deref(),
+            Some("/local/home")
+        );
+        assert_eq!(
+            resolve_host_home(
+                true,
+                || Ok("/host/home".to_owned()),
+                || Some("/local/home".to_owned()),
+            )
+            .as_deref(),
+            Some("/host/home")
+        );
+        assert_eq!(
+            resolve_host_home(
+                true,
+                || Ok("   ".to_owned()),
+                || Some("/local/home".to_owned()),
+            )
+            .as_deref(),
+            Some("/local/home")
+        );
+        assert_eq!(
+            resolve_host_home(
+                true,
+                || Err("home unavailable".to_owned()),
+                || Some("/local/home".to_owned()),
+            )
+            .as_deref(),
+            Some("/local/home")
+        );
     }
 }

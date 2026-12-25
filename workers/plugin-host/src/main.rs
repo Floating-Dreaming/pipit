@@ -610,6 +610,7 @@ fn decode_guest_host_call(bytes: &[u8]) -> Result<HostCapabilityCall, String> {
             })
         }
         16 => Ok(HostCapabilityCall::ResolveReadPath { path: r.str(1024)? }),
+        17 => Ok(HostCapabilityCall::ResolveHome),
         other => Err(format!("unknown host_call tag: {other}")),
     }
 }
@@ -734,6 +735,10 @@ mod tests {
             HostCapabilityCall::ResolveReadPath {
                 path: "~/.local/share/opencode/opencode.db".into(),
             }
+        );
+        assert_eq!(
+            decode_guest_host_call(&[17]).expect("decode resolve home"),
+            HostCapabilityCall::ResolveHome
         );
         let encoded = encode_host_result(&HostCapabilityResult::ResolvedPath(
             "/canonical/opencode.db".into(),

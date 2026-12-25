@@ -469,11 +469,30 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                     Err(reason) => HostCapabilityResult::Denied(reason),
                 }
             }
+            HostCapabilityCall::ResolveHome => {
+                if self.permissions.filesystem_read.is_empty() {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `filesystem_read` roots".to_owned(),
+                    );
+                }
+                let Some(home) = host_home_directory() else {
+                    return HostCapabilityResult::Failed(
+                        "home directory is unavailable".to_owned(),
+                    );
+                };
+                let path = home.to_string_lossy().into_owned();
+                if path.len() > 1024 {
+                    return HostCapabilityResult::Failed(
+                        "home directory path exceeds 1024 bytes".to_owned(),
+                    );
+                }
+                HostCapabilityResult::ResolvedPath(path)
+            }
         }
     }
 
     fn authorized_read_path(&self, raw: &str) -> Result<PathBuf, String> {
-        self.authorized_read_path_with_home(raw, home_directory().as_deref())
+        self.authorized_read_path_with_home(raw, host_home_directory().as_deref())
     }
 
     fn authorized_read_path_with_home(
@@ -506,7 +525,7 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
 }
 
 fn expand_home(raw: &str) -> Result<PathBuf, String> {
-    let home = home_directory();
+    let home = host_home_directory();
     expand_home_with(raw, home.as_deref())
 }
 
@@ -534,6 +553,29 @@ fn home_directory() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
+}
+
+/// Canonical host home directory shared by `filesystem_read` expansion and
+/// the path-only `ResolveHome` host call. Windows verbatim prefixes are
+/// stripped so project paths remain normal drive/UNC paths for the IDE.
+fn host_home_directory() -> Option<PathBuf> {
+    let home = home_directory()?;
+    let resolved = fs::canonicalize(&home).unwrap_or(home);
+    Some(strip_windows_verbatim(resolved))
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let rendered = path.to_string_lossy();
+        if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 fn list_files_bounded(
@@ -998,6 +1040,10 @@ mod tests {
             HostCapabilityResult::Denied(_)
         ));
         assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ResolveHome),
+            HostCapabilityResult::Denied(_)
+        ));
+        assert!(matches!(
             broker.handle_call(HostCapabilityCall::StorageSet {
                 key: "k".into(),
                 value: "v".into()
@@ -1214,6 +1260,15 @@ mod tests {
             }),
             HostCapabilityResult::OkValue(Some("1".into()))
         );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::ResolveHome),
+            HostCapabilityResult::ResolvedPath(
+                host_home_directory()
+                    .expect("host home directory")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
         let escape_path = allowed
             .join("..")
             .join("outside")
@@ -1272,7 +1327,7 @@ mod tests {
             HostCapabilityResult::Denied(_)
         ));
 
-        let home = home_directory().expect("home directory");
+        let home = host_home_directory().expect("host home directory");
         assert_eq!(expand_home("~"), Ok(home.clone()));
         assert_eq!(
             expand_home("~/.local/share/opencode/opencode.db"),

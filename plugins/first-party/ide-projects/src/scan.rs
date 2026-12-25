@@ -29,41 +29,147 @@ pub(crate) struct Project {
     pub active_rank: u8,
 }
 
-pub(crate) type ProjectMap = std::collections::BTreeMap<(&'static str, String), Project>;
-
-pub(crate) fn scan_projects(host: &impl ProjectHost) -> Vec<Project> {
-    scan_projects_with_home(host, home_dir().as_deref())
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanDiagnostics {
+    pub candidate_files: usize,
+    pub candidates_missing: usize,
+    pub permission_denied: usize,
+    pub read_errors: usize,
+    pub unrecognized_format: usize,
+    pub parsed_zero: usize,
+    pub parsed_paths: usize,
+    pub rejected_paths: usize,
+    pub projects: usize,
 }
 
-pub(crate) fn scan_projects_with_home(host: &impl ProjectHost, home: Option<&str>) -> Vec<Project> {
+impl ScanDiagnostics {
+    fn inc(field: &mut usize) {
+        *field = field.saturating_add(1);
+    }
+
+    fn record_read_error(&mut self, error: &str) {
+        let lower = error.to_ascii_lowercase();
+        if lower.contains("filesystem_read")
+            || lower.contains("permission")
+            || lower.contains("denied")
+            || lower.contains("not allowed")
+        {
+            Self::inc(&mut self.permission_denied);
+        } else if lower.contains("does not exist")
+            || lower.contains("not found")
+            || lower.contains("missing")
+            || lower.contains("not a file")
+            || lower.contains("not a directory")
+            || lower.contains("inaccessible")
+        {
+            Self::inc(&mut self.candidates_missing);
+        } else {
+            Self::inc(&mut self.read_errors);
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "candidate_files={} candidates_missing={} permission_denied={} read_errors={} \
+             unrecognized_format={} parsed_zero={} parsed_paths={} rejected_paths={} projects={}",
+            self.candidate_files,
+            self.candidates_missing,
+            self.permission_denied,
+            self.read_errors,
+            self.unrecognized_format,
+            self.parsed_zero,
+            self.parsed_paths,
+            self.rejected_paths,
+            self.projects
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueryDiagnostics {
+    pub scanned_projects: usize,
+    pub selected_projects: usize,
+    pub filtered_out: usize,
+}
+
+impl QueryDiagnostics {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "query_scanned_projects={} query_selected_projects={} query_filtered_out={}",
+            self.scanned_projects, self.selected_projects, self.filtered_out
+        )
+    }
+}
+
+pub(crate) type ProjectMap = std::collections::BTreeMap<(&'static str, String), Project>;
+
+pub(crate) fn scan_projects_with_diagnostics(
+    host: &impl ProjectHost,
+) -> (Vec<Project>, ScanDiagnostics) {
+    let home = host.home();
+    scan_projects_with_home_and_diagnostics(host, home.as_deref())
+}
+
+pub(crate) fn scan_projects_with_home_and_diagnostics(
+    host: &impl ProjectHost,
+    home: Option<&str>,
+) -> (Vec<Project>, ScanDiagnostics) {
+    let mut diagnostics = ScanDiagnostics::default();
     let mut projects = ProjectMap::new();
-    scan_vscode(host, &mut projects);
-    scan_jetbrains(host, home, &mut projects);
+    scan_vscode(host, &mut projects, &mut diagnostics);
+    scan_jetbrains(host, home, &mut projects, &mut diagnostics);
     let mut projects: Vec<_> = projects.into_values().collect();
     projects.sort_by(project_order);
     projects.truncate(MAX_PROJECTS);
-    projects
+    diagnostics.projects = projects.len();
+    (projects, diagnostics)
 }
 
-fn scan_vscode(host: &impl ProjectHost, projects: &mut ProjectMap) {
+#[cfg(test)]
+pub(crate) fn scan_projects_with_home(host: &impl ProjectHost, home: Option<&str>) -> Vec<Project> {
+    scan_projects_with_home_and_diagnostics(host, home).0
+}
+
+fn scan_vscode(
+    host: &impl ProjectHost,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) {
     for provider in providers().filter(|provider| provider.is_vscode()) {
         for root in VSCODE_STORAGE_ROOTS {
             for directory in provider.vscode_storage_dirs {
                 let path = format!("{root}/{directory}/User/globalStorage/storage.json");
-                let Ok(bytes) = host.read_file(&path) else {
-                    continue;
-                };
-                parse_vscode_storage(&bytes, provider, projects);
+                match host.read_file(&path) {
+                    Ok(bytes) => {
+                        ScanDiagnostics::inc(&mut diagnostics.candidate_files);
+                        parse_vscode_storage_with_diagnostics(
+                            &bytes,
+                            provider,
+                            projects,
+                            diagnostics,
+                        );
+                    }
+                    Err(error) => diagnostics.record_read_error(&error),
+                }
             }
         }
     }
 }
 
-fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut ProjectMap) {
+fn scan_jetbrains(
+    host: &impl ProjectHost,
+    home: Option<&str>,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) {
     let mut candidates = Vec::new();
     for root in JETBRAINS_ROOTS {
-        let Ok(entries) = host.list_files(root) else {
-            continue;
+        let entries = match host.list_files(root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                diagnostics.record_read_error(&error);
+                continue;
+            }
         };
         for entry in entries {
             if entry.is_directory {
@@ -99,19 +205,27 @@ fn scan_jetbrains(host: &impl ProjectHost, home: Option<&str>, projects: &mut Pr
         {
             continue;
         }
-        let Ok(bytes) = host.read_file(&candidate.path) else {
-            continue;
+        let bytes = match host.read_file(&candidate.path) {
+            Ok(bytes) => {
+                ScanDiagnostics::inc(&mut diagnostics.candidate_files);
+                bytes
+            }
+            Err(error) => {
+                diagnostics.record_read_error(&error);
+                continue;
+            }
         };
         if bytes.len() > bytes_budget {
             continue;
         }
         bytes_budget -= bytes.len();
-        if !parse_jetbrains_xml(
+        if !parse_jetbrains_xml_with_diagnostics(
             &bytes,
             home,
             candidate.provider,
             &candidate.source,
             projects,
+            diagnostics,
         ) {
             continue;
         }
@@ -249,32 +363,79 @@ fn jetbrains_config_for_path(
     None
 }
 
+#[cfg(test)]
 fn parse_vscode_storage(bytes: &[u8], provider: &'static IdeProvider, projects: &mut ProjectMap) {
+    let mut diagnostics = ScanDiagnostics::default();
+    parse_vscode_storage_with_diagnostics(bytes, provider, projects, &mut diagnostics);
+}
+
+fn parse_vscode_storage_with_diagnostics(
+    bytes: &[u8],
+    provider: &'static IdeProvider,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) {
+    let parsed_before = diagnostics.parsed_paths;
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        ScanDiagnostics::inc(&mut diagnostics.unrecognized_format);
         return;
     };
+    let mut recognized = false;
 
-    if let Some(window) = value.pointer("/windowsState/lastActiveWindow") {
-        collect_vscode_window(window, provider, 2, projects);
+    if let Some(window) = value.pointer("/windowsState/lastActiveWindow")
+        && !window.is_null()
+    {
+        recognized = true;
+        collect_vscode_window(window, provider, 2, projects, diagnostics);
     }
     if let Some(windows) = value
         .pointer("/windowsState/openedWindows")
         .and_then(serde_json::Value::as_array)
     {
+        recognized = true;
         for window in windows {
-            collect_vscode_window(window, provider, 1, projects);
+            collect_vscode_window(window, provider, 1, projects, diagnostics);
         }
     }
     if let Some(workspaces) = value
         .pointer("/profileAssociations/workspaces")
         .and_then(serde_json::Value::as_object)
     {
+        recognized = true;
         for uri in workspaces.keys() {
-            insert_vscode_uri(uri, provider, 1, projects);
+            insert_vscode_uri(uri, provider, 1, projects, diagnostics);
         }
     }
-    if let Some(backups) = value.pointer("/backupWorkspaces/workspaces") {
-        collect_vscode_collection(backups, provider, projects);
+    if let Some(backups) = value.pointer("/backupWorkspaces") {
+        recognized = true;
+        if backups.is_array() {
+            collect_vscode_collection(backups, provider, projects, diagnostics);
+        } else {
+            if let Some(workspaces) = backups.get("workspaces") {
+                collect_vscode_collection(workspaces, provider, projects, diagnostics);
+            }
+            if let Some(folders) = backups.get("folders") {
+                collect_vscode_collection(folders, provider, projects, diagnostics);
+            }
+        }
+    }
+    if let Some(entries) = value
+        .pointer("/openedPathsList/entries")
+        .and_then(serde_json::Value::as_array)
+    {
+        recognized = true;
+        for entry in entries {
+            collect_vscode_window(entry, provider, 1, projects, diagnostics);
+        }
+    }
+    if let Some(legacy_workspaces) = value.pointer("/openedPathsList/workspaces3") {
+        recognized = true;
+        collect_vscode_collection(legacy_workspaces, provider, projects, diagnostics);
+    }
+    if !recognized {
+        ScanDiagnostics::inc(&mut diagnostics.unrecognized_format);
+    } else if diagnostics.parsed_paths == parsed_before {
+        ScanDiagnostics::inc(&mut diagnostics.parsed_zero);
     }
 }
 
@@ -282,17 +443,18 @@ fn collect_vscode_collection(
     value: &serde_json::Value,
     provider: &'static IdeProvider,
     projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
 ) {
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_vscode_window(item, provider, 1, projects);
+                collect_vscode_window(item, provider, 1, projects, diagnostics);
             }
         }
         serde_json::Value::Object(items) => {
             for (key, item) in items {
-                insert_vscode_uri(key, provider, 1, projects);
-                collect_vscode_window(item, provider, 1, projects);
+                insert_vscode_uri(key, provider, 1, projects, diagnostics);
+                collect_vscode_window(item, provider, 1, projects, diagnostics);
             }
         }
         _ => {}
@@ -304,18 +466,36 @@ fn collect_vscode_window(
     provider: &'static IdeProvider,
     active_rank: u8,
     projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
 ) {
+    if let Some(uri) = window.as_str() {
+        insert_vscode_uri(uri, provider, active_rank, projects, diagnostics);
+        return;
+    }
     if let Some(folder) = window.get("folder").and_then(serde_json::Value::as_str) {
-        insert_vscode_uri(folder, provider, active_rank, projects);
+        insert_vscode_uri(folder, provider, active_rank, projects, diagnostics);
+    }
+    if let Some(folder_uri) = window.get("folderUri").and_then(serde_json::Value::as_str) {
+        insert_vscode_uri(folder_uri, provider, active_rank, projects, diagnostics);
     }
     if let Some(config_path) = window
         .pointer("/workspaceIdentifier/configPath")
         .and_then(serde_json::Value::as_str)
     {
-        insert_vscode_uri(config_path, provider, active_rank, projects);
+        insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+    }
+    if let Some(workspace) = window.get("workspace") {
+        if let Some(config_path) = workspace.as_str() {
+            insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+        } else if let Some(config_path) = workspace
+            .get("configPath")
+            .and_then(serde_json::Value::as_str)
+        {
+            insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+        }
     }
     if let Some(config_path) = window.get("configPath").and_then(serde_json::Value::as_str) {
-        insert_vscode_uri(config_path, provider, active_rank, projects);
+        insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
     }
 }
 
@@ -324,10 +504,13 @@ fn insert_vscode_uri(
     provider: &'static IdeProvider,
     active_rank: u8,
     projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
 ) {
     let Some(path) = file_uri_to_path(uri).and_then(|path| validate_project_path(&path)) else {
+        ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
         return;
     };
+    ScanDiagnostics::inc(&mut diagnostics.parsed_paths);
     insert_project(
         projects,
         Project {
@@ -340,6 +523,7 @@ fn insert_vscode_uri(
     );
 }
 
+#[cfg(test)]
 fn parse_jetbrains_xml(
     bytes: &[u8],
     home: Option<&str>,
@@ -347,10 +531,25 @@ fn parse_jetbrains_xml(
     source: &str,
     projects: &mut ProjectMap,
 ) -> bool {
+    let mut diagnostics = ScanDiagnostics::default();
+    parse_jetbrains_xml_with_diagnostics(bytes, home, provider, source, projects, &mut diagnostics)
+}
+
+fn parse_jetbrains_xml_with_diagnostics(
+    bytes: &[u8],
+    home: Option<&str>,
+    provider: &'static IdeProvider,
+    source: &str,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) -> bool {
+    let parsed_before = diagnostics.parsed_paths;
     let Ok(xml) = std::str::from_utf8(bytes) else {
+        ScanDiagnostics::inc(&mut diagnostics.unrecognized_format);
         return false;
     };
-    let Some(component) = component_body(xml, "RecentProjectsManager") else {
+    let Some(component) = recent_projects_component_body(xml) else {
+        ScanDiagnostics::inc(&mut diagnostics.unrecognized_format);
         return false;
     };
 
@@ -365,8 +564,10 @@ fn parse_jetbrains_xml(
         let Some(path) =
             expand_jetbrains_path(&raw_path, home).and_then(|path| validate_project_path(&path))
         else {
+            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
             continue;
         };
+        ScanDiagnostics::inc(&mut diagnostics.parsed_paths);
         inserted |= insert_project(
             projects,
             Project {
@@ -378,7 +579,20 @@ fn parse_jetbrains_xml(
             },
         );
     }
+    if diagnostics.parsed_paths == parsed_before {
+        ScanDiagnostics::inc(&mut diagnostics.parsed_zero);
+    }
     inserted
+}
+
+fn recent_projects_component_body(xml: &str) -> Option<&str> {
+    [
+        "RecentProjectsManager",
+        "RecentDirectoryProjectsManager",
+        "RecentProjectDirectoriesManager",
+    ]
+    .into_iter()
+    .find_map(|name| component_body(xml, name))
 }
 
 fn component_body<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
@@ -521,11 +735,18 @@ fn expand_jetbrains_path(raw: &str, home: Option<&str>) -> Option<String> {
 
 pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
     let uri = uri.trim();
-    if uri.len() < 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+    if uri.len() < 7 || !uri.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         return None;
     }
     let raw = uri[7..].split(['?', '#']).next().unwrap_or_default();
     let decoded = percent_decode(raw)?;
+    let decoded = if let Some((host, rest)) = decoded.split_once('/')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        format!("/{rest}")
+    } else {
+        decoded
+    };
     if let Some(local) = decoded.strip_prefix('/') {
         if is_windows_drive_path(local.as_bytes()) {
             return Some(normalize_windows_path(local));
@@ -577,7 +798,19 @@ fn normalize_windows_path(path: &str) -> String {
 }
 
 fn normalize_posix_path(path: &str) -> String {
-    let mut normalized = path.trim().to_owned();
+    let mut normalized = String::with_capacity(path.len());
+    let mut previous_slash = false;
+    for character in path.trim().chars() {
+        if character == '/' {
+            if !previous_slash {
+                normalized.push('/');
+            }
+            previous_slash = true;
+        } else {
+            normalized.push(character);
+            previous_slash = false;
+        }
+    }
     while normalized.len() > 1 && normalized.ends_with('/') {
         normalized.pop();
     }
@@ -592,7 +825,7 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-fn looks_like_windows_path(path: &str) -> bool {
+pub(crate) fn looks_like_windows_path(path: &str) -> bool {
     is_windows_drive_path(path.as_bytes())
         || path.starts_with("\\\\")
         || path.starts_with("//")
@@ -620,7 +853,7 @@ fn join_home_path(home: &str, rest: &str) -> Option<String> {
     Some(normalize_path(&format!("{home}{separator}{rest}")))
 }
 
-fn home_dir() -> Option<String> {
+pub(crate) fn local_home_dir() -> Option<String> {
     let variables: &[&str] = if cfg!(windows) {
         &["USERPROFILE", "HOME"]
     } else {
@@ -669,11 +902,20 @@ pub(crate) fn project_name(path: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+fn project_identity_path(path: &str) -> String {
+    let normalized = normalize_path(path);
+    if looks_like_windows_path(&normalized) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
 fn insert_project(projects: &mut ProjectMap, project: Project) -> bool {
     if project.name.is_empty() || project.path.is_empty() {
         return false;
     }
-    let key = (project.provider.id, project.path.to_lowercase());
+    let key = (project.provider.id, project_identity_path(&project.path));
     match projects.get_mut(&key) {
         Some(existing) => {
             if project.active_rank > existing.active_rank {
@@ -693,17 +935,28 @@ fn project_order(left: &Project, right: &Project) -> Ordering {
     right
         .active_rank
         .cmp(&left.active_rank)
-        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-        .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
+        .then_with(|| left.name.cmp(&right.name))
+        .then_with(|| left.path.cmp(&right.path))
         .then_with(|| left.provider.id.cmp(right.provider.id))
 }
 
+#[cfg(test)]
 pub(crate) fn select_projects(
     projects: &[Project],
     scope_id: &str,
     query: &str,
     limit: u16,
 ) -> Vec<Project> {
+    select_projects_with_diagnostics(projects, scope_id, query, limit).0
+}
+
+pub(crate) fn select_projects_with_diagnostics(
+    projects: &[Project],
+    scope_id: &str,
+    query: &str,
+    limit: u16,
+) -> (Vec<Project>, QueryDiagnostics) {
+    let scanned_projects = projects.len();
     let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let limit = usize::from(limit.clamp(1, 50));
     let mut ranked: Vec<_> = projects
@@ -719,11 +972,17 @@ pub(crate) fn select_projects(
             .cmp(left_score)
             .then_with(|| project_order(left, right))
     });
-    ranked
+    let selected: Vec<Project> = ranked
         .into_iter()
         .take(limit)
         .map(|(_, project)| project.clone())
-        .collect()
+        .collect();
+    let query_diagnostics = QueryDiagnostics {
+        scanned_projects,
+        selected_projects: selected.len(),
+        filtered_out: scanned_projects.saturating_sub(selected.len()),
+    };
+    (selected, query_diagnostics)
 }
 
 fn search_score(project: &Project, tokens: &[String]) -> Option<i32> {
@@ -762,8 +1021,70 @@ fn search_score(project: &Project, tokens: &[String]) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
     use super::*;
-    use crate::providers::provider_by_id;
+    use crate::ProjectHost;
+    use crate::providers::{provider_by_id, providers};
+    use pipit_plugin_sdk::host::{FileEntry, WindowInfo};
+
+    #[derive(Default)]
+    struct TestHost {
+        files: HashMap<String, Vec<u8>>,
+        listings: HashMap<String, Vec<FileEntry>>,
+        read_errors: HashMap<String, String>,
+        list_errors: HashMap<String, String>,
+        fallback_error: Option<String>,
+        home_override: Option<String>,
+    }
+
+    impl ProjectHost for TestHost {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+            if let Some(error) = self.read_errors.get(path) {
+                return Err(error.clone());
+            }
+            if let Some(bytes) = self.files.get(path) {
+                return Ok(bytes.clone());
+            }
+            if let Some(error) = &self.fallback_error {
+                return Err(error.clone());
+            }
+            Err("missing".to_owned())
+        }
+
+        fn list_files(&self, path: &str) -> Result<Vec<FileEntry>, String> {
+            if let Some(error) = self.list_errors.get(path) {
+                return Err(error.clone());
+            }
+            if let Some(entries) = self.listings.get(path) {
+                return Ok(entries.clone());
+            }
+            if let Some(error) = &self.fallback_error {
+                return Err(error.clone());
+            }
+            Err("missing".to_owned())
+        }
+
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+            Ok(Vec::new())
+        }
+
+        fn control_window(&self, _hwnd: i64, _expected_title: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn spawn_process(&self, _program: &str, _args: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn setting(&self, _key: &str) -> Option<String> {
+            None
+        }
+
+        fn home(&self) -> Option<String> {
+            self.home_override.clone().or_else(super::local_home_dir)
+        }
+    }
 
     fn project(provider: &str, name: &str, path: &str) -> Project {
         let provider = provider_by_id(provider).expect("known provider");
@@ -1169,5 +1490,430 @@ mod tests {
             project_name(r"D:\code\dotted.project").as_deref(),
             Some("dotted.project")
         );
+    }
+
+    #[test]
+    fn decodes_localhost_uri_collapses_slashes_and_rejects_malformed_utf8_boundary() {
+        assert_eq!(
+            file_uri_to_path("file://localhost/Users/Test/My%20App").as_deref(),
+            Some("/Users/Test/My App")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///Users//Test///My%20App/").as_deref(),
+            Some("/Users/Test/My App")
+        );
+        assert_eq!(file_uri_to_path("file:/\u{4e2d}"), None);
+        assert_eq!(
+            file_uri_to_path("file:///Users/Test/%E4%B8%AD%E6%96%87").as_deref(),
+            Some("/Users/Test/中文")
+        );
+    }
+
+    #[test]
+    fn posix_paths_preserve_case_while_windows_paths_still_dedup_case_insensitively() {
+        let mut projects = ProjectMap::new();
+        insert_project(&mut projects, project("vscode", "App", "/Users/alice/App"));
+        insert_project(&mut projects, project("vscode", "app", "/Users/alice/app"));
+        insert_project(&mut projects, project("vscode", "App", "/Users/alice/App"));
+        assert_eq!(projects.len(), 2);
+        let values: Vec<_> = projects.values().cloned().collect();
+        let results = select_projects(&values, "ide-projects", "APP", 10);
+        assert_eq!(results.len(), 2);
+        let mut paths: Vec<_> = results.iter().map(|p| p.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/Users/alice/App", "/Users/alice/app"]);
+
+        insert_project(&mut projects, project("vscode", "App", r"D:\work\App"));
+        insert_project(&mut projects, project("vscode", "app", r"d:\work\app"));
+        let windows: Vec<_> = projects
+            .values()
+            .filter(|project| looks_like_windows_path(&project.path))
+            .collect();
+        assert_eq!(windows.len(), 1);
+    }
+
+    #[test]
+    fn macos_vscode_fixtures_cover_products_spaces_workspaces_and_remote_exclusion() {
+        let storage = br#"{
+            "windowsState": {
+                "lastActiveWindow": {"folder": "file:///Users/alice/My%20Projects/App%20One"},
+                "openedWindows": [
+                    {"workspaceIdentifier": {"configPath": "file:///Users/alice/workspaces/demo%20space.code-workspace"}},
+                    {"configPath": "file:///Users/alice/My%20Projects/App%20Two/"},
+                    {"folder": "file:///Users/alice/My%20Projects/App%20One"},
+                    {"folder": "vscode-remote://ssh-remote+host/Users/alice/remote"},
+                    {"folder": "vscode-remote://wsl+Ubuntu/Users/alice/wsl"},
+                    {"folder": "file:///Users/alice/bad%ZZ"},
+                    {"folder": "relative/not-absolute"}
+                ]
+            },
+            "profileAssociations": {
+                "workspaces": {
+                    "file:///Users/alice/My%20Projects/App%20One": {},
+                    "file:///Users/alice/My%20Projects/App%20Two": {},
+                    "file:///Users/alice/My%20Projects/App%20Three": {},
+                    "vscode-remote://ssh-remote+host/Users/alice/remote": {}
+                }
+            },
+            "backupWorkspaces": {
+                "workspaces": [
+                    {"workspaceIdentifier": {"configPath": "file:///Users/alice/My%20Projects/Backup%20App.code-workspace"}},
+                    {"folder": "vscode-remote://dev-container+abc/Users/alice/container"}
+                ]
+            }
+        }"#;
+        let mut host = TestHost::default();
+        for directory in ["Code", "Code - Insiders", "VSCodium"] {
+            host.files.insert(
+                format!(
+                    "~/Library/Application Support/{directory}/User/globalStorage/storage.json"
+                ),
+                storage.to_vec(),
+            );
+        }
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        assert_eq!(diagnostics.projects, 15, "{diagnostics:?}");
+        assert_eq!(diagnostics.rejected_paths, 18);
+        assert_eq!(diagnostics.parsed_zero, 0);
+        assert_eq!(diagnostics.unrecognized_format, 0);
+        for provider_id in ["vscode", "vscode-insiders", "vscodium"] {
+            let provider_projects: Vec<_> = projects
+                .iter()
+                .filter(|project| project.provider.id == provider_id)
+                .collect();
+            assert_eq!(
+                provider_projects.len(),
+                5,
+                "{provider_id}: {provider_projects:?}"
+            );
+            let paths: BTreeSet<_> = provider_projects
+                .iter()
+                .map(|project| project.path.as_str())
+                .collect();
+            assert_eq!(
+                paths,
+                BTreeSet::from([
+                    "/Users/alice/My Projects/App One",
+                    "/Users/alice/My Projects/App Two",
+                    "/Users/alice/My Projects/App Three",
+                    "/Users/alice/My Projects/Backup App.code-workspace",
+                    "/Users/alice/workspaces/demo space.code-workspace",
+                ])
+            );
+            let names: BTreeSet<_> = provider_projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect();
+            assert!(names.contains("demo space"));
+            assert!(names.contains("Backup App"));
+            assert!(provider_projects.iter().any(|project| {
+                project.path == "/Users/alice/My Projects/App One" && project.active_rank == 2
+            }));
+            assert!(provider_projects.iter().all(|project| {
+                !project.path.contains("remote") && !project.path.contains("wsl")
+            }));
+        }
+    }
+
+    #[test]
+    fn parses_legacy_opened_paths_list_and_backup_folders() {
+        let storage = br#"{
+            "openedPathsList": {
+                "entries": [
+                    {"folderUri": "file:///Users/alice/Opened"},
+                    {"workspace": {"id": "abc", "configPath": "file:///Users/alice/Opened.code-workspace"}},
+                    {"fileUri": "file:///Users/alice/Opened/readme.md"},
+                    {"folderUri": "vscode-remote://ssh-remote+host/Users/alice/remote"}
+                ],
+                "workspaces3": ["file:///Users/alice/Legacy"]
+            },
+            "backupWorkspaces": {
+                "folders": [
+                    {"folder": "file:///Users/alice/Backup%20Folder"}
+                ]
+            }
+        }"#;
+        let mut projects = ProjectMap::new();
+        let mut diagnostics = ScanDiagnostics::default();
+        let vscode = provider_by_id("vscode").unwrap();
+        parse_vscode_storage_with_diagnostics(storage, vscode, &mut projects, &mut diagnostics);
+        let paths: BTreeSet<_> = projects
+            .values()
+            .map(|project| project.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "/Users/alice/Backup Folder",
+                "/Users/alice/Legacy",
+                "/Users/alice/Opened",
+                "/Users/alice/Opened.code-workspace",
+            ])
+        );
+        assert_eq!(diagnostics.rejected_paths, 1);
+        assert_eq!(diagnostics.parsed_zero, 0);
+        assert_eq!(diagnostics.unrecognized_format, 0);
+    }
+
+    #[test]
+    fn macos_jetbrains_fixtures_cover_products_home_entities_and_directory_manager() {
+        let mac_root = "~/Library/Application Support/JetBrains";
+        let idea_path = format!("{mac_root}/IntelliJIdea2025.3/options/recentProjects.xml");
+        let idea_xml = br#"<application>
+          <component name="RecentProjectsManager">
+            <option name="additionalInfo">
+              <map>
+                <entry key="$USER_HOME$/Projects/Alpha &amp; Co"><value/></entry>
+                <entry key="file:///Users/alice/My%20Projects/Beta%20Workspace"><value/></entry>
+                <entry key="vscode-remote://ssh-remote+host/Users/alice/remote"><value/></entry>
+              </map>
+            </option>
+            <option name="recentPaths">
+              <list>
+                <option value="$USER_HOME$/Projects/Alpha &amp; Co" />
+                <option value="$USER_HOME$/Projects/Gamma" />
+              </list>
+            </option>
+          </component>
+        </application>"#;
+        let pycharm_path =
+            format!("{mac_root}/PyCharmCE2025.1/options/recentProjectDirectories.xml");
+        let pycharm_xml = br#"<application>
+          <component name="RecentDirectoryProjectsManager">
+            <option name="recentPaths">
+              <list>
+                <option value="$USER_HOME$/Projects/Delta" />
+                <option value="file:///Users/alice/Projects/Delta" />
+              </list>
+            </option>
+          </component>
+        </application>"#;
+        let webstorm_path = format!("{mac_root}/WebStorm2025.1/options/recentProjects.xml");
+        let webstorm_xml = br#"<application>
+          <component name="RecentProjectsManager">
+            <option name="recentPaths">
+              <list>
+                <option value="$USER_HOME$/Projects/Web &amp; Storm &apos;One&apos;" />
+              </list>
+            </option>
+          </component>
+        </application>"#;
+        let rustrover_path =
+            format!("{mac_root}/RustRover2025.10/options/recentProjectDirectories.xml");
+        let rustrover_xml = br#"<application>
+          <component name="RecentProjectDirectoriesManager">
+            <option name="recentPaths">
+              <list><option value="$USER_HOME$/Projects/Rover" /></list>
+            </option>
+          </component>
+        </application>"#;
+        let mut host = TestHost::default();
+        for (path, bytes) in [
+            (idea_path.clone(), idea_xml.as_slice()),
+            (pycharm_path.clone(), pycharm_xml.as_slice()),
+            (webstorm_path.clone(), webstorm_xml.as_slice()),
+            (rustrover_path.clone(), rustrover_xml.as_slice()),
+        ] {
+            host.files.insert(path.clone(), bytes.to_vec());
+        }
+        host.listings.insert(
+            mac_root.to_owned(),
+            [idea_path, pycharm_path, webstorm_path, rustrover_path]
+                .into_iter()
+                .map(|path| FileEntry {
+                    path,
+                    is_directory: false,
+                    size: 128,
+                    modified_unix_ms: 0,
+                })
+                .collect(),
+        );
+
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        assert_eq!(diagnostics.projects, 6, "{projects:?}");
+        assert_eq!(diagnostics.candidate_files, 4);
+        assert_eq!(diagnostics.rejected_paths, 1);
+        let paths: BTreeSet<_> = projects
+            .iter()
+            .map(|project| project.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "/Users/alice/My Projects/Beta Workspace",
+                "/Users/alice/Projects/Alpha & Co",
+                "/Users/alice/Projects/Delta",
+                "/Users/alice/Projects/Gamma",
+                "/Users/alice/Projects/Rover",
+                "/Users/alice/Projects/Web & Storm 'One'",
+            ])
+        );
+        let by_path = |path: &str| {
+            projects
+                .iter()
+                .find(|project| project.path == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        };
+        assert_eq!(
+            by_path("/Users/alice/Projects/Delta").source,
+            "PyCharm Community 2025.1"
+        );
+        assert_eq!(
+            by_path("/Users/alice/Projects/Web & Storm 'One'").source,
+            "WebStorm 2025.1"
+        );
+        assert_eq!(
+            by_path("/Users/alice/Projects/Rover").source,
+            "RustRover 2025.10"
+        );
+        assert!(
+            projects
+                .iter()
+                .all(|project| !project.path.contains("remote"))
+        );
+    }
+
+    #[test]
+    fn diagnostics_distinguish_missing_permission_format_zero_and_query_filtering() {
+        let missing = TestHost::default();
+        let (projects, missing_diagnostics) =
+            scan_projects_with_home_and_diagnostics(&missing, Some("/Users/alice"));
+        assert!(projects.is_empty());
+        assert_eq!(missing_diagnostics.candidate_files, 0);
+        assert!(missing_diagnostics.candidates_missing > 0);
+        assert_eq!(missing_diagnostics.permission_denied, 0);
+
+        let denied = TestHost {
+            fallback_error: Some(
+                "path `~/.local` is outside the plugin's `filesystem_read` roots".to_owned(),
+            ),
+            ..Default::default()
+        };
+        let (projects, denied_diagnostics) =
+            scan_projects_with_home_and_diagnostics(&denied, Some("/Users/alice"));
+        assert!(projects.is_empty());
+        assert_eq!(denied_diagnostics.candidate_files, 0);
+        assert_eq!(denied_diagnostics.candidates_missing, 0);
+        assert!(denied_diagnostics.permission_denied > 0);
+
+        let mut invalid_format = TestHost::default();
+        invalid_format.files.insert(
+            "~/Library/Application Support/Code/User/globalStorage/storage.json".to_owned(),
+            b"{not-json".to_vec(),
+        );
+        let (projects, format_diagnostics) =
+            scan_projects_with_home_and_diagnostics(&invalid_format, Some("/Users/alice"));
+        assert!(projects.is_empty());
+        assert!(format_diagnostics.unrecognized_format > 0);
+        assert_eq!(format_diagnostics.parsed_zero, 0);
+
+        let mut parsed_zero = TestHost::default();
+        parsed_zero.files.insert(
+            "~/Library/Application Support/Code/User/globalStorage/storage.json".to_owned(),
+            br#"{"windowsState":{"openedWindows":[]}}"#.to_vec(),
+        );
+        let (projects, zero_diagnostics) =
+            scan_projects_with_home_and_diagnostics(&parsed_zero, Some("/Users/alice"));
+        assert!(projects.is_empty());
+        assert!(zero_diagnostics.parsed_zero > 0);
+        assert_eq!(zero_diagnostics.unrecognized_format, 0);
+
+        let secret_path = "/Users/alice/Secret Project 123";
+        let secret_title = "Secret Project 123";
+        let mut filtered = TestHost::default();
+        filtered.files.insert(
+            "~/Library/Application Support/Code/User/globalStorage/storage.json".to_owned(),
+            format!(
+                r#"{{"windowsState":{{"lastActiveWindow":{{"folder":"file://{}"}}}}}}"#,
+                secret_path.replace(' ', "%20")
+            )
+            .into_bytes(),
+        );
+        let (projects, scan_diagnostics) =
+            scan_projects_with_home_and_diagnostics(&filtered, Some("/Users/alice"));
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, secret_title);
+        assert_eq!(scan_diagnostics.projects, 1);
+        let (selected, query_diagnostics) =
+            select_projects_with_diagnostics(&projects, "ide-projects", "no-such-project", 10);
+        assert!(selected.is_empty());
+        assert_eq!(query_diagnostics.scanned_projects, 1);
+        assert_eq!(query_diagnostics.selected_projects, 0);
+        assert_eq!(query_diagnostics.filtered_out, 1);
+        let scan_summary = scan_diagnostics.summary();
+        let query_summary = query_diagnostics.summary();
+        for summary in [&scan_summary, &query_summary] {
+            assert!(!summary.contains("Secret"));
+            assert!(!summary.contains("/Users/alice"));
+            assert!(summary.len() < 400, "{summary}");
+        }
+    }
+
+    #[test]
+    fn scan_uses_project_host_home_for_user_home_expansion() {
+        let mac_root = "~/Library/Application Support/JetBrains";
+        let xml_path = format!("{mac_root}/IntelliJIdea2025.3/options/recentProjects.xml");
+        let mut host = TestHost {
+            home_override: Some("/Users/host-home".to_owned()),
+            ..Default::default()
+        };
+        host.files.insert(
+            xml_path.clone(),
+            jetbrains_xml_bytes("$USER_HOME$/Projects/From Host"),
+        );
+        host.listings.insert(
+            mac_root.to_owned(),
+            vec![FileEntry {
+                path: xml_path,
+                is_directory: false,
+                size: 128,
+                modified_unix_ms: 0,
+            }],
+        );
+        let (projects, diagnostics) = scan_projects_with_diagnostics(&host);
+        assert_eq!(projects.len(), 1, "{diagnostics:?}");
+        assert_eq!(projects[0].path, "/Users/host-home/Projects/From Host");
+    }
+
+    fn jetbrains_xml_bytes(path: &str) -> Vec<u8> {
+        format!(
+            r#"<application><component name="RecentProjectsManager"><option name="recentPaths"><list><option value="{path}" /></list></option></component></application>"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn manifest_filesystem_read_roots_match_scanned_candidates_exactly() {
+        let manifest = include_str!("../manifest.pipit");
+        let line = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("filesystem_read ="))
+            .expect("filesystem_read permission line");
+        let actual: BTreeSet<String> = line
+            .split_once('=')
+            .expect("permission assignment")
+            .1
+            .split(',')
+            .map(|root| root.trim().to_owned())
+            .collect();
+        let mut expected = BTreeSet::new();
+        for provider in providers().filter(|provider| provider.is_vscode()) {
+            for root in VSCODE_STORAGE_ROOTS {
+                for directory in provider.vscode_storage_dirs {
+                    expected.insert(format!(
+                        "{root}/{directory}/User/globalStorage/storage.json"
+                    ));
+                }
+            }
+        }
+        for root in JETBRAINS_ROOTS {
+            expected.insert((*root).to_owned());
+        }
+        assert_eq!(actual, expected);
+        assert!(!manifest.contains("state.vscdb"));
+        assert!(!manifest.contains("sharedStorage"));
+        assert!(!manifest.contains("auth.json"));
     }
 }

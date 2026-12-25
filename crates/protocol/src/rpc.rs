@@ -207,6 +207,7 @@ pub enum HostCapabilityCall {
     ResolveReadPath {
         path: String,
     },
+    ResolveHome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -917,6 +918,9 @@ impl WorkerResponse {
                         e.u8(16);
                         e.str(path);
                     }
+                    HostCapabilityCall::ResolveHome => {
+                        e.u8(17);
+                    }
                 }
             }
             Self::Error {
@@ -1048,6 +1052,7 @@ impl WorkerResponse {
                         }
                     }
                     16 => HostCapabilityCall::ResolveReadPath { path: d.str(1024)? },
+                    17 => HostCapabilityCall::ResolveHome,
                     other => return Err(format!("unknown HostCapabilityCall tag: {other}")),
                 };
                 Self::HostCall { call_id, call }
@@ -1261,6 +1266,10 @@ mod tests {
                 call: HostCapabilityCall::ResolveReadPath {
                     path: "~/.local/share/opencode/opencode.db".into(),
                 },
+            },
+            WorkerResponse::HostCall {
+                call_id: 17,
+                call: HostCapabilityCall::ResolveHome,
             },
             WorkerResponse::Error {
                 generation: 99,
