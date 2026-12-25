@@ -17,6 +17,12 @@ export global Theme {
     in-out property <color> input-bg: #20242dff;
     in-out property <color> input-border: #ffffff1a;
 
+    // Search field: one neutral fill and one 1px border; only border color changes by state.
+    in-out property <color> search-field-bg: input-bg;
+    in-out property <color> search-field-border: input-border;
+    in-out property <color> search-field-border-hover: input-border.mix(text-muted, 0.55);
+    in-out property <color> search-field-border-focus: accent.mix(text-muted, 0.72).with-alpha(0.6);
+
     in-out property <color> row-selected: #3b82f626;
     in-out property <color> row-hover: #ffffff0f;
 

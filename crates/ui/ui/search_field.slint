@@ -1,0 +1,15 @@
+import { Theme } from "theme.slint";
+
+export component SearchFieldSurface inherits Rectangle {
+    in property <bool> focused: false;
+    in property <bool> hovered: false;
+
+    background: Theme.search-field-bg;
+    border-width: 1px;
+    border-radius: 12px;
+    border-color: root.focused
+        ? Theme.search-field-border-focus
+        : (root.hovered ? Theme.search-field-border-hover : Theme.search-field-border);
+
+    animate border-color { duration: 110ms; }
+}

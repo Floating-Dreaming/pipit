@@ -3242,6 +3242,11 @@ fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+    };
+    use slint::platform::{Platform, PlatformError, WindowAdapter};
+    use std::cell::Cell;
 
     fn item(id: u64, title: &str) -> LauncherItem {
         LauncherItem {
@@ -4766,5 +4771,487 @@ mod tests {
         assert!(!horizontal_scope_switch_allowed(text, end, -1));
         assert!(horizontal_scope_switch_allowed(text, end, 1));
         assert!(horizontal_scope_switch_allowed(text, end + 5, 1));
+    }
+
+    struct SoftwarePreviewPlatform {
+        window: Rc<MinimalSoftwareWindow>,
+        clock: Rc<Cell<Duration>>,
+    }
+
+    impl Platform for SoftwarePreviewPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.window.clone())
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            self.clock.get()
+        }
+    }
+
+    fn test_theme_palette(light: bool) -> UiThemePalette {
+        UiThemePalette {
+            is_light: light,
+            liquid_glass: true,
+            frosted: true,
+            shadow: true,
+            panel_bg: if light { 0xFAF8F9FB } else { 0xF8181A20 },
+            panel_bg_bottom: if light { 0xFDF3F5F8 } else { 0xFC14161B },
+            sidebar_bg: if light { 0xFFF0F2F6 } else { 0xFF13151A },
+            header_bg: if light { 0xFFF8F9FB } else { 0xFF181A20 },
+            footer_bg: if light { 0xFFF2F4F8 } else { 0xFF14161B },
+            card_bg: if light { 0xFFFFFFFF } else { 0xFF1E2129 },
+            card_hover: if light { 0xFFF4F6FA } else { 0xFF252933 },
+            card_border: if light { 0x0E0F172A } else { 0x10FFFFFF },
+            input_bg: if light { 0xFFFFFFFF } else { 0xFF20242D },
+            input_border: if light { 0x180F172A } else { 0x1AFFFFFF },
+            row_selected: if light { 0x162563EB } else { 0x263B82F6 },
+            row_hover: if light { 0x0A0F172A } else { 0x0FFFFFFF },
+            pill_bg: if light { 0x0B0F172A } else { 0x12FFFFFF },
+            pill_active_bg: if light { 0x1A2563EB } else { 0x263B82F6 },
+            pill_active_border: if light { 0x482563EB } else { 0x5C60A5FA },
+            popup_bg: if light { 0xFFFFFFFF } else { 0xFF1E2129 },
+            panel_border: if light { 0x180F172A } else { 0x22FFFFFF },
+            divider: if light { 0x0B0F172A } else { 0x0CFFFFFF },
+            glass_rim_top: if light { 0xCCFFFFFF } else { 0x2CFFFFFF },
+            glass_rim_bottom: if light { 0x120F172A } else { 0x0CFFFFFF },
+            glass_sheen: if light { 0x2CFFFFFF } else { 0x0EFFFFFF },
+            shadow_color: if light { 0x520F172A } else { 0xCC000000 },
+            text_primary: if light { 0xFF111827 } else { 0xFFF1F5F9 },
+            text_secondary: if light { 0xFF4B5563 } else { 0xFF9CA3AF },
+            text_muted: 0xFF6B7280,
+            accent: if light { 0xFF2563EB } else { 0xFF3B82F6 },
+            accent_hover: if light { 0xFF1D4ED8 } else { 0xFF2563EB },
+            accent_text: if light { 0xFF1D4ED8 } else { 0xFF7CB4FF },
+            accent_soft: if light { 0x142563EB } else { 0x203B82F6 },
+            danger_bg: if light { 0x14DC2626 } else { 0x22EF4444 },
+            danger_hover: if light { 0x24DC2626 } else { 0x36EF4444 },
+            danger_border: if light { 0x36DC2626 } else { 0x44EF4444 },
+            danger_text: if light { 0xFFB91C1C } else { 0xFFFCA5A5 },
+            success_text: if light { 0xFF047857 } else { 0xFF4ADE80 },
+            warning_text: if light { 0xFFB45309 } else { 0xFFFBBF24 },
+            scrollbar_thumb: if light { 0x000F172A } else { 0x00FFFFFF },
+            scrollbar_thumb_hover: if light { 0x000F172A } else { 0x00FFFFFF },
+            panel_radius: 16.0,
+            row_radius: 8.0,
+        }
+    }
+
+    fn composite_rgb(top: slint::Color, bottom: slint::Color) -> (f32, f32, f32) {
+        let alpha = top.alpha() as f32 / 255.0;
+        let mix =
+            |top: u8, bottom: u8| (top as f32 * alpha + bottom as f32 * (1.0 - alpha)) / 255.0;
+        (
+            mix(top.red(), bottom.red()),
+            mix(top.green(), bottom.green()),
+            mix(top.blue(), bottom.blue()),
+        )
+    }
+
+    fn relative_luminance(rgb: (f32, f32, f32)) -> f32 {
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.0) + 0.7152 * linear(rgb.1) + 0.0722 * linear(rgb.2)
+    }
+
+    fn contrast_ratio(first: (f32, f32, f32), second: (f32, f32, f32)) -> f32 {
+        let first = relative_luminance(first);
+        let second = relative_luminance(second);
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    fn rgb(color: slint::Color) -> (f32, f32, f32) {
+        (
+            color.red() as f32 / 255.0,
+            color.green() as f32 / 255.0,
+            color.blue() as f32 / 255.0,
+        )
+    }
+
+    fn displayed_border_contrast(border: slint::Color, field_bg: slint::Color) -> f32 {
+        contrast_ratio(composite_rgb(border, field_bg), rgb(field_bg))
+    }
+
+    fn expected_border_pixel(border: slint::Color, field_bg: slint::Color) -> (u8, u8, u8) {
+        let alpha = border.alpha() as f32 / 255.0;
+        let mix = |top: u8, bottom: u8| {
+            (top as f32 * alpha + bottom as f32 * (1.0 - alpha))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (
+            mix(border.red(), field_bg.red()),
+            mix(border.green(), field_bg.green()),
+            mix(border.blue(), field_bg.blue()),
+        )
+    }
+
+    fn assert_pixel(
+        buffer: &[PremultipliedRgbaColor],
+        width: usize,
+        x: usize,
+        y: usize,
+        expected: (u8, u8, u8),
+    ) {
+        let pixel = buffer[y * width + x];
+        let close = |actual: u8, expected: u8| (i32::from(actual) - i32::from(expected)).abs() <= 2;
+        assert!(
+            close(pixel.red, expected.0)
+                && close(pixel.green, expected.1)
+                && close(pixel.blue, expected.2),
+            "pixel ({x},{y}) was ({}, {}, {}), expected {expected:?}",
+            pixel.red,
+            pixel.green,
+            pixel.blue
+        );
+        assert_eq!(pixel.alpha, 255, "pixel ({x},{y}) must be opaque");
+    }
+
+    fn settle_test_clock(clock: &Rc<Cell<Duration>>) {
+        clock.set(clock.get() + Duration::from_millis(200));
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn render_test_frame(
+        window: &MinimalSoftwareWindow,
+        clock: &Rc<Cell<Duration>>,
+        width: u32,
+        height: u32,
+    ) -> Vec<PremultipliedRgbaColor> {
+        settle_test_clock(clock);
+        let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+        let mut drawn = false;
+        for _ in 0..4 {
+            window.request_redraw();
+            drawn |= window.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, width as usize);
+            });
+        }
+        assert!(drawn, "nothing was rendered");
+        buffer
+    }
+
+    #[test]
+    fn search_field_component_keeps_single_surface_one_pixel_border_and_controlled_states() {
+        let source = include_str!("../ui/search_field.slint");
+        assert!(source.contains("export component SearchFieldSurface inherits Rectangle"));
+        assert_eq!(source.matches("Rectangle").count(), 1);
+        assert_eq!(source.matches("background:").count(), 1);
+        assert_eq!(source.matches("border-width:").count(), 1);
+        assert_eq!(source.matches("border-color:").count(), 1);
+        assert!(source.contains("background: Theme.search-field-bg;"));
+        assert!(source.contains("border-width: 1px;"));
+        assert!(source.contains("border-radius: 12px;"));
+        let focus_position = source.find("Theme.search-field-border-focus").unwrap();
+        let hover_position = source.find("Theme.search-field-border-hover").unwrap();
+        let idle_position = source.find(": Theme.search-field-border)").unwrap();
+        assert!(focus_position < hover_position && hover_position < idle_position);
+        for forbidden in [
+            "gradient",
+            "shadow",
+            "blur",
+            "glow",
+            "outline",
+            "opacity",
+            "border-width: 2px",
+            "border-width: 0px",
+            "Theme.accent",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "search_field.slint must not contain {forbidden}"
+            );
+        }
+        let animations: Vec<_> = source
+            .lines()
+            .filter(|line| line.contains("animate "))
+            .collect();
+        assert_eq!(animations.len(), 1);
+        assert!(animations[0].contains("animate border-color"));
+        let duration_start = animations[0].find("duration:").unwrap() + "duration:".len();
+        let duration_text = &animations[0][duration_start..];
+        let duration_end = duration_text.find("ms").unwrap();
+        let duration_ms: u32 = duration_text[..duration_end].trim().parse().unwrap();
+        assert!(
+            duration_ms <= 120,
+            "border transition must stay short, got {duration_ms}ms"
+        );
+    }
+
+    #[test]
+    fn launcher_search_field_drives_states_from_real_nav_zone_and_pointer() {
+        let launcher = include_str!("../ui/launcher.slint");
+        assert!(launcher.contains("import { SearchFieldSurface } from \"search_field.slint\";"));
+        assert!(launcher.contains("property <bool> search-field-focused: root.nav-zone == 0;"));
+        assert!(launcher.contains(
+            "property <bool> search-field-hovered: search-field-hover.has-hover || search-input-hover.has-hover || scope-dismiss-touch.has-hover || tool-dismiss-touch.has-hover || clear-touch.has-hover;"
+        ));
+        let start = launcher.find("// Search bar header").unwrap();
+        let end = start
+            + launcher[start..]
+                .find("// Host-owned secondary page")
+                .unwrap();
+        let region = &launcher[start..end];
+        let surface_position = region.find("SearchFieldSurface {").unwrap();
+        let hover_position = region.find("search-field-hover := TouchArea").unwrap();
+        let move_area_position = region.find("WindowMoveArea {}").unwrap();
+        assert!(surface_position < hover_position && hover_position < move_area_position);
+        let input_hover_position = region.find("search-input-hover := TouchArea").unwrap();
+        let input_clip_position = region.find("input-clip := Rectangle").unwrap();
+        assert!(input_hover_position < input_clip_position);
+        assert!(region.contains("x: 12px;"));
+        assert!(region.contains("y: 7px;"));
+        assert!(region.contains("width: parent.width - 24px;"));
+        assert!(region.contains("height: 42px;"));
+        assert!(region.contains("focused: root.search-field-focused;"));
+        assert!(region.contains("hovered: root.search-field-hovered;"));
+        assert!(region.contains("scope-dismiss-touch := TouchArea {"));
+        assert!(region.contains("tool-dismiss-touch := TouchArea {"));
+        assert!(region.contains("clear-touch := TouchArea {"));
+
+        let surface_end = surface_position
+            + region[surface_position..]
+                .find('}')
+                .expect("search field surface closes");
+        let surface = &region[surface_position..=surface_end];
+        assert!(!surface.contains("Theme.accent"));
+        assert!(!surface.contains("gradient"));
+        assert!(!surface.contains("animate "));
+
+        let glyph_start = region.find("SearchGlyph {").unwrap();
+        let glyph_end = glyph_start
+            + region[glyph_start..]
+                .find('}')
+                .expect("search glyph closes");
+        let glyph = &region[glyph_start..=glyph_end];
+        assert!(glyph.contains("Theme.text-secondary"));
+        assert!(glyph.contains("Theme.text-muted"));
+        assert!(!glyph.contains("accent"));
+        assert!(!glyph.contains("animate "));
+
+        let clear_start = region.find("clear-button := Rectangle").unwrap();
+        let clear_button = &region[clear_start..];
+        assert!(clear_button.contains("Theme.card-hover"));
+        assert!(clear_button.contains("Theme.pill-bg"));
+        assert!(clear_button.contains("Theme.text-secondary"));
+        assert!(!clear_button.contains("accent"));
+
+        for forbidden in [
+            "Theme.accent.with-alpha",
+            "Theme.input-bg.with-alpha",
+            "animate background",
+            "animate tint",
+            "border-color: root.nav-zone",
+        ] {
+            assert!(
+                !region.contains(forbidden),
+                "search bar must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_field_theme_tokens_are_controlled_in_dark_and_light() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        for light in [false, true] {
+            apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(light));
+            let theme = ui.global::<Theme>();
+            let background = theme.get_search_field_bg();
+            let idle = theme.get_search_field_border();
+            let hover = theme.get_search_field_border_hover();
+            let focus = theme.get_search_field_border_focus();
+            assert_eq!(background, theme.get_input_bg());
+            assert_eq!(idle, theme.get_input_border());
+            assert_eq!(background.alpha(), 255);
+            assert_ne!(idle, hover);
+            assert_ne!(idle, focus);
+            assert_ne!(hover, focus);
+
+            assert!(
+                (100..200).contains(&focus.alpha()),
+                "focus border must blend accent without full strength: alpha {}",
+                focus.alpha()
+            );
+            let accent = theme.get_accent();
+            assert_ne!(
+                (focus.red(), focus.green(), focus.blue()),
+                (accent.red(), accent.green(), accent.blue())
+            );
+            assert!(focus.blue() > focus.red() && focus.blue() > focus.green());
+            assert!(
+                i32::from(focus.blue()) - i32::from(focus.red()) > 80,
+                "focus border must keep a visible accent hue"
+            );
+            assert!(
+                i32::from(hover.blue()) - i32::from(hover.red()) <= 32,
+                "hover border must stay neutral"
+            );
+
+            let idle_contrast = displayed_border_contrast(idle, background);
+            let hover_contrast = displayed_border_contrast(hover, background);
+            let focus_contrast = displayed_border_contrast(focus, background);
+            let primary_contrast = contrast_ratio(rgb(theme.get_text_primary()), rgb(background));
+            assert!(
+                idle_contrast >= 1.15,
+                "light={light}: idle border must stay visible ({idle_contrast})"
+            );
+            assert!(
+                hover_contrast >= idle_contrast + 0.25,
+                "light={light}: hover border must strengthen idle ({hover_contrast} vs {idle_contrast})"
+            );
+            assert!(
+                focus_contrast >= hover_contrast + 0.15,
+                "light={light}: focus border must read beyond hover ({focus_contrast} vs {hover_contrast})"
+            );
+            assert!(
+                focus_contrast <= 3.5,
+                "light={light}: focus border must stay controlled ({focus_contrast})"
+            );
+            assert!(
+                focus_contrast < primary_contrast,
+                "light={light}: focus border must not overpower primary text ({focus_contrast} vs {primary_contrast})"
+            );
+        }
+    }
+
+    #[test]
+    fn search_field_renders_dark_and_light_states_from_real_window_signals() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(SoftwarePreviewPlatform {
+            window: window.clone(),
+            clock: Rc::clone(&clock),
+        }))
+        .unwrap();
+
+        let ui = LauncherUi::new().unwrap();
+        window.set_size(slint::PhysicalSize::new(720, 490));
+        apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(false));
+        ui.set_query_text(SharedString::from("pipit"));
+        ui.show().unwrap();
+
+        const WIDTH: u32 = 720;
+        const HEIGHT: u32 = 490;
+        const FIELD_LEFT_X: usize = 24;
+        const FIELD_RIGHT_X: usize = 695;
+        const FIELD_TOP_Y: usize = 17;
+        const FIELD_BOTTOM_Y: usize = 58;
+
+        for light in [false, true] {
+            apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(light));
+            let theme = ui.global::<Theme>();
+            let background = theme.get_search_field_bg();
+            let background_rgb = (background.red(), background.green(), background.blue());
+            let idle = theme.get_search_field_border();
+            let hover = theme.get_search_field_border_hover();
+            let focus = theme.get_search_field_border_focus();
+            let idle_border = expected_border_pixel(idle, background);
+            let hover_border = expected_border_pixel(hover, background);
+            let focus_border = expected_border_pixel(focus, background);
+            assert_ne!(idle_border, hover_border);
+            assert_ne!(hover_border, focus_border);
+
+            ui.set_nav_zone(3);
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            let idle_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
+            for (x, y) in [
+                (FIELD_LEFT_X, 28),
+                (FIELD_RIGHT_X, 28),
+                (360, FIELD_TOP_Y),
+                (360, FIELD_BOTTOM_Y),
+            ] {
+                assert_pixel(&idle_frame, WIDTH as usize, x, y, idle_border);
+            }
+            for (x, y) in [
+                (FIELD_LEFT_X + 1, 28),
+                (FIELD_RIGHT_X - 1, 28),
+                (360, FIELD_TOP_Y + 1),
+                (360, FIELD_BOTTOM_Y - 1),
+                (360, 44),
+            ] {
+                assert_pixel(&idle_frame, WIDTH as usize, x, y, background_rgb);
+            }
+
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(360.0, 28.0),
+                });
+            let hover_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
+            for (x, y) in [
+                (FIELD_LEFT_X, 28),
+                (FIELD_RIGHT_X, 28),
+                (360, FIELD_TOP_Y),
+                (360, FIELD_BOTTOM_Y),
+            ] {
+                assert_pixel(&hover_frame, WIDTH as usize, x, y, hover_border);
+            }
+            assert_pixel(
+                &hover_frame,
+                WIDTH as usize,
+                FIELD_LEFT_X + 1,
+                28,
+                background_rgb,
+            );
+            assert_pixel(&hover_frame, WIDTH as usize, 360, 44, background_rgb);
+
+            ui.set_nav_zone(0);
+            let focus_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
+            for (x, y) in [
+                (FIELD_LEFT_X, 28),
+                (FIELD_RIGHT_X, 28),
+                (360, FIELD_TOP_Y),
+                (360, FIELD_BOTTOM_Y),
+            ] {
+                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_border);
+            }
+            assert_pixel(
+                &focus_frame,
+                WIDTH as usize,
+                FIELD_LEFT_X + 1,
+                28,
+                background_rgb,
+            );
+            assert_pixel(&focus_frame, WIDTH as usize, 360, 44, background_rgb);
+        }
+
+        // The hover-tracking wrapper must not swallow presses meant for the input or clear button.
+        let input_position = slint::LogicalPosition::new(360.0, 28.0);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: input_position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: input_position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        settle_test_clock(&clock);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "x".into() });
+        assert_eq!(ui.get_query_text().as_str(), "pipitx");
+
+        let clear_position = slint::LogicalPosition::new(681.0, 38.0);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: clear_position,
+            });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: clear_position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: clear_position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        assert_eq!(ui.get_query_text().as_str(), "");
     }
 }

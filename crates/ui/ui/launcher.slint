@@ -2,6 +2,7 @@ import { AboutSlint, ScrollView } from "std-widgets.slint";
 import { SemanticIcon } from "icons.slint";
 import { FloatingScrollbar } from "scrollbar.slint";
 import { Theme } from "theme.slint";
+import { SearchFieldSurface } from "search_field.slint";
 import {
     PipitSettings,
     SettingsFolderRow,
@@ -397,6 +398,8 @@ export component LauncherUi inherits Window {
     in property <bool> compact-mode: false;
     property <bool> scope-active: !root.active-scope-label.is-empty;
     property <bool> tool-token-active: !root.active-tool-prefix.is-empty;
+    property <bool> search-field-focused: root.nav-zone == 0;
+    property <bool> search-field-hovered: search-field-hover.has-hover || search-input-hover.has-hover || scope-dismiss-touch.has-hover || tool-dismiss-touch.has-hover || clear-touch.has-hover;
     property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active);
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
@@ -1014,21 +1017,20 @@ export component LauncherUi inherits Window {
                 height: 56px;
                 background: transparent;
 
-                Rectangle {
+                SearchFieldSurface {
                     x: 12px;
                     y: 7px;
                     width: parent.width - 24px;
                     height: 42px;
-                    border-radius: 12px;
-                    background: root.nav-zone == 0
-                        ? Theme.input-bg
-                        : Theme.input-bg.with-alpha(0.58);
-                    border-width: 1px;
-                    border-color: root.nav-zone == 0
-                        ? Theme.accent.with-alpha(0.62)
-                        : Theme.input-border;
-                    animate background { duration: 120ms; }
-                    animate border-color { duration: 120ms; }
+                    focused: root.search-field-focused;
+                    hovered: root.search-field-hovered;
+                }
+
+                search-field-hover := TouchArea {
+                    x: 12px;
+                    y: 7px;
+                    width: parent.width - 24px;
+                    height: 42px;
                 }
 
                 WindowMoveArea {}
@@ -1037,9 +1039,9 @@ export component LauncherUi inherits Window {
                     x: 20px;
                     y: 19px;
                     size: 18px;
-                    tint: root.nav-zone == 0 ? Theme.accent-text : Theme.text-secondary;
-
-                    animate tint { duration: 120ms; }
+                    tint: root.search-field-focused || root.search-field-hovered
+                        ? Theme.text-secondary
+                        : Theme.text-muted;
                 }
 
                 scope-badge := Rectangle {
@@ -1078,7 +1080,7 @@ export component LauncherUi inherits Window {
                         vertical-alignment: center;
                     }
 
-                    TouchArea {
+                    scope-dismiss-touch := TouchArea {
                         clicked => {
                             rows-flick.content-y = 0px;
                             root.scope-selected("all");
@@ -1169,159 +1171,167 @@ export component LauncherUi inherits Window {
                         background: Theme.divider;
                     }
 
-                    input-clip := Rectangle {
+                    search-input-hover := TouchArea {
                         x: search-box.input-offset;
                         y: 0;
                         width: parent.width - self.x;
                         height: 100%;
-                        background: transparent;
-                        clip: true;
 
-                        search-input := TextInput {
-                            enabled: !root.page-open;
-                            x: min(
-                                0px,
-                                max(
-                                    input-clip.width - self.width - self.text-cursor-width,
-                                    search-box.scroll-x
-                                )
-                            );
-                            width: max(input-clip.width - self.text-cursor-width, self.preferred-width);
+                        input-clip := Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
                             height: 100%;
-                            text-cursor-width: root.nav-zone == 0 ? 1px : 0px;
-                            vertical-alignment: center;
-                            color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
-                            font-size: 17px;
-                            font-weight: 400;
-                            text <=> root.query-text;
+                            background: transparent;
+                            clip: true;
 
-                            edited => {
-                                root.nav-zone = 0;
-                                rows-flick.content-y = 0px;
-                                root.query-edited(root.compose-query(search-input.text));
-                            }
+                            search-input := TextInput {
+                                enabled: !root.page-open;
+                                x: min(
+                                    0px,
+                                    max(
+                                        input-clip.width - self.width - self.text-cursor-width,
+                                        search-box.scroll-x
+                                    )
+                                );
+                                width: max(input-clip.width - self.text-cursor-width, self.preferred-width);
+                                height: 100%;
+                                text-cursor-width: root.nav-zone == 0 ? 1px : 0px;
+                                vertical-alignment: center;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 17px;
+                                font-weight: 400;
+                                text <=> root.query-text;
 
-                            accepted => {
-                                root.nav-zone = 0;
-                                root.row-activated();
-                            }
+                                edited => {
+                                    root.nav-zone = 0;
+                                    rows-flick.content-y = 0px;
+                                    root.query-edited(root.compose-query(search-input.text));
+                                }
 
-                            key-pressed(event) => {
-                                if (root.actions-open) {
-                                    if (event.text == Key.Escape || event.text == Key.Tab || (event.text == Key.K && event.modifiers.control)) {
-                                        root.actions-dismissed();
+                                accepted => {
+                                    root.nav-zone = 0;
+                                    root.row-activated();
+                                }
+
+                                key-pressed(event) => {
+                                    if (root.actions-open) {
+                                        if (event.text == Key.Escape || event.text == Key.Tab || (event.text == Key.K && event.modifiers.control)) {
+                                            root.actions-dismissed();
+                                            return accept;
+                                        }
+                                        if (event.text == Key.DownArrow) {
+                                            root.move-action(1);
+                                            return accept;
+                                        }
+                                        if (event.text == Key.UpArrow) {
+                                            root.move-action(-1);
+                                            return accept;
+                                        }
+                                        if (event.text == Key.Return) {
+                                            root.action-activated();
+                                            return accept;
+                                        }
                                         return accept;
                                     }
-                                    if (event.text == Key.DownArrow) {
-                                        root.move-action(1);
+                                    if (event.text == "," && event.modifiers.control) {
+                                        root.settings-requested();
                                         return accept;
                                     }
-                                    if (event.text == Key.UpArrow) {
-                                        root.move-action(-1);
+                                    if (event.text == Key.K && event.modifiers.control) {
+                                        root.actions-requested();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Backspace || event.text == Key.Delete) {
+                                        root.nav-zone = 0;
+                                    }
+                                    if (event.text == Key.Backspace && root.query-text.is-empty) {
+                                        if (root.tool-token-active) {
+                                            root.tool-token-dismissed();
+                                            return accept;
+                                        }
+                                        if (root.scope-active) {
+                                            root.nav-zone = 0;
+                                            rows-flick.content-y = 0px;
+                                            root.scope-selected("all");
+                                            return accept;
+                                        }
+                                    }
+                                    if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
+                                        root.cycle-primary-tab(event.modifiers.shift ? -1 : 1);
+                                        return accept;
+                                    }
+                                    if (!root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                        if (event.modifiers.alt && root.show-scope-bars) {
+                                            root.cycle-primary-tab(-1);
+                                            return accept;
+                                        }
+                                        if (root.handle-horizontal-arrow(-1, true)) {
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                    if (!root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
+                                        if (event.modifiers.alt && root.show-scope-bars) {
+                                            root.cycle-primary-tab(1);
+                                            return accept;
+                                        }
+                                        if (root.handle-horizontal-arrow(1, true)) {
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                    if (event.text == Key.Return && event.modifiers.control) {
+                                        root.nav-zone = 0;
+                                        root.row-secondary-activated();
                                         return accept;
                                     }
                                     if (event.text == Key.Return) {
-                                        root.action-activated();
-                                        return accept;
-                                    }
-                                    return accept;
-                                }
-                                if (event.text == "," && event.modifiers.control) {
-                                    root.settings-requested();
-                                    return accept;
-                                }
-                                if (event.text == Key.K && event.modifiers.control) {
-                                    root.actions-requested();
-                                    return accept;
-                                }
-                                if (event.text == Key.Backspace || event.text == Key.Delete) {
-                                    root.nav-zone = 0;
-                                }
-                                if (event.text == Key.Backspace && root.query-text.is-empty) {
-                                    if (root.tool-token-active) {
-                                        root.tool-token-dismissed();
-                                        return accept;
-                                    }
-                                    if (root.scope-active) {
                                         root.nav-zone = 0;
-                                        rows-flick.content-y = 0px;
-                                        root.scope-selected("all");
+                                        root.row-activated();
                                         return accept;
                                     }
-                                }
-                                if (event.text == Key.Tab && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active)) {
-                                    root.cycle-primary-tab(event.modifiers.shift ? -1 : 1);
-                                    return accept;
-                                }
-                                if (!root.tool-token-active && event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.shift) {
-                                    if (event.modifiers.alt && root.show-scope-bars) {
-                                        root.cycle-primary-tab(-1);
-                                        return accept;
+                                    if (event.text == Key.DownArrow) {
+                                        if (root.handle-vertical-arrow(1)) {
+                                            return accept;
+                                        }
+                                        return reject;
                                     }
-                                    if (root.handle-horizontal-arrow(-1, true)) {
-                                        return accept;
+                                    if (event.text == Key.UpArrow) {
+                                        if (root.handle-vertical-arrow(-1)) {
+                                            return accept;
+                                        }
+                                        return reject;
                                     }
-                                    return reject;
-                                }
-                                if (!root.tool-token-active && event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.shift) {
-                                    if (event.modifiers.alt && root.show-scope-bars) {
-                                        root.cycle-primary-tab(1);
-                                        return accept;
-                                    }
-                                    if (root.handle-horizontal-arrow(1, true)) {
+                                    if (event.text == Key.Escape) {
+                                        root.nav-zone = 0;
+                                        root.escape-pressed();
                                         return accept;
                                     }
                                     return reject;
                                 }
-                                if (event.text == Key.Return && event.modifiers.control) {
-                                    root.nav-zone = 0;
-                                    root.row-secondary-activated();
-                                    return accept;
-                                }
-                                if (event.text == Key.Return) {
-                                    root.nav-zone = 0;
-                                    root.row-activated();
-                                    return accept;
-                                }
-                                if (event.text == Key.DownArrow) {
-                                    if (root.handle-vertical-arrow(1)) {
-                                        return accept;
-                                    }
-                                    return reject;
-                                }
-                                if (event.text == Key.UpArrow) {
-                                    if (root.handle-vertical-arrow(-1)) {
-                                        return accept;
-                                    }
-                                    return reject;
-                                }
-                                if (event.text == Key.Escape) {
-                                    root.nav-zone = 0;
-                                    root.escape-pressed();
-                                    return accept;
-                                }
-                                return reject;
-                            }
 
-                            cursor-position-changed(cursor-position) => {
-                                root.nav-zone = 0;
-                                if (cursor-position.x + search-box.scroll-x < 0px) {
-                                    search-box.scroll-x = -cursor-position.x;
-                                } else if (
-                                    cursor-position.x + search-box.scroll-x
-                                        > input-clip.width - self.text-cursor-width
-                                ) {
-                                    search-box.scroll-x = input-clip.width
-                                        - cursor-position.x
-                                        - self.text-cursor-width;
+                                cursor-position-changed(cursor-position) => {
+                                    root.nav-zone = 0;
+                                    if (cursor-position.x + search-box.scroll-x < 0px) {
+                                        search-box.scroll-x = -cursor-position.x;
+                                    } else if (
+                                        cursor-position.x + search-box.scroll-x
+                                            > input-clip.width - self.text-cursor-width
+                                    ) {
+                                        search-box.scroll-x = input-clip.width
+                                            - cursor-position.x
+                                            - self.text-cursor-width;
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if !root.query-text.is-empty : Rectangle {
+                clear-button := Rectangle {
+                    visible: !root.query-text.is-empty;
                     x: parent.width - 38px;
                     y: 17px;
                     width: 22px;

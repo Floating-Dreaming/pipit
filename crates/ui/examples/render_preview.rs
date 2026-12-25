@@ -1,10 +1,14 @@
 //! Renders the launcher UI off-screen to a PNG so the visual design can be
 //! reviewed without an interactive desktop session.
 //!
-//! Usage: cargo run -p pipit-ui --example render_preview -- <out.png> [query]
+//! Usage:
+//!   cargo run -p pipit-ui --example render_preview -- <out.png> [query] [theme] ...
+//!   cargo run -p pipit-ui --example render_preview -- search-field [out-dir]
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use pipit_ui::{
     LauncherAction, LauncherRow, LauncherUi, PageAction, PageDiffLine, PageRow, PipitSettings,
@@ -20,12 +24,45 @@ use slint::{ComponentHandle, ModelRc, PhysicalSize, SharedString, VecModel};
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 490;
 
+thread_local! {
+    static PREVIEW_CLOCK: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
 struct PreviewPlatform(Rc<MinimalSoftwareWindow>);
 
 impl Platform for PreviewPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(self.0.clone())
     }
+
+    fn duration_since_start(&self) -> Duration {
+        PREVIEW_CLOCK.with(Cell::get)
+    }
+}
+
+fn settle_animations() {
+    PREVIEW_CLOCK.with(|clock| clock.set(clock.get() + Duration::from_millis(200)));
+    slint::platform::update_timers_and_animations();
+}
+
+fn render_to_png(window: &MinimalSoftwareWindow, width: u32, height: u32, out: &Path) {
+    settle_animations();
+    let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+    let mut drawn = false;
+    for _ in 0..4 {
+        window.request_redraw();
+        drawn |= window.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, width as usize);
+        });
+    }
+    assert!(drawn, "nothing was rendered");
+
+    let mut image = image::RgbaImage::new(width, height);
+    for (pixel, src) in image.pixels_mut().zip(buffer.iter()) {
+        *pixel = image::Rgba([src.red, src.green, src.blue, src.alpha]);
+    }
+    image.save(out).unwrap();
+    println!("wrote {} ({}x{})", out.display(), width, height);
 }
 
 fn sample_rows(selected: usize) -> Vec<LauncherRow> {
@@ -662,27 +699,99 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
     }])));
     ui.show().unwrap();
 
-    let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
-    let mut drawn = false;
-    for _ in 0..4 {
-        window.request_redraw();
-        drawn |= window.draw_if_needed(|renderer| {
-            renderer.render(&mut buffer, width as usize);
-        });
-    }
-    assert!(drawn, "nothing was rendered");
+    render_to_png(&window, width, height, &out);
+}
 
-    let mut image = image::RgbaImage::new(width, height);
-    for (pixel, src) in image.pixels_mut().zip(buffer.iter()) {
-        *pixel = image::Rgba([src.red, src.green, src.blue, src.alpha]);
+fn render_search_field_previews(out_dir: &Path) {
+    std::fs::create_dir_all(out_dir).unwrap();
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(PreviewPlatform(window.clone()))).unwrap();
+
+    let ui = LauncherUi::new().unwrap();
+    window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+    ui.set_query_text(SharedString::from("pipit"));
+    ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+        SearchScopeChip {
+            key: "all".into(),
+            label: "全部".into(),
+            count: 20,
+            active: true,
+        },
+        SearchScopeChip {
+            key: "apps".into(),
+            label: "应用".into(),
+            count: 1,
+            active: false,
+        },
+        SearchScopeChip {
+            key: "files".into(),
+            label: "文件".into(),
+            count: 15,
+            active: false,
+        },
+        SearchScopeChip {
+            key: "system".into(),
+            label: "系统工具".into(),
+            count: 2,
+            active: false,
+        },
+        SearchScopeChip {
+            key: "web".into(),
+            label: "网页".into(),
+            count: 2,
+            active: false,
+        },
+    ])));
+    let rows = sample_rows(6);
+    ui.set_rows(ModelRc::new(VecModel::from(rows.clone())));
+    ui.set_has_selection(true);
+    ui.set_selected_index(6);
+    if let Some(selected) = rows.get(6) {
+        ui.set_selected_title(selected.title.clone());
+        ui.set_selected_subtitle(selected.subtitle.clone());
+        ui.set_selected_description(selected.description.clone());
+        ui.set_selected_group(selected.group.clone());
+        ui.set_selected_icon_text(selected.icon_text.clone());
+        ui.set_selected_has_icon(false);
+        ui.set_selected_accent(selected.accent);
+        ui.set_selected_shortcut(selected.shortcut.clone());
     }
-    image.save(&out).unwrap();
-    println!("wrote {} ({}x{})", out.display(), width, height);
+    ui.set_status_text(SharedString::from("Ready · 9 results"));
+    ui.show().unwrap();
+
+    let states = [("idle", 3, false), ("hover", 3, true), ("focus", 0, true)];
+    for (theme_name, light) in [("dark", false), ("light", true)] {
+        if light {
+            apply_preview_light_theme(&ui.global::<Theme>(), true);
+        }
+        for (state, nav_zone, hovered) in states {
+            ui.set_nav_zone(nav_zone);
+            if hovered {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                        position: slint::LogicalPosition::new(360.0, 28.0),
+                    });
+            } else {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+            let out = out_dir.join(format!("{theme_name}-{state}.png"));
+            render_to_png(&window, WIDTH, HEIGHT, &out);
+        }
+    }
 }
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = PathBuf::from(args.next().unwrap_or_else(|| "preview.png".into()));
+    if out == Path::new("search-field") {
+        let out_dir = args
+            .next()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("artifacts/issue6-search-field"));
+        render_search_field_previews(&out_dir);
+        return;
+    }
     let query = args.next().unwrap_or_default();
     if query == "settings" {
         let tab = args
@@ -851,20 +960,5 @@ fn main() {
     ui.show().unwrap();
     ui.set_nav_zone(nav_zone);
 
-    let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * preview_height) as usize];
-    let mut drawn = false;
-    for _ in 0..4 {
-        window.request_redraw();
-        drawn |= window.draw_if_needed(|renderer| {
-            renderer.render(&mut buffer, WIDTH as usize);
-        });
-    }
-    assert!(drawn, "nothing was rendered");
-
-    let mut image = image::RgbaImage::new(WIDTH, preview_height);
-    for (pixel, src) in image.pixels_mut().zip(buffer.iter()) {
-        *pixel = image::Rgba([src.red, src.green, src.blue, src.alpha]);
-    }
-    image.save(&out).unwrap();
-    println!("wrote {} ({}x{})", out.display(), WIDTH, preview_height);
+    render_to_png(&window, WIDTH, preview_height, &out);
 }
