@@ -1,5 +1,85 @@
 # 架构决策记录
 
+## ADR-0043：搜索框采用单一表面与克制的状态层级
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** 用户反馈主搜索框边框与状态表现廉价；旧实现用半透明填充切换、accent 边框和图标染色制造焦点感，状态层级显眼但不够克制，也更容易受主题混色影响。
+
+**决策：**
+
+- `crates/ui/ui/search_field.slint` 的 `SearchFieldSurface` 只使用一层 `Theme.search-field-bg` 填充、一条 `border-width: 1px` 边框和 `12px` 圆角；不绘制渐变、内高光、阴影、发光、外扩描边或第二焦点环。唯一动画为 `110ms` 的边框颜色过渡。
+- 同一主题的 idle/hover/focus 填充恒定，只切换边框：idle 为 `input-border`，hover 为 `input-border` 与 `text-muted` 的中性混合，focus 为 `accent` 去饱和混合后的受控细线；focus 优先于 hover，hover 优先于 idle。搜索图标在 idle/hover 用中性 muted/secondary 色，focus 不染成强调蓝；清除按钮保持中性。
+- focus 仍由现有 `nav-zone == 0` 驱动，hover 来自真实指针 `has-hover`；透明 hover 包装不改变输入、IME、清除、快捷键、工具 token 与窗口拖动行为。
+- 新增 `Theme.search-field-*` 派生 token，直接绑定既有调色板属性；不修改 `UiThemePalette`、协议或持久化格式。`render_preview -- search-field` 用生产组件和真实窗口信号生成深/浅 × idle/hover/focus 六张 `720x490` 预览，`artifacts/` 图片不入库。
+
+**验证：** 静态结构测试锁定单表面/单 `1px` 边框/禁止装饰层；真实软件渲染像素测试验证三态边框、恒定填充、1px 厚度与 focus 胜出；同一测试实际点击输入、键入并清除。Windows `cargo test --workspace --locked` 为 570 passed / 0 failed，`pipit-ui` 46 passed；macOS Rust 目标（排除既有 bundled SQLite C 限制的 `agent-sessions`）检查通过。真实桌面高 DPI、液态玻璃背景、字体回退与完整 IME 交互仍待人工验收。
+
+## ADR-0042：IDE 最近项目搜索采用 POSIX 大小写身份与宿主 HOME 一致性
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** IDE 最近项目搜索在 macOS 可能漏掉真实记录：POSIX 路径被错误地整体小写去重，插件自行展开的 HOME 可能与宿主 `filesystem_read` 权限根不一致，JetBrains 较新的 `recentProjectDirectories.xml` 与更多 VS Code JSON 结构未被完整识别。
+
+**决策：**
+
+- 项目身份与窗口标题路径匹配只在 Windows 盘符、UNC 或反斜杠路径上忽略大小写；POSIX 路径保留大小写并只规范化重复/尾部分隔符，因此 `/Users/a/App` 与 `/Users/a/app` 不再合并，Windows 既有行为不变。
+- 新增 path-only `ResolveHome`（host call tag 17，结果 `ResolvedPath`）：宿主返回与其 `filesystem_read` 根展开相同的 canonical HOME（Windows 去除 `\\?\` 前缀）；不增加文件、网络或进程权限。SDK 先探测既有 `pipit.host.path_service == "1"`，旧宿主不会收到未知 tag；IDE 插件在旧宿主或失败时回退本地 HOME，并用统一 HOME 展开 JetBrains `$USER_HOME$`。
+- VS Code 系解析覆盖 `windowsState.lastActiveWindow/openedWindows`、`profileAssociations.workspaces`、`workspaceIdentifier.configPath`、`openedPathsList.entries`、`backupWorkspaces` 及 `file://localhost/...`；支持 UTF-8/百分号解码和 POSIX 路径，修复畸形非 ASCII URI panic，排除 remote、相对和无效 URI；跨状态按 provider+路径去重并保留 active rank。
+- JetBrains 解析覆盖 `RecentProjectsManager`、`RecentDirectoryProjectsManager`、`RecentProjectDirectoriesManager`，包括 macOS 多产品目录、`$USER_HOME$`、XML 实体与重复项。manifest 未扩权，测试锁定实际扫描根与 `filesystem_read` 集合一致。
+- 诊断只输出有界计数（候选、缺失、权限拒绝、读失败、格式未识别、解析为零、拒绝路径、查询过滤等），不包含项目标题或路径正文。
+
+**边界：** 未实现 VS Code `state.vscdb` 或 `~/.vscode-shared/sharedStorage/state.vscdb` 读取，也未给 IDE 插件/宿主新增 SQLite 依赖或路径权限；若用户目标项目只存在于这些数据库，仍需另行批准精确读取边界后才能覆盖。真实 macOS 状态样本与 GUI 打开/聚焦仍需真机验证。
+
+**验证：** IDE 插件 69 项测试、协议 round-trip、HOME/旧宿主回退、manifest 根集合及隔离端到端 smoke 通过；Windows 全工作区 570 passed / 0 failed。非 SQLite 部分 `aarch64-apple-darwin` 检查通过，真实 macOS clean build/GUI 未执行。
+
+## ADR-0041：本地 OpenCode 会话经宿主授权路径做 SQLite 只读读取
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** 当前 OpenCode 把会话放在 `~/.local/share/opencode/opencode.db`（`session` / `session_v2`，WAL）而不再只写旧 `storage/session/**/*.json`；主进程不能直接理解插件数据，插件也不能绕过宿主权限根自行放宽读取范围。
+
+**决策：**
+
+- 用户明确批准仅在受信 `agent-sessions` native worker 中使用固定版本 `rusqlite 0.44.0` + bundled SQLite（SQLite 3.55.0）。`rusqlite/libsqlite3-sys` 不进入主进程、UI、SDK、broker、supervisor 或 `plugin-host`。
+- 插件仅固定候选 `~/.local/share/opencode/opencode.db` 与旧 JSON 根，manifest 精确授权数据库文件和旧根，不授权 `auth.json` 或整个 OpenCode 数据目录。未确认的 macOS `~/Library/Application Support/opencode/opencode.db` 不加入候选。
+- 新增 path-only `ResolveReadPath`（host call tag 16，结果 `ResolvedPath`）：宿主只复用既有 `filesystem_read` 根、HOME 展开与 canonical containment 返回规范化路径，不打开数据库、不执行 SQL。SDK 通过既有 `pipit.host.path_service` 探测新宿主，旧宿主不会收到 tag 16；探测失败时插件退回旧 JSON。
+- worker 以 `SQLITE_OPEN_READ_ONLY`、`busy_timeout(50ms)` 与 `PRAGMA query_only = ON` 打开；不创建/迁移表、不写配置、不设 journal mode、不 checkpoint、不使用 `immutable=1`。分别探测 `session` / `session_v2` 的固定列并按 ID/时间合并（同时间 v2 优先），再与旧 JSON 按“DB 时间严格更新才覆盖”合并；最多 400 条，查询仍限制 1..50 且只按标题匹配，不索引消息正文、ID、目录或 Agent 名。
+- 缺表/缺列、异常类型、损坏、截断、锁竞争均优雅降级到有效子集或旧 JSON；无新增后台轮询。
+
+**验证与边界：** 真实临时 SQLite/WAL 测试验证只读、WAL 已提交可见、数据库/WAL 字节不变、无 checkpoint、400/50 上限、合并和降级；宿主 canonical containment、旧宿主回退、依赖隔离与首方包隔离验证通过。`agent-sessions` worker 2,518,528 bytes、包 2,521,652 bytes，均低于 6/8 MiB 门禁。Windows 上 bundled SQLite C 无法交叉编译到 `aarch64-apple-darwin`（缺 Apple C 工具链），真实 macOS clean build 与真实活跃 OpenCode 写者并发仍需实测。
+
+## ADR-0040：Settings/About 内嵌为单顶层窗口并统一路由生命周期
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** Settings/About 使用独立窗口并常驻 `always-on-top` 导致焦点、层级和托盘/快捷键唤出行为割裂；同时需要保留逐级 `Esc`、自动隐藏、性能页按需计时与现有设置功能。
+
+**决策：**
+
+- 全应用只保留 `LauncherUi` 一个顶层 `Window`；`PipitSettings` 与 `PipitAbout` 改为同窗内嵌页面，删除用户窗口的 `always-on-top`。`RouteState` 管理 `Search`、`SettingsRoot`、`SettingsNested`、`About`、返回栈与上次设置页签，搜索词返回后保留。
+- 所有路由迁移统一经 `apply_route_transition`：离开录制/设置路由先发出并清除 `SettingsCancelHotkeyRecording`，统一清旧页焦点、同步 `app-page`/路由桥属性、调整窗口尺寸并聚焦当前页。作用域热键切回 Search 也走同一入口，不再绕过录制取消。
+- `Esc` 优先级：Settings 录制中仅取消录制；否则 nested → Settings root → Search；About 返回上一页。Settings/About 时搜索框隐藏、禁用且不参与焦点/快捷键链路。
+- 焦点自动隐藏由 `FocusHideState` 计数抑制（原生对话框、前台交接、录制等）；Settings/About 不自动隐藏。性能计时只在窗口可见且当前为 Performance tab 时运行，所有 close/hide/主热键/托盘隐藏路径都先停止计时，重新显示时按可见性与路由恢复。
+- Windows 沿用显式前台激活路径；macOS 新增主线程 `NSApp.activate(ignoringOtherApps: true)` 与 `makeKeyAndOrderFront` 桥接，不以持续置顶代替激活。
+
+**验证与边界：** 路由栈、焦点、Esc、录制取消、作用域热键、尺寸、自动隐藏、性能计时与窗口事件测试通过；Windows 全工作区 570 passed / 0 failed。真实 macOS AppKit 激活与 Real Windows/macOS 单窗视觉、焦点、托盘、Alt+F4 仍需真机人工验收；macOS 交叉检查不编译 Swift。
+
+## ADR-0039：Windows 与 macOS 使用独立物理修饰键和瞬时本地录制
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** 旧模型用中性修饰位和字符串别名表达热键，UI 又依赖 Slint/winit 的 `event.modifiers/text` 合成；在 Apple 平台上 Control/Meta 被错误映射，导致 Command 被当作 Control、Ctrl 无法录制，且别名无法保证用户按下的物理键真实生效。
+
+**决策：**
+
+- `HotkeyModifiers` 明确区分 `Windows(WindowsModifiers)` 与 `MacOs(MacOsModifiers)`，四个修饰位独立且不互为别名：Windows 为 Ctrl/Alt/Shift/Win，macOS 为 Control/Option/Shift/Command。`HotkeySpec::parse(platform, text)` 严格拒绝异平台 token 与旧别名；显示、预设、canonical 值与注册均按当前平台原生物理键映射。旧无标签值只由 `parse_legacy(platform, text)` 在当前平台迁移并按旧语义解释。
+- Windows 使用 `MOD_CONTROL/MOD_ALT/MOD_SHIFT/MOD_WIN` 直接注册；macOS Carbon 将 Command/Shift/Option/Control 分别写入 `cmdKey/shiftKey/optionKey/controlKey`。冲突比较使用同一 `HotkeySpec`，`Command+Space` 给出 Spotlight/系统设置说明，不静默回退或改写用户键位。
+- 录制不再由 Slint 合成：Windows 仅在录制期间安装线程作用域 `WH_KEYBOARD` hook，读取物理修饰状态并映射受支持键；macOS 使用应用本地 `NSEvent` monitor 与 keyCode/modifierFlags，不监控其他应用、不申请辅助功能/输入监控权限。两端均忽略自动重复，`Esc` 仅取消，停止/完成先移除捕获再回调，`Drop` 幂等。
+- 失败/失焦/遮挡/关闭/离开 Settings/点击预设都清除捕获与 UI recording 状态；预设在录制中先取消再应用。主键与作用域热键仅在注册与保存事务成功后替换旧 guard，失败保留旧设置/旧 guard，不静默 fallback。
+
+**验证与边界：** 协议五组物理键/迁移测试、设置事务/保存失败回滚、UI host-driven/取消测试及 Windows 本机 hook 安装释放/决策测试通过；Windows 全工作区 570 passed / 0 failed。macOS `aarch64-apple-darwin` Rust 检查通过但 Swift/NSEvent/Carbon、Spotlight 冲突和真实 GUI 录制仍需 Mac 真机验证；Windows 真实桌面 hook 捕获也仍需人工 E2E。
+
 ## ADR-0038：首方插件随应用打包、可信发现与启动同步
 
 **状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，Windows clean runner 的 `install.ps1` 安装器布局验证，Windows/macOS clean runner 的首方包打包/隔离、首次同步与停用持久化验证，以及 macOS clean runner 的 `.app` 资源布局验证均已实际执行通过）。单元测试、Windows 本机脚本与工作流配置通过，clean runner CI 已实跑通过；真实 macOS 上的首启同步、插件中心交互/视觉与 UI 人工验收仍待 Mac 真机完成；macOS 包仍为 ad hoc 临时签名、未公证。

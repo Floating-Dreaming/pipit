@@ -148,6 +148,8 @@ pipit plugin uninstall <plugin-id>
 | `process_control` | `list, terminate` | 结束进程前重新核对 PID+名称，并由宿主再次确认 |
 | `system_actions` | `lock`, `recycle_bin`, `empty_recycle_bin`, `sleep`, `restart`, `shutdown`, `logoff`, `settings` | 电源、注销、清空回收站等由宿主再次确认；设置动作只接受受支持 URI scheme |
 
+`filesystem_read` 还可通过宿主路径服务把**已由同一权限根覆盖**的路径解析为 canonical 路径，并返回与权限根展开共用的 canonical HOME；该服务只做路径解析，不打开文件、不执行 SQL，也不扩大任何读取权限。SDK 必须先检查 `pipit.host.path_service == "1"`，旧宿主不得收到新调用；插件失败时应回退自己的旧版路径逻辑。真正的数据库只读读取仍由插件 worker 按精确 manifest 路径完成。
+
 原生包可声明且使用这些字段；WASM 包只能经宿主 API 使用同样的字段。应用启动按白名单名称从 `PATH`、已知安装位置和 Windows `App Paths` 解析；不把完整任意路径作为配置值传给宿主。
 
 ### 动态命令与 scope 父级

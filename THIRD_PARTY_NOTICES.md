@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file records the principal third-party notices for Pipit v0.6.2. It is not yet the complete transitive notice bundle for an external binary release; release packaging must generate and review notices for all transitive Rust crates before distribution.
+This file records the principal third-party notices for Pipit v0.6.2 and the unreleased local `main` changes after that release. It is not yet the complete transitive notice bundle for an external binary release; release packaging must generate and review notices for all transitive Rust crates before distribution.
 
 ## Slint 1.19.1
 
@@ -11,7 +11,7 @@ Before distributing Pipit binaries, the distributor must satisfy the attribution
 1. displaying the `AboutSlint` widget in a top-level-menu-accessible About screen or dialog (or on the splash screen when no such screen exists), or
 2. displaying the Slint attribution badge prominently on the public download page.
 
-Pipit includes an accessible **关于 Pipit** window that displays the official `AboutSlint` widget; the tray menu and the `关于 Pipit` command open it. A public download page is still not defined, so external release packaging must preserve this About surface or add the public attribution badge before distribution.
+Pipit includes an accessible **关于 Pipit** page that embeds the official `AboutSlint` widget inside the single launcher window; the tray menu and the `关于 Pipit` command open that page. A public download page is still not defined, so external release packaging must preserve this About surface or add the public attribution badge before distribution.
 
 ## pinyin 0.11.0
 
@@ -24,4 +24,10 @@ Pipit uses the `qrcode` crate (MIT OR Apache-2.0, `svg` feature only) to render 
 ## wasmi 2.0.6
 
 Pipit's out-of-process WASM plugin host (`pipit-plugin-host.exe`) uses `wasmi` 2.0.6 together with `wasmi_core`, `wasmi_ir`, `wasmi_collections` (MIT OR Apache-2.0), `wasmparser` 0.228.0 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), `spin` 0.9.9, and `libm` 0.2.16. These crates are linked only into `pipit-plugin-host.exe`, not the main launcher. The MIT license text for wasmi is preserved in [`LICENSES/wasmi-MIT.txt`](LICENSES/wasmi-MIT.txt); the Apache License 2.0 text is preserved in [`LICENSES/qrcode-Apache-2.0.txt`](LICENSES/qrcode-Apache-2.0.txt).
+
+## rusqlite 0.44.0 / libsqlite3-sys 0.41.0 / bundled SQLite 3.55.0
+
+The first-party `agent-sessions` native worker uses `rusqlite` 0.44.0 and `libsqlite3-sys` 0.41.0 (MIT) with the `bundled` feature, compiling and linking SQLite 3.55.0. These crates and SQLite are linked only into the separately packaged `pipit-plugin-agent-sessions` worker, not the main launcher, UI, SDK, capability broker, supervisor, or `plugin-host`. The MIT license text for rusqlite and libsqlite3-sys is preserved in [`LICENSES/rusqlite-MIT.txt`](LICENSES/rusqlite-MIT.txt). SQLite is in the public domain; its copyright terms are published at <https://www.sqlite.org/copyright.html>.
+
+The bundled build also brings the transitive crates `fallible-iterator` 0.3.0 and `fallible-streaming-iterator` 0.1.9 (MIT OR Apache-2.0), whose MIT texts are preserved in [`LICENSES/fallible-iterator-MIT.txt`](LICENSES/fallible-iterator-MIT.txt) and [`LICENSES/fallible-streaming-iterator-MIT.txt`](LICENSES/fallible-streaming-iterator-MIT.txt). `vcpkg` 0.2.15 (MIT OR Apache-2.0; build-time helper only) is preserved in [`LICENSES/vcpkg-MIT.txt`](LICENSES/vcpkg-MIT.txt). The Apache License 2.0 text is preserved in [`LICENSES/qrcode-Apache-2.0.txt`](LICENSES/qrcode-Apache-2.0.txt).
 

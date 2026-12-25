@@ -1,5 +1,17 @@
 # 项目状态
 
+## 平台原生输入、单窗路由与本地记录修复（2026-12-25，本地 `main`，未发布）
+
+- 本轮从 `8451392` 起合入 7 个实现提交（`5e70c97`、`645f47c`、`ac31b10`、`65d6641`、`0890040`、`a132807`、`1f34d75`），尚未 push、tag 或发布；版本号仍为 `0.6.2`，`origin/main` 未移动。
+- **平台原生物理热键：** Windows `Ctrl/Alt/Shift/Win` 与 macOS `Control/Option/Shift/Command` 独立建模，不互为别名或派生；显示、预设、canonical 值、Carbon/Win32 注册逐位一致。旧无标签值仅在当前平台迁移；冲突/注册/保存失败保留旧设置与旧 guard，不静默回退。录制改为平台原生瞬时捕获：Windows 线程作用域 `WH_KEYBOARD` hook，macOS 应用本地 `NSEvent` monitor；`Esc` 只取消，失焦/遮挡/关闭/离开 Settings/点击预设先释放捕获再继续（ADR-0039）。
+- **单顶层窗口：** Settings 与 About 改为 `LauncherUi` 内嵌页，移除用户窗口所有 `always-on-top`。统一 `RouteState`/返回栈、`Esc` 逐级返回、搜索词保留与焦点清理；Settings/About 不自动隐藏，搜索框在其中隐藏禁用。路由退出（含作用域热键切回 Search）统一取消录制；性能计时仅在窗口可见且打开 Performance tab 时运行，全部隐藏/关闭路径停止；macOS 增加显式 AppKit 激活桥（ADR-0040）。
+- **OpenCode 本地会话：** 仅在受信 `agent-sessions` native worker 中以固定 `rusqlite 0.44.0` + bundled SQLite 3.55.0 只读访问固定候选 `~/.local/share/opencode/opencode.db`，保留旧 JSON；manifest 仅精确授权 DB 文件与旧根。`ResolveReadPath` 由宿主复用 `filesystem_read`/canonical containment，只返回路径、不打开 DB；旧宿主经 `pipit.host.path_service` 探测后安全退回旧 JSON。WAL 已提交数据可读且不写/不 checkpoint；`session`/`session_v2` 按 ID/时间合并，最多 400 条、查询 1..50 且只按标题匹配（ADR-0041）。
+- **IDE 最近项目：** POSIX 路径不再被错误小写折叠，Windows 盘符/UNC/反斜杠路径保留不区分大小写；新增 path-only `ResolveHome` 与权限根共用同一 canonical 宿主 HOME，旧宿主/失败回退本地。补齐 VS Code 系 `openedPathsList`/`backupWorkspaces`/`workspaceIdentifier`/`file://` 解码与畸形 URI 防护，以及 JetBrains `recentProjectDirectories.xml` 和多产品根；诊断只输出有界计数。`state.vscdb`/`sharedStorage` 仍未读取，未新增 IDE SQLite 依赖或权限（ADR-0042）。
+- **搜索框视觉：** 新增 `SearchFieldSurface`，同一主题只用一层填充、一条 `1px` 边框和 `12px` 圆角，无渐变/高光/阴影/发光/第二焦点环；填充在 idle/hover/focus 恒定，只切中性 hover 边框与受控 accent 细线，图标/清除按钮保持中性。`render_preview -- search-field` 以真实窗口信号生成深/浅 × idle/hover/focus 六张 `720x490` 预览，图片被 `artifacts/` 忽略；未改 `UiThemePalette`/协议（ADR-0043）。
+- **依赖与许可证：** `Cargo.lock` 仅新增 `rusqlite 0.44.0`、`libsqlite3-sys 0.41.0`（bundled SQLite 3.55.0）、`fallible-iterator 0.3.0`、`fallible-streaming-iterator 0.1.9`、`vcpkg 0.2.15`；依赖树确认只进入 `pipit-plugin-agent-sessions`，主进程/UI/SDK/broker/supervisor/`plugin-host` 不含它们。`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 补充 MIT/公开领域声明。
+- **验证：** `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过；Windows 实测 **570 passed / 0 failed**（33 组；`pipit-ui` 46、`agent-sessions` 25、`ide-projects` 69）。`cargo check --workspace --exclude pipit-plugin-agent-sessions --target aarch64-apple-darwin --all-targets --locked` 通过；四个首方插件 pack/validate/install/smoke/uninstall 隔离验证通过。六张搜索框预览已实际生成并目视核对，`git diff --check` 通过。
+- **未验证边界：** 真实 Mac 上 Swift/NSEvent/Carbon、AppKit 激活、bundled SQLite 的 clean build 与 GUI 流程未执行；Windows 真实桌面 hook/单窗焦点/托盘/Alt+F4 未人工 E2E；真实活跃 OpenCode 写者并发未实测；IDE 目标若只存在于 VS Code `state.vscdb`/`sharedStorage`，当前仍需用户批准新的精确权限/依赖边界后才能支持。完整 macOS workspace 交叉检查仍被 Windows 缺 Apple C 编译器阻断于既有 bundled SQLite C 构建，不等同于 macOS 通过。
+
 ## 平台边界重构（已完成）
 
 - 新增 `pipit-platform-api` 与 `pipit-platform`。启动器和 UI 已不再直接依赖 `pipit-platform-windows`；配置、数据、缓存及插件目录统一经平台路径服务解析。
@@ -55,7 +67,7 @@
 
 **当前版本 0.6.2（发布日期：2026-12-24；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；已发布 tag `v0.6.2`）。**
 
-`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.2`；版本说明见 `docs/release-notes/v0.6.2.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038。
+`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.2`；版本说明见 `docs/release-notes/v0.6.2.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038；`v0.6.2` 之后合入本地 `main`、尚未发布的平台原生输入、单窗生命周期、本地记录与搜索框决策见 ADR-0039 至 ADR-0043。
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe

@@ -224,6 +224,8 @@ use pipit_plugin_sdk::host;
 
 let entries = host::list_files("~/.my-agent/sessions", 4, 500)?;
 let prefix = host::read_file(&entries[0].path, 0, 64 * 1024)?;
+let database = host::resolve_read_path("~/.local/share/opencode/opencode.db")?;
+let host_home = host::resolve_home_path()?;
 host::spawn_process(
     "my-agent",
     &["resume".into(), "session-id".into()],
@@ -243,6 +245,7 @@ host::system_action(host::SystemAction::Settings, Some("ms-settings:display"))?;
 能力调用规则：
 
 - `filesystem_read` 的路径必须先声明根；API 在根内规范化并限制单次读取/枚举规模。读取会话 JSONL 时应只读有界前缀，不要整文件加载。
+- `host::resolve_read_path(path)` 只把已由 `filesystem_read` 覆盖的路径解析为宿主 canonical 路径，不打开文件、不授予额外读取，也不让宿主执行 SQL；`host::resolve_home_path()` 返回宿主与权限根展开共用的 canonical HOME，不新增文件/网络/进程权限。两者先通过 `pipit.host.path_service == "1"` 探测；旧宿主不会收到未知调用，插件应保留自己的旧版回退路径。SQLite 等数据库读取仍由声明了精确路径权限的受信插件 worker 完成，不能借这两个调用绕过 `filesystem_read`。
 - `spawn_process` 只接受权限中声明的程序名，不把参数拼成 shell 命令。终端模式由宿主启动 Windows Terminal；IDE 模式通常传项目目录，不能假定可定位到原会话；桌面程序模式只启动应用。
 - 用户设置可以切换打开模式或选择已声明的程序，但不能在运行时扩大 `process_spawn` 白名单；需要让用户选择多个候选程序时，必须在 manifest 中预先列出它们。
 - 窗口动作必须携带从 `list_windows` 得到的 HWND 与标题 guard；进程结束必须携带 PID 与名称 guard。宿主会再次核对，并对危险动作弹确认框。
