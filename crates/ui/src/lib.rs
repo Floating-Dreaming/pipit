@@ -927,27 +927,7 @@ impl LauncherActivationHandle {
             let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) else {
                 return;
             };
-            if !state.route.borrow().is_search() {
-                ui.invoke_clear_page_focus();
-                state.route.borrow_mut().reset_search();
-                sync_route_to_ui(&ui, &state);
-            }
-            if !ui.window().is_visible() {
-                remember_external_foreground();
-            }
-            reset_query_ui(&ui);
-            ui.set_actions_open(false);
-            clear_page_ui(&ui);
-            state.focus.borrow_mut().armed = false;
-            ui.invoke_launcher_shown_with_scope(scope_id.into());
-            sync_launcher_window_size(&ui);
-            if !ui.window().is_visible() {
-                let _ = ui.show();
-            }
-            center_and_activate(&ui);
-            ui.invoke_focus_search();
-            ui.window().request_redraw();
-            schedule_center_and_activate(ui.as_weak(), Rc::downgrade(&state));
+            show_launcher_with_scope(&ui, &state, scope_id);
         });
     }
 }
@@ -1143,8 +1123,7 @@ impl LauncherWindow {
         let close_state = Rc::downgrade(&state);
         ui.window().on_close_requested(move || {
             if let Some(state) = close_state.upgrade() {
-                state.focus.borrow_mut().armed = false;
-                state.emit(UiEvent::SettingsCancelHotkeyRecording);
+                begin_launcher_hide(&state);
             }
             CloseRequestResponse::HideWindow
         });
@@ -1587,6 +1566,7 @@ impl LauncherWindow {
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
         }
+        sync_perf_timer(&self.ui, &self.state);
         center_and_activate(&self.ui);
         focus_after_show(&self.ui);
         self.ui.window().request_redraw();
@@ -1806,6 +1786,7 @@ impl LauncherWindow {
         remember_external_foreground();
         self.state.focus.borrow_mut().armed = false;
         self.ui.show()?;
+        sync_perf_timer(&self.ui, &self.state);
         focus_after_show(&self.ui);
         self.ui.invoke_launcher_shown();
         self.ui.window().request_redraw();
@@ -1814,26 +1795,11 @@ impl LauncherWindow {
     }
 
     pub fn hide(&self) -> Result<(), slint::PlatformError> {
-        self.state.focus.borrow_mut().armed = false;
-        self.state.emit(UiEvent::SettingsCancelHotkeyRecording);
-        if !self.ui.get_preserve_session() {
-            clear_page_ui(&self.ui);
-        }
-        let result = self.ui.hide();
-        self.ui.invoke_launcher_hidden();
-        result
+        hide_launcher_window(&self.ui, &self.state, false)
     }
 
     pub fn hide_without_restore(&self) -> Result<(), slint::PlatformError> {
-        self.state.focus.borrow_mut().armed = false;
-        self.state.emit(UiEvent::SettingsCancelHotkeyRecording);
-        self.ui.set_actions_open(false);
-        if !self.ui.get_preserve_session() {
-            clear_page_ui(&self.ui);
-        }
-        let result = self.ui.hide();
-        self.ui.invoke_launcher_hidden();
-        result
+        hide_launcher_window(&self.ui, &self.state, true)
     }
 
     pub fn set_single_click_open(&self, enabled: bool) {
@@ -2269,15 +2235,58 @@ fn select_backend() -> Result<(), slint::PlatformError> {
     selector.select()
 }
 
-fn hide_launcher_ui(ui: &LauncherUi, state: &LauncherState) {
+fn stop_perf_timer(state: &LauncherState) {
+    state.perf_timer.stop();
+}
+
+fn begin_launcher_hide(state: &LauncherState) {
     state.focus.borrow_mut().armed = false;
+    stop_perf_timer(state);
     state.emit(UiEvent::SettingsCancelHotkeyRecording);
-    ui.set_actions_open(false);
+}
+
+fn hide_launcher_window(
+    ui: &LauncherUi,
+    state: &LauncherState,
+    dismiss_actions: bool,
+) -> Result<(), slint::PlatformError> {
+    begin_launcher_hide(state);
+    if dismiss_actions {
+        ui.set_actions_open(false);
+    }
     if !ui.get_preserve_session() {
         clear_page_ui(ui);
     }
-    let _ = ui.hide();
+    let result = ui.hide();
     ui.invoke_launcher_hidden();
+    result
+}
+
+fn hide_launcher_ui(ui: &LauncherUi, state: &LauncherState) {
+    let _ = hide_launcher_window(ui, state, true);
+}
+
+fn show_launcher_with_scope(ui: &LauncherUi, state: &Rc<LauncherState>, scope_id: String) {
+    if !state.route.borrow().is_search() {
+        apply_route_transition(ui, state, |route| route.reset_search());
+    }
+    if !ui.window().is_visible() {
+        remember_external_foreground();
+    }
+    reset_query_ui(ui);
+    ui.set_actions_open(false);
+    clear_page_ui(ui);
+    state.focus.borrow_mut().armed = false;
+    ui.invoke_launcher_shown_with_scope(scope_id.into());
+    sync_launcher_window_size(ui);
+    if !ui.window().is_visible() {
+        let _ = ui.show();
+    }
+    sync_perf_timer(ui, state);
+    center_and_activate(ui);
+    ui.invoke_focus_search();
+    ui.window().request_redraw();
+    schedule_center_and_activate(ui.as_weak(), Rc::downgrade(state));
 }
 
 fn focus_after_show(ui: &LauncherUi) {
@@ -2321,6 +2330,7 @@ fn apply_route_transition(
 ) {
     if ui.get_hotkey_recording() {
         state.emit(UiEvent::SettingsCancelHotkeyRecording);
+        ui.set_settings_recording_hotkey(false);
     }
     ui.invoke_clear_page_focus();
     mutate(&mut state.route.borrow_mut());
@@ -2331,7 +2341,7 @@ fn apply_route_transition(
 }
 
 fn sync_route_to_ui(ui: &LauncherUi, state: &Rc<LauncherState>) {
-    let (app_page, settings_props, tab) = {
+    let (app_page, settings_props) = {
         let route = state.route.borrow();
         let app_page = if route.is_settings() {
             1
@@ -2340,7 +2350,7 @@ fn sync_route_to_ui(ui: &LauncherUi, state: &Rc<LauncherState>) {
         } else {
             0
         };
-        (app_page, route.settings_props(), route.settings_tab())
+        (app_page, route.settings_props())
     };
     ui.set_app_page(app_page);
     if let Some((tab, extension, plugin_id)) = settings_props {
@@ -2348,7 +2358,7 @@ fn sync_route_to_ui(ui: &LauncherUi, state: &Rc<LauncherState>) {
         ui.set_settings_selected_extension(extension.into());
         ui.set_settings_selected_plugin_id(plugin_id.into());
     }
-    set_perf_timer_active(state, tab == Some(4));
+    sync_perf_timer(ui, state);
 }
 
 fn can_auto_hide(ui: &LauncherUi, state: &LauncherState, allow_auto_hide: bool) -> bool {
@@ -2388,6 +2398,7 @@ fn install_window_events(ui: &LauncherUi, state: &Rc<LauncherState>, allow_auto_
                         clear_page_ui(&ui);
                     }
                     let _ = window.hide();
+                    stop_perf_timer(&state);
                     ui.invoke_launcher_hidden();
                 }
             }
@@ -2418,6 +2429,7 @@ fn toggle_launcher(ui: &LauncherUi, state: &Rc<LauncherState>) {
     sync_launcher_window_size(ui);
     state.focus.borrow_mut().armed = false;
     if ui.show().is_ok() {
+        sync_perf_timer(ui, state);
         focus_after_show(ui);
         ui.invoke_launcher_shown();
         ui.window().request_redraw();
@@ -2608,8 +2620,16 @@ fn activate_native_window(window: &winit::window::Window) {
     let _ = window;
 }
 
+fn sync_perf_timer(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let active = ui.window().is_visible() && state.route.borrow().settings_tab() == Some(4);
+    set_perf_timer_active(state, active);
+}
+
 fn set_perf_timer_active(state: &Rc<LauncherState>, active: bool) {
     if active {
+        if state.perf_timer.running() {
+            return;
+        }
         let weak = Rc::downgrade(state);
         state.perf_timer.start(
             slint::TimerMode::Repeated,
@@ -2622,7 +2642,7 @@ fn set_perf_timer_active(state: &Rc<LauncherState>, active: bool) {
         );
         state.emit(UiEvent::PerfMonitorTick);
     } else {
-        state.perf_timer.stop();
+        stop_perf_timer(state);
     }
 }
 
@@ -4212,6 +4232,134 @@ mod tests {
         assert_eq!(desired_launcher_logical_size(&ui), (780.0, 576.0));
         ui.set_app_page(2);
         assert_eq!(desired_launcher_logical_size(&ui), (520.0, 360.0));
+    }
+
+    #[test]
+    fn scope_hotkey_exits_settings_through_route_transition_and_cancels_recording() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(4)));
+        ui.invoke_settings_open_extension("devtools".into());
+        assert_eq!(ui.get_settings_active_tab(), 3);
+        assert_eq!(desired_launcher_logical_size(&ui), (780.0, 576.0));
+        ui.set_settings_recording_hotkey(true);
+        assert!(ui.get_hotkey_recording());
+        events.borrow_mut().clear();
+
+        show_launcher_with_scope(&ui, &state, "files".into());
+
+        assert_eq!(ui.get_app_page(), 0);
+        assert!(state.route.borrow().is_search());
+        assert_eq!(desired_launcher_logical_size(&ui), (720.0, 490.0));
+        assert!(!ui.get_hotkey_recording());
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsCancelHotkeyRecording]
+        ));
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [
+                UiEvent::SettingsCancelHotkeyRecording,
+                UiEvent::EscapePressed
+            ]
+        ));
+
+        events.borrow_mut().clear();
+        show_launcher_with_scope(&ui, &state, "files".into());
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn scope_hotkey_without_recording_does_not_emit_cancel() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(2)));
+        events.borrow_mut().clear();
+
+        show_launcher_with_scope(&ui, &state, "apps".into());
+
+        assert_eq!(ui.get_app_page(), 0);
+        assert!(state.route.borrow().is_search());
+        assert!(events.borrow().is_empty());
+
+        show_launcher_with_scope(&ui, &state, "apps".into());
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn perf_timer_lifecycle_follows_visibility_and_performance_route() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        assert!(!state.perf_timer.running());
+        events.borrow_mut().clear();
+
+        ui.invoke_settings_tab_changed(4);
+        assert!(state.perf_timer.running());
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::PerfMonitorTick]
+        ));
+        events.borrow_mut().clear();
+        sync_perf_timer(&ui, &state);
+        assert!(state.perf_timer.running());
+        assert!(events.borrow().is_empty());
+        ui.invoke_settings_tab_changed(0);
+        assert!(!state.perf_timer.running());
+
+        apply_route_transition(&ui, &state, |route| route.open_about());
+        assert!(!state.perf_timer.running());
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(4)));
+        assert!(state.perf_timer.running());
+
+        events.borrow_mut().clear();
+        begin_launcher_hide(&state);
+        assert!(!state.perf_timer.running());
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsCancelHotkeyRecording]
+        ));
+        sync_perf_timer(&ui, &state);
+        assert!(state.perf_timer.running());
+
+        assert!(hide_launcher_window(&ui, &state, false).is_ok());
+        assert!(!ui.window().is_visible());
+        assert!(!state.perf_timer.running());
+        ui.invoke_settings_tab_changed(0);
+        assert!(!state.perf_timer.running());
+        ui.invoke_settings_tab_changed(4);
+        assert!(!state.perf_timer.running());
+        ui.show().unwrap();
+        sync_perf_timer(&ui, &state);
+        assert!(state.perf_timer.running());
+
+        assert!(hide_launcher_window(&ui, &state, true).is_ok());
+        assert!(!ui.window().is_visible());
+        assert!(!state.perf_timer.running());
+        toggle_launcher(&ui, &state);
+        assert!(ui.window().is_visible());
+        assert!(state.perf_timer.running());
+        toggle_launcher(&ui, &state);
+        assert!(!ui.window().is_visible());
+        assert!(!state.perf_timer.running());
+
+        toggle_launcher(&ui, &state);
+        assert!(state.perf_timer.running());
+        hide_launcher_ui(&ui, &state);
+        assert!(!ui.window().is_visible());
+        assert!(!state.perf_timer.running());
+
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        assert!(!state.perf_timer.running());
+        toggle_launcher(&ui, &state);
+        assert!(ui.window().is_visible());
+        assert!(!state.perf_timer.running());
+        ui.invoke_settings_tab_changed(4);
+        assert!(state.perf_timer.running());
+        ui.invoke_settings_tab_changed(2);
+        assert!(!state.perf_timer.running());
     }
 
     #[test]
