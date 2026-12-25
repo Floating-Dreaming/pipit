@@ -405,6 +405,10 @@ fn encode_host_result(res: &HostCapabilityResult) -> Vec<u8> {
             b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             b.extend_from_slice(bytes);
         }
+        HostCapabilityResult::ResolvedPath(path) => {
+            b.push(10);
+            push_str(&mut b, path);
+        }
         HostCapabilityResult::WindowList(windows) => {
             b.push(8);
             b.extend_from_slice(&(windows.len().min(500) as u16).to_le_bytes());
@@ -605,6 +609,7 @@ fn decode_guest_host_call(bytes: &[u8]) -> Result<HostCapabilityCall, String> {
                 parameter: r.opt_str(1024)?,
             })
         }
+        16 => Ok(HostCapabilityCall::ResolveReadPath { path: r.str(1024)? }),
         other => Err(format!("unknown host_call tag: {other}")),
     }
 }
@@ -713,5 +718,28 @@ fn decode_packed_execute_result(
             code: "decode".to_owned(),
             message: msg,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_path_service_call_and_result_round_trip() {
+        let mut request = vec![16];
+        push_str(&mut request, "~/.local/share/opencode/opencode.db");
+        assert_eq!(
+            decode_guest_host_call(&request).expect("decode resolve read path"),
+            HostCapabilityCall::ResolveReadPath {
+                path: "~/.local/share/opencode/opencode.db".into(),
+            }
+        );
+        let encoded = encode_host_result(&HostCapabilityResult::ResolvedPath(
+            "/canonical/opencode.db".into(),
+        ));
+        let mut expected = vec![10];
+        push_str(&mut expected, "/canonical/opencode.db");
+        assert_eq!(encoded, expected);
     }
 }

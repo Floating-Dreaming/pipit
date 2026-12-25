@@ -5,6 +5,7 @@ use std::{
 };
 
 use pipit_plugin_sdk::{ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest, host};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,6 +18,10 @@ const MAX_TITLE_BYTES: usize = 256;
 const MAX_SUBTITLE_BYTES: usize = 512;
 const MAX_QUERY_ID_BYTES: usize = 128;
 const MAX_ACTION_ARGUMENT_BYTES: usize = 8 * 1024;
+const OPENCODE_DB_PATH: &str = "~/.local/share/opencode/opencode.db";
+const OPENCODE_LEGACY_SESSION_DIR: &str = "~/.local/share/opencode/storage/session";
+const MAX_OPENCODE_SESSIONS: usize = 400;
+const OPENCODE_DB_BUSY_TIMEOUT_MS: u64 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Agent {
@@ -149,30 +154,7 @@ impl AgentSessionsPlugin {
 impl PipitPlugin for AgentSessionsPlugin {
     fn query(&mut self, req: QueryRequest) -> Vec<QueryItem> {
         let agent_filter = Agent::from_id(req.scope_id.as_str());
-        let tokens: Vec<String> = req
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        let limit = usize::from(req.limit.clamp(1, 50));
-        let mut ranked: Vec<_> = self
-            .sessions(agent_filter)
-            .into_iter()
-            .filter_map(|session| {
-                let score = session_search_score(&session, &tokens)?;
-                Some((score, session))
-            })
-            .collect();
-        ranked.sort_by(|(left_score, left), (right_score, right)| {
-            right_score
-                .cmp(left_score)
-                .then_with(|| right.updated_unix_ms.cmp(&left.updated_unix_ms))
-        });
-        ranked
-            .into_iter()
-            .take(limit)
-            .filter_map(|(_, session)| query_item(&session))
-            .collect()
+        query_items_for_sessions(self.sessions(agent_filter), &req.query, req.limit)
     }
 
     fn execute(&mut self, req: ActionRequest) -> ActionResponse {
@@ -217,6 +199,28 @@ impl PipitPlugin for AgentSessionsPlugin {
             ..ActionResponse::default()
         }
     }
+}
+
+fn query_items_for_sessions(sessions: Vec<Session>, query: &str, limit: u16) -> Vec<QueryItem> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let limit = usize::from(limit.clamp(1, 50));
+    let mut ranked: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|session| {
+            let score = session_search_score(&session, &tokens)?;
+            Some((score, session))
+        })
+        .collect();
+    ranked.sort_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right.updated_unix_ms.cmp(&left.updated_unix_ms))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .filter_map(|(_, session)| query_item(&session))
+        .collect()
 }
 
 fn query_item(session: &Session) -> Option<QueryItem> {
@@ -415,7 +419,13 @@ fn scan_claude() -> Vec<Session> {
 }
 
 fn scan_opencode() -> Vec<Session> {
-    let Ok(entries) = host::list_files("~/.local/share/opencode/storage/session", 5, 1000) else {
+    let legacy = scan_opencode_legacy_json();
+    let database = load_opencode_database_from_host();
+    merge_opencode_sessions(legacy, database)
+}
+
+fn scan_opencode_legacy_json() -> Vec<Session> {
+    let Ok(entries) = host::list_files(OPENCODE_LEGACY_SESSION_DIR, 5, 1000) else {
         return Vec::new();
     };
     let mut files: Vec<_> = entries
@@ -431,6 +441,157 @@ fn scan_opencode() -> Vec<Session> {
             parse_opencode_session(&bytes, &entry.path, entry.modified_unix_ms)
         })
         .collect()
+}
+
+fn load_opencode_database_from_host() -> Vec<Session> {
+    let available = host::path_service_available();
+    load_opencode_database_from_host_with(available, host::resolve_read_path)
+}
+
+fn load_opencode_database_from_host_with(
+    available: bool,
+    resolve: impl FnOnce(&str) -> Result<String, String>,
+) -> Vec<Session> {
+    if !available {
+        return Vec::new();
+    }
+    let Ok(path) = resolve(OPENCODE_DB_PATH) else {
+        return Vec::new();
+    };
+    load_opencode_database(Path::new(&path))
+}
+
+fn open_opencode_connection(path: &Path) -> Option<Connection> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    connection
+        .busy_timeout(Duration::from_millis(OPENCODE_DB_BUSY_TIMEOUT_MS))
+        .ok()?;
+    connection.execute_batch("PRAGMA query_only = ON;").ok()?;
+    Some(connection)
+}
+
+fn load_opencode_database(path: &Path) -> Vec<Session> {
+    let Some(connection) = open_opencode_connection(path) else {
+        return Vec::new();
+    };
+    let session_rows = query_opencode_table(&connection, "session");
+    let session_v2_rows = query_opencode_table(&connection, "session_v2");
+    merge_opencode_tables(session_rows, session_v2_rows)
+}
+
+fn query_opencode_table(connection: &Connection, table: &str) -> Vec<Session> {
+    let sql = match table {
+        "session" => {
+            "SELECT id, title, directory, time_updated FROM \"session\" \
+             ORDER BY time_updated DESC LIMIT 401"
+        }
+        "session_v2" => {
+            "SELECT id, title, directory, time_updated FROM \"session_v2\" \
+             ORDER BY time_updated DESC LIMIT 401"
+        }
+        _ => return Vec::new(),
+    };
+    let Ok(mut statement) = connection.prepare(sql) else {
+        return Vec::new();
+    };
+    let mut rows = match statement.query([]) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    let mut sessions = Vec::new();
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if let Some(session) = parse_opencode_database_row(row) {
+                    sessions.push(session);
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    sessions
+}
+
+fn parse_opencode_database_row(row: &rusqlite::Row<'_>) -> Option<Session> {
+    let id = match row.get_ref(0).ok()? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok()?,
+        _ => return None,
+    };
+    if id.trim().is_empty() {
+        return None;
+    }
+    let title = database_text_column(row, 1)?;
+    let working_directory = database_text_column(row, 2)?;
+    let updated_unix_ms = match row.get_ref(3).ok()? {
+        ValueRef::Integer(value) if value >= 0 => u64::try_from(value).ok()?,
+        _ => return None,
+    };
+    Some(build_session(
+        Agent::OpenCode,
+        id.to_owned(),
+        title,
+        working_directory,
+        updated_unix_ms,
+    ))
+}
+
+fn database_text_column(row: &rusqlite::Row<'_>, index: usize) -> Option<String> {
+    match row.get_ref(index).ok()? {
+        ValueRef::Text(bytes) => Some(std::str::from_utf8(bytes).ok()?.to_owned()),
+        ValueRef::Null => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn merge_opencode_tables(
+    session_rows: Vec<Session>,
+    session_v2_rows: Vec<Session>,
+) -> Vec<Session> {
+    let mut merged: HashMap<String, Session> = HashMap::new();
+    for session in session_rows {
+        match merged.get(&session.id) {
+            Some(existing) if session.updated_unix_ms <= existing.updated_unix_ms => {}
+            _ => {
+                merged.insert(session.id.clone(), session);
+            }
+        }
+    }
+    for session in session_v2_rows {
+        match merged.get(&session.id) {
+            Some(existing) if session.updated_unix_ms < existing.updated_unix_ms => {}
+            _ => {
+                merged.insert(session.id.clone(), session);
+            }
+        }
+    }
+    let mut sessions: Vec<_> = merged.into_values().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_unix_ms));
+    sessions
+}
+
+fn merge_opencode_sessions(legacy: Vec<Session>, database: Vec<Session>) -> Vec<Session> {
+    let mut merged: HashMap<String, Session> = HashMap::new();
+    for session in legacy {
+        match merged.get(&session.id) {
+            Some(existing) if session.updated_unix_ms <= existing.updated_unix_ms => {}
+            _ => {
+                merged.insert(session.id.clone(), session);
+            }
+        }
+    }
+    for session in database {
+        match merged.get(&session.id) {
+            Some(existing) if session.updated_unix_ms <= existing.updated_unix_ms => {}
+            _ => {
+                merged.insert(session.id.clone(), session);
+            }
+        }
+    }
+    let mut sessions: Vec<_> = merged.into_values().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_unix_ms));
+    sessions.truncate(MAX_OPENCODE_SESSIONS);
+    sessions
 }
 
 fn parse_codex_session(bytes: &[u8], path: &str, modified: u64) -> Option<Session> {
@@ -827,5 +988,520 @@ mod tests {
         assert_eq!(Agent::Codex.mode_setting(), "codex_mode");
         assert_eq!(Agent::Claude.mode_setting(), "claude_mode");
         assert_eq!(Agent::OpenCode.mode_setting(), "opencode_mode");
+    }
+
+    mod opencode_sqlite_tests {
+        use super::*;
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(1);
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "pipit-agent-sessions-{label}-{}-{}",
+                    std::process::id(),
+                    NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).expect("create temp directory");
+                Self { path }
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn create_session_table(conn: &Connection, table: &str) {
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"{table}\" (id TEXT, title TEXT, directory TEXT, time_updated INTEGER)"
+            ))
+            .expect("create session table");
+        }
+
+        fn insert_session_row(
+            conn: &Connection,
+            table: &str,
+            id: &str,
+            title: &str,
+            directory: &str,
+            updated: i64,
+        ) {
+            conn.execute(
+                &format!(
+                    "INSERT INTO \"{table}\" (id, title, directory, time_updated) \
+                     VALUES (?1, ?2, ?3, ?4)"
+                ),
+                rusqlite::params![id, title, directory, updated],
+            )
+            .expect("insert session row");
+        }
+
+        fn session(id: &str, title: &str, directory: &str, updated: u64) -> Session {
+            Session {
+                agent: Agent::OpenCode,
+                id: id.to_owned(),
+                title: title.to_owned(),
+                working_directory: directory.to_owned(),
+                updated_unix_ms: updated,
+            }
+        }
+
+        #[test]
+        fn reads_session_table_only() {
+            let dir = TempDir::new("session-only");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session");
+                insert_session_row(
+                    &conn,
+                    "session",
+                    "ses-session-only",
+                    "Session table only",
+                    "/work/session-table",
+                    1000,
+                );
+            }
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-session-only");
+            assert_eq!(sessions[0].title, "Session table only");
+            assert_eq!(sessions[0].working_directory, "/work/session-table");
+            assert_eq!(sessions[0].updated_unix_ms, 1000);
+        }
+
+        #[test]
+        fn reads_session_v2_table_only() {
+            let dir = TempDir::new("session-v2-only");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(
+                    &conn,
+                    "session_v2",
+                    "ses-v2-only",
+                    "Session v2 table only",
+                    "/work/v2",
+                    2000,
+                );
+            }
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-v2-only");
+            assert_eq!(sessions[0].title, "Session v2 table only");
+            assert_eq!(sessions[0].updated_unix_ms, 2000);
+        }
+
+        #[test]
+        fn merges_both_tables_by_id_with_newer_time_and_v2_tie_break() {
+            let dir = TempDir::new("merge-tables");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(&conn, "session", "shared-tie", "Old tie", "/old", 100);
+                insert_session_row(&conn, "session_v2", "shared-tie", "V2 tie", "/v2", 100);
+                insert_session_row(
+                    &conn,
+                    "session",
+                    "session-newer",
+                    "Session newer",
+                    "/s",
+                    500,
+                );
+                insert_session_row(&conn, "session_v2", "session-newer", "V2 older", "/v2", 400);
+                insert_session_row(&conn, "session_v2", "v2-newer", "V2 newer", "/v2", 700);
+                insert_session_row(&conn, "session", "v2-newer", "Session older", "/s", 600);
+            }
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 3);
+            assert_eq!(sessions[0].id, "v2-newer");
+            assert_eq!(sessions[0].title, "V2 newer");
+            assert_eq!(sessions[1].id, "session-newer");
+            assert_eq!(sessions[1].title, "Session newer");
+            assert_eq!(sessions[2].id, "shared-tie");
+            assert_eq!(sessions[2].title, "V2 tie");
+            assert_eq!(sessions[2].working_directory, "/v2");
+        }
+
+        #[test]
+        fn empty_titles_and_directories_use_existing_fallback_without_id_or_body_search() {
+            let dir = TempDir::new("empty-title");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(
+                    &conn,
+                    "session_v2",
+                    "ses-visible",
+                    "Refactor SQLite cache",
+                    "D:\\private-project",
+                    200,
+                );
+                insert_session_row(&conn, "session_v2", "ses-empty", "", "", 100);
+                conn.execute_batch(
+                    "CREATE TABLE session_message (session_id TEXT, data TEXT); \
+                     INSERT INTO session_message VALUES ('ses-visible', 'bodyonly secret');",
+                )
+                .expect("create message table");
+            }
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 2);
+            let visible = sessions
+                .iter()
+                .find(|session| session.id == "ses-visible")
+                .expect("visible session");
+            assert_eq!(visible.title, "Refactor SQLite cache");
+            let empty = sessions
+                .iter()
+                .find(|session| session.id == "ses-empty")
+                .expect("empty session");
+            assert_eq!(empty.title, "未命名会话");
+            assert_eq!(empty.working_directory, "");
+
+            assert_eq!(
+                query_items_for_sessions(sessions.clone(), "refactor", 10).len(),
+                1
+            );
+            assert!(query_items_for_sessions(sessions.clone(), "ses-visible", 10).is_empty());
+            assert!(query_items_for_sessions(sessions.clone(), "private-project", 10).is_empty());
+            assert!(query_items_for_sessions(sessions.clone(), "bodyonly", 10).is_empty());
+            assert!(query_items_for_sessions(sessions.clone(), "secret", 10).is_empty());
+            assert!(query_items_for_sessions(sessions.clone(), "ses-empty", 10).is_empty());
+            assert!(query_items_for_sessions(sessions, "empty", 10).is_empty());
+        }
+
+        #[test]
+        fn caps_database_rows_at_400_and_query_limit_at_50() {
+            let dir = TempDir::new("limits");
+            let path = dir.path().join("opencode.db");
+            {
+                let mut conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session_v2");
+                let tx = conn.transaction().expect("begin");
+                for index in 0..420i64 {
+                    tx.execute(
+                        "INSERT INTO \"session_v2\" (id, title, directory, time_updated) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![
+                            format!("ses-{index:03}"),
+                            format!("Needle session {index}"),
+                            format!("/work/{index}"),
+                            1000 + index
+                        ],
+                    )
+                    .expect("insert bulk row");
+                }
+                tx.commit().expect("commit");
+            }
+            let sessions = merge_opencode_sessions(Vec::new(), load_opencode_database(&path));
+            assert_eq!(sessions.len(), MAX_OPENCODE_SESSIONS);
+            assert_eq!(sessions[0].id, "ses-419");
+            assert_eq!(sessions[399].id, "ses-020");
+
+            assert_eq!(
+                query_items_for_sessions(sessions.clone(), "needle", 50).len(),
+                50
+            );
+            assert_eq!(
+                query_items_for_sessions(sessions.clone(), "needle", 100).len(),
+                50
+            );
+            assert_eq!(query_items_for_sessions(sessions, "needle", 7).len(), 7);
+        }
+
+        #[test]
+        fn wal_committed_rows_are_read_without_modifying_or_checkpointing_db() {
+            let dir = TempDir::new("wal");
+            let path = dir.path().join("opencode.db");
+            let writer = Connection::open(&path).expect("create db");
+            let mode: String = writer
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .expect("enable wal");
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            create_session_table(&writer, "session_v2");
+            insert_session_row(
+                &writer,
+                "session_v2",
+                "ses-wal",
+                "Committed WAL session",
+                "/work/wal",
+                500,
+            );
+            let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+            assert!(wal_path.is_file(), "WAL sidecar should exist");
+            let db_before = fs::read(&path).expect("read db before");
+            let wal_before = fs::read(&wal_path).expect("read wal before");
+            assert!(!wal_before.is_empty(), "WAL should hold committed row");
+
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-wal");
+            assert_eq!(sessions[0].title, "Committed WAL session");
+
+            assert_eq!(fs::read(&path).expect("read db after"), db_before);
+            assert_eq!(fs::read(&wal_path).expect("read wal after"), wal_before);
+            assert!(wal_path.is_file(), "read must not checkpoint WAL away");
+            drop(writer);
+        }
+
+        #[test]
+        fn connection_is_read_only_and_query_only_and_leaves_db_bytes_unchanged() {
+            let dir = TempDir::new("readonly");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(&conn, "session_v2", "ses-1", "Read only", "/work", 10);
+            }
+            let before = fs::read(&path).expect("read before");
+            let conn = open_opencode_connection(&path).expect("read-only connection");
+            let query_only: i64 = conn
+                .query_row("PRAGMA query_only", [], |row| row.get(0))
+                .expect("query_only pragma");
+            assert_eq!(query_only, 1);
+            assert!(
+                conn.execute_batch("CREATE TABLE forbidden (x TEXT)")
+                    .is_err()
+            );
+            assert!(
+                conn.execute_batch("UPDATE session_v2 SET title = 'changed'")
+                    .is_err()
+            );
+            assert!(conn.execute_batch("DELETE FROM session_v2").is_err());
+            drop(conn);
+            assert_eq!(fs::read(&path).expect("read after"), before);
+
+            let sessions = load_opencode_database(&path);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(fs::read(&path).expect("read after load"), before);
+        }
+
+        #[test]
+        fn degrades_on_missing_tables_columns_and_abnormal_types() {
+            let dir = TempDir::new("degrade");
+            let missing_tables = dir.path().join("missing-tables.db");
+            {
+                let conn = Connection::open(&missing_tables).expect("create db");
+                conn.execute_batch("CREATE TABLE unrelated (name TEXT)")
+                    .expect("unrelated table");
+            }
+            assert!(load_opencode_database(&missing_tables).is_empty());
+
+            let missing_column = dir.path().join("missing-column.db");
+            {
+                let conn = Connection::open(&missing_column).expect("create db");
+                conn.execute_batch(
+                    "CREATE TABLE session (id TEXT, title TEXT, time_updated INTEGER); \
+                     CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, time_updated INTEGER);",
+                )
+                .expect("create partial schema");
+                insert_session_row(
+                    &conn,
+                    "session_v2",
+                    "ses-v2-ok",
+                    "V2 still readable",
+                    "/work",
+                    20,
+                );
+            }
+            let sessions = load_opencode_database(&missing_column);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-v2-ok");
+
+            let bad_types = dir.path().join("bad-types.db");
+            {
+                let conn = Connection::open(&bad_types).expect("create db");
+                conn.execute_batch(
+                    "CREATE TABLE session_v2 (id, title, directory, time_updated); \
+                     INSERT INTO session_v2 (id, title, directory, time_updated) VALUES \
+                     (7, 'Numeric id', '/work', 10), \
+                     ('ses-bad-title', 42, '/work', 20), \
+                     ('ses-bad-dir', 'Title', x'00', 30), \
+                     ('ses-bad-time', 'Title', '/work', 'oops'), \
+                     ('ses-good', 'Good session', '/work', 40), \
+                     ('ses-null-title', NULL, '/work', 50), \
+                     ('ses-null-dir', 'Null directory', NULL, 60);",
+                )
+                .expect("insert abnormal rows");
+            }
+            let sessions = load_opencode_database(&bad_types);
+            let ids: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+            assert_eq!(ids, ["ses-null-dir", "ses-null-title", "ses-good"]);
+            assert_eq!(sessions[0].working_directory, "");
+            assert_eq!(sessions[1].title, "未命名会话");
+        }
+
+        #[test]
+        fn degrades_on_corrupt_truncated_and_locked_databases() {
+            let dir = TempDir::new("corrupt");
+            let corrupt = dir.path().join("corrupt.db");
+            fs::write(&corrupt, b"not a sqlite database").expect("write corrupt");
+            assert!(load_opencode_database(&corrupt).is_empty());
+
+            let valid = dir.path().join("valid.db");
+            {
+                let conn = Connection::open(&valid).expect("create valid db");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(&conn, "session_v2", "ses-1", "Title", "/work", 10);
+            }
+            let valid_bytes = fs::read(&valid).expect("read valid bytes");
+            let truncated = dir.path().join("truncated.db");
+            fs::write(&truncated, &valid_bytes[..32.min(valid_bytes.len())])
+                .expect("write truncated");
+            assert!(load_opencode_database(&truncated).is_empty());
+
+            let locked = dir.path().join("locked.db");
+            let writer = Connection::open(&locked).expect("create locked db");
+            create_session_table(&writer, "session");
+            insert_session_row(&writer, "session", "ses-locked", "Locked", "/work", 10);
+            writer.execute_batch("BEGIN EXCLUSIVE").expect("lock db");
+            let started = Instant::now();
+            let sessions = load_opencode_database(&locked);
+            let elapsed = started.elapsed();
+            let _ = writer.execute_batch("ROLLBACK");
+            assert!(sessions.is_empty());
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "locked database must not block: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn legacy_json_and_database_merge_by_id_and_newer_wins() {
+            let legacy = vec![
+                session("shared", "Legacy title", "/legacy", 100),
+                session("legacy-only", "Legacy only", "/legacy", 200),
+            ];
+            let database = vec![
+                session("shared", "DB same time", "/db", 100),
+                session("db-only", "DB only", "/db", 300),
+            ];
+            let merged = merge_opencode_sessions(legacy.clone(), database);
+            let by_id: HashMap<_, _> = merged
+                .iter()
+                .map(|session| (session.id.as_str(), session))
+                .collect();
+            assert_eq!(by_id.len(), 3);
+            assert_eq!(by_id["shared"].title, "Legacy title");
+            assert_eq!(by_id["legacy-only"].title, "Legacy only");
+            assert_eq!(by_id["db-only"].title, "DB only");
+
+            let newer =
+                merge_opencode_sessions(legacy, vec![session("shared", "DB newer", "/db", 101)]);
+            assert_eq!(newer.len(), 2);
+            let shared = newer
+                .iter()
+                .find(|session| session.id == "shared")
+                .expect("shared session");
+            assert_eq!(shared.title, "DB newer");
+            assert_eq!(shared.working_directory, "/db");
+            assert_eq!(shared.updated_unix_ms, 101);
+
+            let parsed = parse_opencode_session(
+                br#"{"id":"json-1","title":"Legacy JSON session","directory":"/legacy","time":{"updated":50}}"#,
+                "fixture.json",
+                1,
+            )
+            .expect("parse legacy JSON");
+            assert_eq!(parsed.id, "json-1");
+            assert_eq!(parsed.title, "Legacy JSON session");
+        }
+
+        #[test]
+        fn old_host_path_service_absence_falls_back_to_legacy_json() {
+            let legacy = vec![session("legacy", "Legacy result", "/legacy", 10)];
+            let database = load_opencode_database_from_host_with(false, |_| {
+                panic!("resolve_read_path must not be called when service is unavailable")
+            });
+            assert!(database.is_empty());
+            let merged = merge_opencode_sessions(legacy.clone(), database);
+            assert_eq!(merged, legacy);
+
+            let unavailable = load_opencode_database_from_host_with(true, |path| {
+                assert_eq!(path, OPENCODE_DB_PATH);
+                Err("path service unavailable".to_owned())
+            });
+            assert!(unavailable.is_empty());
+        }
+
+        #[test]
+        fn host_path_service_resolves_fixed_opencode_db_candidate() {
+            let dir = TempDir::new("host-resolve");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session_v2");
+                insert_session_row(
+                    &conn,
+                    "session_v2",
+                    "ses-host",
+                    "Host resolved session",
+                    "/work",
+                    42,
+                );
+            }
+            let sessions = load_opencode_database_from_host_with(true, |requested| {
+                assert_eq!(requested, "~/.local/share/opencode/opencode.db");
+                Ok(path.to_string_lossy().into_owned())
+            });
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-host");
+        }
+
+        #[test]
+        fn manifest_authorizes_only_exact_opencode_db_and_legacy_session_root() {
+            let manifest = include_str!("../manifest.pipit");
+            let permissions_line = manifest
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with("filesystem_read ="))
+                .expect("filesystem_read permission line");
+            let roots: Vec<&str> = permissions_line
+                .split_once('=')
+                .expect("permission assignment")
+                .1
+                .split(',')
+                .map(str::trim)
+                .collect();
+            assert!(roots.contains(&"~/.local/share/opencode/opencode.db"));
+            assert!(roots.contains(&"~/.local/share/opencode/storage/session"));
+            let opencode_roots: Vec<_> = roots
+                .iter()
+                .copied()
+                .filter(|root| root.contains("opencode"))
+                .collect();
+            assert_eq!(
+                opencode_roots,
+                [
+                    "~/.local/share/opencode/storage/session",
+                    "~/.local/share/opencode/opencode.db"
+                ]
+            );
+            assert!(!roots.iter().any(|root| root.contains("auth.json")));
+            assert!(!roots.iter().any(|root| {
+                root.ends_with("/opencode") || root.trim_end_matches('/').ends_with("/opencode")
+            }));
+            assert!(!manifest.contains("auth.json"));
+        }
     }
 }

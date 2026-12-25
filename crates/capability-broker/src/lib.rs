@@ -39,6 +39,7 @@ pub const MAX_FILE_LIST_DEPTH: u8 = 8;
 pub const MAX_FILE_LIST_SCANS: usize = 2000;
 pub const MAX_PROCESS_ARGS: usize = 32;
 pub const MAX_PROCESS_ARG_BYTES: usize = 2048;
+pub const HOST_PATH_SERVICE_SETTING: &str = "pipit.host.path_service";
 
 pub trait HttpTransport {
     fn send(
@@ -149,6 +150,9 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
     pub fn handle_call(&mut self, call: HostCapabilityCall) -> HostCapabilityResult {
         match call {
             HostCapabilityCall::GetSetting { key } => {
+                if key == HOST_PATH_SERVICE_SETTING {
+                    return HostCapabilityResult::OkValue(Some("1".to_owned()));
+                }
                 HostCapabilityResult::OkValue(self.settings.get(&key).cloned())
             }
             HostCapabilityCall::StorageGet { key } => {
@@ -452,15 +456,36 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                     Err(err) => HostCapabilityResult::Failed(err),
                 }
             }
+            HostCapabilityCall::ResolveReadPath { path } => {
+                if self.permissions.filesystem_read.is_empty() {
+                    return HostCapabilityResult::Denied(
+                        "plugin has no `filesystem_read` roots".to_owned(),
+                    );
+                }
+                match self.authorized_read_path(&path) {
+                    Ok(path) => {
+                        HostCapabilityResult::ResolvedPath(path.to_string_lossy().into_owned())
+                    }
+                    Err(reason) => HostCapabilityResult::Denied(reason),
+                }
+            }
         }
     }
 
     fn authorized_read_path(&self, raw: &str) -> Result<PathBuf, String> {
-        let target = expand_home(raw)?;
+        self.authorized_read_path_with_home(raw, home_directory().as_deref())
+    }
+
+    fn authorized_read_path_with_home(
+        &self,
+        raw: &str,
+        home: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let target = expand_home_with(raw, home)?;
         let target = fs::canonicalize(&target)
             .map_err(|_| format!("path does not exist or is inaccessible: `{raw}`"))?;
         for root in &self.permissions.filesystem_read {
-            let Ok(root) = expand_home(root) else {
+            let Ok(root) = expand_home_with(root, home) else {
                 continue;
             };
             let Ok(root) = fs::canonicalize(root) else {
@@ -481,15 +506,20 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
 }
 
 fn expand_home(raw: &str) -> Result<PathBuf, String> {
+    let home = home_directory();
+    expand_home_with(raw, home.as_deref())
+}
+
+fn expand_home_with(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > 1024 || raw.contains('\0') {
         return Err("invalid path".to_owned());
     }
     let expanded = if raw == "~" {
-        home_directory().ok_or_else(|| "home directory is unavailable".to_owned())?
+        home.ok_or_else(|| "home directory is unavailable".to_owned())?
+            .to_path_buf()
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        home_directory()
-            .ok_or_else(|| "home directory is unavailable".to_owned())?
+        home.ok_or_else(|| "home directory is unavailable".to_owned())?
             .join(rest)
     } else {
         PathBuf::from(raw)
@@ -955,6 +985,18 @@ mod tests {
             broker.handle_call(HostCapabilityCall::GetSetting { key: "env".into() }),
             HostCapabilityResult::OkValue(Some("prod".into()))
         );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::GetSetting {
+                key: HOST_PATH_SERVICE_SETTING.into(),
+            }),
+            HostCapabilityResult::OkValue(Some("1".into()))
+        );
+        assert!(matches!(
+            broker.handle_call(HostCapabilityCall::ResolveReadPath {
+                path: "~/.local/share/opencode/opencode.db".into(),
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
         assert!(matches!(
             broker.handle_call(HostCapabilityCall::StorageSet {
                 key: "k".into(),
@@ -1124,6 +1166,169 @@ mod tests {
             max_entries: 20,
         });
         assert!(matches!(too_deep, HostCapabilityResult::Failed(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_read_path_authorizes_exact_files_and_canonical_containment() {
+        assert_eq!(HOST_PATH_SERVICE_SETTING, "pipit.host.path_service");
+        let dir = temp_dir("resolve-path");
+        let allowed = dir.join("allowed");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let db = allowed.join("opencode.db");
+        let sibling = allowed.join("opencode.db2");
+        let auth = allowed.join("auth.json");
+        let outside_db = outside.join("opencode.db");
+        fs::write(&db, b"sqlite-fixture").unwrap();
+        fs::write(&sibling, b"sibling").unwrap();
+        fs::write(&auth, b"secret-auth").unwrap();
+        fs::write(&outside_db, b"outside").unwrap();
+        let canonical_db = fs::canonicalize(&db).unwrap();
+
+        let mut broker = CapabilityBroker::new(
+            "com.test.resolve".into(),
+            PluginPermissions {
+                filesystem_read: vec![db.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::ResolveReadPath {
+                path: db.to_string_lossy().into_owned(),
+            }),
+            HostCapabilityResult::ResolvedPath(canonical_db.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::GetSetting {
+                key: HOST_PATH_SERVICE_SETTING.into(),
+            }),
+            HostCapabilityResult::OkValue(Some("1".into()))
+        );
+        let escape_path = allowed
+            .join("..")
+            .join("outside")
+            .join("opencode.db")
+            .to_string_lossy()
+            .into_owned();
+        for denied in [
+            auth.to_string_lossy().into_owned(),
+            sibling.to_string_lossy().into_owned(),
+            outside_db.to_string_lossy().into_owned(),
+            escape_path,
+            allowed.join("missing.db").to_string_lossy().into_owned(),
+            "relative/opencode.db".into(),
+        ] {
+            assert!(
+                matches!(
+                    broker.handle_call(HostCapabilityCall::ResolveReadPath {
+                        path: denied.clone()
+                    }),
+                    HostCapabilityResult::Denied(_)
+                ),
+                "path must be denied: {denied}"
+            );
+        }
+
+        let mut dir_broker = CapabilityBroker::new(
+            "com.test.resolve-dir".into(),
+            PluginPermissions {
+                filesystem_read: vec![allowed.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+        assert_eq!(
+            dir_broker.handle_call(HostCapabilityCall::ResolveReadPath {
+                path: db.to_string_lossy().into_owned(),
+            }),
+            HostCapabilityResult::ResolvedPath(canonical_db.to_string_lossy().into_owned())
+        );
+        assert!(matches!(
+            dir_broker.handle_call(HostCapabilityCall::ResolveReadPath {
+                path: allowed
+                    .join("..")
+                    .join("outside")
+                    .join("opencode.db")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
+            HostCapabilityResult::Denied(_)
+        ));
+
+        let home = home_directory().expect("home directory");
+        assert_eq!(expand_home("~"), Ok(home.clone()));
+        assert_eq!(
+            expand_home("~/.local/share/opencode/opencode.db"),
+            Ok(home.join(".local/share/opencode/opencode.db"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            expand_home("~\\.local\\share\\opencode\\opencode.db"),
+            Ok(home.join(".local/share/opencode/opencode.db"))
+        );
+        assert!(expand_home("relative/path").is_err());
+        assert!(expand_home("~/../escape").is_ok());
+
+        let fixture_home = allowed.join("home");
+        let fixture_db = fixture_home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db");
+        let fixture_auth = fixture_db.with_file_name("auth.json");
+        fs::create_dir_all(fixture_db.parent().unwrap()).unwrap();
+        fs::write(&fixture_db, b"db").unwrap();
+        fs::write(&fixture_auth, b"auth").unwrap();
+        let tilde_broker = CapabilityBroker::new(
+            "com.test.resolve-tilde".into(),
+            PluginPermissions {
+                filesystem_read: vec!["~/.local/share/opencode/opencode.db".into()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            dir.clone(),
+            MockHttp,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        );
+        let canonical_fixture_db = fs::canonicalize(&fixture_db).unwrap();
+        assert_eq!(
+            tilde_broker
+                .authorized_read_path_with_home(
+                    "~/.local/share/opencode/opencode.db",
+                    Some(&fixture_home),
+                )
+                .unwrap(),
+            canonical_fixture_db
+        );
+        assert!(
+            tilde_broker
+                .authorized_read_path_with_home(
+                    "~/.local/share/opencode/auth.json",
+                    Some(&fixture_home),
+                )
+                .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

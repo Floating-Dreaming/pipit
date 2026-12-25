@@ -11,7 +11,7 @@ host_api = ^1
 
 [permissions]
 storage = true
-filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/.local/share/opencode/storage/session
+filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/.local/share/opencode/storage/session, ~/.local/share/opencode/opencode.db
 process_spawn = codex, claude, opencode, code, cursor, wt
 
 [setting.codex_mode]

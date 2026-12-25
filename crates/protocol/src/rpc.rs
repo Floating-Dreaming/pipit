@@ -204,6 +204,9 @@ pub enum HostCapabilityCall {
         action: SystemActionKind,
         parameter: Option<String>,
     },
+    ResolveReadPath {
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +215,7 @@ pub enum HostCapabilityResult {
     HttpResponse { status: u16, body: Vec<u8> },
     FileList(Vec<FileEntryInfo>),
     FileBytes(Vec<u8>),
+    ResolvedPath(String),
     WindowList(Vec<WindowControlInfo>),
     ProcessList(Vec<ProcessControlInfo>),
     OkUnit,
@@ -619,6 +623,10 @@ impl WorkerRequest {
                         e.u8(7);
                         e.bytes(bytes);
                     }
+                    HostCapabilityResult::ResolvedPath(path) => {
+                        e.u8(10);
+                        e.str(path);
+                    }
                     HostCapabilityResult::WindowList(windows) => {
                         e.u8(8);
                         e.u16(windows.len().min(500) as u16);
@@ -732,6 +740,7 @@ impl WorkerRequest {
                         HostCapabilityResult::FileList(entries)
                     }
                     7 => HostCapabilityResult::FileBytes(d.bytes(256 * 1024)?),
+                    10 => HostCapabilityResult::ResolvedPath(d.str(1024)?),
                     8 => {
                         let count = usize::from(d.u16()?);
                         if count > 500 {
@@ -904,6 +913,10 @@ impl WorkerResponse {
                         e.u8(system_action_tag(*action));
                         e.opt_str(parameter);
                     }
+                    HostCapabilityCall::ResolveReadPath { path } => {
+                        e.u8(16);
+                        e.str(path);
+                    }
                 }
             }
             Self::Error {
@@ -1034,6 +1047,7 @@ impl WorkerResponse {
                             parameter: d.opt_str(1024)?,
                         }
                     }
+                    16 => HostCapabilityCall::ResolveReadPath { path: d.str(1024)? },
                     other => return Err(format!("unknown HostCapabilityCall tag: {other}")),
                 };
                 Self::HostCall { call_id, call }
@@ -1123,6 +1137,12 @@ mod tests {
             WorkerRequest::HostResult {
                 call_id: 9,
                 result: HostCapabilityResult::FileBytes(b"hello".to_vec()),
+            },
+            WorkerRequest::HostResult {
+                call_id: 12,
+                result: HostCapabilityResult::ResolvedPath(
+                    "C:\\Users\\fixture\\.local\\share\\opencode\\opencode.db".into(),
+                ),
             },
             WorkerRequest::HostResult {
                 call_id: 10,
@@ -1234,6 +1254,12 @@ mod tests {
                 call: HostCapabilityCall::SystemAction {
                     action: SystemActionKind::Settings,
                     parameter: Some("ms-settings:display".into()),
+                },
+            },
+            WorkerResponse::HostCall {
+                call_id: 16,
+                call: HostCapabilityCall::ResolveReadPath {
+                    path: "~/.local/share/opencode/opencode.db".into(),
                 },
             },
             WorkerResponse::Error {

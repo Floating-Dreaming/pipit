@@ -182,6 +182,10 @@ pub mod native;
 pub mod host {
     use super::wire::{Reader, push_bytes, push_str};
 
+    /// Reserved setting key used to probe whether the host exposes the
+    /// canonical read-path service. Old hosts return `Ok(None)` harmlessly.
+    pub const HOST_PATH_SERVICE_SETTING: &str = "pipit.host.path_service";
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FileEntry {
         pub path: String,
@@ -404,6 +408,36 @@ pub mod host {
             4 | 5 => Err(reader
                 .str()
                 .unwrap_or_else(|| "file read failed".to_owned())),
+            _ => Err("unexpected host response".to_owned()),
+        }
+    }
+
+    /// Returns true only when the host advertises the canonical read-path
+    /// service. Older hosts answer the reserved probe key with `Ok(None)`.
+    pub fn path_service_available() -> bool {
+        matches!(
+            get_setting(HOST_PATH_SERVICE_SETTING),
+            Ok(Some(version)) if version == "1"
+        )
+    }
+
+    /// Resolves a path already covered by this plugin's `filesystem_read`
+    /// permission into a canonical host path.
+    pub fn resolve_read_path(path: &str) -> Result<String, String> {
+        if path.is_empty() || path.len() > 1024 {
+            return Err("invalid read path".to_owned());
+        }
+        let mut req = vec![16];
+        push_str(&mut req, path);
+        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+        let mut reader = Reader::new(&data);
+        match reader.u8().ok_or_else(|| "truncated response".to_owned())? {
+            10 => reader
+                .str()
+                .ok_or_else(|| "invalid resolved path response".to_owned()),
+            4 | 5 => Err(reader
+                .str()
+                .unwrap_or_else(|| "path resolution failed".to_owned())),
             _ => Err("unexpected host response".to_owned()),
         }
     }
@@ -654,5 +688,12 @@ mod tests {
         let e = wire::decode_action_request(&ebuf).expect("decode execute");
         assert_eq!(e.command_id, "ping");
         assert_eq!(e.argument, "arg");
+    }
+
+    #[test]
+    fn path_service_input_guards_do_not_need_a_host() {
+        assert_eq!(host::HOST_PATH_SERVICE_SETTING, "pipit.host.path_service");
+        assert!(host::resolve_read_path("").is_err());
+        assert!(host::resolve_read_path(&"a".repeat(1025)).is_err());
     }
 }
