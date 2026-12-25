@@ -1,17 +1,21 @@
 //! On-demand project discovery from IDE-owned recent-project state.
 
 use std::cmp::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::ProjectHost;
 use crate::providers::{
     IdeProvider, JetBrainsConfigPrefix, compare_jetbrains_versions, jetbrains_config_match,
     providers,
 };
+use crate::vscdb::{self, DbReadOutcome};
 
 pub(crate) const MAX_PROJECTS: usize = 400;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_JETBRAINS_XML_FILES: usize = 32;
 const MAX_JETBRAINS_XML_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_VSCODE_DB_ENTRIES: usize = 500;
+const VSCODE_DB_SCAN_BUDGET: Duration = Duration::from_millis(150);
 
 const VSCODE_STORAGE_ROOTS: &[&str] = &["~/AppData/Roaming", "~/Library/Application Support"];
 
@@ -27,6 +31,7 @@ pub(crate) struct Project {
     pub path: String,
     pub source: String,
     pub active_rank: u8,
+    pub recent_order: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +45,16 @@ pub(crate) struct ScanDiagnostics {
     pub parsed_paths: usize,
     pub rejected_paths: usize,
     pub projects: usize,
+    pub db_missing: usize,
+    pub db_denied: usize,
+    pub db_no_key: usize,
+    pub db_ok: usize,
+    pub db_locked: usize,
+    pub db_timeout: usize,
+    pub db_corrupt: usize,
+    pub db_oversize: usize,
+    pub db_invalid: usize,
+    pub db_budget: usize,
 }
 
 impl ScanDiagnostics {
@@ -71,7 +86,9 @@ impl ScanDiagnostics {
     pub(crate) fn summary(&self) -> String {
         format!(
             "candidate_files={} candidates_missing={} permission_denied={} read_errors={} \
-             unrecognized_format={} parsed_zero={} parsed_paths={} rejected_paths={} projects={}",
+             unrecognized_format={} parsed_zero={} parsed_paths={} rejected_paths={} projects={} \
+             db_missing={} db_denied={} db_no_key={} db_ok={} db_locked={} db_timeout={} \
+             db_corrupt={} db_oversize={} db_invalid={} db_budget={}",
             self.candidate_files,
             self.candidates_missing,
             self.permission_denied,
@@ -80,7 +97,17 @@ impl ScanDiagnostics {
             self.parsed_zero,
             self.parsed_paths,
             self.rejected_paths,
-            self.projects
+            self.projects,
+            self.db_missing,
+            self.db_denied,
+            self.db_no_key,
+            self.db_ok,
+            self.db_locked,
+            self.db_timeout,
+            self.db_corrupt,
+            self.db_oversize,
+            self.db_invalid,
+            self.db_budget
         )
     }
 }
@@ -130,21 +157,62 @@ pub(crate) fn scan_projects_with_home(host: &impl ProjectHost, home: Option<&str
     scan_projects_with_home_and_diagnostics(host, home).0
 }
 
+struct DbScanBudget {
+    deadline: Instant,
+}
+
+impl DbScanBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbCandidateOutcome {
+    Authoritative,
+    NoKeyOrMissing,
+    Unavailable,
+}
+
 fn scan_vscode(
     host: &impl ProjectHost,
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
+    let budget = DbScanBudget::new(VSCODE_DB_SCAN_BUDGET);
+    scan_vscode_with_budget(host, projects, diagnostics, &budget);
+}
+
+fn scan_vscode_with_budget(
+    host: &impl ProjectHost,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+    budget: &DbScanBudget,
+) {
     for provider in providers().filter(|provider| provider.is_vscode()) {
+        let db_authoritative =
+            scan_vscode_database_history(host, provider, projects, diagnostics, budget);
+        let include_legacy_history = !db_authoritative;
         for root in VSCODE_STORAGE_ROOTS {
             for directory in provider.vscode_storage_dirs {
                 let path = format!("{root}/{directory}/User/globalStorage/storage.json");
                 match host.read_file(&path) {
                     Ok(bytes) => {
                         ScanDiagnostics::inc(&mut diagnostics.candidate_files);
-                        parse_vscode_storage_with_diagnostics(
+                        parse_vscode_storage_contents(
                             &bytes,
                             provider,
+                            include_legacy_history,
                             projects,
                             diagnostics,
                         );
@@ -152,6 +220,140 @@ fn scan_vscode(
                     Err(error) => diagnostics.record_read_error(&error),
                 }
             }
+        }
+    }
+}
+
+fn vscode_shared_state_path(provider: &IdeProvider) -> Option<String> {
+    let directory = match provider.id {
+        "vscode" => ".vscode-shared",
+        "vscode-insiders" => ".vscode-insiders-shared",
+        "vscodium" => ".vscode-oss-shared",
+        _ => return None,
+    };
+    Some(format!("~/{directory}/sharedStorage/state.vscdb"))
+}
+
+fn vscode_global_state_paths(provider: &IdeProvider) -> Vec<String> {
+    let mut paths = Vec::new();
+    for root in VSCODE_STORAGE_ROOTS {
+        for directory in provider.vscode_storage_dirs {
+            paths.push(format!("{root}/{directory}/User/globalStorage/state.vscdb"));
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+fn vscode_database_candidates(provider: &IdeProvider) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(shared) = vscode_shared_state_path(provider) {
+        candidates.push(shared);
+    }
+    candidates.extend(vscode_global_state_paths(provider));
+    candidates
+}
+
+fn scan_vscode_database_history(
+    host: &impl ProjectHost,
+    provider: &'static IdeProvider,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+    budget: &DbScanBudget,
+) -> bool {
+    if !host.path_service_available() {
+        return false;
+    }
+    if let Some(shared) = vscode_shared_state_path(provider) {
+        match scan_vscode_database_candidate(host, provider, &shared, projects, diagnostics, budget)
+        {
+            DbCandidateOutcome::Authoritative => return true,
+            DbCandidateOutcome::Unavailable => return false,
+            DbCandidateOutcome::NoKeyOrMissing => {}
+        }
+    }
+    for global in vscode_global_state_paths(provider) {
+        match scan_vscode_database_candidate(host, provider, &global, projects, diagnostics, budget)
+        {
+            DbCandidateOutcome::Authoritative => return true,
+            DbCandidateOutcome::Unavailable => return false,
+            DbCandidateOutcome::NoKeyOrMissing => {}
+        }
+    }
+    false
+}
+
+fn scan_vscode_database_candidate(
+    host: &impl ProjectHost,
+    provider: &'static IdeProvider,
+    candidate: &str,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+    budget: &DbScanBudget,
+) -> DbCandidateOutcome {
+    if budget.expired() {
+        ScanDiagnostics::inc(&mut diagnostics.db_budget);
+        return DbCandidateOutcome::Unavailable;
+    }
+    let resolved = match host.resolve_read_path(candidate) {
+        Ok(path) => path,
+        Err(error) => {
+            let lower = error.to_ascii_lowercase();
+            if lower.contains("does not exist")
+                || lower.contains("not found")
+                || lower.contains("inaccessible")
+            {
+                ScanDiagnostics::inc(&mut diagnostics.db_missing);
+                return DbCandidateOutcome::NoKeyOrMissing;
+            }
+            ScanDiagnostics::inc(&mut diagnostics.db_denied);
+            return DbCandidateOutcome::Unavailable;
+        }
+    };
+    match vscdb::read_recent_paths_value(std::path::Path::new(&resolved), budget.deadline()) {
+        DbReadOutcome::Valid(value) => {
+            match parse_vscode_database_value(&value, provider, projects, diagnostics) {
+                Ok(()) => {
+                    ScanDiagnostics::inc(&mut diagnostics.db_ok);
+                    DbCandidateOutcome::Authoritative
+                }
+                Err(()) => {
+                    ScanDiagnostics::inc(&mut diagnostics.db_invalid);
+                    DbCandidateOutcome::Unavailable
+                }
+            }
+        }
+        DbReadOutcome::MissingKey => {
+            ScanDiagnostics::inc(&mut diagnostics.db_no_key);
+            DbCandidateOutcome::NoKeyOrMissing
+        }
+        DbReadOutcome::MissingFile => {
+            ScanDiagnostics::inc(&mut diagnostics.db_missing);
+            DbCandidateOutcome::NoKeyOrMissing
+        }
+        DbReadOutcome::TooLarge => {
+            ScanDiagnostics::inc(&mut diagnostics.db_oversize);
+            DbCandidateOutcome::Unavailable
+        }
+        DbReadOutcome::InvalidValue => {
+            ScanDiagnostics::inc(&mut diagnostics.db_invalid);
+            DbCandidateOutcome::Unavailable
+        }
+        DbReadOutcome::Locked => {
+            ScanDiagnostics::inc(&mut diagnostics.db_locked);
+            DbCandidateOutcome::Unavailable
+        }
+        DbReadOutcome::TimedOut => {
+            ScanDiagnostics::inc(&mut diagnostics.db_timeout);
+            DbCandidateOutcome::Unavailable
+        }
+        DbReadOutcome::BudgetExhausted => {
+            ScanDiagnostics::inc(&mut diagnostics.db_budget);
+            DbCandidateOutcome::Unavailable
+        }
+        DbReadOutcome::Corrupt => {
+            ScanDiagnostics::inc(&mut diagnostics.db_corrupt);
+            DbCandidateOutcome::Unavailable
         }
     }
 }
@@ -366,12 +568,13 @@ fn jetbrains_config_for_path(
 #[cfg(test)]
 fn parse_vscode_storage(bytes: &[u8], provider: &'static IdeProvider, projects: &mut ProjectMap) {
     let mut diagnostics = ScanDiagnostics::default();
-    parse_vscode_storage_with_diagnostics(bytes, provider, projects, &mut diagnostics);
+    parse_vscode_storage_contents(bytes, provider, true, projects, &mut diagnostics);
 }
 
-fn parse_vscode_storage_with_diagnostics(
+fn parse_vscode_storage_contents(
     bytes: &[u8],
     provider: &'static IdeProvider,
+    include_legacy_history: bool,
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
@@ -386,7 +589,7 @@ fn parse_vscode_storage_with_diagnostics(
         && !window.is_null()
     {
         recognized = true;
-        collect_vscode_window(window, provider, 2, projects, diagnostics);
+        collect_vscode_window(window, provider, 2, None, projects, diagnostics);
     }
     if let Some(windows) = value
         .pointer("/windowsState/openedWindows")
@@ -394,7 +597,7 @@ fn parse_vscode_storage_with_diagnostics(
     {
         recognized = true;
         for window in windows {
-            collect_vscode_window(window, provider, 1, projects, diagnostics);
+            collect_vscode_window(window, provider, 1, None, projects, diagnostics);
         }
     }
     if let Some(workspaces) = value
@@ -403,19 +606,19 @@ fn parse_vscode_storage_with_diagnostics(
     {
         recognized = true;
         for uri in workspaces.keys() {
-            insert_vscode_uri(uri, provider, 1, projects, diagnostics);
+            insert_vscode_uri(uri, provider, 1, None, projects, diagnostics);
         }
     }
     if let Some(backups) = value.pointer("/backupWorkspaces") {
         recognized = true;
         if backups.is_array() {
-            collect_vscode_collection(backups, provider, projects, diagnostics);
+            collect_vscode_collection(backups, provider, false, projects, diagnostics);
         } else {
             if let Some(workspaces) = backups.get("workspaces") {
-                collect_vscode_collection(workspaces, provider, projects, diagnostics);
+                collect_vscode_collection(workspaces, provider, false, projects, diagnostics);
             }
             if let Some(folders) = backups.get("folders") {
-                collect_vscode_collection(folders, provider, projects, diagnostics);
+                collect_vscode_collection(folders, provider, false, projects, diagnostics);
             }
         }
     }
@@ -424,13 +627,24 @@ fn parse_vscode_storage_with_diagnostics(
         .and_then(serde_json::Value::as_array)
     {
         recognized = true;
-        for entry in entries {
-            collect_vscode_window(entry, provider, 1, projects, diagnostics);
+        if include_legacy_history {
+            for (index, entry) in entries.iter().enumerate() {
+                collect_vscode_window(
+                    entry,
+                    provider,
+                    1,
+                    Some(index as u16),
+                    projects,
+                    diagnostics,
+                );
+            }
         }
     }
     if let Some(legacy_workspaces) = value.pointer("/openedPathsList/workspaces3") {
         recognized = true;
-        collect_vscode_collection(legacy_workspaces, provider, projects, diagnostics);
+        if include_legacy_history {
+            collect_vscode_collection(legacy_workspaces, provider, true, projects, diagnostics);
+        }
     }
     if !recognized {
         ScanDiagnostics::inc(&mut diagnostics.unrecognized_format);
@@ -439,22 +653,130 @@ fn parse_vscode_storage_with_diagnostics(
     }
 }
 
+fn parse_vscode_database_value(
+    value: &str,
+    provider: &'static IdeProvider,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) -> Result<(), ()> {
+    let value: serde_json::Value = serde_json::from_str(value).map_err(|_| ())?;
+    let entries = value
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(())?;
+    if entries.len() > MAX_VSCODE_DB_ENTRIES {
+        return Err(());
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        collect_vscode_database_entry(entry, provider, index as u16, projects, diagnostics);
+    }
+    Ok(())
+}
+
+fn collect_vscode_database_entry(
+    entry: &serde_json::Value,
+    provider: &'static IdeProvider,
+    recent_order: u16,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) {
+    let Some(entry) = entry.as_object() else {
+        ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+        return;
+    };
+    match entry.get("remoteAuthority") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(authority)) if authority.trim().is_empty() => {}
+        Some(_) => {
+            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+            return;
+        }
+    }
+    if let Some(folder) = entry.get("folderUri") {
+        let Some(uri) = folder.as_str() else {
+            ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+            return;
+        };
+        insert_vscode_database_uri(uri, provider, recent_order, false, projects, diagnostics);
+    }
+    if let Some(workspace) = entry.get("workspace") {
+        match workspace.as_object() {
+            Some(workspace) => {
+                if let Some(config_path) = workspace.get("configPath") {
+                    let Some(uri) = config_path.as_str() else {
+                        ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+                        return;
+                    };
+                    insert_vscode_database_uri(
+                        uri,
+                        provider,
+                        recent_order,
+                        true,
+                        projects,
+                        diagnostics,
+                    );
+                }
+            }
+            None if workspace.is_null() => {}
+            None => ScanDiagnostics::inc(&mut diagnostics.rejected_paths),
+        }
+    }
+}
+
+fn insert_vscode_database_uri(
+    uri: &str,
+    provider: &'static IdeProvider,
+    recent_order: u16,
+    require_workspace_suffix: bool,
+    projects: &mut ProjectMap,
+    diagnostics: &mut ScanDiagnostics,
+) {
+    let Some(path) = file_uri_to_path(uri).and_then(|path| validate_project_path(&path)) else {
+        ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+        return;
+    };
+    if require_workspace_suffix && !path.to_ascii_lowercase().ends_with(".code-workspace") {
+        ScanDiagnostics::inc(&mut diagnostics.rejected_paths);
+        return;
+    }
+    ScanDiagnostics::inc(&mut diagnostics.parsed_paths);
+    insert_project(
+        projects,
+        Project {
+            provider,
+            name: project_name(&path).unwrap_or_else(|| path.clone()),
+            path,
+            source: provider.label.to_owned(),
+            active_rank: 1,
+            recent_order: Some(recent_order),
+        },
+    );
+}
+
 fn collect_vscode_collection(
     value: &serde_json::Value,
     provider: &'static IdeProvider,
+    history_ordered: bool,
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
     match value {
         serde_json::Value::Array(items) => {
-            for item in items {
-                collect_vscode_window(item, provider, 1, projects, diagnostics);
+            for (index, item) in items.iter().enumerate() {
+                collect_vscode_window(
+                    item,
+                    provider,
+                    1,
+                    history_ordered.then_some(index as u16),
+                    projects,
+                    diagnostics,
+                );
             }
         }
         serde_json::Value::Object(items) => {
             for (key, item) in items {
-                insert_vscode_uri(key, provider, 1, projects, diagnostics);
-                collect_vscode_window(item, provider, 1, projects, diagnostics);
+                insert_vscode_uri(key, provider, 1, None, projects, diagnostics);
+                collect_vscode_window(item, provider, 1, None, projects, diagnostics);
             }
         }
         _ => {}
@@ -465,37 +787,87 @@ fn collect_vscode_window(
     window: &serde_json::Value,
     provider: &'static IdeProvider,
     active_rank: u8,
+    recent_order: Option<u16>,
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
     if let Some(uri) = window.as_str() {
-        insert_vscode_uri(uri, provider, active_rank, projects, diagnostics);
+        insert_vscode_uri(
+            uri,
+            provider,
+            active_rank,
+            recent_order,
+            projects,
+            diagnostics,
+        );
         return;
     }
     if let Some(folder) = window.get("folder").and_then(serde_json::Value::as_str) {
-        insert_vscode_uri(folder, provider, active_rank, projects, diagnostics);
+        insert_vscode_uri(
+            folder,
+            provider,
+            active_rank,
+            recent_order,
+            projects,
+            diagnostics,
+        );
     }
     if let Some(folder_uri) = window.get("folderUri").and_then(serde_json::Value::as_str) {
-        insert_vscode_uri(folder_uri, provider, active_rank, projects, diagnostics);
+        insert_vscode_uri(
+            folder_uri,
+            provider,
+            active_rank,
+            recent_order,
+            projects,
+            diagnostics,
+        );
     }
     if let Some(config_path) = window
         .pointer("/workspaceIdentifier/configPath")
         .and_then(serde_json::Value::as_str)
     {
-        insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+        insert_vscode_uri(
+            config_path,
+            provider,
+            active_rank,
+            recent_order,
+            projects,
+            diagnostics,
+        );
     }
     if let Some(workspace) = window.get("workspace") {
         if let Some(config_path) = workspace.as_str() {
-            insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+            insert_vscode_uri(
+                config_path,
+                provider,
+                active_rank,
+                recent_order,
+                projects,
+                diagnostics,
+            );
         } else if let Some(config_path) = workspace
             .get("configPath")
             .and_then(serde_json::Value::as_str)
         {
-            insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+            insert_vscode_uri(
+                config_path,
+                provider,
+                active_rank,
+                recent_order,
+                projects,
+                diagnostics,
+            );
         }
     }
     if let Some(config_path) = window.get("configPath").and_then(serde_json::Value::as_str) {
-        insert_vscode_uri(config_path, provider, active_rank, projects, diagnostics);
+        insert_vscode_uri(
+            config_path,
+            provider,
+            active_rank,
+            recent_order,
+            projects,
+            diagnostics,
+        );
     }
 }
 
@@ -503,6 +875,7 @@ fn insert_vscode_uri(
     uri: &str,
     provider: &'static IdeProvider,
     active_rank: u8,
+    recent_order: Option<u16>,
     projects: &mut ProjectMap,
     diagnostics: &mut ScanDiagnostics,
 ) {
@@ -519,6 +892,7 @@ fn insert_vscode_uri(
             path,
             source: provider.label.to_owned(),
             active_rank,
+            recent_order,
         },
     );
 }
@@ -576,6 +950,7 @@ fn parse_jetbrains_xml_with_diagnostics(
                 path,
                 source: source.to_owned(),
                 active_rank: 1,
+                recent_order: None,
             },
         );
     }
@@ -922,6 +1297,7 @@ fn insert_project(projects: &mut ProjectMap, project: Project) -> bool {
                 existing.active_rank = project.active_rank;
                 existing.source = project.source;
             }
+            existing.recent_order = merge_recent_order(existing.recent_order, project.recent_order);
             false
         }
         None => {
@@ -931,10 +1307,24 @@ fn insert_project(projects: &mut ProjectMap, project: Project) -> bool {
     }
 }
 
+fn merge_recent_order(existing: Option<u16>, incoming: Option<u16>) -> Option<u16> {
+    match (existing, incoming) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(existing), None) => Some(existing),
+        (None, Some(incoming)) => Some(incoming),
+        (None, None) => None,
+    }
+}
+
+fn recent_order_key(project: &Project) -> u16 {
+    project.recent_order.unwrap_or(u16::MAX)
+}
+
 fn project_order(left: &Project, right: &Project) -> Ordering {
     right
         .active_rank
         .cmp(&left.active_rank)
+        .then_with(|| recent_order_key(left).cmp(&recent_order_key(right)))
         .then_with(|| left.name.cmp(&right.name))
         .then_with(|| left.path.cmp(&right.path))
         .then_with(|| left.provider.id.cmp(right.provider.id))
@@ -1021,12 +1411,95 @@ fn search_score(project: &Project, tokens: &[String]) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rusqlite::Connection;
 
     use super::*;
     use crate::ProjectHost;
     use crate::providers::{provider_by_id, providers};
+    use crate::vscdb::MAX_RECENT_VALUE_BYTES;
     use pipit_plugin_sdk::host::{FileEntry, WindowInfo};
+
+    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(1);
+    type DbSetup = Box<dyn FnOnce(&Path)>;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "pipit-ide-projects-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn create_recent_db(path: &Path) -> Connection {
+        let connection = Connection::open(path).expect("create state.vscdb");
+        connection
+            .execute_batch(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+            )
+            .expect("create ItemTable");
+        connection
+    }
+
+    fn write_recent_json(connection: &Connection, value: &str) {
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', ?1)",
+                rusqlite::params![value],
+            )
+            .expect("write recent paths");
+    }
+
+    fn recent_db(dir: &TempDir, name: &str, value: &str) -> String {
+        let path = dir.path().join(name);
+        let connection = create_recent_db(&path);
+        write_recent_json(&connection, value);
+        path.to_string_lossy().into_owned()
+    }
+
+    fn shared_candidate(provider_id: &str) -> String {
+        vscode_shared_state_path(provider_by_id(provider_id).unwrap()).expect("shared candidate")
+    }
+
+    fn global_candidate(provider_id: &str, root_index: usize) -> String {
+        vscode_global_state_paths(provider_by_id(provider_id).unwrap())
+            .into_iter()
+            .nth(root_index)
+            .expect("global candidate")
+    }
+
+    fn legacy_storage(active_path: &str, legacy_path: &str) -> Vec<u8> {
+        format!(
+            r#"{{"windowsState":{{"lastActiveWindow":{{"folder":"file://{}"}}}},"openedPathsList":{{"entries":[{{"folderUri":"file://{}"}}]}}}}"#,
+            active_path.replace(' ', "%20"),
+            legacy_path.replace(' ', "%20")
+        )
+        .into_bytes()
+    }
 
     #[derive(Default)]
     struct TestHost {
@@ -1036,6 +1509,24 @@ mod tests {
         list_errors: HashMap<String, String>,
         fallback_error: Option<String>,
         home_override: Option<String>,
+        path_service: bool,
+        db_files: HashMap<String, String>,
+        db_errors: HashMap<String, String>,
+        db_resolutions: RefCell<Vec<String>>,
+    }
+
+    impl TestHost {
+        fn with_db_paths(entries: impl IntoIterator<Item = (String, String)>) -> Self {
+            Self {
+                path_service: true,
+                db_files: entries.into_iter().collect(),
+                ..Self::default()
+            }
+        }
+
+        fn resolved_db_candidates(&self) -> Vec<String> {
+            self.db_resolutions.borrow().clone()
+        }
     }
 
     impl ProjectHost for TestHost {
@@ -1084,6 +1575,75 @@ mod tests {
         fn home(&self) -> Option<String> {
             self.home_override.clone().or_else(super::local_home_dir)
         }
+
+        fn path_service_available(&self) -> bool {
+            self.path_service
+        }
+
+        fn resolve_read_path(&self, path: &str) -> Result<String, String> {
+            if !self.path_service {
+                return Err("host path service unavailable".to_owned());
+            }
+            self.db_resolutions.borrow_mut().push(path.to_owned());
+            if let Some(error) = self.db_errors.get(path) {
+                return Err(error.clone());
+            }
+            self.db_files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("path does not exist or is inaccessible: `{path}`"))
+        }
+    }
+
+    fn projects_for(projects: &[Project], provider_id: &str) -> Vec<Project> {
+        projects
+            .iter()
+            .filter(|project| project.provider.id == provider_id)
+            .cloned()
+            .collect()
+    }
+
+    fn project_paths(projects: &[Project]) -> BTreeSet<String> {
+        projects
+            .iter()
+            .map(|project| project.path.clone())
+            .collect()
+    }
+
+    fn vscode_storage_host(entries: impl IntoIterator<Item = (String, String)>) -> TestHost {
+        let mut host = TestHost::with_db_paths(entries);
+        host.files.insert(
+            "~/AppData/Roaming/Code/User/globalStorage/storage.json".to_owned(),
+            legacy_storage(
+                "/Users/alice/Projects/Active",
+                "/Users/alice/Projects/Legacy",
+            ),
+        );
+        host
+    }
+
+    fn scan_with_shared_db(
+        label: &str,
+        setup: impl FnOnce(&Path),
+    ) -> (Vec<Project>, ScanDiagnostics, TestHost) {
+        let dir = TempDir::new(label);
+        let shared = dir.path().join("shared.vscdb");
+        setup(&shared);
+        let global = recent_db(
+            &dir,
+            "global.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/StaleGlobal"}]}"#,
+        );
+        let host = vscode_storage_host([
+            (
+                shared_candidate("vscode"),
+                shared.to_string_lossy().into_owned(),
+            ),
+            (global_candidate("vscode", 0), global),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        (projects, diagnostics, host)
     }
 
     fn project(provider: &str, name: &str, path: &str) -> Project {
@@ -1094,6 +1654,7 @@ mod tests {
             path: path.to_owned(),
             source: provider.label.to_owned(),
             active_rank: 1,
+            recent_order: None,
         }
     }
 
@@ -1637,7 +2198,7 @@ mod tests {
         let mut projects = ProjectMap::new();
         let mut diagnostics = ScanDiagnostics::default();
         let vscode = provider_by_id("vscode").unwrap();
-        parse_vscode_storage_with_diagnostics(storage, vscode, &mut projects, &mut diagnostics);
+        parse_vscode_storage_contents(storage, vscode, true, &mut projects, &mut diagnostics);
         let paths: BTreeSet<_> = projects
             .values()
             .map(|project| project.path.as_str())
@@ -1885,19 +2446,758 @@ mod tests {
     }
 
     #[test]
+    fn vscode_db_shared_history_is_authoritative_and_filters_entries() {
+        let dir = TempDir::new("shared-history");
+        let value = serde_json::json!({
+            "entries": [
+                {"folderUri": "file:///Users/alice/Projects/Alpha"},
+                {"workspace": {"configPath": "file:///Users/alice/Projects/Demo.code-workspace"}},
+                {"fileUri": "file:///Users/alice/Projects/File.txt", "label": "Ignored File"},
+                {"remoteAuthority": "ssh-remote+host", "folderUri": "file:///Users/alice/Projects/Remote"},
+                {"folderUri": "file:///Users/alice/Projects/Alpha"},
+                {"workspace": {"configPath": "file:///Users/alice/Projects/NotWorkspace"}},
+                {"folderUri": "vscode-remote://ssh-remote+host/Users/alice/Projects/RemoteUri"},
+                {"folderUri": "file:///Users/alice/Projects/Active"},
+                {"folderUri": "file:///Users/alice/bad%ZZ"},
+                {"folderUri": "file:///Users/alice/%FF"},
+                {"folderUri": "relative/path"},
+                {"folderUri": "file:///"},
+                {"remoteAuthority": "wsl+Ubuntu", "folderUri": "file:///Users/alice/Projects/Wsl"}
+            ]
+        });
+        let shared = recent_db(&dir, "shared.vscdb", &value.to_string());
+        let stale = recent_db(
+            &dir,
+            "global.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/StaleGlobal"}]}"#,
+        );
+        let host = vscode_storage_host([
+            (shared_candidate("vscode"), shared),
+            (global_candidate("vscode", 0), stale),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Alpha".to_owned(),
+                "/Users/alice/Projects/Demo.code-workspace".to_owned(),
+            ]),
+            "{vscode:?}"
+        );
+        assert_eq!(vscode.len(), 3);
+        let alpha = vscode
+            .iter()
+            .find(|project| project.path.ends_with("/Alpha"))
+            .unwrap();
+        assert_eq!(alpha.recent_order, Some(0));
+        assert_eq!(alpha.active_rank, 1);
+        assert_eq!(alpha.source, "VS Code");
+        let demo = vscode
+            .iter()
+            .find(|project| project.path.ends_with("/Demo.code-workspace"))
+            .unwrap();
+        assert_eq!(demo.name, "Demo");
+        assert_eq!(demo.recent_order, Some(1));
+        let active = vscode
+            .iter()
+            .find(|project| project.path.ends_with("/Active"))
+            .unwrap();
+        assert_eq!(active.active_rank, 2);
+        assert_eq!(diagnostics.db_ok, 1);
+        assert_eq!(diagnostics.db_corrupt, 0);
+        assert_eq!(diagnostics.db_invalid, 0);
+        assert!(diagnostics.rejected_paths >= 6);
+        let resolved = host.resolved_db_candidates();
+        assert!(resolved.contains(&shared_candidate("vscode")));
+        assert!(!resolved.contains(&global_candidate("vscode", 0)));
+        assert!(!resolved.contains(&global_candidate("vscode", 1)));
+    }
+
+    #[test]
+    fn vscode_db_shared_fallthrough_and_failure_rules() {
+        let dir = TempDir::new("fallthrough");
+
+        let no_key_path = dir.path().join("no-key.vscdb");
+        let no_key_connection = create_recent_db(&no_key_path);
+        no_key_connection
+            .execute(
+                "INSERT INTO ItemTable (key, value) VALUES ('other.key', 'other')",
+                [],
+            )
+            .unwrap();
+        drop(no_key_connection);
+        let global = recent_db(
+            &dir,
+            "global.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/Global"}]}"#,
+        );
+        let host = vscode_storage_host([
+            (
+                shared_candidate("vscode"),
+                no_key_path.to_string_lossy().into_owned(),
+            ),
+            (global_candidate("vscode", 0), global),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Global".to_owned(),
+            ]),
+            "{vscode:?}"
+        );
+        assert_eq!(diagnostics.db_no_key, 1);
+        assert_eq!(diagnostics.db_ok, 1);
+        assert!(
+            host.resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let stale = recent_db(
+            &dir,
+            "stale.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/StaleGlobal"}]}"#,
+        );
+        let empty = recent_db(&dir, "empty.vscdb", r#"{"entries":[]}"#);
+        let host = vscode_storage_host([
+            (shared_candidate("vscode"), empty),
+            (global_candidate("vscode", 0), stale.clone()),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from(["/Users/alice/Projects/Active".to_owned()])
+        );
+        assert_eq!(diagnostics.db_ok, 1);
+        assert!(
+            !host
+                .resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let corrupt_path = dir.path().join("corrupt.vscdb");
+        fs::write(&corrupt_path, b"not a sqlite database").unwrap();
+        let host = vscode_storage_host([
+            (
+                shared_candidate("vscode"),
+                corrupt_path.to_string_lossy().into_owned(),
+            ),
+            (global_candidate("vscode", 0), stale.clone()),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_corrupt, 1);
+        assert_eq!(diagnostics.db_ok, 0);
+        assert!(
+            !host
+                .resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let invalid_json = recent_db(&dir, "invalid-json.vscdb", "not-json");
+        let host = vscode_storage_host([
+            (shared_candidate("vscode"), invalid_json),
+            (global_candidate("vscode", 0), stale.clone()),
+        ]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_invalid, 1);
+        assert!(
+            !host
+                .resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let mut denied_host = vscode_storage_host([(global_candidate("vscode", 0), stale.clone())]);
+        denied_host.db_errors.insert(
+            shared_candidate("vscode"),
+            "path `~/.vscode-shared` is outside the plugin's `filesystem_read` roots".to_owned(),
+        );
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&denied_host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_denied, 1);
+        assert!(
+            denied_host
+                .resolved_db_candidates()
+                .contains(&shared_candidate("vscode"))
+        );
+        assert!(
+            !denied_host
+                .resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let global_no_key = dir.path().join("global-no-key.vscdb");
+        let connection = create_recent_db(&global_no_key);
+        connection
+            .execute(
+                "INSERT INTO ItemTable (key, value) VALUES ('other.key', 'other')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let host = vscode_storage_host([(
+            global_candidate("vscode", 0),
+            global_no_key.to_string_lossy().into_owned(),
+        )]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert!(diagnostics.db_missing >= 1);
+        assert_eq!(diagnostics.db_no_key, 1);
+        assert_eq!(diagnostics.db_ok, 0);
+
+        let global_corrupt_path = dir.path().join("global-corrupt.vscdb");
+        fs::write(&global_corrupt_path, b"not a sqlite database").unwrap();
+        let host = vscode_storage_host([(
+            global_candidate("vscode", 0),
+            global_corrupt_path.to_string_lossy().into_owned(),
+        )]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_corrupt, 1);
+        assert_eq!(diagnostics.db_ok, 0);
+
+        let old_host = vscode_storage_host([(
+            shared_candidate("vscode"),
+            recent_db(
+                &dir,
+                "old-host.vscdb",
+                r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/Database"}]}"#,
+            ),
+        )]);
+        let mut old_host = old_host;
+        old_host.path_service = false;
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&old_host, Some("/Users/alice"));
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_ok, 0);
+        assert!(old_host.resolved_db_candidates().is_empty());
+    }
+
+    #[test]
+    fn vscode_db_rejects_bad_schema_values_limits_and_keeps_valid_boundaries() {
+        let fallback_paths = BTreeSet::from([
+            "/Users/alice/Projects/Active".to_owned(),
+            "/Users/alice/Projects/Legacy".to_owned(),
+        ]);
+        let invalid_cases: Vec<(&str, DbSetup)> = vec![
+            (
+                "missing-table",
+                Box::new(|path| {
+                    let connection = Connection::open(path).unwrap();
+                    connection
+                        .execute_batch("CREATE TABLE OtherTable (key TEXT, value BLOB);")
+                        .unwrap();
+                }),
+            ),
+            (
+                "missing-column",
+                Box::new(|path| {
+                    let connection = Connection::open(path).unwrap();
+                    connection
+                        .execute_batch("CREATE TABLE ItemTable (key TEXT);")
+                        .unwrap();
+                }),
+            ),
+            (
+                "null",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    connection
+                        .execute(
+                            "INSERT INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', NULL)",
+                            [],
+                        )
+                        .unwrap();
+                }),
+            ),
+            (
+                "integer",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    connection
+                        .execute(
+                            "INSERT INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', 42)",
+                            [],
+                        )
+                        .unwrap();
+                }),
+            ),
+            (
+                "bad-utf8-blob",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    connection
+                        .execute(
+                            "INSERT INTO ItemTable (key, value) VALUES ('history.recentlyOpenedPathsList', ?1)",
+                            rusqlite::params![vec![0xff_u8, 0xfe]],
+                        )
+                        .unwrap();
+                }),
+            ),
+            (
+                "oversize",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    write_recent_json(&connection, &" ".repeat(MAX_RECENT_VALUE_BYTES + 1));
+                }),
+            ),
+            (
+                "missing-entries",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    write_recent_json(&connection, "{}");
+                }),
+            ),
+            (
+                "non-array-entries",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    write_recent_json(&connection, r#"{"entries":{}}"#);
+                }),
+            ),
+            (
+                "top-level-array",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    write_recent_json(&connection, "[]");
+                }),
+            ),
+            (
+                "invalid-json",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    write_recent_json(&connection, "{bad");
+                }),
+            ),
+            (
+                "too-many-entries",
+                Box::new(|path| {
+                    let connection = create_recent_db(path);
+                    let entries =
+                        vec![serde_json::json!({"folderUri": "file:///Users/alice/Ignored"}); 501];
+                    write_recent_json(
+                        &connection,
+                        &serde_json::json!({"entries": entries}).to_string(),
+                    );
+                }),
+            ),
+        ];
+        for (label, setup) in invalid_cases {
+            let (projects, diagnostics, host) =
+                scan_with_shared_db(&format!("invalid-{label}"), setup);
+            let vscode = projects_for(&projects, "vscode");
+            assert_eq!(
+                project_paths(&vscode),
+                fallback_paths,
+                "{label}: {diagnostics:?}"
+            );
+            assert_eq!(diagnostics.db_ok, 0, "{label}");
+            assert!(
+                diagnostics.db_invalid > 0
+                    || diagnostics.db_corrupt > 0
+                    || diagnostics.db_oversize > 0,
+                "{label}: {diagnostics:?}"
+            );
+            if label == "oversize" {
+                assert_eq!(diagnostics.db_oversize, 1, "{label}");
+            }
+            assert!(
+                !host
+                    .resolved_db_candidates()
+                    .contains(&global_candidate("vscode", 0)),
+                "{label} must not read global"
+            );
+        }
+
+        let boundary = scan_with_shared_db("max-value", |path| {
+            let connection = create_recent_db(path);
+            let base = r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/MaxBoundary"}]}"#;
+            let value = format!("{base}{}", " ".repeat(MAX_RECENT_VALUE_BYTES - base.len()));
+            assert_eq!(value.len(), MAX_RECENT_VALUE_BYTES);
+            write_recent_json(&connection, &value);
+        });
+        let vscode = projects_for(&boundary.0, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/MaxBoundary".to_owned(),
+            ])
+        );
+        assert_eq!(boundary.1.db_ok, 1);
+        assert_eq!(boundary.1.db_oversize, 0);
+
+        let exact_500 = scan_with_shared_db("exact-500", |path| {
+            let connection = create_recent_db(path);
+            let entries = vec![serde_json::json!({}); 500];
+            write_recent_json(
+                &connection,
+                &serde_json::json!({"entries": entries}).to_string(),
+            );
+        });
+        let vscode = projects_for(&exact_500.0, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from(["/Users/alice/Projects/Active".to_owned()])
+        );
+        assert_eq!(exact_500.1.db_ok, 1);
+        assert_eq!(exact_500.1.db_invalid, 0);
+
+        let file_only = scan_with_shared_db("file-only", |path| {
+            let connection = create_recent_db(path);
+            write_recent_json(
+                &connection,
+                r#"{"entries":[{"fileUri":"file:///Users/alice/Projects/File.txt","label":"File"},{"unknown":{"folderUri":"file:///Users/alice/Projects/Unknown"}}]}"#,
+            );
+        });
+        let vscode = projects_for(&file_only.0, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from(["/Users/alice/Projects/Active".to_owned()])
+        );
+        assert_eq!(file_only.1.db_ok, 1);
+    }
+
+    #[test]
+    fn vscode_db_keeps_400_project_and_50_query_limits() {
+        let dir = TempDir::new("limits");
+        let entries: Vec<_> = (0..450)
+            .map(|index| {
+                serde_json::json!({
+                    "folderUri": format!("file:///Users/alice/Projects/P{index:03}")
+                })
+            })
+            .collect();
+        let shared = recent_db(
+            &dir,
+            "many.vscdb",
+            &serde_json::json!({"entries": entries}).to_string(),
+        );
+        let host = TestHost::with_db_paths([(shared_candidate("vscode"), shared)]);
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        assert_eq!(projects.len(), MAX_PROJECTS);
+        assert_eq!(diagnostics.projects, MAX_PROJECTS);
+        assert_eq!(diagnostics.db_ok, 1);
+        let selected = select_projects(&projects, "ide-projects", "", 100);
+        assert_eq!(selected.len(), 50);
+        assert_eq!(selected[0].path, "/Users/alice/Projects/P000");
+        assert_eq!(selected[49].path, "/Users/alice/Projects/P049");
+    }
+
+    #[test]
+    fn vscode_db_failures_are_isolated_from_other_providers_and_jetbrains() {
+        let dir = TempDir::new("isolation");
+        let corrupt_path = dir.path().join("corrupt.vscdb");
+        fs::write(&corrupt_path, b"not a sqlite database").unwrap();
+        let insiders = recent_db(
+            &dir,
+            "insiders.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/Insiders"}]}"#,
+        );
+        let vscodium_global = recent_db(
+            &dir,
+            "vscodium.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/VSCodium"}]}"#,
+        );
+        let xml_path =
+            "~/Library/Application Support/JetBrains/IntelliJIdea2025.3/options/recentProjects.xml"
+                .to_owned();
+        let mut host = vscode_storage_host([
+            (
+                shared_candidate("vscode"),
+                corrupt_path.to_string_lossy().into_owned(),
+            ),
+            (shared_candidate("vscode-insiders"), insiders),
+            (global_candidate("vscodium", 0), vscodium_global),
+        ]);
+        host.files.insert(
+            xml_path.clone(),
+            jetbrains_xml_bytes("$USER_HOME$/Projects/JetBrains Project"),
+        );
+        host.listings.insert(
+            "~/Library/Application Support/JetBrains".to_owned(),
+            vec![FileEntry {
+                path: xml_path,
+                is_directory: false,
+                size: 128,
+                modified_unix_ms: 0,
+            }],
+        );
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        assert_eq!(
+            project_paths(&projects_for(&projects, "vscode")),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(
+            project_paths(&projects_for(&projects, "vscode-insiders")),
+            BTreeSet::from(["/Users/alice/Projects/Insiders".to_owned()])
+        );
+        assert_eq!(
+            project_paths(&projects_for(&projects, "vscodium")),
+            BTreeSet::from(["/Users/alice/Projects/VSCodium".to_owned()])
+        );
+        assert_eq!(
+            project_paths(&projects_for(&projects, "idea")),
+            BTreeSet::from(["/Users/alice/Projects/JetBrains Project".to_owned()])
+        );
+        assert_eq!(diagnostics.db_corrupt, 1);
+        assert_eq!(diagnostics.db_ok, 2);
+    }
+
+    #[test]
+    fn vscode_db_locks_and_total_scan_budget_degrade_without_blocking_search() {
+        let dir = TempDir::new("locked");
+        let locked_path = dir.path().join("locked.vscdb");
+        let writer = create_recent_db(&locked_path);
+        write_recent_json(
+            &writer,
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/LockedHistory"}]}"#,
+        );
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let stale = recent_db(
+            &dir,
+            "stale.vscdb",
+            r#"{"entries":[{"folderUri":"file:///Users/alice/Projects/StaleGlobal"}]}"#,
+        );
+        let host = vscode_storage_host([
+            (
+                shared_candidate("vscode"),
+                locked_path.to_string_lossy().into_owned(),
+            ),
+            (global_candidate("vscode", 0), stale),
+        ]);
+        let started = Instant::now();
+        let (projects, diagnostics) =
+            scan_projects_with_home_and_diagnostics(&host, Some("/Users/alice"));
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK;").unwrap();
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_locked, 1);
+        assert_eq!(diagnostics.db_ok, 0);
+        assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(
+            host.resolved_db_candidates()
+                .contains(&shared_candidate("vscode"))
+        );
+        assert!(
+            !host
+                .resolved_db_candidates()
+                .contains(&global_candidate("vscode", 0))
+        );
+
+        let dir = TempDir::new("budget");
+        let slow_path = dir.path().join("slow.vscdb");
+        let slow = Connection::open(&slow_path).unwrap();
+        slow.execute_batch(
+            "CREATE VIEW ItemTable AS \
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000000000) \
+             SELECT CASE WHEN x = 1000000000 THEN 'history.recentlyOpenedPathsList' ELSE 'other' END AS key, \
+                    x AS value FROM cnt;",
+        )
+        .unwrap();
+        drop(slow);
+        let host = vscode_storage_host([(
+            shared_candidate("vscode"),
+            slow_path.to_string_lossy().into_owned(),
+        )]);
+        let mut projects = ProjectMap::new();
+        let mut diagnostics = ScanDiagnostics::default();
+        let budget = DbScanBudget::new(Duration::from_millis(20));
+        scan_vscode_with_budget(&host, &mut projects, &mut diagnostics, &budget);
+        let projects: Vec<_> = projects.into_values().collect();
+        let vscode = projects_for(&projects, "vscode");
+        assert_eq!(
+            project_paths(&vscode),
+            BTreeSet::from([
+                "/Users/alice/Projects/Active".to_owned(),
+                "/Users/alice/Projects/Legacy".to_owned(),
+            ])
+        );
+        assert_eq!(diagnostics.db_ok, 0);
+        assert!(diagnostics.db_budget >= 3, "{diagnostics:?}");
+        assert_eq!(host.resolved_db_candidates().len(), 1);
+    }
+
+    #[test]
+    fn vscode_db_merge_and_order_use_active_rank_recent_order_and_identity() {
+        let mut merged = ProjectMap::new();
+        let vscode = provider_by_id("vscode").unwrap();
+        let insiders = provider_by_id("vscode-insiders").unwrap();
+        insert_project(
+            &mut merged,
+            Project {
+                provider: vscode,
+                name: "App".to_owned(),
+                path: "/Users/alice/App".to_owned(),
+                source: "VS Code".to_owned(),
+                active_rank: 1,
+                recent_order: Some(4),
+            },
+        );
+        insert_project(
+            &mut merged,
+            Project {
+                provider: vscode,
+                name: "App".to_owned(),
+                path: "/Users/alice/App".to_owned(),
+                source: "VS Code".to_owned(),
+                active_rank: 1,
+                recent_order: Some(1),
+            },
+        );
+        insert_project(
+            &mut merged,
+            Project {
+                provider: vscode,
+                name: "App".to_owned(),
+                path: "/Users/alice/App".to_owned(),
+                source: "VS Code".to_owned(),
+                active_rank: 2,
+                recent_order: None,
+            },
+        );
+        assert_eq!(merged.len(), 1);
+        let existing = merged.values().next().unwrap();
+        assert_eq!(existing.active_rank, 2);
+        assert_eq!(existing.recent_order, Some(1));
+
+        insert_project(
+            &mut merged,
+            Project {
+                provider: insiders,
+                name: "App".to_owned(),
+                path: "/Users/alice/App".to_owned(),
+                source: "VS Code Insiders".to_owned(),
+                active_rank: 1,
+                recent_order: Some(0),
+            },
+        );
+        insert_project(&mut merged, project("vscode", "app", "/Users/alice/app"));
+        insert_project(&mut merged, project("vscode", "Win", r"D:\Work\App"));
+        insert_project(&mut merged, project("vscode", "Win", r"d:\work\app"));
+        assert_eq!(merged.len(), 4);
+
+        let mut current = project("vscode", "Current", "/current");
+        current.active_rank = 2;
+        let mut zeta = project("vscode", "Zeta", "/zeta");
+        zeta.recent_order = Some(2);
+        let mut alpha = project("vscode", "Alpha", "/alpha");
+        alpha.recent_order = Some(1);
+        let mut idea = project("idea", "Gamma", "/gamma");
+        idea.recent_order = Some(0);
+        let delta = project("vscode", "Delta", "/delta");
+        let ordered = select_projects(&[zeta, delta, alpha, current, idea], "ide-projects", "", 10);
+        let names: Vec<_> = ordered
+            .iter()
+            .map(|project| project.name.as_str())
+            .collect();
+        assert_eq!(names, ["Current", "Gamma", "Alpha", "Zeta", "Delta"]);
+
+        let mut left = project("vscode", "Tie", "/tie-a");
+        left.recent_order = Some(1);
+        let mut right = project("idea", "Tie", "/tie-b");
+        right.recent_order = Some(1);
+        let tied = select_projects(&[right, left], "ide-projects", "", 10);
+        assert_eq!(
+            tied.iter()
+                .map(|project| project.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tie-a", "/tie-b"]
+        );
+
+        let many: Vec<_> = (0..60)
+            .map(|index| project("vscode", &format!("P{index:02}"), &format!("/p{index:02}")))
+            .collect();
+        assert_eq!(select_projects(&many, "ide-projects", "", 100).len(), 50);
+    }
+
+    #[test]
     fn manifest_filesystem_read_roots_match_scanned_candidates_exactly() {
         let manifest = include_str!("../manifest.pipit");
         let line = manifest
             .lines()
             .find(|line| line.trim_start().starts_with("filesystem_read ="))
             .expect("filesystem_read permission line");
-        let actual: BTreeSet<String> = line
+        let entries: Vec<String> = line
             .split_once('=')
             .expect("permission assignment")
             .1
             .split(',')
             .map(|root| root.trim().to_owned())
             .collect();
+        let actual: BTreeSet<String> = entries.iter().cloned().collect();
+        assert_eq!(entries.len(), 17);
+        assert_eq!(actual.len(), 17, "filesystem_read roots must be unique");
+
         let mut expected = BTreeSet::new();
         for provider in providers().filter(|provider| provider.is_vscode()) {
             for root in VSCODE_STORAGE_ROOTS {
@@ -1907,13 +3207,38 @@ mod tests {
                     ));
                 }
             }
+            for candidate in vscode_database_candidates(provider) {
+                expected.insert(candidate);
+            }
         }
         for root in JETBRAINS_ROOTS {
             expected.insert((*root).to_owned());
         }
+        assert_eq!(expected.len(), 17);
         assert_eq!(actual, expected);
-        assert!(!manifest.contains("state.vscdb"));
-        assert!(!manifest.contains("sharedStorage"));
+        for entry in &entries {
+            assert!(!entry.contains(['*', '?', '[']), "wildcard root: {entry}");
+            if JETBRAINS_ROOTS.contains(&entry.as_str()) {
+                continue;
+            }
+            assert!(
+                entry.ends_with("/storage.json") || entry.ends_with("/state.vscdb"),
+                "not an exact storage file: {entry}"
+            );
+            assert!(!entry.contains("workspaceStorage"));
+            assert!(!entry.contains("auth.json"));
+            assert!(!entry.contains("Backups"));
+            assert!(!entry.ends_with('/'));
+        }
+        for provider in providers().filter(|provider| provider.is_vscode()) {
+            let candidates = vscode_database_candidates(provider);
+            assert_eq!(candidates.len(), 3, "{}", provider.id);
+            assert!(candidates[0].ends_with("/sharedStorage/state.vscdb"));
+            assert!(candidates[1].ends_with("/User/globalStorage/state.vscdb"));
+            assert!(candidates[2].ends_with("/User/globalStorage/state.vscdb"));
+        }
         assert!(!manifest.contains("auth.json"));
+        assert!(!manifest.contains("workspaceStorage"));
+        assert!(!manifest.contains("globalStorage/*"));
     }
 }

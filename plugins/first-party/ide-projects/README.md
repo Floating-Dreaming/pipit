@@ -1,13 +1,17 @@
 # IDE 项目
 
-`com.pipit.ide-projects` 0.2.0 是 Pipit 的独立原生 worker 插件（`PIPIT-PLUGIN-V4`、`host_api = ^2`），用于搜索并打开 13 个本地 IDE 的最近项目，以及在文件夹上下文菜单中用对应 IDE 打开文件夹：
+`com.pipit.ide-projects` 0.3.0 是 Pipit 的独立原生 worker 插件（`PIPIT-PLUGIN-V4`、`host_api = ^2`），用于搜索并打开 13 个本地 IDE 的最近项目，以及在文件夹上下文菜单中用对应 IDE 打开文件夹：
 
 - VS Code 系列：VS Code、VS Code Insiders、VSCodium。
 - JetBrains：IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine。
 
 ## 行为
 
-- 项目来源是 IDE 自己的本地最近项目状态，不执行全盘扫描：VS Code 系列读取各产品的 `User/globalStorage/storage.json`（Windows 位于 `%APPDATA%`，macOS 位于 `~/Library/Application Support`）；JetBrains 从 Windows `%APPDATA%\JetBrains` 或 macOS `~/Library/Application Support/JetBrains` 的已知产品配置目录中读取 `recentProjects.xml` 与 `recentProjectDirectories.xml`，同一产品按数值版本选择最新配置。
+- 项目来源是 IDE 自己的本地最近项目状态，不执行全盘扫描：
+  - VS Code 系列优先读取共享存储 `~/.vscode-shared/sharedStorage/state.vscdb`、`~/.vscode-insiders-shared/sharedStorage/state.vscdb`、`~/.vscode-oss-shared/sharedStorage/state.vscdb`，再按产品读取 `User/globalStorage/state.vscdb`（Windows `~/AppData/Roaming/<Code|Code - Insiders|VSCodium>/User/globalStorage/state.vscdb`，macOS `~/Library/Application Support/<Code|Code - Insiders|VSCodium>/User/globalStorage/state.vscdb`）；同时读取各产品的 `User/globalStorage/storage.json` 维持当前窗口/profile 状态。共享 DB 有效（包括空 `entries`）时它是该产品唯一历史来源，不再读取 global DB 或 `storage.json.openedPathsList`；共享 DB 不存在或无该 key 时才尝试 global DB；DB 损坏、缺表/列、锁超时、超限、非法 UTF-8/JSON 或 schema 不匹配时跳过该产品 DB 历史（共享 DB 失败不再用 global DB 兜底），继续保留当前窗口数据并回退到 `storage.json` 与其它产品/JetBrains。
+  - `state.vscdb` 只读、`query_only` 打开，仅查询 `ItemTable` 的 `history.recentlyOpenedPathsList`，单值最多 256 KiB、最多 500 项，单库查询 50ms 超时、所有 VS Code DB 共享 150ms 预算；只接受 `folderUri` 与以 `.code-workspace` 结尾的 `workspace.configPath` 本地 `file:` URI，忽略 `fileUri`/未知字段并排除远程/SSH/WSL/畸形项。旧宿主没有路径服务时跳过 DB，旧 JSON 行为不变。
+  - 自定义 `--user-data-dir`、`--shared-data-dir` 或 portable 数据目录不受支持；不读取 `auth.json`、其他扩展 key、备份 DB、`workspaceStorage` 或 profile 专属 DB。
+  - JetBrains 从 Windows `%APPDATA%\JetBrains` 或 macOS `~/Library/Application Support/JetBrains` 的已知产品配置目录中读取 `recentProjects.xml` 与 `recentProjectDirectories.xml`，同一产品按数值版本选择最新配置。
 - Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配：VS Code 只接受 `file://` 本地 URI，远端工作区条目会被忽略。
 - 已打开窗口优先（best-effort）：回车或执行上下文动作时，先枚举可见窗口，仅匹配对应 IDE 进程，并比较窗口标题中的项目路径或项目名，只有唯一最高分才聚焦；并列不算匹配。聚焦成功时切换到已有窗口而不重复启动；没有匹配、标题并列、聚焦失败或远端标题标记（如 `[ssh:`、`[wsl:`、`[dev container:`）时回退到结构化 CLI 启动。自定义标题隐藏项目名或无法区分项目时，由 IDE 的 CLI/单实例行为兜底，不保证窗口级聚焦成功。
 - CLI 启动只向候选程序传一个项目路径参数，不拼接 shell；按候选顺序尝试，第一个成功即停止，失败才尝试下一个。全部候选失败或启动设置非法时，错误包含 provider 名称与实际尝试的候选；JetBrains 产品追加“请在 JetBrains Toolbox 启用 Shell scripts”提示，非 JetBrains 产品不追加。
@@ -54,14 +58,14 @@
 
 ## 权限与平台
 
-- `filesystem_read`：仅列出声明的 VS Code `storage.json` 与 JetBrains 配置根目录，不扩为全盘读取。
+- `filesystem_read`：仅列出 VS Code 三产品的精确 `storage.json`（6）、精确 `state.vscdb`（6）、共享 `state.vscdb`（3）以及 JetBrains 配置根目录（2），共 17 条，不扩为全盘读取、不包含父目录通配或敏感文件。
 - `process_spawn`：仅白名单内的 23 个 IDE 命令行名称（`code, code-insiders, codium` 与 10 个 JetBrains 产品各自的命令及 `64` 变体），不接受路径或通配符。
 - `window_control`：仅 `list, focus`。
 - Windows 与 macOS 均已声明平台能力；macOS 真机上的 GUI/IDE 窗口聚焦与启动行为仍需人工验收。
 
 ## 兼容与升级
 
-需要 Pipit v0.6.0（插件清单 V4 与宿主上下文动作支持）。请先将 Pipit 升级到 v0.6.0，再安装或更新 `com.pipit.ide-projects` 0.2.0；v0.6.0 宿主仍兼容 V1–V3 插件，但旧宿主不能执行 V4 的上下文动作。
+需要 Pipit v0.6.0（插件清单 V4 与宿主上下文动作支持）。请先将 Pipit 升级到 v0.6.0，再安装或更新 `com.pipit.ide-projects` 0.3.0；旧宿主没有 `pipit.host.path_service` 时会跳过 `state.vscdb` 只读读取并继续使用 `storage.json` 与 JetBrains 配置；v0.6.0 宿主仍兼容 V1–V3 插件，但旧宿主不能执行 V4 的上下文动作。
 
 ## 验证
 

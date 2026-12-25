@@ -321,6 +321,7 @@ mod tests {
             path: path.to_owned(),
             source: provider.label.to_owned(),
             active_rank: 1,
+            recent_order: None,
         }
     }
 

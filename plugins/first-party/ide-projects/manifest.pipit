@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V4
 [plugin]
 id = com.pipit.ide-projects
 name = IDE 项目
-version = 0.2.0
+version = 0.3.0
 author = Pipit
 description = 搜索 VS Code、VS Code Insiders、VSCodium 与 IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
 icon = code
@@ -10,7 +10,7 @@ runtime = native
 host_api = ^2
 
 [permissions]
-filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains
+filesystem_read = ~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb
 process_spawn = code, code-insiders, codium, idea, idea64, pycharm, pycharm64, webstorm, webstorm64, goland, goland64, clion, clion64, rider, rider64, rustrover, rustrover64, phpstorm, phpstorm64, datagrip, datagrip64, rubymine, rubymine64
 window_control = list, focus
 

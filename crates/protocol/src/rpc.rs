@@ -7,7 +7,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::plugin::PluginPermissions;
+use crate::plugin::{MAX_FILESYSTEM_READ_ROOTS, PluginPermissions};
 
 pub const RPC_PROTOCOL_VERSION: u16 = 3;
 pub const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
@@ -483,7 +483,7 @@ impl<'a> Decoder<'a> {
         let open = self.bool()?;
         let notify = self.bool()?;
         let filesystem_count = usize::from(self.u16()?);
-        if filesystem_count > 16 {
+        if filesystem_count > MAX_FILESYSTEM_READ_ROOTS {
             return Err("too many filesystem roots in permissions".to_owned());
         }
         let mut filesystem_read = Vec::with_capacity(filesystem_count);
@@ -1330,9 +1330,45 @@ mod tests {
             decoded,
             WorkerRequest::InitNative {
                 plugin_id: "com.example.permissions".into(),
-                permissions,
+                permissions: permissions.clone(),
                 settings: Vec::new(),
             }
+        );
+
+        let permissions_with_roots = |count: usize| PluginPermissions {
+            filesystem_read: (0..count)
+                .map(|index| format!("~/root-{index}.json"))
+                .collect(),
+            ..permissions.clone()
+        };
+        for count in [16, 17, 24] {
+            let expected = permissions_with_roots(count);
+            let encoded = WorkerRequest::InitNative {
+                plugin_id: "com.example.permissions".into(),
+                permissions: expected.clone(),
+                settings: Vec::new(),
+            }
+            .encode();
+            let decoded = WorkerRequest::decode(&encoded).expect("decode bounded permissions");
+            assert_eq!(
+                decoded,
+                WorkerRequest::InitNative {
+                    plugin_id: "com.example.permissions".into(),
+                    permissions: expected,
+                    settings: Vec::new(),
+                }
+            );
+        }
+        let encoded = WorkerRequest::InitNative {
+            plugin_id: "com.example.permissions".into(),
+            permissions: permissions_with_roots(25),
+            settings: Vec::new(),
+        }
+        .encode();
+        assert!(
+            WorkerRequest::decode(&encoded)
+                .unwrap_err()
+                .contains("too many filesystem roots")
         );
     }
 }

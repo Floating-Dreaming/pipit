@@ -8,6 +8,7 @@ use crate::{
 
 const RPC_PROTOCOL_VERSION: u16 = 3;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FILESYSTEM_READ_ROOTS: usize = 24;
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
 fn write_frame(frame: &[u8]) -> Result<(), String> {
@@ -76,7 +77,7 @@ fn skip_permissions(reader: &mut Reader<'_>) -> Option<()> {
         reader.u8()?;
     }
     let filesystem_roots = usize::from(reader.u16()?);
-    if filesystem_roots > 16 {
+    if filesystem_roots > MAX_FILESYSTEM_READ_ROOTS {
         return None;
     }
     for _ in 0..filesystem_roots {
@@ -227,5 +228,40 @@ where
                 send_error(0, "decode", &format!("unknown request tag {other}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn permissions_bytes(filesystem_roots: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 5]);
+        bytes.extend_from_slice(&(filesystem_roots as u16).to_le_bytes());
+        for index in 0..filesystem_roots {
+            let path = format!("~/root-{index}.json");
+            bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(path.as_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn skip_permissions_accepts_16_17_24_and_rejects_25_filesystem_roots() {
+        for count in [16, 17, 24] {
+            let bytes = permissions_bytes(count);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(skip_permissions(&mut reader), Some(()), "{count}");
+            assert_eq!(reader.position(), bytes.len(), "{count}");
+        }
+        let bytes = permissions_bytes(25);
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(skip_permissions(&mut reader), None);
     }
 }

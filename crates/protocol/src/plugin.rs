@@ -23,6 +23,7 @@ pub const MAX_KEYWORDS_PER_COMMAND: usize = 16;
 pub const MAX_SETTINGS_PER_PLUGIN: usize = 16;
 pub const MAX_SELECT_OPTIONS: usize = 12;
 pub const MAX_NETWORK_DOMAINS: usize = 16;
+pub const MAX_FILESYSTEM_READ_ROOTS: usize = 24;
 pub const MAX_PAGES_PER_PLUGIN: usize = 8;
 pub const MAX_PAGE_ITEMS: usize = 64;
 pub const MAX_PAGE_ACTIONS: usize = 6;
@@ -1286,9 +1287,11 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .collect();
-                    if list.len() > 16 || list.iter().any(|path| !is_valid_read_root(path)) {
+                    if list.len() > MAX_FILESYSTEM_READ_ROOTS
+                        || list.iter().any(|path| !is_valid_read_root(path))
+                    {
                         return Err(format!(
-                            "line {line_no}: `filesystem_read` must list at most 16 absolute paths or ~ paths"
+                            "line {line_no}: `filesystem_read` must list at most {MAX_FILESYSTEM_READ_ROOTS} absolute paths or ~ paths"
                         ));
                     }
                     permissions.filesystem_read = list;
@@ -3377,5 +3380,73 @@ priority = 100
         assert_eq!(bundle.package.context_actions.len(), 1);
         assert_eq!(bundle.package.context_actions[0].id, "open");
         assert_eq!(bundle.raw_manifest, manifest);
+    }
+
+    #[test]
+    fn filesystem_read_accepts_up_to_24_roots_and_keeps_other_permission_limits() {
+        let manifest_with = |permissions: String| {
+            format!(
+                "PIPIT-PLUGIN-V4\n[plugin]\nid = com.test.read-limit\nname = Read Limit\nversion = 1.0.0\nruntime = wasm\n[permissions]\n{permissions}\n"
+            )
+        };
+        let read_roots = |count: usize| {
+            (0..count)
+                .map(|index| format!("~/root-{index}.json"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (count, accepted) in [(16, true), (17, true), (24, true), (25, false)] {
+            let manifest = manifest_with(format!("filesystem_read = {}", read_roots(count)));
+            match parse_package(&manifest) {
+                Ok(package) => {
+                    assert!(accepted, "{count} roots must be rejected");
+                    assert_eq!(package.permissions.filesystem_read.len(), count);
+                }
+                Err(error) => {
+                    assert!(!accepted, "{count} roots must be accepted: {error}");
+                    assert!(error.contains("at most 24"), "{error}");
+                }
+            }
+        }
+        assert!(
+            parse_package(&manifest_with(
+                "filesystem_read = ~/ok.json, relative/path.json".to_owned()
+            ))
+            .is_err()
+        );
+
+        let domains = |count: usize| {
+            (0..count)
+                .map(|index| format!("api{index}.example.com"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(
+            parse_package(&manifest_with(format!("network = {}", domains(16))))
+                .unwrap()
+                .permissions
+                .network
+                .len(),
+            16
+        );
+        assert!(parse_package(&manifest_with(format!("network = {}", domains(17)))).is_err());
+
+        let programs = |count: usize| {
+            (0..count)
+                .map(|index| format!("prog{index}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(
+            parse_package(&manifest_with(format!("process_spawn = {}", programs(32))))
+                .unwrap()
+                .permissions
+                .process_spawn
+                .len(),
+            32
+        );
+        assert!(
+            parse_package(&manifest_with(format!("process_spawn = {}", programs(33)))).is_err()
+        );
     }
 }

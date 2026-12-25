@@ -2,6 +2,7 @@ mod context;
 mod launch;
 mod providers;
 mod scan;
+mod vscdb;
 
 use std::time::{Duration, Instant};
 
@@ -112,6 +113,7 @@ fn open_action_target(
         path,
         source: provider.label.to_owned(),
         active_rank: 0,
+        recent_order: None,
     };
     match open_project(&project, host) {
         Ok(status) => ActionResponse {
@@ -131,6 +133,12 @@ pub(crate) trait ProjectHost {
     fn setting(&self, key: &str) -> Option<String>;
     fn home(&self) -> Option<String> {
         scan::local_home_dir()
+    }
+    fn path_service_available(&self) -> bool {
+        false
+    }
+    fn resolve_read_path(&self, _path: &str) -> Result<String, String> {
+        Err("host path service unavailable".to_owned())
     }
 }
 
@@ -178,6 +186,14 @@ impl ProjectHost for NativeProjectHost {
     fn home(&self) -> Option<String> {
         let available = host::path_service_available();
         resolve_host_home(available, host::resolve_home_path, scan::local_home_dir)
+    }
+
+    fn path_service_available(&self) -> bool {
+        host::path_service_available()
+    }
+
+    fn resolve_read_path(&self, path: &str) -> Result<String, String> {
+        host::resolve_read_path(path)
     }
 }
 
@@ -777,6 +793,7 @@ mod tests {
             path: r"D:\work\shop".to_owned(),
             source: "PyCharm Community 2025.1".to_owned(),
             active_rank: 2,
+            recent_order: None,
         };
         let item = query_item(project).expect("query item");
         assert!(item.id.starts_with("pycharm:"));
@@ -795,6 +812,7 @@ mod tests {
             path: r"D:\code\pipit".to_owned(),
             source: "VS Code".to_owned(),
             active_rank: 1,
+            recent_order: None,
         })
         .expect("query item");
         assert!(item.id.starts_with("vscode:"));
@@ -815,6 +833,7 @@ mod tests {
                 path: SHARED_PATH.to_owned(),
                 source: vscode.label.to_owned(),
                 active_rank: 1,
+                recent_order: None,
             },
             Project {
                 provider: insiders,
@@ -822,6 +841,7 @@ mod tests {
                 path: SHARED_PATH.to_owned(),
                 source: insiders.label.to_owned(),
                 active_rank: 1,
+                recent_order: None,
             },
         ];
         let results = select_projects(&projects, "ide-projects", "", 10);
@@ -990,7 +1010,7 @@ mod tests {
         );
         assert_eq!(
             manifest.plugin.get("version").map(String::as_str),
-            Some("0.2.0")
+            Some("0.3.0")
         );
         assert_eq!(
             manifest.plugin.get("host_api").map(String::as_str),
@@ -1031,7 +1051,7 @@ mod tests {
                 .get("filesystem_read")
                 .map(String::as_str),
             Some(
-                "~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains"
+                "~/AppData/Roaming/Code/User/globalStorage/storage.json, ~/AppData/Roaming/Code - Insiders/User/globalStorage/storage.json, ~/AppData/Roaming/VSCodium/User/globalStorage/storage.json, ~/AppData/Roaming/JetBrains, ~/Library/Application Support/Code/User/globalStorage/storage.json, ~/Library/Application Support/Code - Insiders/User/globalStorage/storage.json, ~/Library/Application Support/VSCodium/User/globalStorage/storage.json, ~/Library/Application Support/JetBrains, ~/AppData/Roaming/Code/User/globalStorage/state.vscdb, ~/AppData/Roaming/Code - Insiders/User/globalStorage/state.vscdb, ~/AppData/Roaming/VSCodium/User/globalStorage/state.vscdb, ~/Library/Application Support/Code/User/globalStorage/state.vscdb, ~/Library/Application Support/Code - Insiders/User/globalStorage/state.vscdb, ~/Library/Application Support/VSCodium/User/globalStorage/state.vscdb, ~/.vscode-shared/sharedStorage/state.vscdb, ~/.vscode-insiders-shared/sharedStorage/state.vscdb, ~/.vscode-oss-shared/sharedStorage/state.vscdb"
             )
         );
         assert_eq!(
@@ -1553,6 +1573,7 @@ mod tests {
                 path: "/Users/alice/App".to_owned(),
                 source: vscode.label.to_owned(),
                 active_rank: 1,
+                recent_order: None,
             },
             Project {
                 provider: vscode,
@@ -1560,6 +1581,7 @@ mod tests {
                 path: "/Users/alice/app".to_owned(),
                 source: vscode.label.to_owned(),
                 active_rank: 1,
+                recent_order: None,
             },
         ];
         let selected = select_projects(&projects, "ide-projects", "APP", 10);
