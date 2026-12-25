@@ -1,5 +1,23 @@
 # 架构决策记录
 
+## ADR-0044：VS Code 最近项目采用精确 SQLite 只读适配
+
+**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+
+**背景：** 较新 VS Code 将 `history.recentlyOpenedPathsList` 从 profile/global storage 迁移到 application-shared storage；只读 `storage.json` 会漏掉真实最近项目。数据库同时包含 secrets 与其他扩展状态，不能授权目录、泛读 key 或复制整库。
+
+**决策：**
+
+- 只支持 VS Code、VS Code Insiders、VSCodium 的 6 个平台 `User/globalStorage/state.vscdb` 与 3 个以 `~` 表示的跨平台 shared `sharedStorage/state.vscdb`。manifest 的 `filesystem_read` 为 17 条唯一精确文件，不含父目录、通配、`auth.json`、`workspaceStorage` 或备份路径；为容纳这些精确文件并保持旧清单兼容，`filesystem_read` 最大条目数由 16 提为 24，协议解析、RPC 解码与 SDK native 初始化上限一致，wire 格式/版本与权限语义不变，25 条拒绝。
+- SQLite 只在受信 `pipit-plugin-ide-projects` native worker 内使用 workspace 固定的 `rusqlite 0.44.0` + bundled SQLite 3.55.0；宿主不打开数据库、不执行 SQL，不新增 RPC/权限 API。候选先经既有 `ResolveReadPath` 与 canonical HOME/containment 校验，再以 `SQLITE_OPEN_READ_ONLY`、50ms `busy_timeout`、`PRAGMA query_only = ON` 打开；不使用 `immutable=1`，不写入、不迁移、不改 journal mode、不 checkpoint 或 vacuum。
+- 只固定查询 `ItemTable` 的 key `history.recentlyOpenedPathsList`，value 最多 262144 bytes、entries 最多 500 项；只取本地 `file:` 的 `folderUri` 与 `.code-workspace` 的 `workspace.configPath`，非空 `remoteAuthority`、`fileUri`、label、远程/畸形/相对/根路径均拒绝。单库查询 50ms progress 截止、全部 VS DB 共用 150ms 预算；缺失、锁、损坏、截断、超限或 schema 不匹配都静默降级。
+- 每个 provider 先读 shared：shared 有效（含空 entries）即唯一权威历史，不读旧 global，也不用 `storage.json.openedPathsList` 补旧项；shared 缺失/无 key 才读 global；shared 损坏或无效不复活旧 global。项目全局仍最多 400 条、每次查询 `limit.clamp(1, 50)`；历史顺序只作确定性的 `recent_order` tie-break，不伪造时间戳。POSIX/Windows 路径身份、Windows 等价去重、查询评分、打开/聚焦与 UI 不变；诊断只写稳定计数，不写路径、标题、DB 值或 SQL。
+- 不支持 `--user-data-dir` / `--shared-data-dir` / portable 自定义目录、其他 VS Code fork、profile/workspace 数据库、备份、最近文件或 Remote/WSL/SSH 项目。
+
+**验证：** Windows 本机 `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过，**584 passed / 0 failed**（`pipit-plugin-ide-projects` 81、`pipit-protocol` 42、`pipit-plugin-sdk` 20）；真实临时 SQLite/WAL 的只读、query_only、WAL 字节不变、锁/50ms/150ms 预算、shared/global/legacy 状态机、source priority 与 17 条 manifest 成功初始化测试通过。四首方插件隔离 pack/validate/install/smoke/uninstall 通过；真实临时 profile WAL fixture E2E 验证项目命中、`fileUri`/remote 排除且主 DB/WAL 字节不变。集成后 `main` 重新打包实测：IDE worker 2,569,728 bytes、包 2,575,245 bytes（≤6/8 MiB），SHA-256 `c4d18c8ee40dabfa35c4e7e05f077ae422f2ccaebf995d3df18ab05aa19f852f` / `d7eeaac7ddadff979cb62e6cf286827ebc75f7e909161786086a61baf9c78cf0`。非 SQLite 部分的 `aarch64-apple-darwin` 检查通过；IDE bundled SQLite 的 Apple target 在 Windows 仅因缺 Apple `cc` 失败，真实 macOS clean build/链接、真实 Insiders/VSCodium 数据库样本、活动写者并发与 GUI 搜索仍待 CI/真机验证。
+
+**影响：** 仅 IDE 首方 native worker 新增 bundled SQLite 依赖边与精确数据库读取；`THIRD_PARTY_NOTICES.md` 注明 `agent-sessions` 与 `ide-projects` 各自链接、仍不进主进程。插件版本升为 `0.3.0`，应用版本不变。
+
 ## ADR-0043：搜索框采用单一表面与克制的状态层级
 
 **状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
@@ -29,7 +47,7 @@
 - JetBrains 解析覆盖 `RecentProjectsManager`、`RecentDirectoryProjectsManager`、`RecentProjectDirectoriesManager`，包括 macOS 多产品目录、`$USER_HOME$`、XML 实体与重复项。manifest 未扩权，测试锁定实际扫描根与 `filesystem_read` 集合一致。
 - 诊断只输出有界计数（候选、缺失、权限拒绝、读失败、格式未识别、解析为零、拒绝路径、查询过滤等），不包含项目标题或路径正文。
 
-**边界：** 未实现 VS Code `state.vscdb` 或 `~/.vscode-shared/sharedStorage/state.vscdb` 读取，也未给 IDE 插件/宿主新增 SQLite 依赖或路径权限；若用户目标项目只存在于这些数据库，仍需另行批准精确读取边界后才能覆盖。真实 macOS 状态样本与 GUI 打开/聚焦仍需真机验证。
+**边界：** 本阶段未实现 VS Code `state.vscdb` 或 `~/.vscode-shared/sharedStorage/state.vscdb` 读取，也未给 IDE 插件/宿主新增 SQLite 依赖或路径权限；后续精确文件权限、只读 SQLite 与 shared/global 来源规则由 ADR-0044 扩展。真实 macOS 状态样本与 GUI 打开/聚焦仍需真机验证。
 
 **验证：** IDE 插件 69 项测试、协议 round-trip、HOME/旧宿主回退、manifest 根集合及隔离端到端 smoke 通过；Windows 全工作区 570 passed / 0 failed。非 SQLite 部分 `aarch64-apple-darwin` 检查通过，真实 macOS clean build/GUI 未执行。
 

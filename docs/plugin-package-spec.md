@@ -142,7 +142,7 @@ pipit plugin uninstall <plugin-id>
 | --- | --- | --- |
 | `storage` / `secrets` / `clipboard_write` / `open` / `notify` | `true` / `false` | 沿用原能力 |
 | `network` | 域名列表 | 沿用 HTTPS 域名白名单、专用地址与响应上限 |
-| `filesystem_read` | 最多 16 个绝对路径或 `~/...` 根 | 只允许根内文件/目录；拒绝 `..`；单次读取上限 256 KiB，枚举上限 1000 项/深度 8、累计扫描上限 2000 项 |
+| `filesystem_read` | 最多 24 个绝对路径或 `~/...` 根 | 只允许根内文件/目录；拒绝 `..`；单次读取上限 256 KiB，枚举上限 1000 项/深度 8、累计扫描上限 2000 项 |
 | `process_spawn` | 最多 32 个可执行文件名 | 只接受名称，不接受目录、盘符或 `..`；不拼接通用 shell；参数有数量和长度上限 |
 | `window_control` | `list, focus, layout` | 操作目标窗口前核对 HWND 与标题 guard |
 | `process_control` | `list, terminate` | 结束进程前重新核对 PID+名称，并由宿主再次确认 |
