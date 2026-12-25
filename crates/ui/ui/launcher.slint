@@ -5,9 +5,11 @@ import { Theme } from "theme.slint";
 import {
     PipitSettings,
     SettingsFolderRow,
+    SettingsHotkeyPresetRow,
     SettingsInstalledPluginRow,
     SettingsPluginRow,
     SettingsPluginSettingRow,
+    SettingsPriorityRow,
     SettingsQuickLinkRow,
     SettingsScopeRow,
     SettingsThemeRow,
@@ -15,11 +17,12 @@ import {
 } from "settings.slint";
 
 export {
-    PipitSettings,
     SettingsFolderRow,
+    SettingsHotkeyPresetRow,
     SettingsInstalledPluginRow,
     SettingsPluginRow,
     SettingsPluginSettingRow,
+    SettingsPriorityRow,
     SettingsQuickLinkRow,
     SettingsScopeRow,
     SettingsThemeRow,
@@ -264,17 +267,119 @@ component PageTextEdit inherits Rectangle {
     }
 }
 
+component PipitAbout inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    background: #f4f4f6;
+
+    callback back-requested();
+
+    public function focus-page() {
+        about-scope.focus();
+    }
+
+    public function clear-page-focus() {
+        about-scope.clear-focus();
+    }
+
+    about-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.back-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: #f4f4f6;
+
+            WindowMoveArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 44px;
+            }
+
+            Text {
+                x: 28px;
+                y: 22px;
+                width: parent.width - 56px;
+                height: 28px;
+                text: "Pipit";
+                color: #191a1f;
+                font-family: "Microsoft YaHei UI";
+                font-size: 21px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            Text {
+                x: 28px;
+                y: 52px;
+                width: parent.width - 56px;
+                height: 20px;
+                text: "轻快一步，即刻抵达。 · v0.3.0";
+                color: #6b6e78;
+                font-family: "Microsoft YaHei UI";
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                x: 28px;
+                y: 84px;
+                width: parent.width - 56px;
+                height: parent.height - 132px;
+                border-radius: 12px;
+                background: #ffffff;
+                border-width: 1px;
+                border-color: #e2e3e8;
+
+                AboutSlint {
+                    x: 12px;
+                    y: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height - 24px;
+                }
+            }
+
+            Text {
+                x: 28px;
+                y: parent.height - 38px;
+                width: parent.width - 56px;
+                height: 20px;
+                text: "点击上方 Slint 标识可访问 slint.dev";
+                color: #8b8e98;
+                font-family: "Microsoft YaHei UI";
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
 export component LauncherUi inherits Window {
     title: "Pipit";
     preferred-width: 720px;
     preferred-height: 490px;
-    min-width: 620px;
+    min-width: 420px;
     min-height: 76px;
     no-frame: true;
-    always-on-top: true;
     background: transparent;
-    forward-focus: search-input;
 
+    in property <int> app-page: 0;
+    out property <bool> hotkey-recording: settings-page.recording-hotkey;
     in property <[LauncherRow]> rows;
     in property <[LauncherAction]> actions;
     in property <[SearchScopeChip]> scope-chips;
@@ -285,9 +390,6 @@ export component LauncherUi inherits Window {
     in property <string> search-placeholder: "搜索应用、文件、文件夹或命令…";
     in-out property <string> query-text;
     out property <int> query-cursor-byte-offset: search-input.cursor-position-byte-offset;
-    in-out property <bool> focus-hide-armed: false;
-    in-out property <bool> suppress-foreground-restore: false;
-    in-out property <bool> suppress-focus-hide: false;
     in-out property <bool> hide-on-focus-lost: true;
     in-out property <bool> preserve-session: true;
     in-out property <int> nav-zone: 0;
@@ -339,6 +441,103 @@ export component LauncherUi inherits Window {
     in property <int> page-diff-removed: 0;
     in property <int> page-selected-row: -1;
 
+    // Embedded settings page bridge (host-owned route and snapshot state)
+    in property <int> settings-active-tab: 0;
+    in property <string> settings-selected-extension: "";
+    in property <string> settings-selected-plugin-id: "";
+    in-out property <int> settings-general-section: 0;
+    in-out property <int> settings-search-section: 0;
+    in property <bool> settings-compact-mode: false;
+    in property <string> settings-color-mode: "dark";
+    in property <bool> settings-liquid-glass: true;
+    in property <bool> settings-frosted: true;
+    in property <bool> settings-shadow-enabled: true;
+    in property <string> settings-active-theme: "builtin.default";
+    in property <[SettingsThemeRow]> settings-themes;
+    in property <bool> settings-suggest-apps: true;
+    in property <bool> settings-suggest-builtin-tools: true;
+    in property <bool> settings-suggest-system: true;
+    in property <bool> settings-suggest-folders: true;
+    in property <bool> settings-suggest-pipit: true;
+    in property <bool> settings-suggest-files: false;
+    in property <bool> settings-suggest-clipboard: false;
+    in property <int> settings-suggestion-limit: 10;
+    in property <int> settings-result-limit: 50;
+    in property <int> settings-section-limit: 5;
+    in property <bool> settings-single-click-open: true;
+    in property <bool> settings-hide-on-focus-lost: true;
+    in property <bool> settings-preserve-session: true;
+    in property <bool> settings-auto-start: false;
+    in property <[SettingsTrayRow]> settings-tray-items;
+    in property <bool> settings-search-history-enabled: true;
+    in property <int> settings-search-history-count: 0;
+    in property <int> settings-builtin-extensions-count: 6;
+    in property <int> settings-functional-plugins-count: 0;
+    in property <bool> settings-apps-enabled: true;
+    in property <bool> settings-files-enabled: true;
+    in property <bool> settings-wechat-focus-existing: true;
+    in property <bool> settings-qq-focus-existing: true;
+    in property <bool> settings-default-focus-existing: true;
+    in property <bool> settings-web-enabled: true;
+    in property <bool> settings-web-show-in-results: true;
+    in property <bool> settings-web-edge-bing: true;
+    in property <bool> settings-web-google: true;
+    in property <bool> settings-web-baidu: false;
+    in property <bool> settings-web-github: false;
+    in property <bool> settings-web-wiki: false;
+    in property <string> settings-current-hotkey: "Alt+Space";
+    in property <string> settings-current-hotkey-spec: "";
+    in property <bool> settings-hotkey-registered: false;
+    in property <string> settings-hotkey-status-text: "";
+    in property <string> settings-hotkey-warning: "";
+    in property <[SettingsHotkeyPresetRow]> settings-hotkey-presets;
+    in property <bool> settings-recording-hotkey: false;
+    in property <[SettingsPluginRow]> settings-plugins;
+    in property <[SettingsInstalledPluginRow]> settings-installed-plugins;
+    in property <[SettingsPluginSettingRow]> settings-plugin-settings;
+    in property <string> settings-keyword-conflicts-summary: "";
+    in property <string> settings-bundled-plugin-warning: "";
+    in property <bool> settings-clipboard-enabled: false;
+    in property <bool> settings-clipboard-persist: false;
+    in property <bool> settings-clipboard-page-enabled: true;
+    in property <bool> settings-transforms-enabled: true;
+    in property <bool> settings-calculator-enabled: true;
+    in property <bool> settings-units-enabled: true;
+    in property <bool> settings-windows-enabled: true;
+    in property <bool> settings-processes-enabled: true;
+    in property <bool> settings-system-enabled: true;
+    in property <bool> settings-system-settings-enabled: true;
+    in property <string> settings-system-settings-plugin-id: "builtin.system_settings.windows";
+    in property <[SettingsFolderRow]> settings-folders;
+    in property <bool> settings-hide-empty-tabs: true;
+    in property <[SettingsScopeRow]> settings-scopes;
+    in property <[SettingsPriorityRow]> settings-match-priority;
+    in property <[SettingsQuickLinkRow]> settings-quicklinks;
+    in property <string> settings-feedback-text: "";
+    in property <bool> settings-feedback-error: false;
+    in property <bool> settings-show-ext-apps: true;
+    in property <bool> settings-show-ext-files: true;
+    in property <bool> settings-show-ext-web: true;
+    in property <bool> settings-show-ext-devtools: true;
+    in property <bool> settings-show-ext-clipboard: true;
+    in property <bool> settings-show-ext-system-tools: true;
+    in property <string> settings-perf-private-ws: "0.0 MB";
+    in property <bool> settings-perf-private-ok: true;
+    in property <string> settings-perf-tree-ws: "0.0 MB";
+    in property <bool> settings-perf-tree-ok: true;
+    in property <string> settings-perf-cpu: "0.0%";
+    in property <string> settings-perf-handles: "0";
+    in property <string> settings-perf-uptime: "0s";
+    in property <string> settings-perf-query-p95: "0.0 ms";
+    in property <bool> settings-perf-query-ok: true;
+    in property <string> settings-perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
+    in property <string> settings-perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
+    in-out property <string> settings-new-folder-path: "";
+    in-out property <string> settings-new-link-keyword: "";
+    in-out property <string> settings-new-link-title: "";
+    in-out property <string> settings-new-link-url: "";
+    in-out property <string> settings-install-pkg-path: "";
+
     callback query-edited(text: string);
     callback row-selected(index: int);
     callback row-activated();
@@ -369,6 +568,54 @@ export component LauncherUi inherits Window {
     callback page-row-secondary-activated(index: int);
     callback page-move-selection(delta: int);
     callback page-close-requested();
+    callback app-back-requested();
+    callback settings-tab-changed(tab: int);
+    callback settings-open-extension(id: string);
+    callback settings-open-plugin(id: string);
+    callback settings-set-color-mode(mode: string);
+    callback settings-toggle-liquid-glass(enabled: bool);
+    callback settings-toggle-frosted(enabled: bool);
+    callback settings-toggle-shadow(enabled: bool);
+    callback settings-select-theme(id: string);
+    callback settings-toggle-suggestion(key: string, enabled: bool);
+    callback settings-set-suggestion-limit(limit: int);
+    callback settings-set-result-limit(limit: int);
+    callback settings-set-section-limit(limit: int);
+    callback settings-toggle-behavior(key: string, enabled: bool);
+    callback settings-toggle-auto-start(enabled: bool);
+    callback settings-toggle-tray-item(id: string, enabled: bool);
+    callback settings-set-display-mode(mode: string);
+    callback settings-set-launch-behavior(target: string, behavior: string);
+    callback settings-apply-hotkey(spec: string);
+    callback settings-start-hotkey-recording();
+    callback settings-cancel-hotkey-recording();
+    callback settings-toggle-plugin(id: string, enabled: bool);
+    callback settings-toggle-clipboard-persist(enabled: bool);
+    callback settings-toggle-clipboard-page(enabled: bool);
+    callback settings-clear-clipboard();
+    callback settings-toggle-web-engine(key: string, enabled: bool);
+    callback settings-ext-search-edited(text: string);
+    callback settings-add-folder(path: string);
+    callback settings-remove-folder(path: string);
+    callback settings-refresh-file-index();
+    callback settings-toggle-scope-pinned(id: string, pinned: bool);
+    callback settings-toggle-hide-empty-tabs(enabled: bool);
+    callback settings-move-scope(id: string, delta: int);
+    callback settings-move-match-priority(id: string, delta: int);
+    callback settings-set-scope-hotkey(id: string, spec: string);
+    callback settings-add-quicklink(keyword: string, title: string, url: string);
+    callback settings-remove-quicklink(keyword: string);
+    callback settings-pick-plugin-package();
+    callback settings-install-plugin-package(path: string);
+    callback settings-toggle-third-party-plugin(id: string, enabled: bool);
+    callback settings-uninstall-third-party-plugin(id: string);
+    callback settings-save-plugin-setting(plugin-id: string, key: string, value: string);
+    callback settings-perf-refresh();
+    callback settings-perf-reset();
+    callback settings-perf-release-idle-caches();
+    callback settings-clear-search-history();
+    callback settings-reset-frecency();
+    callback settings-open-about();
 
     public function commit-query-for-benchmark(text: string) {
         root.query-text = text;
@@ -384,19 +631,29 @@ export component LauncherUi inherits Window {
         root.nav-zone = 0;
         search-box.scroll-x = 0px;
         search-input.set-selection-offsets(byte-offset, byte-offset);
-        search-input.focus();
+        if (root.app-page == 0) {
+            search-input.focus();
+        }
     }
 
     public function select-query-range(start-byte: int, end-byte: int) {
         root.nav-zone = 0;
         search-box.scroll-x = 0px;
         search-input.set-selection-offsets(start-byte, end-byte);
-        search-input.focus();
+        if (root.app-page == 0) {
+            search-input.focus();
+        }
     }
 
     public function focus-search() {
         root.nav-zone = 0;
-        search-input.focus();
+        if (root.app-page == 0) {
+            search-input.focus();
+        }
+    }
+
+    public function apply-hotkey-preset(spec: string) {
+        settings-page.apply-hotkey-preset(spec);
     }
 
     public function focus-page() {
@@ -532,7 +789,29 @@ export component LauncherUi inherits Window {
         }
     }
 
-    FocusScope {
+    public function clear-page-focus() {
+        search-input.clear-focus();
+        settings-page.clear-page-focus();
+        about-page.clear-page-focus();
+    }
+
+    public function focus-current-page() {
+        if (root.app-page == 0) {
+            if (root.page-open) {
+                root.focus-page();
+            } else {
+                root.focus-search();
+            }
+        } else if (root.app-page == 1) {
+            settings-page.focus-page();
+        } else {
+            about-page.focus-page();
+        }
+    }
+
+    search-scope := FocusScope {
+        visible: root.app-page == 0;
+        enabled: root.app-page == 0;
         width: 100%;
         height: 100%;
 
@@ -2674,6 +2953,168 @@ export component LauncherUi inherits Window {
             }
         }
     }
+
+    settings-page := PipitSettings {
+        visible: root.app-page == 1;
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+
+        active-tab: root.settings-active-tab;
+        selected-extension: root.settings-selected-extension;
+        selected-plugin-id: root.settings-selected-plugin-id;
+        general-section <=> root.settings-general-section;
+        search-section <=> root.settings-search-section;
+        compact-mode: root.settings-compact-mode;
+        color-mode: root.settings-color-mode;
+        liquid-glass: root.settings-liquid-glass;
+        frosted: root.settings-frosted;
+        shadow-enabled: root.settings-shadow-enabled;
+        active-theme: root.settings-active-theme;
+        themes: root.settings-themes;
+        suggest-apps: root.settings-suggest-apps;
+        suggest-builtin-tools: root.settings-suggest-builtin-tools;
+        suggest-system: root.settings-suggest-system;
+        suggest-folders: root.settings-suggest-folders;
+        suggest-pipit: root.settings-suggest-pipit;
+        suggest-files: root.settings-suggest-files;
+        suggest-clipboard: root.settings-suggest-clipboard;
+        suggestion-limit: root.settings-suggestion-limit;
+        result-limit: root.settings-result-limit;
+        section-limit: root.settings-section-limit;
+        single-click-open: root.settings-single-click-open;
+        hide-on-focus-lost: root.settings-hide-on-focus-lost;
+        preserve-session: root.settings-preserve-session;
+        auto-start: root.settings-auto-start;
+        tray-items: root.settings-tray-items;
+        search-history-enabled: root.settings-search-history-enabled;
+        search-history-count: root.settings-search-history-count;
+        builtin-extensions-count: root.settings-builtin-extensions-count;
+        functional-plugins-count: root.settings-functional-plugins-count;
+        apps-enabled: root.settings-apps-enabled;
+        files-enabled: root.settings-files-enabled;
+        wechat-focus-existing: root.settings-wechat-focus-existing;
+        qq-focus-existing: root.settings-qq-focus-existing;
+        default-focus-existing: root.settings-default-focus-existing;
+        web-enabled: root.settings-web-enabled;
+        web-show-in-results: root.settings-web-show-in-results;
+        web-edge-bing: root.settings-web-edge-bing;
+        web-google: root.settings-web-google;
+        web-baidu: root.settings-web-baidu;
+        web-github: root.settings-web-github;
+        web-wiki: root.settings-web-wiki;
+        current-hotkey: root.settings-current-hotkey;
+        current-hotkey-spec: root.settings-current-hotkey-spec;
+        hotkey-registered: root.settings-hotkey-registered;
+        hotkey-status-text: root.settings-hotkey-status-text;
+        hotkey-warning: root.settings-hotkey-warning;
+        hotkey-presets: root.settings-hotkey-presets;
+        recording-hotkey: root.settings-recording-hotkey;
+        plugins: root.settings-plugins;
+        installed-plugins: root.settings-installed-plugins;
+        plugin-settings: root.settings-plugin-settings;
+        keyword-conflicts-summary: root.settings-keyword-conflicts-summary;
+        bundled-plugin-warning: root.settings-bundled-plugin-warning;
+        clipboard-enabled: root.settings-clipboard-enabled;
+        clipboard-persist: root.settings-clipboard-persist;
+        clipboard-page-enabled: root.settings-clipboard-page-enabled;
+        transforms-enabled: root.settings-transforms-enabled;
+        calculator-enabled: root.settings-calculator-enabled;
+        units-enabled: root.settings-units-enabled;
+        windows-enabled: root.settings-windows-enabled;
+        processes-enabled: root.settings-processes-enabled;
+        system-enabled: root.settings-system-enabled;
+        system-settings-enabled: root.settings-system-settings-enabled;
+        system-settings-plugin-id: root.settings-system-settings-plugin-id;
+        folders: root.settings-folders;
+        hide-empty-tabs: root.settings-hide-empty-tabs;
+        scopes: root.settings-scopes;
+        match-priority: root.settings-match-priority;
+        quicklinks: root.settings-quicklinks;
+        feedback-text: root.settings-feedback-text;
+        feedback-error: root.settings-feedback-error;
+        show-ext-apps: root.settings-show-ext-apps;
+        show-ext-files: root.settings-show-ext-files;
+        show-ext-web: root.settings-show-ext-web;
+        show-ext-devtools: root.settings-show-ext-devtools;
+        show-ext-clipboard: root.settings-show-ext-clipboard;
+        show-ext-system-tools: root.settings-show-ext-system-tools;
+        perf-private-ws: root.settings-perf-private-ws;
+        perf-private-ok: root.settings-perf-private-ok;
+        perf-tree-ws: root.settings-perf-tree-ws;
+        perf-tree-ok: root.settings-perf-tree-ok;
+        perf-cpu: root.settings-perf-cpu;
+        perf-handles: root.settings-perf-handles;
+        perf-uptime: root.settings-perf-uptime;
+        perf-query-p95: root.settings-perf-query-p95;
+        perf-query-ok: root.settings-perf-query-ok;
+        perf-query-detail: root.settings-perf-query-detail;
+        perf-inventory: root.settings-perf-inventory;
+        new-folder-path <=> root.settings-new-folder-path;
+        new-link-keyword <=> root.settings-new-link-keyword;
+        new-link-title <=> root.settings-new-link-title;
+        new-link-url <=> root.settings-new-link-url;
+        install-pkg-path <=> root.settings-install-pkg-path;
+
+        back-requested => { root.app-back-requested(); }
+        tab-changed(tab) => { root.settings-tab-changed(tab); }
+        open-extension(id) => { root.settings-open-extension(id); }
+        open-plugin(id) => { root.settings-open-plugin(id); }
+        set-color-mode(mode) => { root.settings-set-color-mode(mode); }
+        toggle-liquid-glass(enabled) => { root.settings-toggle-liquid-glass(enabled); }
+        toggle-frosted(enabled) => { root.settings-toggle-frosted(enabled); }
+        toggle-shadow(enabled) => { root.settings-toggle-shadow(enabled); }
+        select-theme(id) => { root.settings-select-theme(id); }
+        toggle-suggestion(key, enabled) => { root.settings-toggle-suggestion(key, enabled); }
+        set-suggestion-limit(limit) => { root.settings-set-suggestion-limit(limit); }
+        set-result-limit(limit) => { root.settings-set-result-limit(limit); }
+        set-section-limit(limit) => { root.settings-set-section-limit(limit); }
+        toggle-behavior(key, enabled) => { root.settings-toggle-behavior(key, enabled); }
+        toggle-auto-start(enabled) => { root.settings-toggle-auto-start(enabled); }
+        toggle-tray-item(id, enabled) => { root.settings-toggle-tray-item(id, enabled); }
+        set-display-mode(mode) => { root.settings-set-display-mode(mode); }
+        set-launch-behavior(target, behavior) => { root.settings-set-launch-behavior(target, behavior); }
+        apply-hotkey(spec) => { root.settings-apply-hotkey(spec); }
+        start-hotkey-recording => { root.settings-start-hotkey-recording(); }
+        cancel-hotkey-recording => { root.settings-cancel-hotkey-recording(); }
+        toggle-plugin(id, enabled) => { root.settings-toggle-plugin(id, enabled); }
+        toggle-clipboard-persist(enabled) => { root.settings-toggle-clipboard-persist(enabled); }
+        toggle-clipboard-page(enabled) => { root.settings-toggle-clipboard-page(enabled); }
+        clear-clipboard => { root.settings-clear-clipboard(); }
+        toggle-web-engine(key, enabled) => { root.settings-toggle-web-engine(key, enabled); }
+        ext-search-edited(text) => { root.settings-ext-search-edited(text); }
+        add-folder(path) => { root.settings-add-folder(path); }
+        remove-folder(path) => { root.settings-remove-folder(path); }
+        refresh-file-index => { root.settings-refresh-file-index(); }
+        toggle-scope-pinned(id, pinned) => { root.settings-toggle-scope-pinned(id, pinned); }
+        toggle-hide-empty-tabs(enabled) => { root.settings-toggle-hide-empty-tabs(enabled); }
+        move-scope(id, delta) => { root.settings-move-scope(id, delta); }
+        move-match-priority(id, delta) => { root.settings-move-match-priority(id, delta); }
+        set-scope-hotkey(id, spec) => { root.settings-set-scope-hotkey(id, spec); }
+        add-quicklink(keyword, title, url) => { root.settings-add-quicklink(keyword, title, url); }
+        remove-quicklink(keyword) => { root.settings-remove-quicklink(keyword); }
+        pick-plugin-package => { root.settings-pick-plugin-package(); }
+        install-plugin-package(path) => { root.settings-install-plugin-package(path); }
+        toggle-third-party-plugin(id, enabled) => { root.settings-toggle-third-party-plugin(id, enabled); }
+        uninstall-third-party-plugin(id) => { root.settings-uninstall-third-party-plugin(id); }
+        save-plugin-setting(plugin-id, key, value) => { root.settings-save-plugin-setting(plugin-id, key, value); }
+        perf-refresh => { root.settings-perf-refresh(); }
+        perf-reset => { root.settings-perf-reset(); }
+        perf-release-idle-caches => { root.settings-perf-release-idle-caches(); }
+        clear-search-history => { root.settings-clear-search-history(); }
+        reset-frecency => { root.settings-reset-frecency(); }
+        open-about => { root.settings-open-about(); }
+    }
+
+    about-page := PipitAbout {
+        visible: root.app-page == 2;
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        back-requested => { root.app-back-requested(); }
+    }
 }
 
 export struct TrayQuickMenuItem {
@@ -2733,80 +3174,6 @@ export component PipitTray inherits SystemTrayIcon {
             activated => {
                 root.quit-requested();
             }
-        }
-    }
-}
-
-export component PipitAbout inherits Window {
-    title: "关于 Pipit";
-    preferred-width: 520px;
-    preferred-height: 360px;
-    min-width: 420px;
-    min-height: 300px;
-    always-on-top: true;
-    background: #f4f4f6;
-
-    Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        background: #f4f4f6;
-
-        Text {
-            x: 28px;
-            y: 22px;
-            width: parent.width - 56px;
-            height: 28px;
-            text: "Pipit";
-            color: #191a1f;
-            font-family: "Microsoft YaHei UI";
-            font-size: 21px;
-            font-weight: 700;
-            vertical-alignment: center;
-        }
-
-        Text {
-            x: 28px;
-            y: 52px;
-            width: parent.width - 56px;
-            height: 20px;
-            text: "轻快一步，即刻抵达。 · v0.3.0";
-            color: #6b6e78;
-            font-family: "Microsoft YaHei UI";
-            font-size: 12px;
-            vertical-alignment: center;
-        }
-
-        Rectangle {
-            x: 28px;
-            y: 84px;
-            width: parent.width - 56px;
-            height: parent.height - 132px;
-            border-radius: 12px;
-            background: #ffffff;
-            border-width: 1px;
-            border-color: #e2e3e8;
-
-            AboutSlint {
-                x: 12px;
-                y: 12px;
-                width: parent.width - 24px;
-                height: parent.height - 24px;
-            }
-        }
-
-        Text {
-            x: 28px;
-            y: parent.height - 38px;
-            width: parent.width - 56px;
-            height: 20px;
-            text: "点击上方 Slint 标识可访问 slint.dev";
-            color: #8b8e98;
-            font-family: "Microsoft YaHei UI";
-            font-size: 11px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
         }
     }
 }

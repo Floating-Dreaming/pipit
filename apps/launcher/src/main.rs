@@ -5979,7 +5979,10 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
             open_settings_window(view, state);
         }
         Action::OpenMonitor => {
-            let _ = view.hide_without_restore();
+            state.borrow_mut().active_page = None;
+            if view.is_page_open() {
+                view.close_page();
+            }
             let snapshot = build_settings_snapshot(&state.borrow());
             if let Err(error) = view.show_settings_tab(snapshot, 4) {
                 show_action_error(view, format!("无法打开性能监控：{error}"));
@@ -7240,7 +7243,9 @@ fn launch_policy_for_path(
 
 fn open_settings_window(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     state.borrow_mut().active_page = None;
-    let _ = view.hide_without_restore();
+    if view.is_page_open() {
+        view.close_page();
+    }
     let snapshot = build_settings_snapshot(&state.borrow());
     if let Err(error) = view.show_settings(snapshot) {
         show_action_error(view, format!("无法打开设置窗口：{error}"));

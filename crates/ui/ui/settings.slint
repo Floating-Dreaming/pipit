@@ -750,24 +750,18 @@ component DarkTextField inherits Rectangle {
     }
 }
 
-export component PipitSettings inherits Window {
-    title: "Pipit 设置";
-    preferred-width: 780px;
-    preferred-height: 576px;
-    min-width: 720px;
-    min-height: 520px;
-    no-frame: true;
-    always-on-top: true;
-    background: transparent;
-    forward-focus: key-scope;
+export component PipitSettings inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    clip: true;
 
-    in-out property <int> active-tab: 0;
+    in property <int> active-tab: 0;
     in-out property <int> general-section: 0;
     in-out property <int> search-section: 0;
     in-out property <length> general-scroll-y: 0px;
     in-out property <length> search-scroll-y: 0px;
-    in-out property <string> selected-extension: "";
-    in-out property <string> selected-plugin-id: "";
+    in property <string> selected-extension: "";
+    in property <string> selected-plugin-id: "";
     in-out property <string> plugin-filter: "all";
     in-out property <string> ext-search-text: "";
     in property <bool> show-ext-apps: true;
@@ -882,8 +876,10 @@ export component PipitSettings inherits Window {
     private property <bool> aura-drift-slow: false;
     private property <length> shell-radius: max(20px, Theme.panel-radius + 4px);
 
-    callback close-requested();
+    callback back-requested();
     callback tab-changed(tab: int);
+    callback open-extension(id: string);
+    callback open-plugin(id: string);
     callback set-color-mode(mode: string);
     callback toggle-liquid-glass(enabled: bool);
     callback toggle-frosted(enabled: bool);
@@ -936,6 +932,14 @@ export component PipitSettings inherits Window {
         root.apply-hotkey(spec);
     }
 
+    public function focus-page() {
+        key-scope.focus();
+    }
+
+    public function clear-page-focus() {
+        key-scope.clear-focus();
+    }
+
     key-scope := FocusScope {
         width: 100%;
         height: 100%;
@@ -964,15 +968,7 @@ export component PipitSettings inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
-                if (root.active-tab == 3 && !root.selected-extension.is-empty) {
-                    root.selected-extension = "";
-                    return accept;
-                }
-                if (root.active-tab == 4 && !root.selected-plugin-id.is-empty) {
-                    root.selected-plugin-id = "";
-                    return accept;
-                }
-                root.close-requested();
+                root.back-requested();
                 return accept;
             }
             return reject;
@@ -1202,7 +1198,6 @@ export component PipitSettings inherits Window {
                         active: root.active-tab == 0;
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.active-tab = 0;
                             root.tab-changed(0);
                         }
                     }
@@ -1212,7 +1207,6 @@ export component PipitSettings inherits Window {
                         active: root.active-tab == 1;
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.active-tab = 1;
                             root.tab-changed(1);
                         }
                     }
@@ -1222,7 +1216,6 @@ export component PipitSettings inherits Window {
                         active: root.active-tab == 2;
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.active-tab = 2;
                             root.tab-changed(2);
                         }
                     }
@@ -1233,9 +1226,6 @@ export component PipitSettings inherits Window {
                         active: root.active-tab == 3;
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.selected-extension = "";
-                            root.selected-plugin-id = "";
-                            root.active-tab = 3;
                             root.tab-changed(3);
                         }
                     }
@@ -1245,7 +1235,6 @@ export component PipitSettings inherits Window {
                         active: root.active-tab == 4;
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.active-tab = 4;
                             root.tab-changed(4);
                         }
                     }
@@ -1308,7 +1297,7 @@ export component PipitSettings inherits Window {
                     close-touch := TouchArea {
                         clicked => {
                             root.cancel-hotkey-recording();
-                            root.close-requested();
+                            root.back-requested();
                         }
                     }
 
@@ -2724,7 +2713,7 @@ export component PipitSettings inherits Window {
                             icon-kind: "convert"; icon-accent: 5;
                             configurable: true;
                             checked: root.transforms-enabled || root.calculator-enabled || root.units-enabled;
-                            configure => { root.selected-extension = "devtools"; }
+                            configure => { root.open-extension("devtools"); }
                             toggled(v) => {
                                 root.toggle-plugin("builtin.transforms", v);
                                 root.toggle-plugin("builtin.calculator", v);
@@ -2738,7 +2727,7 @@ export component PipitSettings inherits Window {
                             icon-kind: "clipboard"; icon-accent: 4;
                             configurable: true;
                             checked: root.clipboard-enabled;
-                            configure => { root.selected-extension = "clipboard"; }
+                            configure => { root.open-extension("clipboard"); }
                             toggled(v) => { root.toggle-plugin("builtin.clipboard", v); }
                         }
                         if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-system-tools : PluginCard {
@@ -2748,7 +2737,7 @@ export component PipitSettings inherits Window {
                             icon-kind: "system"; icon-accent: 1;
                             configurable: true;
                             checked: root.windows-enabled || root.processes-enabled || root.system-settings-enabled || root.system-enabled;
-                            configure => { root.selected-extension = "system_tools"; }
+                            configure => { root.open-extension("system_tools"); }
                             toggled(v) => {
                                 root.toggle-plugin("builtin.windows", v);
                                 root.toggle-plugin("builtin.processes", v);
@@ -2792,7 +2781,7 @@ export component PipitSettings inherits Window {
                                         action-label: "详情 ›";
                                         uninstallable: !plugin.bundled;
                                         checked: plugin.enabled;
-                                        configure => { root.selected-plugin-id = plugin.id; }
+                                        configure => { root.open-plugin(plugin.id); }
                                         uninstall => { root.uninstall-third-party-plugin(plugin.id); }
                                         toggled(v) => { root.toggle-third-party-plugin(plugin.id, v); }
                                     }
@@ -2808,7 +2797,7 @@ export component PipitSettings inherits Window {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.selected-extension = ""; } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
                         SettingToggleRow { title: "启用剪贴板监听"; subtitle: "只记录开启后复制的文本，忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
                         SettingToggleRow { title: "加密保存剪贴板历史"; subtitle: "重启后保留最多 100 条历史，使用当前用户的系统密钥加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
                         SettingToggleRow { title: "启用剪贴板二级页面"; subtitle: "搜索「剪贴 / 剪贴板」回车打开可筛选、固定和删除的完整历史页面（由内置剪贴板插件提供）"; icon-kind: "plugin"; icon-accent: 4; checked: root.clipboard-page-enabled; toggled(v) => { root.toggle-clipboard-page(v); } }
@@ -2823,7 +2812,7 @@ export component PipitSettings inherits Window {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 8px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.selected-extension = ""; } } Text { text: "开发者工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "开发者工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
                         SettingToggleRow { title: "启用即时计算器"; subtitle: "本地安全求值，按回车直接复制结果"; icon-kind: "calc"; icon-accent: 0; checked: root.calculator-enabled; toggled(v) => { root.toggle-plugin("builtin.calculator", v); } }
                         SettingToggleRow { title: "启用单位与汇率换算"; subtitle: "支持长度、质量、温度、数据、速度、时间、体积，以及离线 ECB 参考汇率"; icon-kind: "unit"; icon-accent: 2; checked: root.units-enabled; toggled(v) => { root.toggle-plugin("builtin.units", v); } }
                         SettingToggleRow { title: "启用开发转换与页面工具"; subtitle: "全部在本地完成，不发送网络请求；可直接搜索 kfgj 或工具名唤起"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-plugin("builtin.transforms", v); } }
@@ -2849,7 +2838,7 @@ export component PipitSettings inherits Window {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.selected-extension = ""; } } Text { text: "系统工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "系统工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
                         SettingToggleRow { title: "启用窗口管理"; subtitle: "切换已打开窗口，并通过操作面板或窗口页面进行分屏布局（builtin.windows）"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
                         SettingToggleRow { title: "启用进程管理"; subtitle: "结束进程前强制弹出原生确认框，拒绝结束系统关键进程（builtin.processes）"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
                         SettingToggleRow { title: "启用系统设置搜索"; subtitle: "按当前操作系统注入对应设置目录，不加载其它平台条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-plugin(root.system-settings-plugin-id, v); } }
@@ -2877,7 +2866,7 @@ export component PipitSettings inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            ActionButton { label: "‹ 返回插件中心"; clicked => { root.selected-plugin-id = ""; } }
+                            ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } }
                             Text {
                                 text: "插件详情";
                                 color: Theme.text-primary;
@@ -2955,7 +2944,7 @@ export component PipitSettings inherits Window {
                                                 label: "卸载插件";
                                                 danger: true;
                                                 clicked => {
-                                                    root.selected-plugin-id = "";
+                                                    root.back-requested();
                                                     root.uninstall-third-party-plugin(plugin.id);
                                                 }
                                             }

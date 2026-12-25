@@ -19,6 +19,157 @@ slint::include_modules!();
 
 pub use pipit_protocol::view::*;
 
+/// Compatibility facade for the off-screen settings preview example. The
+/// production launcher uses the embedded settings page inside `LauncherUi`;
+/// this wrapper exposes the same preview setters over that single window.
+pub struct PipitSettings {
+    ui: LauncherUi,
+}
+
+impl std::ops::Deref for PipitSettings {
+    type Target = LauncherUi;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ui
+    }
+}
+
+impl PipitSettings {
+    pub fn new() -> Result<Self, slint::PlatformError> {
+        let ui = LauncherUi::new()?;
+        ui.set_app_page(1);
+        Ok(Self { ui })
+    }
+
+    pub fn show(&self) -> Result<(), slint::PlatformError> {
+        self.ui.show()
+    }
+
+    pub fn set_active_tab(&self, value: i32) {
+        self.ui.set_settings_active_tab(value);
+    }
+
+    pub fn set_general_section(&self, value: i32) {
+        self.ui.set_settings_general_section(value);
+    }
+
+    pub fn set_search_section(&self, value: i32) {
+        self.ui.set_settings_search_section(value);
+    }
+
+    pub fn set_selected_extension(&self, value: SharedString) {
+        self.ui.set_settings_selected_extension(value);
+    }
+
+    pub fn set_selected_plugin_id(&self, value: SharedString) {
+        self.ui.set_settings_selected_plugin_id(value);
+    }
+
+    pub fn set_color_mode(&self, value: SharedString) {
+        self.ui.set_settings_color_mode(value);
+    }
+
+    pub fn set_themes(&self, value: ModelRc<SettingsThemeRow>) {
+        self.ui.set_settings_themes(value);
+    }
+
+    pub fn set_search_history_enabled(&self, value: bool) {
+        self.ui.set_settings_search_history_enabled(value);
+    }
+
+    pub fn set_search_history_count(&self, value: i32) {
+        self.ui.set_settings_search_history_count(value);
+    }
+
+    pub fn set_builtin_extensions_count(&self, value: i32) {
+        self.ui.set_settings_builtin_extensions_count(value);
+    }
+
+    pub fn set_functional_plugins_count(&self, value: i32) {
+        self.ui.set_settings_functional_plugins_count(value);
+    }
+
+    pub fn set_feedback_text(&self, value: SharedString) {
+        self.ui.set_settings_feedback_text(value);
+    }
+
+    pub fn set_current_hotkey(&self, value: SharedString) {
+        self.ui.set_settings_current_hotkey(value);
+    }
+
+    pub fn set_installed_plugins(&self, value: ModelRc<SettingsInstalledPluginRow>) {
+        self.ui.set_settings_installed_plugins(value);
+    }
+
+    pub fn set_plugin_settings(&self, value: ModelRc<SettingsPluginSettingRow>) {
+        self.ui.set_settings_plugin_settings(value);
+    }
+
+    pub fn set_plugins(&self, value: ModelRc<SettingsPluginRow>) {
+        self.ui.set_settings_plugins(value);
+    }
+
+    pub fn set_folders(&self, value: ModelRc<SettingsFolderRow>) {
+        self.ui.set_settings_folders(value);
+    }
+
+    pub fn set_hide_empty_tabs(&self, value: bool) {
+        self.ui.set_settings_hide_empty_tabs(value);
+    }
+
+    pub fn set_scopes(&self, value: ModelRc<SettingsScopeRow>) {
+        self.ui.set_settings_scopes(value);
+    }
+
+    pub fn set_quicklinks(&self, value: ModelRc<SettingsQuickLinkRow>) {
+        self.ui.set_settings_quicklinks(value);
+    }
+
+    pub fn set_perf_private_ws(&self, value: SharedString) {
+        self.ui.set_settings_perf_private_ws(value);
+    }
+
+    pub fn set_perf_private_ok(&self, value: bool) {
+        self.ui.set_settings_perf_private_ok(value);
+    }
+
+    pub fn set_perf_tree_ws(&self, value: SharedString) {
+        self.ui.set_settings_perf_tree_ws(value);
+    }
+
+    pub fn set_perf_tree_ok(&self, value: bool) {
+        self.ui.set_settings_perf_tree_ok(value);
+    }
+
+    pub fn set_perf_query_p95(&self, value: SharedString) {
+        self.ui.set_settings_perf_query_p95(value);
+    }
+
+    pub fn set_perf_query_ok(&self, value: bool) {
+        self.ui.set_settings_perf_query_ok(value);
+    }
+
+    pub fn set_perf_cpu(&self, value: SharedString) {
+        self.ui.set_settings_perf_cpu(value);
+    }
+
+    pub fn set_perf_handles(&self, value: SharedString) {
+        self.ui.set_settings_perf_handles(value);
+    }
+
+    pub fn set_perf_uptime(&self, value: SharedString) {
+        self.ui.set_settings_perf_uptime(value);
+    }
+
+    pub fn set_perf_query_detail(&self, value: SharedString) {
+        self.ui.set_settings_perf_query_detail(value);
+    }
+
+    pub fn set_perf_inventory(&self, value: SharedString) {
+        self.ui.set_settings_perf_inventory(value);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsHotkeyPreset {
     /// Physical platform-native token sent back when the preset is clicked.
@@ -197,6 +348,205 @@ pub enum UiEvent {
 type EventCallback = Rc<dyn Fn(UiEvent)>;
 type PendingContentHits = Arc<Mutex<Option<(u64, Vec<ContentHit>)>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SettingsNested {
+    Extension(String),
+    Plugin(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppRoute {
+    Search,
+    SettingsRoot { tab: i32 },
+    SettingsNested(SettingsNested),
+    About,
+}
+
+impl AppRoute {
+    fn is_search(&self) -> bool {
+        matches!(self, Self::Search)
+    }
+}
+
+#[derive(Debug)]
+struct RouteState {
+    stack: Vec<AppRoute>,
+    last_settings_tab: i32,
+}
+
+impl RouteState {
+    fn new() -> Self {
+        Self {
+            stack: vec![AppRoute::Search],
+            last_settings_tab: 0,
+        }
+    }
+
+    fn current(&self) -> &AppRoute {
+        self.stack.last().unwrap_or(&AppRoute::Search)
+    }
+
+    fn is_search(&self) -> bool {
+        self.current().is_search()
+    }
+
+    fn is_settings(&self) -> bool {
+        matches!(
+            self.current(),
+            AppRoute::SettingsRoot { .. } | AppRoute::SettingsNested(_)
+        )
+    }
+
+    fn is_about(&self) -> bool {
+        matches!(self.current(), AppRoute::About)
+    }
+
+    fn settings_props(&self) -> Option<(i32, String, String)> {
+        match self.current() {
+            AppRoute::SettingsRoot { tab } => Some((*tab, String::new(), String::new())),
+            AppRoute::SettingsNested(SettingsNested::Extension(id)) => {
+                Some((3, id.clone(), String::new()))
+            }
+            AppRoute::SettingsNested(SettingsNested::Plugin(id)) => {
+                Some((3, String::new(), id.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn settings_tab(&self) -> Option<i32> {
+        match self.current() {
+            AppRoute::SettingsRoot { tab } => Some(*tab),
+            AppRoute::SettingsNested(_) => Some(3),
+            _ => None,
+        }
+    }
+
+    fn open_settings(&mut self, tab: Option<i32>) {
+        if let Some(tab) = tab {
+            self.last_settings_tab = tab;
+            self.stack.clear();
+            self.stack.push(AppRoute::Search);
+            self.stack.push(AppRoute::SettingsRoot { tab });
+            return;
+        }
+        match self.current() {
+            AppRoute::Search => self.stack.push(AppRoute::SettingsRoot {
+                tab: self.last_settings_tab,
+            }),
+            AppRoute::About => {
+                let below_is_settings = self.stack.len() >= 2
+                    && matches!(
+                        self.stack[self.stack.len() - 2],
+                        AppRoute::SettingsRoot { .. } | AppRoute::SettingsNested(_)
+                    );
+                if below_is_settings {
+                    self.stack.pop();
+                } else {
+                    self.stack.clear();
+                    self.stack.push(AppRoute::Search);
+                    self.stack.push(AppRoute::SettingsRoot {
+                        tab: self.last_settings_tab,
+                    });
+                }
+            }
+            AppRoute::SettingsRoot { .. } => {}
+            AppRoute::SettingsNested(_) => {
+                self.stack.clear();
+                self.stack.push(AppRoute::Search);
+                self.stack.push(AppRoute::SettingsRoot {
+                    tab: self.last_settings_tab,
+                });
+            }
+        }
+    }
+
+    fn set_settings_tab(&mut self, tab: i32) {
+        self.last_settings_tab = tab;
+        self.stack.clear();
+        self.stack.push(AppRoute::Search);
+        self.stack.push(AppRoute::SettingsRoot { tab });
+    }
+
+    fn open_nested(&mut self, nested: SettingsNested) {
+        match self.current() {
+            AppRoute::SettingsRoot { .. } => self.stack.push(AppRoute::SettingsNested(nested)),
+            AppRoute::SettingsNested(_) => {
+                if let Some(last) = self.stack.last_mut() {
+                    *last = AppRoute::SettingsNested(nested);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_about(&mut self) {
+        if !self.is_about() {
+            self.stack.push(AppRoute::About);
+        }
+    }
+
+    fn back(&mut self) -> bool {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_search(&mut self) {
+        self.stack.clear();
+        self.stack.push(AppRoute::Search);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FocusSuppression {
+    NativeDialog,
+    ForegroundHandoff,
+}
+
+#[derive(Debug, Default)]
+struct FocusHideState {
+    armed: bool,
+    suppressions: HashMap<FocusSuppression, usize>,
+}
+
+impl FocusHideState {
+    fn suppress(&mut self, reason: FocusSuppression) {
+        *self.suppressions.entry(reason).or_insert(0) += 1;
+        self.armed = false;
+    }
+
+    fn release(&mut self, reason: FocusSuppression) {
+        if let Some(count) = self.suppressions.get_mut(&reason) {
+            if *count <= 1 {
+                self.suppressions.remove(&reason);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn consume(&mut self, reason: FocusSuppression) -> bool {
+        if let Some(count) = self.suppressions.get_mut(&reason) {
+            if *count <= 1 {
+                self.suppressions.remove(&reason);
+            } else {
+                *count -= 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        !self.suppressions.is_empty()
+    }
+}
+
 struct LauncherState {
     rows: RefCell<RowStore>,
     actions: RefCell<Vec<UiAction>>,
@@ -211,6 +561,8 @@ struct LauncherState {
     pending_plugin_events: Arc<Mutex<Vec<UiEvent>>>,
     pending_open_failures: Arc<Mutex<Vec<(String, String)>>>,
     perf_timer: slint::Timer,
+    route: RefCell<RouteState>,
+    focus: RefCell<FocusHideState>,
 }
 
 impl LauncherState {
@@ -229,6 +581,8 @@ impl LauncherState {
             pending_plugin_events: Arc::new(Mutex::new(Vec::new())),
             pending_open_failures: Arc::new(Mutex::new(Vec::new())),
             perf_timer: slint::Timer::default(),
+            route: RefCell::new(RouteState::new()),
+            focus: RefCell::new(FocusHideState::default()),
         }
     }
 
@@ -513,11 +867,8 @@ fn query_edited_event(text: SharedString) -> UiEvent {
 pub struct LauncherHandle {
     ui: slint::Weak<LauncherUi>,
     state: std::rc::Weak<LauncherState>,
-    settings: std::rc::Weak<RefCell<Option<Rc<PipitSettings>>>>,
-    about: std::rc::Weak<RefCell<Option<Rc<PipitAbout>>>>,
     tray: std::rc::Weak<RefCell<Option<Rc<PipitTray>>>>,
     current_theme: std::rc::Weak<RefCell<Option<UiThemePalette>>>,
-    last_settings_tab: std::rc::Weak<RefCell<i32>>,
 }
 
 impl LauncherHandle {
@@ -526,10 +877,7 @@ impl LauncherHandle {
             ui: self.ui.upgrade()?,
             state: self.state.upgrade()?,
             tray: self.tray.upgrade()?,
-            settings: self.settings.upgrade()?,
-            about: self.about.upgrade()?,
             current_theme: self.current_theme.upgrade()?,
-            last_settings_tab: self.last_settings_tab.upgrade()?,
         })
     }
 }
@@ -539,12 +887,20 @@ pub struct LauncherActivationHandle {
     ui: slint::Weak<LauncherUi>,
 }
 
+thread_local! {
+    static ACTIVE_LAUNCHER_STATE: RefCell<Option<std::rc::Weak<LauncherState>>> = const { RefCell::new(None) };
+}
+
+fn current_launcher_state() -> Option<Rc<LauncherState>> {
+    ACTIVE_LAUNCHER_STATE.with(|state| state.borrow().as_ref().and_then(std::rc::Weak::upgrade))
+}
+
 impl LauncherActivationHandle {
     pub fn toggle(&self) {
         let ui = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                toggle_launcher(&ui);
+            if let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) {
+                toggle_launcher(&ui, &state);
             }
         });
     }
@@ -552,14 +908,15 @@ impl LauncherActivationHandle {
     pub fn show(&self) {
         let ui = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                if ui.window().is_visible() {
-                    center_and_activate(&ui);
-                    ui.invoke_focus_search();
-                    ui.window().request_redraw();
-                } else {
-                    toggle_launcher(&ui);
-                }
+            let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) else {
+                return;
+            };
+            if ui.window().is_visible() {
+                center_and_activate(&ui);
+                focus_after_show(&ui);
+                ui.window().request_redraw();
+            } else {
+                toggle_launcher(&ui, &state);
             }
         });
     }
@@ -567,25 +924,30 @@ impl LauncherActivationHandle {
     pub fn show_with_scope(&self, scope_id: String) {
         let ui = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = ui.upgrade() else {
+            let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) else {
                 return;
             };
+            if !state.route.borrow().is_search() {
+                ui.invoke_clear_page_focus();
+                state.route.borrow_mut().reset_search();
+                sync_route_to_ui(&ui, &state);
+            }
             if !ui.window().is_visible() {
                 remember_external_foreground();
             }
             reset_query_ui(&ui);
             ui.set_actions_open(false);
             clear_page_ui(&ui);
-            ui.set_focus_hide_armed(false);
+            state.focus.borrow_mut().armed = false;
             ui.invoke_launcher_shown_with_scope(scope_id.into());
-            sync_launcher_window_height(&ui);
+            sync_launcher_window_size(&ui);
             if !ui.window().is_visible() {
                 let _ = ui.show();
             }
             center_and_activate(&ui);
             ui.invoke_focus_search();
             ui.window().request_redraw();
-            schedule_center_and_activate(ui.as_weak());
+            schedule_center_and_activate(ui.as_weak(), Rc::downgrade(&state));
         });
     }
 }
@@ -608,18 +970,18 @@ impl LauncherClipboardHandle {
 
 #[derive(Clone)]
 pub struct SettingsPickerHandle {
-    settings: Option<slint::Weak<PipitSettings>>,
+    ui: Option<slint::Weak<LauncherUi>>,
 }
 
 impl SettingsPickerHandle {
     pub fn set_install_pkg_path(&self, path: String) {
-        let Some(settings) = self.settings.clone() else {
+        let Some(ui) = self.ui.clone() else {
             return;
         };
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(settings) = settings.upgrade() {
-                settings.set_install_pkg_path(path.into());
-                settings.window().request_redraw();
+            if let Some(ui) = ui.upgrade() {
+                ui.set_settings_install_pkg_path(path.into());
+                ui.window().request_redraw();
             }
         });
     }
@@ -755,10 +1117,7 @@ pub struct LauncherWindow {
     ui: LauncherUi,
     state: Rc<LauncherState>,
     tray: Rc<RefCell<Option<Rc<PipitTray>>>>,
-    settings: Rc<RefCell<Option<Rc<PipitSettings>>>>,
-    about: Rc<RefCell<Option<Rc<PipitAbout>>>>,
     current_theme: Rc<RefCell<Option<UiThemePalette>>>,
-    last_settings_tab: Rc<RefCell<i32>>,
 }
 
 impl LauncherWindow {
@@ -777,12 +1136,20 @@ impl LauncherWindow {
 
         let ui = LauncherUi::new()?;
         let state = Rc::new(LauncherState::new());
+        ACTIVE_LAUNCHER_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::downgrade(&state));
+        });
 
-        ui.window()
-            .on_close_requested(|| CloseRequestResponse::HideWindow);
-        if options.hide_on_focus_lost {
-            install_focus_loss_hiding(&ui);
-        }
+        let close_state = Rc::downgrade(&state);
+        ui.window().on_close_requested(move || {
+            if let Some(state) = close_state.upgrade() {
+                state.focus.borrow_mut().armed = false;
+                state.emit(UiEvent::SettingsCancelHotkeyRecording);
+            }
+            CloseRequestResponse::HideWindow
+        });
+        install_window_events(&ui, &state, options.hide_on_focus_lost);
+        wire_settings_callbacks(&ui, &state);
 
         let query_state = Rc::downgrade(&state);
         ui.on_query_edited(move |text| {
@@ -1114,14 +1481,19 @@ impl LauncherWindow {
         });
 
         let dismiss_ui = ui.as_weak();
+        let dismiss_state = Rc::downgrade(&state);
         ui.on_dismiss_requested(move || {
-            if let Some(ui) = dismiss_ui.upgrade() {
-                if foreground_is_lock_screen() {
-                    ui.set_suppress_foreground_restore(true);
-                }
-                hide_launcher_ui(&ui);
-                restore_external_foreground();
+            let (Some(ui), Some(state)) = (dismiss_ui.upgrade(), dismiss_state.upgrade()) else {
+                return;
+            };
+            if foreground_is_lock_screen() {
+                state
+                    .focus
+                    .borrow_mut()
+                    .suppress(FocusSuppression::ForegroundHandoff);
             }
+            hide_launcher_ui(&ui, &state);
+            restore_external_foreground();
         });
 
         let settings_requested_state = Rc::downgrade(&state);
@@ -1131,14 +1503,12 @@ impl LauncherWindow {
             }
         });
 
-        let settings: Rc<RefCell<Option<Rc<PipitSettings>>>> = Rc::new(RefCell::new(None));
-        let about: Rc<RefCell<Option<Rc<PipitAbout>>>> = Rc::new(RefCell::new(None));
         let current_theme: Rc<RefCell<Option<UiThemePalette>>> = Rc::new(RefCell::new(None));
-        let last_settings_tab: Rc<RefCell<i32>> = Rc::new(RefCell::new(0));
         let tray = if options.hide_on_focus_lost {
             let tray = Rc::new(PipitTray::new()?);
             let show_weak = ui.as_weak();
-            tray.on_show_requested(move || show_launcher_if_hidden(&show_weak));
+            let show_state = Rc::downgrade(&state);
+            tray.on_show_requested(move || show_launcher_if_hidden(&show_weak, &show_state));
             let tray_quick_state = Rc::downgrade(&state);
             tray.on_quick_item_activated(move |id| {
                 if let Some(state) = tray_quick_state.upgrade() {
@@ -1151,9 +1521,11 @@ impl LauncherWindow {
                     state.emit(UiEvent::SettingsRequested);
                 }
             });
-            let about_slot = Rc::clone(&about);
+            let tray_about_state = Rc::downgrade(&state);
             tray.on_about_requested(move || {
-                let _ = ensure_and_show_about(&about_slot);
+                if let Some(state) = tray_about_state.upgrade() {
+                    state.emit(UiEvent::SettingsOpenAbout);
+                }
             });
             tray.on_quit_requested(|| {
                 let _ = slint::quit_event_loop();
@@ -1164,14 +1536,12 @@ impl LauncherWindow {
             None
         };
 
+        sync_route_to_ui(&ui, &state);
         let window = Self {
             ui,
             state,
             tray: Rc::new(RefCell::new(tray)),
-            settings,
-            about,
             current_theme,
-            last_settings_tab,
         };
         window.refresh_rows();
         window.refresh_selected_preview();
@@ -1195,7 +1565,7 @@ impl LauncherWindow {
         }
         self.refresh_rows();
         self.refresh_selected_preview();
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
     }
 
     pub fn set_tray_quick_items(&self, items: &[TrayQuickItem]) {
@@ -1213,13 +1583,14 @@ impl LauncherWindow {
     }
 
     pub fn show_and_focus(&self) {
-        self.ui.set_focus_hide_armed(false);
+        self.state.focus.borrow_mut().armed = false;
         if !self.ui.window().is_visible() {
             let _ = self.ui.show();
         }
         center_and_activate(&self.ui);
+        focus_after_show(&self.ui);
         self.ui.window().request_redraw();
-        schedule_center_and_activate(self.ui.as_weak());
+        schedule_center_and_activate(self.ui.as_weak(), Rc::downgrade(&self.state));
     }
 
     pub fn set_status(&self, status: &str) {
@@ -1244,13 +1615,13 @@ impl LauncherWindow {
             .unwrap_or(0);
         self.ui
             .invoke_set_query_with_cursor(query.into(), byte_offset as i32);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
     }
 
     pub fn set_active_tool(&self, prefix: &str, label: &str) {
         self.ui.set_active_tool_prefix(prefix.into());
         self.ui.set_active_tool_label(label.into());
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
     }
 
     pub fn set_scope_chips(&self, chips: Vec<SearchScopeChipItem>) {
@@ -1287,66 +1658,64 @@ impl LauncherWindow {
             .collect();
         self.ui
             .set_sub_scope_chips(ModelRc::new(VecModel::from(sub_rows)));
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
     }
 
     pub fn apply_theme(&self, palette: &UiThemePalette) {
         *self.current_theme.borrow_mut() = Some(palette.clone());
         apply_palette_to_global(self.ui.global::<Theme>(), palette);
         self.ui.window().request_redraw();
-        if let Some(settings) = self.settings.borrow().as_ref() {
-            apply_palette_to_global(settings.global::<Theme>(), palette);
-            settings.window().request_redraw();
-        }
     }
 
     pub fn show_page(&self, page: LauncherPage) {
         self.close_actions();
+        if !self.state.route.borrow().is_search() {
+            apply_route_transition(&self.ui, &self.state, |route| route.reset_search());
+        }
         apply_page_to_ui(&self.ui, &page, true);
         self.ui.set_page_open(true);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
         self.ui.invoke_focus_page();
         self.ui.window().request_redraw();
     }
 
     pub fn update_page(&self, page: &LauncherPage) {
         apply_page_to_ui(&self.ui, page, true);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
         self.ui.window().request_redraw();
     }
 
     pub fn update_page_dynamic(&self, page: &LauncherPage) {
         apply_page_to_ui(&self.ui, page, false);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
         self.ui.window().request_redraw();
     }
 
     pub fn close_page(&self) {
         clear_page_ui(&self.ui);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
         self.ui.invoke_focus_search();
         self.ui.window().request_redraw();
     }
 
     pub fn begin_native_dialog(&self) {
-        self.ui.set_suppress_focus_hide(true);
-        self.ui.set_focus_hide_armed(false);
+        self.state
+            .focus
+            .borrow_mut()
+            .suppress(FocusSuppression::NativeDialog);
     }
 
     pub fn finish_native_dialog(&self) {
-        self.ui.set_focus_hide_armed(false);
+        self.state.focus.borrow_mut().armed = false;
         center_and_activate(&self.ui);
-        if self.ui.get_page_open() {
-            self.ui.invoke_focus_page();
-        } else {
-            self.ui.invoke_focus_search();
-        }
+        focus_after_show(&self.ui);
         self.ui.window().request_redraw();
-        let weak = self.ui.as_weak();
+        let state = Rc::clone(&self.state);
         slint::Timer::single_shot(Duration::from_millis(250), move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_suppress_focus_hide(false);
-            }
+            state
+                .focus
+                .borrow_mut()
+                .release(FocusSuppression::NativeDialog);
         });
     }
 
@@ -1392,20 +1761,17 @@ impl LauncherWindow {
     }
 
     pub fn update_perf_monitor(&self, snapshot: PerfMonitorSnapshot) {
-        let settings_opt = self.settings.borrow().clone();
-        let Some(s) = settings_opt else {
-            return;
-        };
-        s.set_perf_private_ws(format!("{:.1} MB", snapshot.private_ws_mb).into());
-        s.set_perf_private_ok(snapshot.private_ws_mb <= 35.0);
-        s.set_perf_tree_ws(format!("{:.1} MB", snapshot.tree_ws_mb).into());
-        s.set_perf_tree_ok(snapshot.tree_ws_mb <= 65.0);
-        s.set_perf_cpu(format!("{:.1}%", snapshot.cpu_percent).into());
-        s.set_perf_handles(snapshot.handles.to_string().into());
-        s.set_perf_uptime(snapshot.uptime_text.into());
-        s.set_perf_query_p95(format!("{:.2} ms", snapshot.query_p95_ms).into());
-        s.set_perf_query_ok(snapshot.query_p95_ms <= 16.0);
-        s.set_perf_query_detail(
+        let ui = &self.ui;
+        ui.set_settings_perf_private_ws(format!("{:.1} MB", snapshot.private_ws_mb).into());
+        ui.set_settings_perf_private_ok(snapshot.private_ws_mb <= 35.0);
+        ui.set_settings_perf_tree_ws(format!("{:.1} MB", snapshot.tree_ws_mb).into());
+        ui.set_settings_perf_tree_ok(snapshot.tree_ws_mb <= 65.0);
+        ui.set_settings_perf_cpu(format!("{:.1}%", snapshot.cpu_percent).into());
+        ui.set_settings_perf_handles(snapshot.handles.to_string().into());
+        ui.set_settings_perf_uptime(snapshot.uptime_text.into());
+        ui.set_settings_perf_query_p95(format!("{:.2} ms", snapshot.query_p95_ms).into());
+        ui.set_settings_perf_query_ok(snapshot.query_p95_ms <= 16.0);
+        ui.set_settings_perf_query_detail(
             format!(
                 "最近 {:.2} ms · 平均 {:.2} ms · 共 {} 次 · 工作集 {:.1} MB / 提交 {:.1} MB",
                 snapshot.query_last_ms,
@@ -1416,7 +1782,7 @@ impl LauncherWindow {
             )
             .into(),
         );
-        s.set_perf_inventory(
+        ui.set_settings_perf_inventory(
             format!(
                 "应用 {} · 文件 {} · 文件夹 {} · 命令 {} · 插件命令 {} · 剪贴板 {}",
                 snapshot.apps_count,
@@ -1428,27 +1794,28 @@ impl LauncherWindow {
             )
             .into(),
         );
-        s.window().request_redraw();
+        ui.window().request_redraw();
     }
 
     pub fn set_compact_mode(&self, compact: bool) {
         self.ui.set_compact_mode(compact);
-        sync_launcher_window_height(&self.ui);
+        sync_launcher_window_size(&self.ui);
     }
 
     pub fn show(&self) -> Result<(), slint::PlatformError> {
         remember_external_foreground();
-        self.ui.set_focus_hide_armed(false);
+        self.state.focus.borrow_mut().armed = false;
         self.ui.show()?;
         focus_after_show(&self.ui);
         self.ui.invoke_launcher_shown();
         self.ui.window().request_redraw();
-        schedule_center_and_activate(self.ui.as_weak());
+        schedule_center_and_activate(self.ui.as_weak(), Rc::downgrade(&self.state));
         Ok(())
     }
 
     pub fn hide(&self) -> Result<(), slint::PlatformError> {
-        self.ui.set_focus_hide_armed(false);
+        self.state.focus.borrow_mut().armed = false;
+        self.state.emit(UiEvent::SettingsCancelHotkeyRecording);
         if !self.ui.get_preserve_session() {
             clear_page_ui(&self.ui);
         }
@@ -1458,7 +1825,8 @@ impl LauncherWindow {
     }
 
     pub fn hide_without_restore(&self) -> Result<(), slint::PlatformError> {
-        self.ui.set_focus_hide_armed(false);
+        self.state.focus.borrow_mut().armed = false;
+        self.state.emit(UiEvent::SettingsCancelHotkeyRecording);
         self.ui.set_actions_open(false);
         if !self.ui.get_preserve_session() {
             clear_page_ui(&self.ui);
@@ -1481,12 +1849,7 @@ impl LauncherWindow {
     }
 
     pub fn show_settings(&self, snapshot: SettingsSnapshot) -> Result<(), slint::PlatformError> {
-        let current_tab = self
-            .settings
-            .borrow()
-            .as_ref()
-            .map_or_else(|| *self.last_settings_tab.borrow(), |s| s.get_active_tab());
-        self.show_settings_tab(snapshot, current_tab)
+        self.open_settings_route(None, Some(snapshot))
     }
 
     pub fn show_settings_tab(
@@ -1494,72 +1857,56 @@ impl LauncherWindow {
         snapshot: SettingsSnapshot,
         tab: i32,
     ) -> Result<(), slint::PlatformError> {
-        let settings = {
-            let existing = self.settings.borrow().clone();
-            if let Some(settings) = existing {
-                settings
-            } else {
-                let created = Rc::new(PipitSettings::new()?);
-                if let Some(palette) = self.current_theme.borrow().as_ref() {
-                    apply_palette_to_global(created.global::<Theme>(), palette);
-                }
-                wire_settings_callbacks(
-                    &created,
-                    &self.state,
-                    &self.settings,
-                    &self.last_settings_tab,
-                );
-                *self.settings.borrow_mut() = Some(Rc::clone(&created));
-                created
-            }
-        };
-        apply_settings_snapshot(&settings, snapshot);
-        *self.last_settings_tab.borrow_mut() = tab;
-        settings.set_active_tab(tab);
-        settings.set_feedback_text(SharedString::default());
-        settings.set_feedback_error(false);
-        set_perf_timer_active(&self.state, tab == 4);
-        settings.show()?;
-        let settings_weak = settings.as_weak();
-        slint::Timer::single_shot(Duration::from_millis(1), move || {
-            if let Some(settings) = settings_weak.upgrade() {
-                center_settings_window(&settings);
-                settings.window().request_redraw();
-            }
-        });
-        settings.window().request_redraw();
+        self.open_settings_route(Some(tab), Some(snapshot))
+    }
+
+    fn open_settings_route(
+        &self,
+        tab: Option<i32>,
+        snapshot: Option<SettingsSnapshot>,
+    ) -> Result<(), slint::PlatformError> {
+        let was_visible = self.ui.window().is_visible();
+        apply_route_transition(&self.ui, &self.state, |route| route.open_settings(tab));
+        if let Some(snapshot) = snapshot {
+            apply_settings_snapshot(&self.ui, snapshot);
+            self.ui.set_settings_feedback_text(SharedString::default());
+            self.ui.set_settings_feedback_error(false);
+        }
+        self.ui.window().request_redraw();
+        if was_visible {
+            self.ui.invoke_focus_current_page();
+        } else {
+            self.show()?;
+        }
         Ok(())
     }
 
     pub fn update_settings(&self, snapshot: SettingsSnapshot) {
-        if let Some(settings) = self.settings.borrow().as_ref() {
-            apply_settings_snapshot(settings, snapshot);
-            settings.window().request_redraw();
-        }
+        apply_settings_snapshot(&self.ui, snapshot);
+        self.ui.window().request_redraw();
     }
 
     pub fn clear_settings_inputs(&self, folder: bool, quicklink: bool, plugin_pkg: bool) {
-        if let Some(settings) = self.settings.borrow().as_ref() {
-            if folder {
-                settings.set_new_folder_path(SharedString::default());
-            }
-            if quicklink {
-                settings.set_new_link_keyword(SharedString::default());
-                settings.set_new_link_title(SharedString::default());
-                settings.set_new_link_url(SharedString::default());
-            }
-            if plugin_pkg {
-                settings.set_install_pkg_path(SharedString::default());
-            }
+        if folder {
+            self.ui
+                .set_settings_new_folder_path(SharedString::default());
+        }
+        if quicklink {
+            self.ui
+                .set_settings_new_link_keyword(SharedString::default());
+            self.ui.set_settings_new_link_title(SharedString::default());
+            self.ui.set_settings_new_link_url(SharedString::default());
+        }
+        if plugin_pkg {
+            self.ui
+                .set_settings_install_pkg_path(SharedString::default());
         }
     }
 
     pub fn set_settings_feedback(&self, message: &str, is_error: bool) {
-        if let Some(settings) = self.settings.borrow().as_ref() {
-            settings.set_feedback_text(message.into());
-            settings.set_feedback_error(is_error);
-            settings.window().request_redraw();
-        }
+        self.ui.set_settings_feedback_text(message.into());
+        self.ui.set_settings_feedback_error(is_error);
+        self.ui.window().request_redraw();
     }
 
     pub fn request_redraw(&self) {
@@ -1599,7 +1946,15 @@ impl LauncherWindow {
     }
 
     pub fn show_about(&self) -> Result<(), slint::PlatformError> {
-        ensure_and_show_about(&self.about)
+        let was_visible = self.ui.window().is_visible();
+        apply_route_transition(&self.ui, &self.state, |route| route.open_about());
+        self.ui.window().request_redraw();
+        if was_visible {
+            self.ui.invoke_focus_current_page();
+        } else {
+            self.show()?;
+        }
+        Ok(())
     }
 
     pub fn run(&self) -> Result<(), slint::PlatformError> {
@@ -1614,11 +1969,8 @@ impl LauncherWindow {
         LauncherHandle {
             ui: self.ui.as_weak(),
             state: Rc::downgrade(&self.state),
-            settings: Rc::downgrade(&self.settings),
-            about: Rc::downgrade(&self.about),
             tray: Rc::downgrade(&self.tray),
             current_theme: Rc::downgrade(&self.current_theme),
-            last_settings_tab: Rc::downgrade(&self.last_settings_tab),
         }
     }
 
@@ -1636,7 +1988,7 @@ impl LauncherWindow {
 
     pub fn settings_picker_handle(&self) -> SettingsPickerHandle {
         SettingsPickerHandle {
-            settings: self.settings.borrow().as_ref().map(|s| s.as_weak()),
+            ui: Some(self.ui.as_weak()),
         }
     }
 
@@ -1786,7 +2138,7 @@ fn clear_page_ui(ui: &LauncherUi) {
     ui.set_page_diff_removed(0);
     ui.set_page_selected_row(-1);
     ui.set_page_output_is_error(false);
-    sync_launcher_window_height(ui);
+    sync_launcher_window_size(ui);
 }
 
 const ACTION_ROW_HEIGHT: f32 = 44.0;
@@ -1917,8 +2269,9 @@ fn select_backend() -> Result<(), slint::PlatformError> {
     selector.select()
 }
 
-fn hide_launcher_ui(ui: &LauncherUi) {
-    ui.set_focus_hide_armed(false);
+fn hide_launcher_ui(ui: &LauncherUi, state: &LauncherState) {
+    state.focus.borrow_mut().armed = false;
+    state.emit(UiEvent::SettingsCancelHotkeyRecording);
     ui.set_actions_open(false);
     if !ui.get_preserve_session() {
         clear_page_ui(ui);
@@ -1928,6 +2281,10 @@ fn hide_launcher_ui(ui: &LauncherUi) {
 }
 
 fn focus_after_show(ui: &LauncherUi) {
+    if ui.get_app_page() != 0 {
+        ui.invoke_focus_current_page();
+        return;
+    }
     if ui.get_page_open() {
         ui.invoke_focus_page();
     } else if ui.get_preserve_session() && ui.get_active_tool_prefix().is_empty() {
@@ -1957,65 +2314,86 @@ fn horizontal_scope_switch_allowed(text: &str, cursor_byte_offset: usize, delta:
     }
 }
 
-fn ensure_and_show_about(
-    slot: &Rc<RefCell<Option<Rc<PipitAbout>>>>,
-) -> Result<(), slint::PlatformError> {
-    let about = {
-        let existing = slot.borrow().clone();
-        if let Some(about) = existing {
-            about
-        } else {
-            let created = Rc::new(PipitAbout::new()?);
-            let close_slot = Rc::downgrade(slot);
-            let close_weak = created.as_weak();
-            created.window().on_close_requested(move || {
-                if let Some(about) = close_weak.upgrade() {
-                    let _ = about.hide();
-                }
-                let slot_weak = close_slot.clone();
-                slint::Timer::single_shot(Duration::from_millis(0), move || {
-                    if let Some(slot) = slot_weak.upgrade() {
-                        *slot.borrow_mut() = None;
-                    }
-                });
-                CloseRequestResponse::HideWindow
-            });
-            *slot.borrow_mut() = Some(Rc::clone(&created));
-            created
-        }
-    };
-    about.show()?;
-    about.window().request_redraw();
-    Ok(())
+fn apply_route_transition(
+    ui: &LauncherUi,
+    state: &Rc<LauncherState>,
+    mutate: impl FnOnce(&mut RouteState),
+) {
+    if ui.get_hotkey_recording() {
+        state.emit(UiEvent::SettingsCancelHotkeyRecording);
+    }
+    ui.invoke_clear_page_focus();
+    mutate(&mut state.route.borrow_mut());
+    sync_route_to_ui(ui, state);
+    sync_launcher_window_size(ui);
+    ui.window().request_redraw();
+    ui.invoke_focus_current_page();
 }
 
-fn install_focus_loss_hiding(ui: &LauncherUi) {
+fn sync_route_to_ui(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let (app_page, settings_props, tab) = {
+        let route = state.route.borrow();
+        let app_page = if route.is_settings() {
+            1
+        } else if route.is_about() {
+            2
+        } else {
+            0
+        };
+        (app_page, route.settings_props(), route.settings_tab())
+    };
+    ui.set_app_page(app_page);
+    if let Some((tab, extension, plugin_id)) = settings_props {
+        ui.set_settings_active_tab(tab);
+        ui.set_settings_selected_extension(extension.into());
+        ui.set_settings_selected_plugin_id(plugin_id.into());
+    }
+    set_perf_timer_active(state, tab == Some(4));
+}
+
+fn can_auto_hide(ui: &LauncherUi, state: &LauncherState, allow_auto_hide: bool) -> bool {
+    allow_auto_hide
+        && ui.get_hide_on_focus_lost()
+        && ui.get_app_page() == 0
+        && !ui.get_actions_open()
+        && !ui.get_page_open()
+        && !ui.get_hotkey_recording()
+        && !state.focus.borrow().is_suppressed()
+}
+
+fn install_window_events(ui: &LauncherUi, state: &Rc<LauncherState>, allow_auto_hide: bool) {
     let ui_weak = ui.as_weak();
+    let state_weak = Rc::downgrade(state);
     ui.window().on_winit_window_event(move |window, event| {
-        let Some(ui) = ui_weak.upgrade() else {
+        let (Some(ui), Some(state)) = (ui_weak.upgrade(), state_weak.upgrade()) else {
             return EventResult::Propagate;
         };
         match event {
             winit::event::WindowEvent::Focused(true) => {
-                if ui.get_suppress_foreground_restore() {
-                    ui.set_suppress_foreground_restore(false);
+                if state
+                    .focus
+                    .borrow_mut()
+                    .consume(FocusSuppression::ForegroundHandoff)
+                {
                     return EventResult::Propagate;
                 }
-                ui.set_focus_hide_armed(true);
+                state.focus.borrow_mut().armed = true;
             }
-            winit::event::WindowEvent::Focused(false) if ui.get_suppress_focus_hide() => {
-                ui.set_suppress_focus_hide(false);
-            }
-            winit::event::WindowEvent::Focused(false)
-                if ui.get_focus_hide_armed() && ui.get_hide_on_focus_lost() =>
-            {
-                ui.set_focus_hide_armed(false);
-                ui.set_actions_open(false);
-                if !ui.get_preserve_session() {
-                    clear_page_ui(&ui);
+            winit::event::WindowEvent::Focused(false) => {
+                state.emit(UiEvent::SettingsCancelHotkeyRecording);
+                if state.focus.borrow().armed && can_auto_hide(&ui, &state, allow_auto_hide) {
+                    state.focus.borrow_mut().armed = false;
+                    ui.set_actions_open(false);
+                    if !ui.get_preserve_session() {
+                        clear_page_ui(&ui);
+                    }
+                    let _ = window.hide();
+                    ui.invoke_launcher_hidden();
                 }
-                let _ = window.hide();
-                ui.invoke_launcher_hidden();
+            }
+            event if window_event_cancels_hotkey_capture(event) => {
+                state.focus.borrow_mut().armed = false;
+                state.emit(UiEvent::SettingsCancelHotkeyRecording);
             }
             _ => {}
         }
@@ -2023,9 +2401,9 @@ fn install_focus_loss_hiding(ui: &LauncherUi) {
     });
 }
 
-fn toggle_launcher(ui: &LauncherUi) {
+fn toggle_launcher(ui: &LauncherUi, state: &Rc<LauncherState>) {
     if ui.window().is_visible() {
-        hide_launcher_ui(ui);
+        hide_launcher_ui(ui, state);
         restore_external_foreground();
         return;
     }
@@ -2037,13 +2415,13 @@ fn toggle_launcher(ui: &LauncherUi) {
         clear_page_ui(ui);
         ui.invoke_query_edited(SharedString::default());
     }
-    sync_launcher_window_height(ui);
-    ui.set_focus_hide_armed(false);
+    sync_launcher_window_size(ui);
+    state.focus.borrow_mut().armed = false;
     if ui.show().is_ok() {
         focus_after_show(ui);
         ui.invoke_launcher_shown();
         ui.window().request_redraw();
-        schedule_center_and_activate(ui.as_weak());
+        schedule_center_and_activate(ui.as_weak(), Rc::downgrade(state));
     }
 }
 
@@ -2082,46 +2460,54 @@ fn restore_external_foreground() {
     }
 }
 
-fn show_launcher_if_hidden(ui: &slint::Weak<LauncherUi>) {
-    if let Some(ui) = ui.upgrade()
+fn show_launcher_if_hidden(ui: &slint::Weak<LauncherUi>, state: &std::rc::Weak<LauncherState>) {
+    if let (Some(ui), Some(state)) = (ui.upgrade(), state.upgrade())
         && !ui.window().is_visible()
     {
-        toggle_launcher(&ui);
+        toggle_launcher(&ui, &state);
     }
 }
 
-fn schedule_center_and_activate(ui: slint::Weak<LauncherUi>) {
+fn schedule_center_and_activate(ui: slint::Weak<LauncherUi>, state: std::rc::Weak<LauncherState>) {
     slint::Timer::single_shot(Duration::from_millis(1), move || {
-        let Some(ui) = ui.upgrade() else {
+        let (Some(ui), Some(state)) = (ui.upgrade(), state.upgrade()) else {
             return;
         };
         center_and_activate(&ui);
-        ui.set_focus_hide_armed(true);
+        state.focus.borrow_mut().armed = true;
         focus_after_show(&ui);
         ui.window().request_redraw();
     });
 }
 
-fn desired_launcher_logical_height(ui: &LauncherUi) -> f64 {
-    if ui.get_page_open() {
-        return 640.0;
+fn desired_launcher_logical_size(ui: &LauncherUi) -> (f64, f64) {
+    match ui.get_app_page() {
+        2 => (520.0, 360.0),
+        1 => (780.0, 576.0),
+        _ => {
+            let logical_height = if ui.get_page_open() {
+                640.0
+            } else {
+                let show_results = !ui.get_compact_mode()
+                    || !ui.get_query_text().is_empty()
+                    || !ui.get_active_scope_label().is_empty()
+                    || !ui.get_active_tool_prefix().is_empty()
+                    || ui.get_actions_open();
+                if show_results { 490.0 } else { 78.0 }
+            };
+            (720.0, logical_height)
+        }
     }
-    let show_results = !ui.get_compact_mode()
-        || !ui.get_query_text().is_empty()
-        || !ui.get_active_scope_label().is_empty()
-        || !ui.get_active_tool_prefix().is_empty()
-        || ui.get_actions_open();
-    if show_results { 490.0 } else { 78.0 }
 }
 
-fn sync_launcher_window_height(ui: &LauncherUi) {
-    let logical_height = desired_launcher_logical_height(ui);
+fn sync_launcher_window_size(ui: &LauncherUi) {
+    let (logical_width, logical_height) = desired_launcher_logical_size(ui);
     ui.window().with_winit_window(|window| {
         let scale = window
             .current_monitor()
             .or_else(|| window.primary_monitor())
             .map_or(1.0, |m| m.scale_factor());
-        let width = (720.0 * scale).round() as u32;
+        let width = (logical_width * scale).round() as u32;
         let height = (logical_height * scale).round() as u32;
         let desired = winit::dpi::PhysicalSize::new(width, height);
         if window.outer_size() != desired {
@@ -2131,7 +2517,8 @@ fn sync_launcher_window_height(ui: &LauncherUi) {
 }
 
 fn center_and_activate(ui: &LauncherUi) {
-    let logical_height = desired_launcher_logical_height(ui);
+    let (logical_width, logical_height) = desired_launcher_logical_size(ui);
+    let app_page = ui.get_app_page();
     #[cfg(windows)]
     let cursor_bounds = pipit_platform_windows::cursor_monitor_bounds();
     ui.window().with_winit_window(|window| {
@@ -2152,8 +2539,9 @@ fn center_and_activate(ui: &LauncherUi) {
             let area_position = monitor.position();
             let area_size = monitor.size();
             let scale = monitor.scale_factor();
-            let window_width = (720.0 * scale).round() as u32;
-            let expanded_height = (490.0 * scale).round() as u32;
+            let window_width = (logical_width * scale).round() as u32;
+            let expanded_height =
+                (if app_page == 0 { 490.0 } else { logical_height } * scale).round() as u32;
             let window_height = (logical_height * scale).round() as u32;
             let desired = winit::dpi::PhysicalSize::new(window_width, window_height);
             if window.outer_size() != desired {
@@ -2185,9 +2573,12 @@ fn center_and_activate(ui: &LauncherUi) {
                 }
             };
             let horizontal_margin = (i64::from(area_width) - i64::from(window_width)).max(0) / 2;
-            // Anchor top edge using expanded height so compact bar expands smoothly downward.
-            let vertical_margin =
-                ((i64::from(area_height) - i64::from(expanded_height)).max(0) * 22 / 100).max(24);
+            let vertical_margin = if app_page == 0 {
+                // Anchor top edge using expanded height so compact bar expands smoothly downward.
+                ((i64::from(area_height) - i64::from(expanded_height)).max(0) * 22 / 100).max(24)
+            } else {
+                (i64::from(area_height) - i64::from(window_height)).max(0) / 2
+            };
             let position = winit::dpi::PhysicalPosition::new(
                 area_x + horizontal_margin as i32,
                 area_y + vertical_margin as i32,
@@ -2208,66 +2599,13 @@ fn activate_native_window(window: &winit::window::Window) {
         pipit_platform_windows::configure_frameless_window(win32.hwnd.get());
         pipit_platform_windows::activate_window(win32.hwnd.get());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        pipit_platform_windows::activate_window(0);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = window;
-}
-
-fn center_settings_window(settings: &PipitSettings) {
-    #[cfg(windows)]
-    let cursor_bounds = pipit_platform_windows::cursor_monitor_bounds();
-    settings.window().with_winit_window(|window| {
-        window.set_decorations(false);
-        #[cfg(windows)]
-        {
-            use slint::winit_030::winit::platform::windows::WindowExtWindows;
-            window.set_undecorated_shadow(false);
-            if let Ok(handle) = window.window_handle()
-                && let RawWindowHandle::Win32(win32) = handle.as_raw()
-            {
-                pipit_platform_windows::configure_frameless_window(win32.hwnd.get());
-            }
-        }
-        let monitor = window
-            .current_monitor()
-            .or_else(|| window.primary_monitor())
-            .or_else(|| window.available_monitors().next());
-        if let Some(monitor) = monitor {
-            let scale = monitor.scale_factor();
-            let width = (780.0 * scale).round() as u32;
-            let height = (576.0 * scale).round() as u32;
-            let desired = winit::dpi::PhysicalSize::new(width, height);
-            if window.outer_size() != desired {
-                let _ = window.request_inner_size(desired);
-            }
-            let (area_x, area_y, area_w, area_h) = {
-                #[cfg(windows)]
-                {
-                    cursor_bounds.map_or(
-                        (
-                            monitor.position().x,
-                            monitor.position().y,
-                            monitor.size().width,
-                            monitor.size().height,
-                        ),
-                        |(l, t, r, b)| (l, t, (r - l) as u32, (b - t) as u32),
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    (
-                        monitor.position().x,
-                        monitor.position().y,
-                        monitor.size().width,
-                        monitor.size().height,
-                    )
-                }
-            };
-            let x = area_x + ((i64::from(area_w) - i64::from(width)).max(0) / 2) as i32;
-            let y = area_y + ((i64::from(area_h) - i64::from(height)).max(0) / 2) as i32;
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-        }
-        window.focus_window();
-    });
 }
 
 fn set_perf_timer_active(state: &Rc<LauncherState>, active: bool) {
@@ -2343,7 +2681,7 @@ fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_row_radius(p.row_radius);
 }
 
-fn settings_window_event_cancels_hotkey_capture(event: &winit::event::WindowEvent) -> bool {
+fn window_event_cancels_hotkey_capture(event: &winit::event::WindowEvent) -> bool {
     matches!(
         event,
         winit::event::WindowEvent::Focused(false)
@@ -2352,78 +2690,47 @@ fn settings_window_event_cancels_hotkey_capture(event: &winit::event::WindowEven
     )
 }
 
-fn wire_settings_callbacks(
-    settings: &Rc<PipitSettings>,
-    state: &Rc<LauncherState>,
-    settings_slot: &Rc<RefCell<Option<Rc<PipitSettings>>>>,
-    last_tab_slot: &Rc<RefCell<i32>>,
-) {
-    let close_state = Rc::downgrade(state);
-    let close_slot = Rc::downgrade(settings_slot);
-    let close_tab_slot = Rc::downgrade(last_tab_slot);
-    let close_win_weak = settings.as_weak();
-    settings.window().on_close_requested(move || {
-        if let Some(state) = close_state.upgrade() {
-            state.perf_timer.stop();
-            state.emit(UiEvent::SettingsCancelHotkeyRecording);
-        }
-        if let (Some(tab_slot), Some(settings)) =
-            (close_tab_slot.upgrade(), close_win_weak.upgrade())
-        {
-            *tab_slot.borrow_mut() = settings.get_active_tab();
-            let _ = settings.hide();
-        }
-        let slot_weak = close_slot.clone();
-        slint::Timer::single_shot(Duration::from_millis(0), move || {
-            if let Some(slot) = slot_weak.upgrade() {
-                *slot.borrow_mut() = None;
-            }
-        });
-        CloseRequestResponse::HideWindow
-    });
-
-    let close_weak = settings.as_weak();
-    let close_state_cb = Rc::downgrade(state);
-    let close_slot_cb = Rc::downgrade(settings_slot);
-    let close_tab_slot_cb = Rc::downgrade(last_tab_slot);
-    settings.on_close_requested(move || {
-        if let Some(state) = close_state_cb.upgrade() {
-            state.perf_timer.stop();
-            state.emit(UiEvent::SettingsCancelHotkeyRecording);
-        }
-        if let Some(settings) = close_weak.upgrade() {
-            if let Some(tab_slot) = close_tab_slot_cb.upgrade() {
-                *tab_slot.borrow_mut() = settings.get_active_tab();
-            }
-            let _ = settings.hide();
-        }
-        let slot_weak = close_slot_cb.clone();
-        slint::Timer::single_shot(Duration::from_millis(0), move || {
-            if let Some(slot) = slot_weak.upgrade() {
-                *slot.borrow_mut() = None;
-            }
+fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let back_ui = ui.as_weak();
+    let back_state = Rc::downgrade(state);
+    ui.on_app_back_requested(move || {
+        let (Some(ui), Some(state)) = (back_ui.upgrade(), back_state.upgrade()) else {
+            return;
+        };
+        apply_route_transition(&ui, &state, |route| {
+            route.back();
         });
     });
 
-    let focus_state = Rc::downgrade(state);
-    settings.window().on_winit_window_event(move |_, event| {
-        if settings_window_event_cancels_hotkey_capture(event)
-            && let Some(state) = focus_state.upgrade()
-        {
-            state.emit(UiEvent::SettingsCancelHotkeyRecording);
-        }
-        EventResult::Propagate
-    });
-
+    let tab_ui = ui.as_weak();
     let tab_state = Rc::downgrade(state);
-    let tab_slot = Rc::downgrade(last_tab_slot);
-    settings.on_tab_changed(move |tab| {
-        if let Some(slot) = tab_slot.upgrade() {
-            *slot.borrow_mut() = tab;
-        }
-        if let Some(state) = tab_state.upgrade() {
-            set_perf_timer_active(&state, tab == 4);
-        }
+    ui.on_settings_tab_changed(move |tab| {
+        let (Some(ui), Some(state)) = (tab_ui.upgrade(), tab_state.upgrade()) else {
+            return;
+        };
+        apply_route_transition(&ui, &state, |route| route.set_settings_tab(tab));
+    });
+
+    let extension_ui = ui.as_weak();
+    let extension_state = Rc::downgrade(state);
+    ui.on_settings_open_extension(move |id| {
+        let (Some(ui), Some(state)) = (extension_ui.upgrade(), extension_state.upgrade()) else {
+            return;
+        };
+        apply_route_transition(&ui, &state, |route| {
+            route.open_nested(SettingsNested::Extension(id.to_string()));
+        });
+    });
+
+    let plugin_ui = ui.as_weak();
+    let plugin_state = Rc::downgrade(state);
+    ui.on_settings_open_plugin(move |id| {
+        let (Some(ui), Some(state)) = (plugin_ui.upgrade(), plugin_state.upgrade()) else {
+            return;
+        };
+        apply_route_transition(&ui, &state, |route| {
+            route.open_nested(SettingsNested::Plugin(id.to_string()));
+        });
     });
 
     macro_rules! emit_event {
@@ -2445,196 +2752,198 @@ fn wire_settings_callbacks(
         }};
     }
 
-    settings.on_toggle_suggestion(emit_event!(state, |key, enabled| {
+    ui.on_settings_set_color_mode(emit_event!(state, |mode| {
+        UiEvent::SettingsSetColorMode(mode.to_string())
+    }));
+    ui.on_settings_toggle_liquid_glass(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleLiquidGlass(enabled)
+    }));
+    ui.on_settings_toggle_frosted(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleFrosted(enabled)
+    }));
+    ui.on_settings_toggle_shadow(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleShadow(enabled)
+    }));
+    ui.on_settings_select_theme(emit_event!(state, |id| {
+        UiEvent::SettingsSelectTheme(id.to_string())
+    }));
+    ui.on_settings_toggle_suggestion(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleSuggestion {
             key: key.to_string(),
             enabled,
         }
     }));
-    settings.on_set_suggestion_limit(emit_event!(state, |limit| {
+    ui.on_settings_set_suggestion_limit(emit_event!(state, |limit| {
         UiEvent::SettingsSetSuggestionLimit(limit.max(1) as usize)
     }));
-    settings.on_set_result_limit(emit_event!(state, |limit| {
+    ui.on_settings_set_result_limit(emit_event!(state, |limit| {
         UiEvent::SettingsSetResultLimit(limit.max(1) as usize)
     }));
-    settings.on_set_section_limit(emit_event!(state, |limit| {
+    ui.on_settings_set_section_limit(emit_event!(state, |limit| {
         UiEvent::SettingsSetSectionLimit(limit.max(1) as usize)
     }));
-    settings.on_toggle_behavior(emit_event!(state, |key, enabled| {
+    ui.on_settings_toggle_behavior(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleBehavior {
             key: key.to_string(),
             enabled,
         }
     }));
-    settings.on_set_display_mode(emit_event!(state, |mode| {
-        UiEvent::SettingsSetDisplayMode(mode.to_string())
-    }));
-    settings.on_set_color_mode(emit_event!(state, |mode| {
-        UiEvent::SettingsSetColorMode(mode.to_string())
-    }));
-    settings.on_toggle_liquid_glass(emit_event!(state, |enabled| {
-        UiEvent::SettingsToggleLiquidGlass(enabled)
-    }));
-    settings.on_toggle_frosted(emit_event!(state, |enabled| {
-        UiEvent::SettingsToggleFrosted(enabled)
-    }));
-    settings.on_toggle_shadow(emit_event!(state, |enabled| {
-        UiEvent::SettingsToggleShadow(enabled)
-    }));
-    settings.on_toggle_auto_start(emit_event!(state, |enabled| {
+    ui.on_settings_toggle_auto_start(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleAutoStart(enabled)
     }));
-    settings.on_toggle_tray_item(emit_event!(state, |id, enabled| {
+    ui.on_settings_toggle_tray_item(emit_event!(state, |id, enabled| {
         UiEvent::SettingsToggleTrayItem {
             id: id.to_string(),
             enabled,
         }
     }));
-    settings.on_select_theme(emit_event!(state, |id| {
-        UiEvent::SettingsSelectTheme(id.to_string())
+    ui.on_settings_set_display_mode(emit_event!(state, |mode| {
+        UiEvent::SettingsSetDisplayMode(mode.to_string())
     }));
-    settings.on_set_launch_behavior(emit_event!(state, |target, behavior| {
+    ui.on_settings_set_launch_behavior(emit_event!(state, |target, behavior| {
         UiEvent::SettingsSetLaunchBehavior {
             target: target.to_string(),
             behavior: behavior.to_string(),
         }
     }));
-    settings.on_apply_hotkey(emit_event!(state, |spec| {
+    ui.on_settings_apply_hotkey(emit_event!(state, |spec| {
         UiEvent::SettingsApplyHotkey(spec.to_string())
     }));
-    settings
-        .on_start_hotkey_recording(emit_event!(state, || UiEvent::SettingsStartHotkeyRecording));
-    settings.on_cancel_hotkey_recording(emit_event!(state, || {
+    ui.on_settings_start_hotkey_recording(emit_event!(state, || {
+        UiEvent::SettingsStartHotkeyRecording
+    }));
+    ui.on_settings_cancel_hotkey_recording(emit_event!(state, || {
         UiEvent::SettingsCancelHotkeyRecording
     }));
-    settings.on_toggle_plugin(emit_event!(state, |id, enabled| {
+    ui.on_settings_toggle_plugin(emit_event!(state, |id, enabled| {
         UiEvent::SettingsTogglePlugin {
             id: id.to_string(),
             enabled,
         }
     }));
-    settings.on_toggle_clipboard_persist(emit_event!(state, |enabled| {
+    ui.on_settings_toggle_clipboard_persist(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleClipboardPersist(enabled)
     }));
-    settings.on_toggle_clipboard_page(emit_event!(state, |enabled| {
+    ui.on_settings_toggle_clipboard_page(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleClipboardPage(enabled)
     }));
-    settings.on_clear_clipboard(emit_event!(state, || UiEvent::SettingsClearClipboard));
-    settings.on_toggle_web_engine(emit_event!(state, |key, enabled| {
+    ui.on_settings_clear_clipboard(emit_event!(state, || UiEvent::SettingsClearClipboard));
+    ui.on_settings_toggle_web_engine(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleWebEngine {
             key: key.to_string(),
             enabled,
         }
     }));
-    let filter_weak = settings.as_weak();
-    settings.on_ext_search_edited(move |text| {
-        if let Some(settings) = filter_weak.upgrade() {
+    let filter_weak = ui.as_weak();
+    ui.on_settings_ext_search_edited(move |text| {
+        if let Some(ui) = filter_weak.upgrade() {
             let needle = text.trim().to_lowercase();
             let hit = |hay: &str| needle.is_empty() || hay.contains(&needle);
-            settings.set_show_ext_apps(hit(
+            ui.set_settings_show_ext_apps(hit(
                 "应用搜索 apps app yy 微信 vscode 启动器 已安装应用",
             ));
-            settings.set_show_ext_files(hit(
+            ui.set_settings_show_ext_files(hit(
                 "文件搜索 files file wj folder wjj 文件夹 内容 content 目录 索引",
             ));
-            settings.set_show_ext_web(hit(
+            ui.set_settings_show_ext_web(hit(
                 "网页搜索 web wy google bing baidu github wiki 快捷链接 quicklink",
             ));
-            settings.set_show_ext_devtools(hit(
+            ui.set_settings_show_ext_devtools(hit(
                 "开发者工具 开发转换工具 计算与单位换算 devtools transforms calculator units calc kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc json diff 校验 格式化 转义 对比 km mi gb mb 温度 华氏 摄氏 算式 汇率 货币 currency exchange usd cny eur jpy gbp",
             ));
-            settings.set_show_ext_clipboard(hit(
+            ui.set_settings_show_ext_clipboard(hit(
                 "剪贴板历史 clipboard clip jqb jtb 剪切板 dpapi 加密",
             ));
-            settings.set_show_ext_system_tools(hit(
+            ui.set_settings_show_ext_system_tools(hit(
                 "系统工具 窗口管理 进程管理 系统设置搜索 系统与电源动作 windows win maximize left right center 窗口 分屏 贴靠 processes kill process 进程 结束 system settings power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 显示 声音 网络 蓝牙 隐私 更新 键盘 鼠标 设置",
             ));
         }
     });
-    settings.on_pick_plugin_package(emit_event!(state, || UiEvent::SettingsPickPluginPackage));
-    settings.on_install_plugin_package(emit_event!(state, |path| {
-        UiEvent::SettingsInstallPluginPackage(path.to_string())
-    }));
-    settings.on_toggle_third_party_plugin(emit_event!(state, |id, enabled| {
-        UiEvent::SettingsToggleThirdPartyPlugin {
-            id: id.to_string(),
-            enabled,
-        }
-    }));
-    settings.on_uninstall_third_party_plugin(emit_event!(state, |id| {
-        UiEvent::SettingsUninstallThirdPartyPlugin(id.to_string())
-    }));
-    settings.on_save_plugin_setting(emit_event!(state, |plugin_id, key, value| {
-        UiEvent::SettingsSavePluginSetting {
-            plugin_id: plugin_id.to_string(),
-            key: key.to_string(),
-            value: value.to_string(),
-        }
-    }));
-    settings.on_perf_refresh(emit_event!(state, || UiEvent::SettingsPerfRefresh));
-    settings.on_perf_reset(emit_event!(state, || UiEvent::SettingsPerfReset));
-    settings.on_perf_release_idle_caches(emit_event!(state, || {
-        UiEvent::SettingsPerfReleaseIdleCaches
-    }));
-    settings.on_add_folder(emit_event!(state, |path| {
+    ui.on_settings_add_folder(emit_event!(state, |path| {
         UiEvent::SettingsAddFolder(path.to_string())
     }));
-    settings.on_remove_folder(emit_event!(state, |path| {
+    ui.on_settings_remove_folder(emit_event!(state, |path| {
         UiEvent::SettingsRemoveFolder(path.to_string())
     }));
-    settings.on_refresh_file_index(emit_event!(state, || UiEvent::SettingsRefreshFileIndex));
-    settings.on_toggle_scope_pinned(emit_event!(state, |id, pinned| {
+    ui.on_settings_refresh_file_index(emit_event!(state, || UiEvent::SettingsRefreshFileIndex));
+    ui.on_settings_toggle_scope_pinned(emit_event!(state, |id, pinned| {
         UiEvent::SettingsToggleScopePinned {
             id: id.to_string(),
             pinned,
         }
     }));
-    settings.on_toggle_hide_empty_tabs(emit_event!(state, |enabled| {
+    ui.on_settings_toggle_hide_empty_tabs(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleHideEmptyTabs(enabled)
     }));
-    settings.on_move_scope(emit_event!(state, |id, delta| {
+    ui.on_settings_move_scope(emit_event!(state, |id, delta| {
         UiEvent::SettingsMoveScope {
             id: id.to_string(),
             delta,
         }
     }));
-    settings.on_move_match_priority(emit_event!(state, |id, delta| {
+    ui.on_settings_move_match_priority(emit_event!(state, |id, delta| {
         UiEvent::SettingsMoveMatchPriority {
             id: id.to_string(),
             delta,
         }
     }));
-    settings.on_set_scope_hotkey(emit_event!(state, |id, spec| {
+    ui.on_settings_set_scope_hotkey(emit_event!(state, |id, spec| {
         UiEvent::SettingsSetScopeHotkey {
             id: id.to_string(),
             spec: spec.to_string(),
         }
     }));
-    settings.on_add_quicklink(emit_event!(state, |keyword, title, url| {
+    ui.on_settings_add_quicklink(emit_event!(state, |keyword, title, url| {
         UiEvent::SettingsAddQuickLink {
             keyword: keyword.to_string(),
             title: title.to_string(),
             url_template: url.to_string(),
         }
     }));
-    settings.on_remove_quicklink(emit_event!(state, |keyword| {
+    ui.on_settings_remove_quicklink(emit_event!(state, |keyword| {
         UiEvent::SettingsRemoveQuickLink(keyword.to_string())
     }));
-    settings.on_clear_search_history(emit_event!(state, || UiEvent::SettingsClearSearchHistory));
-    settings.on_reset_frecency(emit_event!(state, || UiEvent::SettingsResetFrecency));
-    settings.on_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
+    ui.on_settings_pick_plugin_package(emit_event!(state, || {
+        UiEvent::SettingsPickPluginPackage
+    }));
+    ui.on_settings_install_plugin_package(emit_event!(state, |path| {
+        UiEvent::SettingsInstallPluginPackage(path.to_string())
+    }));
+    ui.on_settings_toggle_third_party_plugin(emit_event!(state, |id, enabled| {
+        UiEvent::SettingsToggleThirdPartyPlugin {
+            id: id.to_string(),
+            enabled,
+        }
+    }));
+    ui.on_settings_uninstall_third_party_plugin(emit_event!(state, |id| {
+        UiEvent::SettingsUninstallThirdPartyPlugin(id.to_string())
+    }));
+    ui.on_settings_save_plugin_setting(emit_event!(state, |plugin_id, key, value| {
+        UiEvent::SettingsSavePluginSetting {
+            plugin_id: plugin_id.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }));
+    ui.on_settings_perf_refresh(emit_event!(state, || UiEvent::SettingsPerfRefresh));
+    ui.on_settings_perf_reset(emit_event!(state, || UiEvent::SettingsPerfReset));
+    ui.on_settings_perf_release_idle_caches(emit_event!(state, || {
+        UiEvent::SettingsPerfReleaseIdleCaches
+    }));
+    ui.on_settings_clear_search_history(emit_event!(state, || {
+        UiEvent::SettingsClearSearchHistory
+    }));
+    ui.on_settings_reset_frecency(emit_event!(state, || UiEvent::SettingsResetFrecency));
+    ui.on_settings_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
 }
 
-fn apply_base_settings_snapshot(
-    settings: &PipitSettings,
-    snapshot: pipit_protocol::view::SettingsSnapshot,
-) {
-    settings.set_compact_mode(snapshot.compact_mode);
-    settings.set_color_mode(snapshot.color_mode.into());
-    settings.set_liquid_glass(snapshot.liquid_glass);
-    settings.set_frosted(snapshot.frosted);
-    settings.set_shadow_enabled(snapshot.shadow);
-    settings.set_active_theme(snapshot.active_theme.into());
+fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view::SettingsSnapshot) {
+    ui.set_settings_compact_mode(snapshot.compact_mode);
+    ui.set_settings_color_mode(snapshot.color_mode.into());
+    ui.set_settings_liquid_glass(snapshot.liquid_glass);
+    ui.set_settings_frosted(snapshot.frosted);
+    ui.set_settings_shadow_enabled(snapshot.shadow);
+    ui.set_settings_active_theme(snapshot.active_theme.into());
     let theme_rows: Vec<SettingsThemeRow> = snapshot
         .themes
         .into_iter()
@@ -2651,21 +2960,21 @@ fn apply_base_settings_snapshot(
             icon_text: t.icon_text.into(),
         })
         .collect();
-    settings.set_themes(ModelRc::new(VecModel::from(theme_rows)));
-    settings.set_suggest_apps(snapshot.suggestions.installed_apps);
-    settings.set_suggest_builtin_tools(snapshot.suggestions.builtin_tools);
-    settings.set_suggest_system(snapshot.suggestions.system_commands);
-    settings.set_suggest_folders(snapshot.suggestions.folders);
-    settings.set_suggest_pipit(snapshot.suggestions.pipit_commands);
-    settings.set_suggest_files(snapshot.suggestions.recent_files);
-    settings.set_suggest_clipboard(snapshot.suggestions.clipboard);
-    settings.set_suggestion_limit(snapshot.suggestions.limit as i32);
-    settings.set_result_limit(snapshot.result_limit as i32);
-    settings.set_section_limit(snapshot.section_limit as i32);
-    settings.set_single_click_open(snapshot.single_click_open);
-    settings.set_hide_on_focus_lost(snapshot.hide_on_focus_lost);
-    settings.set_preserve_session(snapshot.preserve_session);
-    settings.set_auto_start(snapshot.auto_start);
+    ui.set_settings_themes(ModelRc::new(VecModel::from(theme_rows)));
+    ui.set_settings_suggest_apps(snapshot.suggestions.installed_apps);
+    ui.set_settings_suggest_builtin_tools(snapshot.suggestions.builtin_tools);
+    ui.set_settings_suggest_system(snapshot.suggestions.system_commands);
+    ui.set_settings_suggest_folders(snapshot.suggestions.folders);
+    ui.set_settings_suggest_pipit(snapshot.suggestions.pipit_commands);
+    ui.set_settings_suggest_files(snapshot.suggestions.recent_files);
+    ui.set_settings_suggest_clipboard(snapshot.suggestions.clipboard);
+    ui.set_settings_suggestion_limit(snapshot.suggestions.limit as i32);
+    ui.set_settings_result_limit(snapshot.result_limit as i32);
+    ui.set_settings_section_limit(snapshot.section_limit as i32);
+    ui.set_settings_single_click_open(snapshot.single_click_open);
+    ui.set_settings_hide_on_focus_lost(snapshot.hide_on_focus_lost);
+    ui.set_settings_preserve_session(snapshot.preserve_session);
+    ui.set_settings_auto_start(snapshot.auto_start);
     let tray_rows: Vec<SettingsTrayRow> = snapshot
         .tray_items
         .into_iter()
@@ -2676,25 +2985,25 @@ fn apply_base_settings_snapshot(
             enabled: item.enabled,
         })
         .collect();
-    settings.set_tray_items(ModelRc::new(VecModel::from(tray_rows)));
-    settings.set_search_history_enabled(snapshot.search_history_enabled);
-    settings.set_search_history_count(snapshot.search_history_count as i32);
-    settings.set_builtin_extensions_count(snapshot.builtin_extensions_count as i32);
-    settings.set_functional_plugins_count(snapshot.functional_plugins_count as i32);
-    settings.set_apps_enabled(snapshot.apps_enabled);
-    settings.set_files_enabled(snapshot.files_enabled);
-    settings.set_wechat_focus_existing(snapshot.wechat_focus_existing);
-    settings.set_qq_focus_existing(snapshot.qq_focus_existing);
-    settings.set_default_focus_existing(snapshot.default_focus_existing);
-    settings.set_web_enabled(snapshot.web_search.enabled);
-    settings.set_web_show_in_results(snapshot.web_search.show_in_results);
-    settings.set_web_edge_bing(snapshot.web_search.edge_bing);
-    settings.set_web_google(snapshot.web_search.google);
-    settings.set_web_baidu(snapshot.web_search.baidu);
-    settings.set_web_github(snapshot.web_search.github);
-    settings.set_web_wiki(snapshot.web_search.wiki);
+    ui.set_settings_tray_items(ModelRc::new(VecModel::from(tray_rows)));
+    ui.set_settings_search_history_enabled(snapshot.search_history_enabled);
+    ui.set_settings_search_history_count(snapshot.search_history_count as i32);
+    ui.set_settings_builtin_extensions_count(snapshot.builtin_extensions_count as i32);
+    ui.set_settings_functional_plugins_count(snapshot.functional_plugins_count as i32);
+    ui.set_settings_apps_enabled(snapshot.apps_enabled);
+    ui.set_settings_files_enabled(snapshot.files_enabled);
+    ui.set_settings_wechat_focus_existing(snapshot.wechat_focus_existing);
+    ui.set_settings_qq_focus_existing(snapshot.qq_focus_existing);
+    ui.set_settings_default_focus_existing(snapshot.default_focus_existing);
+    ui.set_settings_web_enabled(snapshot.web_search.enabled);
+    ui.set_settings_web_show_in_results(snapshot.web_search.show_in_results);
+    ui.set_settings_web_edge_bing(snapshot.web_search.edge_bing);
+    ui.set_settings_web_google(snapshot.web_search.google);
+    ui.set_settings_web_baidu(snapshot.web_search.baidu);
+    ui.set_settings_web_github(snapshot.web_search.github);
+    ui.set_settings_web_wiki(snapshot.web_search.wiki);
 
-    settings.set_current_hotkey(snapshot.current_hotkey.into());
+    ui.set_settings_current_hotkey(snapshot.current_hotkey.into());
 
     let plugin_rows = snapshot
         .plugins
@@ -2711,7 +3020,7 @@ fn apply_base_settings_snapshot(
             accent: i32::from(plugin.accent),
         })
         .collect::<Vec<_>>();
-    settings.set_plugins(ModelRc::new(VecModel::from(plugin_rows)));
+    ui.set_settings_plugins(ModelRc::new(VecModel::from(plugin_rows)));
 
     let installed_rows = snapshot
         .installed_plugins
@@ -2748,7 +3057,7 @@ fn apply_base_settings_snapshot(
             }
         })
         .collect::<Vec<_>>();
-    settings.set_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
+    ui.set_settings_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
 
     let plugin_setting_rows = snapshot
         .plugin_settings
@@ -2773,29 +3082,29 @@ fn apply_base_settings_snapshot(
             }
         })
         .collect::<Vec<_>>();
-    settings.set_plugin_settings(ModelRc::new(VecModel::from(plugin_setting_rows)));
-    settings.set_keyword_conflicts_summary(snapshot.keyword_conflicts_summary.into());
+    ui.set_settings_plugin_settings(ModelRc::new(VecModel::from(plugin_setting_rows)));
+    ui.set_settings_keyword_conflicts_summary(snapshot.keyword_conflicts_summary.into());
 
-    settings.set_clipboard_enabled(snapshot.clipboard_enabled);
-    settings.set_clipboard_persist(snapshot.clipboard_persist);
-    settings.set_clipboard_page_enabled(snapshot.clipboard_page);
-    settings.set_transforms_enabled(snapshot.transforms_enabled);
-    settings.set_calculator_enabled(snapshot.calculator_enabled);
-    settings.set_units_enabled(snapshot.units_enabled);
-    settings.set_windows_enabled(snapshot.windows_enabled);
-    settings.set_processes_enabled(snapshot.processes_enabled);
-    settings.set_system_enabled(snapshot.system_enabled);
-    settings.set_system_settings_enabled(snapshot.system_settings_enabled);
-    settings.set_system_settings_plugin_id(snapshot.system_settings_plugin_id.into());
+    ui.set_settings_clipboard_enabled(snapshot.clipboard_enabled);
+    ui.set_settings_clipboard_persist(snapshot.clipboard_persist);
+    ui.set_settings_clipboard_page_enabled(snapshot.clipboard_page);
+    ui.set_settings_transforms_enabled(snapshot.transforms_enabled);
+    ui.set_settings_calculator_enabled(snapshot.calculator_enabled);
+    ui.set_settings_units_enabled(snapshot.units_enabled);
+    ui.set_settings_windows_enabled(snapshot.windows_enabled);
+    ui.set_settings_processes_enabled(snapshot.processes_enabled);
+    ui.set_settings_system_enabled(snapshot.system_enabled);
+    ui.set_settings_system_settings_enabled(snapshot.system_settings_enabled);
+    ui.set_settings_system_settings_plugin_id(snapshot.system_settings_plugin_id.into());
 
     let folder_rows = snapshot
         .folders
         .into_iter()
         .map(|path| SettingsFolderRow { path: path.into() })
         .collect::<Vec<_>>();
-    settings.set_folders(ModelRc::new(VecModel::from(folder_rows)));
+    ui.set_settings_folders(ModelRc::new(VecModel::from(folder_rows)));
 
-    settings.set_hide_empty_tabs(snapshot.hide_empty_tabs);
+    ui.set_settings_hide_empty_tabs(snapshot.hide_empty_tabs);
     let scope_rows = snapshot
         .scopes
         .into_iter()
@@ -2810,7 +3119,7 @@ fn apply_base_settings_snapshot(
             hotkey: sc.hotkey.into(),
         })
         .collect::<Vec<_>>();
-    settings.set_scopes(ModelRc::new(VecModel::from(scope_rows)));
+    ui.set_settings_scopes(ModelRc::new(VecModel::from(scope_rows)));
 
     let priority_rows = snapshot
         .match_priority
@@ -2821,7 +3130,7 @@ fn apply_base_settings_snapshot(
             description: priority.description.into(),
         })
         .collect::<Vec<_>>();
-    settings.set_match_priority(ModelRc::new(VecModel::from(priority_rows)));
+    ui.set_settings_match_priority(ModelRc::new(VecModel::from(priority_rows)));
 
     let quicklink_rows = snapshot
         .quicklinks
@@ -2832,26 +3141,26 @@ fn apply_base_settings_snapshot(
             url_template: link.url_template.into(),
         })
         .collect::<Vec<_>>();
-    settings.set_quicklinks(ModelRc::new(VecModel::from(quicklink_rows)));
+    ui.set_settings_quicklinks(ModelRc::new(VecModel::from(quicklink_rows)));
 }
 
-fn apply_settings_snapshot(settings: &PipitSettings, snapshot: SettingsSnapshot) {
+fn apply_settings_snapshot(ui: &LauncherUi, snapshot: SettingsSnapshot) {
     let SettingsSnapshot {
         base,
         hotkey,
         bundled_warning,
     } = snapshot;
-    apply_base_settings_snapshot(settings, base);
-    apply_hotkey_settings_snapshot(settings, hotkey);
-    settings.set_bundled_plugin_warning(bundled_warning.into());
+    apply_base_settings_snapshot(ui, base);
+    apply_hotkey_settings_snapshot(ui, hotkey);
+    ui.set_settings_bundled_plugin_warning(bundled_warning.into());
 }
 
-fn apply_hotkey_settings_snapshot(settings: &PipitSettings, hotkey: SettingsHotkeySnapshot) {
-    settings.set_current_hotkey_spec(hotkey.canonical.into());
-    settings.set_hotkey_registered(hotkey.registered);
-    settings.set_hotkey_status_text(hotkey.status_text.into());
-    settings.set_hotkey_warning(hotkey.warning.into());
-    settings.set_recording_hotkey(hotkey.recording);
+fn apply_hotkey_settings_snapshot(ui: &LauncherUi, hotkey: SettingsHotkeySnapshot) {
+    ui.set_settings_current_hotkey_spec(hotkey.canonical.into());
+    ui.set_settings_hotkey_registered(hotkey.registered);
+    ui.set_settings_hotkey_status_text(hotkey.status_text.into());
+    ui.set_settings_hotkey_warning(hotkey.warning.into());
+    ui.set_settings_recording_hotkey(hotkey.recording);
     let preset_rows = hotkey
         .presets
         .into_iter()
@@ -2860,7 +3169,7 @@ fn apply_hotkey_settings_snapshot(settings: &PipitSettings, hotkey: SettingsHotk
             label: preset.label.into(),
         })
         .collect::<Vec<_>>();
-    settings.set_hotkey_presets(ModelRc::new(VecModel::from(preset_rows)));
+    ui.set_settings_hotkey_presets(ModelRc::new(VecModel::from(preset_rows)));
 }
 
 fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
@@ -3311,6 +3620,7 @@ mod tests {
         ui.set_active_tool_prefix("base64 ".into());
         ui.set_active_tool_label("base64".into());
         ui.show().unwrap();
+        ui.invoke_focus_search();
 
         ui.window()
             .dispatch_event(slint::platform::WindowEvent::KeyPressed {
@@ -3485,6 +3795,7 @@ mod tests {
         ui.on_actions_dismissed(move || *dismissed_counter.borrow_mut() += 1);
 
         ui.show().unwrap();
+        ui.invoke_focus_search();
         let window = ui.window();
         window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
             text: slint::platform::Key::Control.into(),
@@ -3525,6 +3836,7 @@ mod tests {
         let counter = Rc::clone(&activated);
         ui.on_row_activated(move || *counter.borrow_mut() += 1);
         ui.show().unwrap();
+        ui.invoke_focus_search();
         ui.window()
             .dispatch_event(slint::platform::WindowEvent::KeyPressed {
                 text: slint::platform::Key::Return.into(),
@@ -3533,11 +3845,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_instantiates_and_applies_snapshot() {
+    fn embedded_settings_applies_snapshot_to_single_window() {
         i_slint_backend_testing::init_no_event_loop();
-        let settings = PipitSettings::new().unwrap();
+        let ui = LauncherUi::new().unwrap();
         apply_settings_snapshot(
-            &settings,
+            &ui,
             SettingsSnapshot {
                 base: pipit_protocol::view::SettingsSnapshot {
                     compact_mode: true,
@@ -3684,87 +3996,375 @@ mod tests {
                 bundled_warning: "随附插件同步警告：bad.pipitpkg（坏包）".into(),
             },
         );
-        assert_eq!(settings.get_suggestion_limit(), 8);
-        assert_eq!(settings.get_result_limit(), 20);
-        assert_eq!(settings.get_section_limit(), 5);
-        assert_eq!(settings.get_functional_plugins_count(), 1);
-        assert_eq!(settings.get_current_hotkey().as_str(), "Ctrl+Shift+Space");
+        assert_eq!(ui.get_settings_suggestion_limit(), 8);
+        assert_eq!(ui.get_settings_result_limit(), 20);
+        assert_eq!(ui.get_settings_section_limit(), 5);
+        assert_eq!(ui.get_settings_functional_plugins_count(), 1);
         assert_eq!(
-            settings.get_current_hotkey_spec().as_str(),
+            ui.get_settings_current_hotkey().as_str(),
             "Ctrl+Shift+Space"
         );
-        assert!(settings.get_hotkey_registered());
-        assert!(!settings.get_recording_hotkey());
-        assert_eq!(settings.get_hotkey_status_text().as_str(), "当前已注册");
-        assert!(settings.get_hotkey_warning().is_empty());
-        assert_eq!(settings.get_hotkey_presets().row_count(), 2);
         assert_eq!(
-            settings
-                .get_hotkey_presets()
+            ui.get_settings_current_hotkey_spec().as_str(),
+            "Ctrl+Shift+Space"
+        );
+        assert!(ui.get_settings_hotkey_registered());
+        assert!(!ui.get_settings_recording_hotkey());
+        assert_eq!(ui.get_settings_hotkey_status_text().as_str(), "当前已注册");
+        assert!(ui.get_settings_hotkey_warning().is_empty());
+        assert_eq!(ui.get_settings_hotkey_presets().row_count(), 2);
+        assert_eq!(
+            ui.get_settings_hotkey_presets()
                 .row_data(1)
                 .unwrap()
                 .label
                 .as_str(),
             "Alt+Space"
         );
-        assert_eq!(settings.get_plugins().row_count(), 1);
-        assert_eq!(settings.get_installed_plugins().row_count(), 1);
+        assert_eq!(ui.get_settings_plugins().row_count(), 1);
+        assert_eq!(ui.get_settings_installed_plugins().row_count(), 1);
         assert!(
-            settings
-                .get_installed_plugins()
+            ui.get_settings_installed_plugins()
                 .row_data(0)
                 .unwrap()
                 .bundled
         );
         assert_eq!(
-            settings.get_bundled_plugin_warning().as_str(),
+            ui.get_settings_bundled_plugin_warning().as_str(),
             "随附插件同步警告：bad.pipitpkg（坏包）"
         );
-        assert_eq!(settings.get_folders().row_count(), 1);
-        assert!(settings.get_hide_empty_tabs());
-        assert_eq!(settings.get_scopes().row_count(), 1);
-        assert_eq!(settings.get_quicklinks().row_count(), 1);
+        assert_eq!(ui.get_settings_folders().row_count(), 1);
+        assert!(ui.get_settings_hide_empty_tabs());
+        assert_eq!(ui.get_settings_scopes().row_count(), 1);
+        assert_eq!(ui.get_settings_quicklinks().row_count(), 1);
     }
 
-    #[test]
-    fn hotkey_recording_is_host_driven_and_escape_only_cancels() {
+    fn wire_test_ui() -> (LauncherUi, Rc<LauncherState>, Rc<RefCell<Vec<UiEvent>>>) {
         i_slint_backend_testing::init_no_event_loop();
-        let settings = PipitSettings::new().unwrap();
-        let applied = Rc::new(RefCell::new(0));
-        let applied_cb = Rc::clone(&applied);
-        settings.on_apply_hotkey(move |_| *applied_cb.borrow_mut() += 1);
-        let cancelled = Rc::new(RefCell::new(0));
-        let cancelled_cb = Rc::clone(&cancelled);
-        settings.on_cancel_hotkey_recording(move || *cancelled_cb.borrow_mut() += 1);
-        settings.set_recording_hotkey(true);
-        settings
-            .window()
-            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "k".into() });
-        assert_eq!(*applied.borrow(), 0);
-        assert_eq!(*cancelled.borrow(), 0);
-        settings
-            .window()
-            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
-                text: slint::platform::Key::Escape.into(),
-            });
-        assert_eq!(*cancelled.borrow(), 1);
-        assert_eq!(*applied.borrow(), 0);
-    }
-
-    #[test]
-    fn applying_preset_while_recording_cancels_capture_before_apply() {
-        i_slint_backend_testing::init_no_event_loop();
-        let settings = Rc::new(PipitSettings::new().unwrap());
+        let ui = LauncherUi::new().unwrap();
         let state = Rc::new(LauncherState::new());
         let events = Rc::new(RefCell::new(Vec::new()));
         let recorder = Rc::clone(&events);
         state.set_event_handler(move |event| recorder.borrow_mut().push(event));
-        let slot = Rc::new(RefCell::new(Some(Rc::clone(&settings))));
-        let last_tab = Rc::new(RefCell::new(0));
-        wire_settings_callbacks(&settings, &state, &slot, &last_tab);
+        wire_settings_callbacks(&ui, &state);
+        let escape_state = Rc::downgrade(&state);
+        ui.on_escape_pressed(move || {
+            if let Some(state) = escape_state.upgrade() {
+                state.emit(UiEvent::EscapePressed);
+            }
+        });
+        sync_route_to_ui(&ui, &state);
+        (ui, state, events)
+    }
 
-        settings.set_recording_hotkey(true);
-        settings.invoke_apply_hotkey_preset("Command+Space".into());
+    #[test]
+    fn launcher_slint_defines_one_window_without_always_on_top() {
+        let launcher = include_str!("../ui/launcher.slint");
+        let settings = include_str!("../ui/settings.slint");
+        assert_eq!(launcher.matches("inherits Window").count(), 1);
+        assert!(launcher.contains("export component LauncherUi inherits Window"));
+        assert!(!launcher.contains("always-on-top"));
+        assert!(!settings.contains("always-on-top"));
+        assert!(!settings.contains("inherits Window"));
+        assert!(launcher.contains("settings-page := PipitSettings"));
+        assert!(launcher.contains("about-page := PipitAbout"));
+    }
+
+    #[test]
+    fn route_state_tracks_root_nested_about_tabs_and_back() {
+        let mut route = RouteState::new();
+        assert!(route.is_search());
+        assert!(!route.is_settings());
+        assert!(!route.is_about());
+        assert_eq!(route.settings_tab(), None);
+        assert_eq!(route.settings_props(), None);
+
+        route.open_settings(None);
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 0 });
+        assert!(route.is_settings());
+        assert_eq!(route.settings_tab(), Some(0));
+        route.set_settings_tab(2);
+        assert_eq!(
+            route.stack,
+            vec![AppRoute::Search, AppRoute::SettingsRoot { tab: 2 }]
+        );
+        assert_eq!(route.last_settings_tab, 2);
+
+        route.open_nested(SettingsNested::Extension("devtools".into()));
+        assert_eq!(route.settings_tab(), Some(3));
+        assert_eq!(
+            route.settings_props(),
+            Some((3, "devtools".into(), String::new()))
+        );
+        route.open_nested(SettingsNested::Plugin("com.example.demo".into()));
+        assert_eq!(route.stack.len(), 3);
+        assert_eq!(
+            route.settings_props(),
+            Some((3, String::new(), "com.example.demo".into()))
+        );
+        route.open_about();
+        assert!(route.is_about());
+        assert_eq!(route.stack.len(), 4);
+        route.back();
+        assert_eq!(
+            route.settings_props(),
+            Some((3, String::new(), "com.example.demo".into()))
+        );
+        route.back();
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 2 });
+        route.back();
+        assert!(route.is_search());
+        assert!(!route.back());
+
+        route.open_settings(None);
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 2 });
+        route.open_nested(SettingsNested::Extension("clipboard".into()));
+        route.open_settings(None);
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 2 });
+        assert_eq!(route.stack.len(), 2);
+
+        route.open_about();
+        assert!(route.is_about());
+        route.open_settings(None);
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 2 });
+
+        route.reset_search();
+        route.open_about();
+        route.open_settings(None);
+        assert_eq!(
+            route.stack,
+            vec![AppRoute::Search, AppRoute::SettingsRoot { tab: 2 }]
+        );
+        route.set_settings_tab(4);
+        route.open_about();
+        route.open_settings(None);
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 4 });
+        route.set_settings_tab(1);
+        route.open_about();
+        route.open_settings(Some(4));
+        assert_eq!(
+            route.stack,
+            vec![AppRoute::Search, AppRoute::SettingsRoot { tab: 4 }]
+        );
+    }
+
+    #[test]
+    fn route_callbacks_sync_single_window_props_and_preserve_search_query() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        ui.set_query_text("keep me".into());
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(1)));
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 1);
+        assert_eq!(ui.get_settings_selected_extension().as_str(), "");
+        assert_eq!(ui.get_settings_selected_plugin_id().as_str(), "");
+        assert_eq!(ui.get_query_text().as_str(), "keep me");
+
+        ui.invoke_settings_tab_changed(2);
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 2);
+        ui.invoke_settings_open_extension("devtools".into());
+        assert_eq!(ui.get_settings_active_tab(), 3);
+        assert_eq!(ui.get_settings_selected_extension().as_str(), "devtools");
+        assert_eq!(ui.get_settings_selected_plugin_id().as_str(), "");
+        ui.invoke_settings_open_plugin("com.example.demo".into());
+        assert_eq!(ui.get_settings_selected_extension().as_str(), "");
+        assert_eq!(
+            ui.get_settings_selected_plugin_id().as_str(),
+            "com.example.demo"
+        );
+
+        ui.invoke_app_back_requested();
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 2);
+        assert_eq!(ui.get_settings_selected_extension().as_str(), "");
+        assert_eq!(ui.get_settings_selected_plugin_id().as_str(), "");
+
+        ui.invoke_app_back_requested();
+        assert_eq!(ui.get_app_page(), 0);
+        assert_eq!(ui.get_query_text().as_str(), "keep me");
+
+        apply_route_transition(&ui, &state, |route| route.open_about());
+        assert_eq!(ui.get_app_page(), 2);
+        assert_eq!(ui.get_query_text().as_str(), "keep me");
+        ui.invoke_app_back_requested();
+        assert_eq!(ui.get_app_page(), 0);
+        assert_eq!(ui.get_query_text().as_str(), "keep me");
+
+        events.borrow_mut().clear();
+        ui.invoke_settings_open_about();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsOpenAbout]
+        ));
+    }
+
+    #[test]
+    fn route_sizes_match_search_settings_and_about_contracts() {
+        let (ui, _state, _events) = wire_test_ui();
+        assert_eq!(desired_launcher_logical_size(&ui), (720.0, 490.0));
+        ui.set_page_open(true);
+        assert_eq!(desired_launcher_logical_size(&ui), (720.0, 640.0));
+        ui.set_page_open(false);
+        ui.set_compact_mode(true);
+        assert_eq!(desired_launcher_logical_size(&ui), (720.0, 78.0));
+        ui.set_app_page(1);
+        assert_eq!(desired_launcher_logical_size(&ui), (780.0, 576.0));
+        ui.set_app_page(2);
+        assert_eq!(desired_launcher_logical_size(&ui), (520.0, 360.0));
+    }
+
+    #[test]
+    fn escape_walks_nested_settings_root_search_and_recording_only_cancels_capture() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        ui.set_query_text("needle".into());
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(2)));
+        ui.invoke_settings_open_extension("devtools".into());
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 3);
+        events.borrow_mut().clear();
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 2);
+        assert!(events.borrow().is_empty());
+
+        ui.invoke_settings_open_extension("devtools".into());
+        ui.invoke_focus_current_page();
+        ui.set_settings_recording_hotkey(true);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 3);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsCancelHotkeyRecording]
+        ));
+        events.borrow_mut().clear();
+        ui.set_settings_recording_hotkey(false);
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_app_page(), 1);
+        assert_eq!(ui.get_settings_active_tab(), 2);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_app_page(), 0);
+        assert_eq!(ui.get_query_text().as_str(), "needle");
+        assert!(events.borrow().is_empty());
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::EscapePressed]
+        ));
+    }
+
+    #[test]
+    fn leaving_settings_cancels_active_hotkey_recording() {
+        let (ui, state, events) = wire_test_ui();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        ui.set_settings_recording_hotkey(true);
+        events.borrow_mut().clear();
+        apply_route_transition(&ui, &state, |route| route.open_about());
+        assert_eq!(ui.get_app_page(), 2);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsCancelHotkeyRecording]
+        ));
+    }
+
+    #[test]
+    fn auto_hide_requires_search_and_honors_reason_counts() {
+        let (ui, state, _events) = wire_test_ui();
+        ui.set_hide_on_focus_lost(true);
+        assert!(can_auto_hide(&ui, &state, true));
+        assert!(!can_auto_hide(&ui, &state, false));
+
+        ui.set_hide_on_focus_lost(false);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_hide_on_focus_lost(true);
+
+        ui.set_app_page(1);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_app_page(2);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_app_page(0);
+
+        ui.set_actions_open(true);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_actions_open(false);
+        ui.set_page_open(true);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_page_open(false);
+        ui.set_settings_recording_hotkey(true);
+        assert!(!can_auto_hide(&ui, &state, true));
+        ui.set_settings_recording_hotkey(false);
+        assert!(can_auto_hide(&ui, &state, true));
+
+        state
+            .focus
+            .borrow_mut()
+            .suppress(FocusSuppression::NativeDialog);
+        assert!(!can_auto_hide(&ui, &state, true));
+        state
+            .focus
+            .borrow_mut()
+            .suppress(FocusSuppression::NativeDialog);
+        state
+            .focus
+            .borrow_mut()
+            .release(FocusSuppression::NativeDialog);
+        assert!(!can_auto_hide(&ui, &state, true));
+        state
+            .focus
+            .borrow_mut()
+            .suppress(FocusSuppression::ForegroundHandoff);
+        state
+            .focus
+            .borrow_mut()
+            .release(FocusSuppression::NativeDialog);
+        assert!(!can_auto_hide(&ui, &state, true));
+        assert!(
+            state
+                .focus
+                .borrow_mut()
+                .consume(FocusSuppression::ForegroundHandoff)
+        );
+        assert!(
+            !state
+                .focus
+                .borrow_mut()
+                .consume(FocusSuppression::ForegroundHandoff)
+        );
+        assert!(can_auto_hide(&ui, &state, true));
+    }
+
+    #[test]
+    fn hotkey_recording_is_host_driven_and_escape_only_cancels() {
+        let (ui, state, events) = wire_test_ui();
+        ui.show().unwrap();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        ui.invoke_focus_current_page();
+        ui.set_settings_recording_hotkey(true);
+        events.borrow_mut().clear();
+
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "k".into() });
+        assert!(events.borrow().is_empty());
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [UiEvent::SettingsCancelHotkeyRecording]
+        ));
+    }
+
+    #[test]
+    fn applying_preset_while_recording_cancels_capture_before_apply() {
+        let (ui, state, events) = wire_test_ui();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        events.borrow_mut().clear();
+
+        ui.set_settings_recording_hotkey(true);
+        ui.invoke_apply_hotkey_preset("Command+Space".into());
         {
             let recorded = events.borrow();
             assert_eq!(recorded.len(), 2);
@@ -3779,8 +4379,8 @@ mod tests {
         }
 
         events.borrow_mut().clear();
-        settings.set_recording_hotkey(false);
-        settings.invoke_apply_hotkey_preset("Option+Space".into());
+        ui.set_settings_recording_hotkey(false);
+        ui.invoke_apply_hotkey_preset("Option+Space".into());
         {
             let recorded = events.borrow();
             assert_eq!(recorded.len(), 1);
@@ -3793,19 +4393,15 @@ mod tests {
 
     #[test]
     fn settings_hotkey_recording_emits_start_and_cancel_on_close() {
-        i_slint_backend_testing::init_no_event_loop();
-        let settings = Rc::new(PipitSettings::new().unwrap());
-        let state = Rc::new(LauncherState::new());
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let recorder = Rc::clone(&events);
-        state.set_event_handler(move |event| recorder.borrow_mut().push(event));
-        let slot = Rc::new(RefCell::new(Some(Rc::clone(&settings))));
-        let last_tab = Rc::new(RefCell::new(0));
-        wire_settings_callbacks(&settings, &state, &slot, &last_tab);
+        let (ui, state, events) = wire_test_ui();
+        apply_route_transition(&ui, &state, |route| route.open_settings(Some(0)));
+        events.borrow_mut().clear();
 
-        settings.invoke_start_hotkey_recording();
-        settings.invoke_cancel_hotkey_recording();
-        settings.invoke_close_requested();
+        ui.set_settings_recording_hotkey(true);
+        ui.invoke_settings_start_hotkey_recording();
+        ui.invoke_settings_cancel_hotkey_recording();
+        ui.invoke_app_back_requested();
+        assert_eq!(ui.get_app_page(), 0);
         let events = events.borrow();
         assert!(matches!(
             events.as_slice(),
@@ -3818,22 +4414,22 @@ mod tests {
     }
 
     #[test]
-    fn settings_window_hide_and_focus_loss_cancel_hotkey_capture() {
+    fn window_events_cancel_hotkey_capture() {
         use winit::event::WindowEvent;
 
-        assert!(settings_window_event_cancels_hotkey_capture(
-            &WindowEvent::Focused(false)
-        ));
-        assert!(settings_window_event_cancels_hotkey_capture(
+        assert!(window_event_cancels_hotkey_capture(&WindowEvent::Focused(
+            false
+        )));
+        assert!(window_event_cancels_hotkey_capture(
             &WindowEvent::CloseRequested
         ));
-        assert!(settings_window_event_cancels_hotkey_capture(
-            &WindowEvent::Occluded(true)
-        ));
-        assert!(!settings_window_event_cancels_hotkey_capture(
-            &WindowEvent::Focused(true)
-        ));
-        assert!(!settings_window_event_cancels_hotkey_capture(
+        assert!(window_event_cancels_hotkey_capture(&WindowEvent::Occluded(
+            true
+        )));
+        assert!(!window_event_cancels_hotkey_capture(&WindowEvent::Focused(
+            true
+        )));
+        assert!(!window_event_cancels_hotkey_capture(
             &WindowEvent::Occluded(false)
         ));
     }
@@ -3841,9 +4437,9 @@ mod tests {
     #[test]
     fn macos_hotkey_snapshot_props_show_labels_presets_and_warning() {
         i_slint_backend_testing::init_no_event_loop();
-        let settings = PipitSettings::new().unwrap();
+        let ui = LauncherUi::new().unwrap();
         apply_hotkey_settings_snapshot(
-            &settings,
+            &ui,
             SettingsHotkeySnapshot {
                 canonical: "Command+Space".into(),
                 registered: false,
@@ -3872,17 +4468,20 @@ mod tests {
                 recording: true,
             },
         );
-        assert_eq!(settings.get_current_hotkey_spec().as_str(), "Command+Space");
-        assert!(settings.get_recording_hotkey());
-        assert!(!settings.get_hotkey_registered());
         assert_eq!(
-            settings.get_hotkey_status_text().as_str(),
+            ui.get_settings_current_hotkey_spec().as_str(),
+            "Command+Space"
+        );
+        assert!(ui.get_settings_recording_hotkey());
+        assert!(!ui.get_settings_hotkey_registered());
+        assert_eq!(
+            ui.get_settings_hotkey_status_text().as_str(),
             "当前未注册 · 热键不可用"
         );
-        let warning = settings.get_hotkey_warning();
+        let warning = ui.get_settings_hotkey_warning();
         assert!(warning.contains("Command+Space"));
         assert!(warning.contains("Spotlight"));
-        let presets = settings.get_hotkey_presets();
+        let presets = ui.get_settings_hotkey_presets();
         assert_eq!(presets.row_count(), 4);
         let labels: Vec<String> = (0..presets.row_count())
             .map(|index| presets.row_data(index).unwrap().label.to_string())

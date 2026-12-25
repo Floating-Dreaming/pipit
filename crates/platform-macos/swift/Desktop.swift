@@ -131,6 +131,13 @@ func confirm(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) -> Boo
     return alert.runModal() == .alertSecondButtonReturn
 }
 
+@_cdecl("pipit_activate_app")
+func activateApp() {
+    guard Thread.isMainThread, let app = NSApp else { return }
+    app.activate(ignoringOtherApps: true)
+    (app.keyWindow ?? app.mainWindow)?.makeKeyAndOrderFront(nil)
+}
+
 @_cdecl("pipit_light")
 func isLight() -> Bool {
     NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua

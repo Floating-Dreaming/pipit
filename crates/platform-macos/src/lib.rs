@@ -137,9 +137,18 @@ pub fn last_foreground_window() -> isize {
     LAST_EXTERNAL_WINDOW.load(Ordering::Relaxed)
 }
 
-/// macOS activation is owned by AppKit rather than a caller-supplied window ID.
+// macOS activation is owned by AppKit rather than a caller-supplied window ID.
 #[cfg(target_os = "macos")]
-pub fn activate_window(_window: isize) {}
+unsafe extern "C" {
+    fn pipit_activate_app();
+}
+
+#[cfg(target_os = "macos")]
+pub fn activate_window(_window: isize) {
+    // SAFETY: AppKit activation runs on the main thread; pipit_activate_app
+    // checks Thread.isMainThread before touching NSApp and takes no pointers.
+    unsafe { pipit_activate_app() }
+}
 
 /// Pipit uses its own native macOS window chrome.
 #[cfg(target_os = "macos")]
