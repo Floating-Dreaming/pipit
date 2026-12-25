@@ -1,8 +1,9 @@
 //! Carbon delivers registered shortcuts through the Cocoa application event loop.
 //! Registration and guard destruction must both run on the main thread.
-use super::{HotkeyKey, HotkeySpec};
-use pipit_platform_api::hotkey::{
-    HotkeyPlatform, HotkeyRegistrationError, classify_macos_error, format_hotkey,
+use pipit_platform_api::hotkey::{HotkeyPlatform, HotkeyRegistrationError, classify_macos_error};
+use pipit_protocol::hotkey::{
+    HotkeyCaptureEvent, HotkeyKey, HotkeyModifiers, HotkeyPlatform as SpecPlatform, HotkeySpec,
+    MacOsModifiers,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -141,14 +142,17 @@ fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, HotkeyRegi
     if unsafe { pthread_main_np() } == 0 {
         return Err(HotkeyRegistrationError::backend("必须在主线程注册快捷键"));
     }
-    if !spec.is_valid() {
+    if !spec.is_valid() || spec.platform() != SpecPlatform::MacOs {
         return Err(HotkeyRegistrationError::Invalid);
     }
+    let HotkeyModifiers::MacOs(modifiers) = spec.modifiers else {
+        return Err(HotkeyRegistrationError::Invalid);
+    };
     let code = keycode(spec.key).ok_or(HotkeyRegistrationError::Invalid)?;
-    let mods = (u32::from(spec.meta) << 8)
-        | (u32::from(spec.shift) << 9)
-        | (u32::from(spec.alt) << 11)
-        | (u32::from(spec.ctrl) << 12);
+    let mods = (u32::from(modifiers.command) << 8)
+        | (u32::from(modifiers.shift) << 9)
+        | (u32::from(modifiers.option) << 11)
+        | (u32::from(modifiers.control) << 12);
     let id = NEXT
         .get()
         .checked_add(1)
@@ -191,21 +195,14 @@ fn bind(spec: HotkeySpec, callback: Callback) -> Result<GlobalHotkey, HotkeyRegi
         handle,
         id,
         spec,
-        label: format_hotkey(
-            HotkeyPlatform::MacOs,
-            spec.ctrl,
-            spec.alt,
-            spec.shift,
-            spec.meta,
-            &spec.key.label(),
-        ),
+        label: spec.canonical(),
     })
 }
 
 pub fn register(
     callback: impl Fn() + Send + 'static,
 ) -> Result<GlobalHotkey, HotkeyRegistrationError> {
-    bind(HotkeySpec::default_alt_space(), Rc::new(callback))
+    bind(HotkeySpec::default_macos(), Rc::new(callback))
 }
 
 pub fn register_spec(
@@ -234,14 +231,7 @@ pub fn register_bindings(
             warnings.push((name, "最多 16 个作用域快捷键".into()));
             continue;
         }
-        let label = format_hotkey(
-            HotkeyPlatform::MacOs,
-            spec.ctrl,
-            spec.alt,
-            spec.shift,
-            spec.meta,
-            &spec.key.label(),
-        );
+        let label = spec.canonical();
         let id = name.clone();
         let cb = callback.clone();
         match bind(spec, Rc::new(move || cb(&id))) {
@@ -252,9 +242,206 @@ pub fn register_bindings(
     Ok((GlobalHotkeySet(guards), warnings))
 }
 
+type CaptureSink = extern "C" fn(*mut c_void, u32, u32);
+unsafe extern "C" {
+    fn pipit_hotkey_capture_start(context: *mut c_void, sink: CaptureSink) -> *mut c_void;
+    fn pipit_hotkey_capture_stop(handle: *mut c_void);
+}
+
+struct CaptureState {
+    id: u64,
+    handle: *mut c_void,
+    callback: Option<Box<dyn Fn(HotkeyCaptureEvent)>>,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<CaptureState>> = const { RefCell::new(None) };
+    static NEXT_CAPTURE_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn hotkey_key_from_keycode(code: u32) -> Option<HotkeyKey> {
+    let key = match code {
+        49 => HotkeyKey::Space,
+        50 => HotkeyKey::Backquote,
+        0 => HotkeyKey::Letter('A'),
+        11 => HotkeyKey::Letter('B'),
+        8 => HotkeyKey::Letter('C'),
+        2 => HotkeyKey::Letter('D'),
+        14 => HotkeyKey::Letter('E'),
+        3 => HotkeyKey::Letter('F'),
+        5 => HotkeyKey::Letter('G'),
+        4 => HotkeyKey::Letter('H'),
+        34 => HotkeyKey::Letter('I'),
+        38 => HotkeyKey::Letter('J'),
+        40 => HotkeyKey::Letter('K'),
+        37 => HotkeyKey::Letter('L'),
+        46 => HotkeyKey::Letter('M'),
+        45 => HotkeyKey::Letter('N'),
+        31 => HotkeyKey::Letter('O'),
+        35 => HotkeyKey::Letter('P'),
+        12 => HotkeyKey::Letter('Q'),
+        15 => HotkeyKey::Letter('R'),
+        1 => HotkeyKey::Letter('S'),
+        17 => HotkeyKey::Letter('T'),
+        32 => HotkeyKey::Letter('U'),
+        9 => HotkeyKey::Letter('V'),
+        13 => HotkeyKey::Letter('W'),
+        7 => HotkeyKey::Letter('X'),
+        16 => HotkeyKey::Letter('Y'),
+        6 => HotkeyKey::Letter('Z'),
+        29 => HotkeyKey::Digit('0'),
+        18 => HotkeyKey::Digit('1'),
+        19 => HotkeyKey::Digit('2'),
+        20 => HotkeyKey::Digit('3'),
+        21 => HotkeyKey::Digit('4'),
+        23 => HotkeyKey::Digit('5'),
+        22 => HotkeyKey::Digit('6'),
+        26 => HotkeyKey::Digit('7'),
+        28 => HotkeyKey::Digit('8'),
+        25 => HotkeyKey::Digit('9'),
+        122 => HotkeyKey::F(1),
+        120 => HotkeyKey::F(2),
+        99 => HotkeyKey::F(3),
+        118 => HotkeyKey::F(4),
+        96 => HotkeyKey::F(5),
+        97 => HotkeyKey::F(6),
+        98 => HotkeyKey::F(7),
+        100 => HotkeyKey::F(8),
+        101 => HotkeyKey::F(9),
+        109 => HotkeyKey::F(10),
+        103 => HotkeyKey::F(11),
+        111 => HotkeyKey::F(12),
+        _ => return None,
+    };
+    Some(key)
+}
+
+enum CaptureDecision {
+    Ignore,
+    Done(HotkeyCaptureEvent),
+}
+
+fn capture_decision(key_code: u32, modifier_bits: u32) -> CaptureDecision {
+    if key_code == 53 {
+        return CaptureDecision::Done(HotkeyCaptureEvent::Cancelled);
+    }
+    let Some(key) = hotkey_key_from_keycode(key_code) else {
+        return CaptureDecision::Ignore;
+    };
+    let spec = HotkeySpec {
+        modifiers: HotkeyModifiers::MacOs(MacOsModifiers {
+            control: modifier_bits & 0b0001 != 0,
+            option: modifier_bits & 0b0010 != 0,
+            shift: modifier_bits & 0b0100 != 0,
+            command: modifier_bits & 0b1000 != 0,
+        }),
+        key,
+    };
+    if spec.is_valid() {
+        CaptureDecision::Done(HotkeyCaptureEvent::Captured(spec))
+    } else {
+        CaptureDecision::Ignore
+    }
+}
+
+extern "C" fn capture_sink(_context: *mut c_void, key_code: u32, modifier_bits: u32) {
+    if let CaptureDecision::Done(event) = capture_decision(key_code, modifier_bits) {
+        let state = CAPTURE.with(|cell| cell.borrow_mut().take());
+        if let Some(mut state) = state {
+            let callback = state.callback.take();
+            // SAFETY: `handle` was returned by `pipit_hotkey_capture_start`
+            // and the state was removed before releasing it once.
+            unsafe {
+                pipit_hotkey_capture_stop(state.handle);
+            }
+            if let Some(callback) = callback {
+                callback(event);
+            }
+        }
+    }
+}
+
+impl GlobalHotkey {
+    /// Starts a short-lived AppKit local key monitor for the settings window.
+    /// The monitor is not a global hook and requires no Accessibility or input
+    /// monitoring permission.
+    pub fn start_local_capture(
+        callback: impl Fn(HotkeyCaptureEvent) + 'static,
+    ) -> Result<Box<dyn FnOnce()>, String> {
+        // SAFETY: pthread_main_np takes no arguments.
+        if unsafe { pthread_main_np() } == 0 {
+            return Err("必须在主线程开始录制快捷键".to_owned());
+        }
+        let old = CAPTURE.with(|cell| cell.borrow_mut().take());
+        if let Some(old) = old {
+            // SAFETY: the old handle was created by the Swift monitor bridge.
+            unsafe {
+                pipit_hotkey_capture_stop(old.handle);
+            }
+        }
+        // SAFETY: Swift installs an application-local NSEvent monitor only; a
+        // null context is accepted and unused by the Rust sink.
+        let handle = unsafe { pipit_hotkey_capture_start(null_mut(), capture_sink) };
+        if handle.is_null() {
+            return Err("无法开始录制快捷键".to_owned());
+        }
+        let id = NEXT_CAPTURE_ID.with(|cell| {
+            let id = cell.get();
+            cell.set(id.wrapping_add(1));
+            id
+        });
+        CAPTURE.with(|cell| {
+            *cell.borrow_mut() = Some(CaptureState {
+                id,
+                handle,
+                callback: Some(Box::new(callback)),
+            });
+        });
+        let stop: Box<dyn FnOnce()> = Box::new(move || {
+            let state = CAPTURE.with(|cell| {
+                let mut current = cell.borrow_mut();
+                if current.as_ref().is_some_and(|state| state.id == id) {
+                    current.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(state) = state {
+                // SAFETY: releases the matching Swift monitor handle once.
+                unsafe {
+                    pipit_hotkey_capture_stop(state.handle);
+                }
+            }
+        });
+        Ok(stop)
+    }
+}
+
 #[test]
 fn mac_virtual_keys() {
     assert_eq!(keycode(HotkeyKey::Space), Some(49));
     assert_eq!(keycode(HotkeyKey::Letter('K')), Some(40));
     assert_eq!(keycode(HotkeyKey::F(0)), None);
+    assert_eq!(hotkey_key_from_keycode(49), Some(HotkeyKey::Space));
+    assert_eq!(hotkey_key_from_keycode(40), Some(HotkeyKey::Letter('K')));
+    assert_eq!(hotkey_key_from_keycode(53), None);
+    assert!(matches!(
+        capture_decision(53, 0),
+        CaptureDecision::Done(HotkeyCaptureEvent::Cancelled)
+    ));
+    assert!(matches!(
+        capture_decision(49, 0b1000),
+        CaptureDecision::Done(HotkeyCaptureEvent::Captured(spec))
+            if spec == HotkeySpec::macos(false, false, false, true, HotkeyKey::Space)
+    ));
+    assert!(matches!(
+        capture_decision(40, 0b0000),
+        CaptureDecision::Ignore
+    ));
+    assert!(matches!(
+        capture_decision(40, 0b1001),
+        CaptureDecision::Done(HotkeyCaptureEvent::Captured(spec))
+            if spec.canonical() == "Control+Command+K"
+                && spec.platform() == SpecPlatform::MacOs
+    ));
 }

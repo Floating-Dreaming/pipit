@@ -176,3 +176,44 @@ func fdCount() -> UInt32 {
     guard proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, size) == size else { return 0 }
     return info.pbi_nfiles
 }
+
+// Application-local NSEvent monitor for the settings hotkey recorder. It
+// never observes other applications and needs no Accessibility permission.
+typealias HotkeySink = @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32) -> Void
+
+final class HotkeyCapture {
+    private var monitor: Any?
+    init(_ monitor: Any) { self.monitor = monitor }
+    func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
+
+@_cdecl("pipit_hotkey_capture_start")
+func hotkeyCaptureStart(_ context: UnsafeMutableRawPointer?, _ sink: @escaping HotkeySink)
+    -> UnsafeMutableRawPointer? {
+    guard Thread.isMainThread else { return nil }
+    let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+        if !event.isARepeat {
+            let flags = event.modifierFlags.intersection([.control, .option, .shift, .command])
+            var bits: UInt32 = 0
+            if flags.contains(.control) { bits |= 1 << 0 }
+            if flags.contains(.option) { bits |= 1 << 1 }
+            if flags.contains(.shift) { bits |= 1 << 2 }
+            if flags.contains(.command) { bits |= 1 << 3 }
+            sink(context, UInt32(event.keyCode), bits)
+        }
+        return nil
+    }
+    guard let monitor else { return nil }
+    return Unmanaged.passRetained(HotkeyCapture(monitor)).toOpaque()
+}
+
+@_cdecl("pipit_hotkey_capture_stop")
+func hotkeyCaptureStop(_ ptr: UnsafeMutableRawPointer) {
+    guard Thread.isMainThread else { return }
+    Unmanaged<HotkeyCapture>.fromOpaque(ptr).takeRetainedValue().stop()
+}

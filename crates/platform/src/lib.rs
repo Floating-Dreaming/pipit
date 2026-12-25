@@ -21,6 +21,10 @@ pub use pipit_platform_api::{
     MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
     classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
 };
+pub use pipit_protocol::hotkey::{
+    HotkeyCaptureEvent, HotkeyModifiers, HotkeyPlatform as HotkeySpecPlatform, MacOsModifiers,
+    WindowsModifiers,
+};
 
 #[cfg(windows)]
 pub use pipit_platform_windows::*;
@@ -82,16 +86,24 @@ pub fn hotkey_label(spec: pipit_protocol::HotkeySpec) -> String {
     hotkey_label_for(HotkeyPlatform::current(), spec)
 }
 
-/// Formats a parsed hotkey for display using an explicit platform convention.
-pub fn hotkey_label_for(platform: HotkeyPlatform, spec: pipit_protocol::HotkeySpec) -> String {
-    format_hotkey(
-        platform,
-        spec.ctrl,
-        spec.alt,
-        spec.shift,
-        spec.meta,
-        &spec.key.label(),
-    )
+/// Formats a parsed hotkey with the native labels of the spec's platform.
+pub fn hotkey_label_for(_platform: HotkeyPlatform, spec: pipit_protocol::HotkeySpec) -> String {
+    match spec.modifiers {
+        HotkeyModifiers::Windows(modifiers) => pipit_platform_api::hotkey::format_windows_hotkey(
+            modifiers.ctrl,
+            modifiers.alt,
+            modifiers.shift,
+            modifiers.win,
+            &spec.key.label(),
+        ),
+        HotkeyModifiers::MacOs(modifiers) => pipit_platform_api::hotkey::format_macos_hotkey(
+            modifiers.control,
+            modifiers.option,
+            modifiers.shift,
+            modifiers.command,
+            &spec.key.label(),
+        ),
+    }
 }
 
 /// Returns the host platform's preset chords with canonical specs and labels.
@@ -101,10 +113,15 @@ pub fn hotkey_presets() -> Vec<HotkeyPreset> {
 
 /// Returns an explicit platform's preset chords with canonical specs and labels.
 pub fn hotkey_presets_for(platform: HotkeyPlatform) -> Vec<HotkeyPreset> {
+    let spec_platform = match platform {
+        HotkeyPlatform::Windows => HotkeySpecPlatform::Windows,
+        HotkeyPlatform::MacOs => HotkeySpecPlatform::MacOs,
+        HotkeyPlatform::Linux => return Vec::new(),
+    };
     presets(platform)
         .iter()
         .map(|preset| {
-            let spec = pipit_protocol::HotkeySpec::parse(preset.canonical)
+            let spec = pipit_protocol::HotkeySpec::parse(spec_platform, preset.canonical)
                 .expect("static hotkey preset must parse");
             HotkeyPreset {
                 label: hotkey_label_for(platform, spec),
@@ -112,6 +129,49 @@ pub fn hotkey_presets_for(platform: HotkeyPlatform) -> Vec<HotkeyPreset> {
             }
         })
         .collect()
+}
+
+/// Short-lived local keyboard capture guard installed only while recording.
+pub struct HotkeyCapture {
+    stop: Option<Box<dyn FnOnce()>>,
+}
+
+impl HotkeyCapture {
+    fn new(stop: Box<dyn FnOnce()>) -> Self {
+        Self { stop: Some(stop) }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+impl Drop for HotkeyCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts adapter-local key capture for the settings window. No persistent
+/// global hook or background event loop is installed.
+pub fn start_hotkey_capture(
+    callback: impl Fn(HotkeyCaptureEvent) + 'static,
+) -> Result<HotkeyCapture, String> {
+    #[cfg(windows)]
+    {
+        pipit_platform_windows::hotkey_capture::start(Box::new(callback)).map(HotkeyCapture::new)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pipit_platform_macos::GlobalHotkey::start_local_capture(callback).map(HotkeyCapture::new)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = callback;
+        Err("当前平台不支持快捷键录制".to_owned())
+    }
 }
 
 /// Human-readable modifier names for parse feedback on the host platform.
@@ -158,10 +218,29 @@ pub fn capability_status(capability: Capability) -> CapabilityStatus {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    use super::HotkeyCapture;
+    use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn capture_guard_stops_exactly_once() {
+        let calls = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&calls);
+        let mut capture = HotkeyCapture::new(Box::new(move || {
+            counter.set(counter.get() + 1);
+        }));
+        capture.stop();
+        capture.stop();
+        drop(capture);
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
-        Capability, CapabilityStatus, HotkeyPlatform, capability_status, hotkey_label_for,
-        hotkey_presets_for,
+        Capability, CapabilityStatus, HotkeyPlatform, HotkeySpecPlatform, capability_status,
+        hotkey_label_for, hotkey_presets_for,
     };
     use pipit_protocol::HotkeySpec;
 
@@ -184,14 +263,18 @@ mod tests {
         assert_eq!(
             hotkey_label_for(
                 HotkeyPlatform::Windows,
-                HotkeySpec::parse("Ctrl+Alt+Shift+Win+Space").unwrap()
+                HotkeySpec::parse(HotkeySpecPlatform::Windows, "Ctrl+Alt+Shift+Win+Space").unwrap()
             ),
             "Ctrl+Alt+Shift+Win+Space"
         );
         assert_eq!(
             hotkey_label_for(
                 HotkeyPlatform::MacOs,
-                HotkeySpec::parse("Ctrl+Alt+Shift+Command+Space").unwrap()
+                HotkeySpec::parse(
+                    HotkeySpecPlatform::MacOs,
+                    "Control+Option+Shift+Command+Space"
+                )
+                .unwrap()
             ),
             "Control+Option+Shift+Command+Space"
         );
@@ -217,15 +300,16 @@ mod tests {
                 .map(|preset| (preset.spec.canonical(), preset.label.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("Alt+Space".to_owned(), "Option+Space"),
-                ("Ctrl+Alt+Space".to_owned(), "Control+Option+Space"),
-                ("Alt+Q".to_owned(), "Option+Q"),
-                ("Ctrl+Alt+Q".to_owned(), "Control+Option+Q"),
+                ("Option+Space".to_owned(), "Option+Space"),
+                ("Control+Option+Space".to_owned(), "Control+Option+Space"),
+                ("Option+Q".to_owned(), "Option+Q"),
+                ("Control+Option+Q".to_owned(), "Control+Option+Q"),
             ]
         );
         assert!(macos.iter().all(|preset| {
-            preset.spec != HotkeySpec::parse("Command+Space").unwrap()
-                && preset.spec != HotkeySpec::parse("Ctrl+Space").unwrap()
+            preset.spec != HotkeySpec::parse(HotkeySpecPlatform::MacOs, "Command+Space").unwrap()
+                && preset.spec
+                    != HotkeySpec::parse(HotkeySpecPlatform::MacOs, "Control+Space").unwrap()
         }));
     }
 }

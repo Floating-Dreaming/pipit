@@ -1,9 +1,17 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
-use pipit_protocol::HotkeySpec;
+use pipit_protocol::hotkey::{HotkeyPlatform, HotkeySpec};
 
 use crate::plugins::BuiltinPluginId;
 use crate::theme::ColorMode;
+
+pub fn current_hotkey_platform() -> HotkeyPlatform {
+    HotkeyPlatform::current().unwrap_or(HotkeyPlatform::Windows)
+}
 
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 pub const MIN_SUGGESTION_LIMIT: usize = 3;
@@ -314,13 +322,18 @@ pub struct AppSettings {
     pub scope_hotkeys: HashMap<String, HotkeySpec>,
     pub scope_keyword_overrides: HashMap<String, Vec<String>>,
     pub tray_item_overrides: HashMap<String, bool>,
+    hotkey_persisted: bool,
+    hotkey_legacy: Option<String>,
+    scope_hotkeys_persisted: HashSet<String>,
+    scope_hotkeys_legacy: HashMap<String, String>,
     path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
+        let platform = current_hotkey_platform();
         Self {
-            hotkey: HotkeySpec::default_alt_space(),
+            hotkey: HotkeySpec::default_for(platform),
             display_mode: DisplayMode::Expanded,
             color_mode: ColorMode::Dark,
             liquid_glass: true,
@@ -347,12 +360,62 @@ impl Default for AppSettings {
             scope_hotkeys: HashMap::new(),
             scope_keyword_overrides: HashMap::new(),
             tray_item_overrides: HashMap::new(),
+            hotkey_persisted: true,
+            hotkey_legacy: None,
+            scope_hotkeys_persisted: HashSet::new(),
+            scope_hotkeys_legacy: HashMap::new(),
             path: None,
         }
     }
 }
 
 impl AppSettings {
+    pub fn set_hotkey(&mut self, spec: HotkeySpec) {
+        self.hotkey = spec;
+        self.hotkey_persisted = true;
+    }
+
+    pub fn set_scope_hotkey(&mut self, scope_id: impl Into<String>, spec: HotkeySpec) {
+        let scope_id = scope_id.into();
+        self.scope_hotkeys.insert(scope_id.clone(), spec);
+        self.scope_hotkeys_persisted.insert(scope_id);
+    }
+
+    pub fn clear_scope_hotkey(&mut self, scope_id: &str) {
+        self.scope_hotkeys.remove(scope_id);
+        self.scope_hotkeys_persisted.remove(scope_id);
+        self.scope_hotkeys_legacy.remove(scope_id);
+    }
+
+    pub fn hotkey_needs_migration(&self) -> bool {
+        !self.hotkey_persisted
+    }
+
+    pub fn mark_hotkey_migrated(&mut self) -> bool {
+        if self.hotkey_persisted {
+            false
+        } else {
+            self.hotkey_persisted = true;
+            true
+        }
+    }
+
+    pub fn scope_hotkey_needs_migration(&self, scope_id: &str) -> bool {
+        self.scope_hotkeys.contains_key(scope_id)
+            && !self.scope_hotkeys_persisted.contains(scope_id)
+    }
+
+    pub fn mark_scope_hotkey_migrated(&mut self, scope_id: &str) -> bool {
+        if self.scope_hotkeys.contains_key(scope_id)
+            && !self.scope_hotkeys_persisted.contains(scope_id)
+        {
+            self.scope_hotkeys_persisted.insert(scope_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn load() -> Self {
         let path = state_path();
         let mut settings = path
@@ -383,10 +446,22 @@ impl AppSettings {
 }
 
 pub fn parse(text: &str) -> AppSettings {
+    parse_for(current_hotkey_platform(), text)
+}
+
+pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
     if text.len() > MAX_SETTINGS_BYTES {
         return AppSettings::default();
     }
-    let mut settings = AppSettings::default();
+    let mut settings = AppSettings {
+        hotkey: HotkeySpec::default_for(platform),
+        ..AppSettings::default()
+    };
+    let mut platform_hotkey = None;
+    let mut legacy_hotkey: Option<String> = None;
+    let mut legacy_hotkey_spec = None;
+    let mut platform_scopes: HashMap<String, HotkeySpec> = HashMap::new();
+    let mut legacy_scopes: HashMap<String, (String, HotkeySpec)> = HashMap::new();
     for line in text.lines().take(256) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -397,12 +472,46 @@ pub fn parse(text: &str) -> AppSettings {
         };
         let key = key.trim();
         let value = value.trim();
-        match key {
-            "hotkey" => {
-                if let Ok(spec) = HotkeySpec::parse(value) {
-                    settings.hotkey = spec;
-                }
+        if key == "hotkey" {
+            if let Ok(spec) = HotkeySpec::parse_legacy(platform, value)
+                && spec.is_valid()
+            {
+                legacy_hotkey = Some(value.to_owned());
+                legacy_hotkey_spec = Some(spec);
             }
+            continue;
+        }
+        if let Some(storage_key) = key.strip_prefix("hotkey.") {
+            if storage_key == platform.storage_key()
+                && let Ok(spec) = HotkeySpec::parse(platform, value)
+                && spec.is_valid()
+            {
+                platform_hotkey = Some(spec);
+            }
+            continue;
+        }
+        if let Some(rest) = key.strip_prefix("scope_hotkey.") {
+            if let Some((scope_id, storage_key)) = rest.rsplit_once('.')
+                && matches!(storage_key, "windows" | "macos")
+            {
+                if storage_key == platform.storage_key()
+                    && is_valid_scope_key(scope_id)
+                    && let Ok(spec) = HotkeySpec::parse(platform, value)
+                    && spec.is_valid()
+                {
+                    platform_scopes.insert(scope_id.to_owned(), spec);
+                }
+                continue;
+            }
+            if is_valid_scope_key(rest)
+                && let Ok(spec) = HotkeySpec::parse_legacy(platform, value)
+                && spec.is_valid()
+            {
+                legacy_scopes.insert(rest.to_owned(), (value.to_owned(), spec));
+            }
+            continue;
+        }
+        match key {
             "ui.display_mode" => {
                 if let Some(mode) = DisplayMode::parse(value) {
                     settings.display_mode = mode;
@@ -606,13 +715,6 @@ pub fn parse(text: &str) -> AppSettings {
                     && let Some(flag) = parse_bool(value)
                 {
                     settings.pinned_scopes.insert(scope_id.to_owned(), flag);
-                } else if let Some(scope_id) = key.strip_prefix("scope_hotkey.")
-                    && is_valid_scope_key(scope_id)
-                    && settings.scope_hotkeys.len() < MAX_SCOPE_HOTKEYS
-                    && let Ok(spec) = HotkeySpec::parse(value)
-                    && spec.is_valid()
-                {
-                    settings.scope_hotkeys.insert(scope_id.to_owned(), spec);
                 } else if let Some(scope_id) = key.strip_prefix("scope.keywords.")
                     && is_valid_scope_key(scope_id)
                     && settings.scope_keyword_overrides.len() < MAX_SCOPE_KEYWORD_OVERRIDES
@@ -639,13 +741,52 @@ pub fn parse(text: &str) -> AppSettings {
             }
         }
     }
+    if let Some(spec) = platform_hotkey {
+        settings.hotkey = spec;
+        settings.hotkey_persisted = true;
+        settings.hotkey_legacy = legacy_hotkey;
+    } else if let Some(spec) = legacy_hotkey_spec {
+        settings.hotkey = spec;
+        settings.hotkey_persisted = false;
+        settings.hotkey_legacy = legacy_hotkey;
+    }
+    for (scope_id, spec) in platform_scopes {
+        if settings.scope_hotkeys.len() >= MAX_SCOPE_HOTKEYS
+            && !settings.scope_hotkeys.contains_key(&scope_id)
+        {
+            continue;
+        }
+        settings.scope_hotkeys.insert(scope_id.clone(), spec);
+        settings.scope_hotkeys_persisted.insert(scope_id);
+    }
+    for (scope_id, (raw, spec)) in legacy_scopes {
+        settings.scope_hotkeys_legacy.insert(scope_id.clone(), raw);
+        if !settings.scope_hotkeys.contains_key(&scope_id)
+            && settings.scope_hotkeys.len() < MAX_SCOPE_HOTKEYS
+        {
+            settings.scope_hotkeys.insert(scope_id, spec);
+        }
+    }
     settings
 }
 
 pub fn serialize(settings: &AppSettings) -> String {
-    let mut lines = vec![
-        "# Pipit settings (key=value)".to_owned(),
-        format!("hotkey={}", settings.hotkey.canonical()),
+    serialize_for(current_hotkey_platform(), settings)
+}
+
+pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String {
+    let mut lines = vec!["# Pipit settings (key=value)".to_owned()];
+    if let Some(raw) = &settings.hotkey_legacy {
+        lines.push(format!("hotkey={raw}"));
+    }
+    if settings.hotkey_persisted {
+        lines.push(format!(
+            "hotkey.{}={}",
+            platform.storage_key(),
+            settings.hotkey.canonical()
+        ));
+    }
+    lines.extend([
         format!("ui.display_mode={}", settings.display_mode.as_str()),
         format!("appearance.color_mode={}", settings.color_mode.as_str()),
         format!("appearance.liquid_glass={}", settings.liquid_glass),
@@ -778,7 +919,7 @@ pub fn serialize(settings: &AppSettings) -> String {
             "plugin.builtin.system={}",
             settings.plugins.is_enabled(BuiltinPluginId::System)
         ),
-    ];
+    ]);
     if let Some(spec) = pipit_system_settings::active() {
         lines.push(format!(
             "plugin.{}={}",
@@ -806,10 +947,16 @@ pub fn serialize(settings: &AppSettings) -> String {
     let mut hotkey_keys: Vec<&String> = settings.scope_hotkeys.keys().collect();
     hotkey_keys.sort();
     for key in hotkey_keys.into_iter().take(MAX_SCOPE_HOTKEYS) {
-        lines.push(format!(
-            "scope_hotkey.{key}={}",
-            settings.scope_hotkeys[key].canonical()
-        ));
+        if let Some(raw) = settings.scope_hotkeys_legacy.get(key) {
+            lines.push(format!("scope_hotkey.{key}={raw}"));
+        }
+        if settings.scope_hotkeys_persisted.contains(key) {
+            lines.push(format!(
+                "scope_hotkey.{key}.{}={}",
+                platform.storage_key(),
+                settings.scope_hotkeys[key].canonical()
+            ));
+        }
     }
     let mut kw_keys: Vec<&String> = settings.scope_keyword_overrides.keys().collect();
     kw_keys.sort();
@@ -852,11 +999,25 @@ fn state_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pipit_protocol::HotkeyKey;
+
+    fn native(windows: &str, macos: &str) -> HotkeySpec {
+        let platform = current_hotkey_platform();
+        HotkeySpec::parse(
+            platform,
+            if platform == HotkeyPlatform::Windows {
+                windows
+            } else {
+                macos
+            },
+        )
+        .unwrap()
+    }
 
     #[test]
     fn round_trips_settings_and_preserves_defaults_for_missing_keys() {
-        let settings = AppSettings {
-            hotkey: HotkeySpec::parse("Ctrl+Shift+K").unwrap(),
+        let mut settings = AppSettings {
+            hotkey: native("Ctrl+Shift+K", "Control+Shift+K"),
             display_mode: DisplayMode::Compact,
             color_mode: ColorMode::System,
             liquid_glass: false,
@@ -900,15 +1061,11 @@ mod tests {
                 ("com.example.agent:opencode".to_owned(), true),
             ]),
             scope_order: vec!["files".to_owned(), "apps".to_owned(), "system".to_owned()],
-            scope_hotkeys: HashMap::from([
-                ("files".to_owned(), HotkeySpec::parse("Alt+F").unwrap()),
-                (
-                    "content".to_owned(),
-                    HotkeySpec::parse("Ctrl+Shift+F").unwrap(),
-                ),
-            ]),
+            scope_hotkeys: HashMap::new(),
             ..Default::default()
         };
+        settings.set_scope_hotkey("files", native("Alt+F", "Option+F"));
+        settings.set_scope_hotkey("content", native("Ctrl+Shift+F", "Control+Shift+F"));
 
         let encoded = serialize(&settings);
         let decoded = parse(&encoded);
@@ -916,35 +1073,107 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_settings_read_platform_aliases_and_persist_canonical_tokens() {
-        let parsed = parse(
-            "hotkey=Option+Space\nscope_hotkey.files=Control+Shift+P\nscope_hotkey.apps=Win+Q\nscope_hotkey.content=Command+Shift+F\n",
-        );
-        assert_eq!(parsed.hotkey, HotkeySpec::parse("Alt+Space").unwrap());
+    fn hotkey_settings_use_platform_keys_and_never_read_the_other_platform() {
+        let text = "hotkey.windows=Ctrl+Alt+Shift+Win+Space\nhotkey.macos=Control+Option+Shift+Command+Space\nscope_hotkey.files.windows=Alt+F\nscope_hotkey.files.macos=Option+F\n";
+        let windows = parse_for(HotkeyPlatform::Windows, text);
         assert_eq!(
-            parsed.scope_hotkeys["files"],
-            HotkeySpec::parse("Ctrl+Shift+P").unwrap()
+            windows.hotkey,
+            HotkeySpec::windows(true, true, true, true, HotkeyKey::Space)
         );
         assert_eq!(
-            parsed.scope_hotkeys["apps"],
-            HotkeySpec::parse("Meta+Q").unwrap()
+            windows.scope_hotkeys["files"],
+            HotkeySpec::windows(false, true, false, false, HotkeyKey::Letter('F'))
         );
-        assert_eq!(
-            parsed.scope_hotkeys["content"],
-            HotkeySpec::parse("Meta+Shift+F").unwrap()
-        );
+        let encoded = serialize_for(HotkeyPlatform::Windows, &windows);
+        assert!(encoded.contains("hotkey.windows=Ctrl+Alt+Shift+Win+Space\n"));
+        assert!(encoded.contains("scope_hotkey.files.windows=Alt+F\n"));
+        assert!(!encoded.contains("hotkey.macos="));
+        assert!(!encoded.contains("scope_hotkey.files.macos="));
 
-        let encoded = serialize(&parsed);
-        assert!(encoded.contains("hotkey=Alt+Space\n"));
-        assert!(encoded.contains("scope_hotkey.content=Shift+Meta+F\n"));
-        assert!(encoded.contains("scope_hotkey.files=Ctrl+Shift+P\n"));
-        assert!(encoded.contains("scope_hotkey.apps=Meta+Q\n"));
-        assert!(
-            !encoded.contains("Command+")
-                && !encoded.contains("Option+")
-                && !encoded.contains("Win+")
+        let macos = parse_for(HotkeyPlatform::MacOs, text);
+        assert_eq!(
+            macos.hotkey,
+            HotkeySpec::macos(true, true, true, true, HotkeyKey::Space)
         );
-        assert_eq!(parse(&encoded), parsed);
+        assert_eq!(
+            macos.scope_hotkeys["files"],
+            HotkeySpec::macos(false, true, false, false, HotkeyKey::Letter('F'))
+        );
+        let encoded = serialize_for(HotkeyPlatform::MacOs, &macos);
+        assert!(encoded.contains("hotkey.macos=Control+Option+Shift+Command+Space\n"));
+        assert!(encoded.contains("scope_hotkey.files.macos=Option+F\n"));
+        assert!(!encoded.contains("hotkey.windows="));
+        assert!(!encoded.contains("scope_hotkey.files.windows="));
+
+        let mismatched = parse_for(HotkeyPlatform::Windows, "hotkey.windows=Command+Space\n");
+        assert_eq!(
+            mismatched.hotkey,
+            HotkeySpec::default_for(HotkeyPlatform::Windows)
+        );
+        assert!(!mismatched.hotkey_needs_migration());
+
+        let mac_default = parse_for(HotkeyPlatform::MacOs, "");
+        assert_eq!(
+            mac_default.hotkey,
+            HotkeySpec::default_for(HotkeyPlatform::MacOs)
+        );
+        assert_eq!(mac_default.hotkey.canonical(), "Option+Space");
+        let encoded = serialize_for(HotkeyPlatform::MacOs, &mac_default);
+        assert!(encoded.contains("hotkey.macos=Option+Space\n"));
+        assert!(!encoded.contains("hotkey.windows="));
+    }
+
+    #[test]
+    fn legacy_hotkeys_migrate_only_on_the_current_platform_after_success() {
+        let text = "hotkey=Alt+Space\nhotkey.windows=Ctrl+Space\nscope_hotkey.files=Meta+F\n";
+        let mac = parse_for(HotkeyPlatform::MacOs, text);
+        assert_eq!(
+            mac.hotkey,
+            HotkeySpec::macos(false, true, false, false, HotkeyKey::Space)
+        );
+        assert_eq!(mac.hotkey.canonical(), "Option+Space");
+        assert!(mac.hotkey_needs_migration());
+        assert_eq!(
+            mac.scope_hotkeys["files"],
+            HotkeySpec::macos(false, false, false, true, HotkeyKey::Letter('F'))
+        );
+        assert_eq!(mac.scope_hotkeys["files"].canonical(), "Command+F");
+        assert!(mac.scope_hotkey_needs_migration("files"));
+
+        let pending = serialize_for(HotkeyPlatform::MacOs, &mac);
+        assert!(pending.contains("hotkey=Alt+Space\n"));
+        assert!(pending.contains("scope_hotkey.files=Meta+F\n"));
+        assert!(!pending.contains("hotkey.macos="));
+        assert!(!pending.contains("scope_hotkey.files.macos="));
+
+        let mut migrated = mac.clone();
+        assert!(migrated.mark_hotkey_migrated());
+        assert!(!migrated.mark_hotkey_migrated());
+        assert!(migrated.mark_scope_hotkey_migrated("files"));
+        assert!(!migrated.mark_scope_hotkey_migrated("files"));
+        let saved = serialize_for(HotkeyPlatform::MacOs, &migrated);
+        assert!(saved.contains("hotkey=Alt+Space\n"));
+        assert!(saved.contains("hotkey.macos=Option+Space\n"));
+        assert!(saved.contains("scope_hotkey.files=Meta+F\n"));
+        assert!(saved.contains("scope_hotkey.files.macos=Command+F\n"));
+        let reloaded = parse_for(HotkeyPlatform::MacOs, &saved);
+        assert_eq!(reloaded.hotkey, mac.hotkey);
+        assert_eq!(reloaded.scope_hotkeys["files"], mac.scope_hotkeys["files"]);
+        assert!(!reloaded.hotkey_needs_migration());
+        assert!(!reloaded.scope_hotkey_needs_migration("files"));
+
+        let windows = parse_for(HotkeyPlatform::Windows, text);
+        assert_eq!(
+            windows.hotkey,
+            HotkeySpec::windows(true, false, false, false, HotkeyKey::Space)
+        );
+        assert!(!windows.hotkey_needs_migration());
+        assert_eq!(
+            windows.scope_hotkeys["files"],
+            HotkeySpec::windows(false, false, false, true, HotkeyKey::Letter('F'))
+        );
+        assert!(windows.scope_hotkey_needs_migration("files"));
+        assert_ne!(windows.hotkey, mac.hotkey);
     }
 
     #[test]
@@ -952,7 +1181,10 @@ mod tests {
         let parsed = parse(
             "# comment\ninvalid line\nhotkey=Space\nsuggestions.limit=999\nresults.limit=999\nresults.section_limit=1\nplugin.unknown=false\nplugin.builtin.units=false\nsuggestions.folders=off\n",
         );
-        assert_eq!(parsed.hotkey, HotkeySpec::default_alt_space());
+        assert_eq!(
+            parsed.hotkey,
+            HotkeySpec::default_for(current_hotkey_platform())
+        );
         assert_eq!(parsed.suggestions.limit, MAX_SUGGESTION_LIMIT);
         assert_eq!(parsed.results.limit, MAX_RESULT_LIMIT);
         assert_eq!(parsed.results.section_limit, MIN_SECTION_LIMIT);

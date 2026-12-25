@@ -36,25 +36,34 @@ fn hotkey_virtual_key(key: HotkeyKey) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn hotkey_modifiers(spec: HotkeySpec) -> u32 {
+fn hotkey_modifiers(spec: HotkeySpec) -> Option<u32> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
     };
+    let pipit_protocol::hotkey::HotkeyModifiers::Windows(modifiers) = spec.modifiers else {
+        return None;
+    };
+    if !spec.is_valid() {
+        return None;
+    }
     let mut flags = MOD_NOREPEAT;
-    if spec.alt {
+    if modifiers.alt {
         flags |= MOD_ALT;
     }
-    if spec.ctrl {
+    if modifiers.ctrl {
         flags |= MOD_CONTROL;
     }
-    if spec.shift {
+    if modifiers.shift {
         flags |= MOD_SHIFT;
     }
-    if spec.meta {
+    if modifiers.win {
         flags |= MOD_WIN;
     }
-    flags
+    Some(flags)
 }
+
+#[cfg(windows)]
+pub mod hotkey_capture;
 
 #[cfg(windows)]
 mod windows {
@@ -85,7 +94,7 @@ mod windows {
 
     use super::HotkeySpec;
     use pipit_platform_api::hotkey::{
-        HotkeyPlatform, HotkeyRegistrationError, classify_windows_error, format_hotkey,
+        HotkeyPlatform, HotkeyRegistrationError, classify_windows_error,
     };
 
     const HOTKEY_ID: i32 = 0x4D30;
@@ -166,7 +175,11 @@ mod windows {
     where
         F: Fn() + Send + 'static,
     {
-        if !spec.is_valid() || super::hotkey_virtual_key(spec.key).is_none() {
+        if !spec.is_valid()
+            || spec.platform() != pipit_protocol::hotkey::HotkeyPlatform::Windows
+            || super::hotkey_virtual_key(spec.key).is_none()
+            || super::hotkey_modifiers(spec).is_none()
+        {
             return Err(HotkeyRegistrationError::Invalid);
         }
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -225,14 +238,7 @@ mod windows {
 
         let registration = RegisteredHotkey {
             thread_id: current_thread_id(),
-            shortcut: format_hotkey(
-                HotkeyPlatform::Windows,
-                spec.ctrl,
-                spec.alt,
-                spec.shift,
-                spec.meta,
-                &spec.key.label(),
-            ),
+            shortcut: spec.canonical(),
             spec,
         };
         if sender.send(Ok(registration)).is_err() {
@@ -270,11 +276,13 @@ mod windows {
         let Some(virtual_key) = super::hotkey_virtual_key(spec.key) else {
             return Err(HotkeyRegistrationError::Invalid);
         };
+        let Some(modifiers) = super::hotkey_modifiers(spec) else {
+            return Err(HotkeyRegistrationError::Invalid);
+        };
         // SAFETY: A null HWND associates the hotkey with the calling thread.
         // RegisterHotKey validates the ID, modifier flags, and virtual-key code;
         // all are passed by value.
-        let registered =
-            unsafe { RegisterHotKey(null_mut(), id, super::hotkey_modifiers(spec), virtual_key) };
+        let registered = unsafe { RegisterHotKey(null_mut(), id, modifiers, virtual_key) };
         if registered == 0 {
             Err(classify_windows_error(last_windows_error()))
         } else {
@@ -430,14 +438,7 @@ mod windows {
         let mut warnings: Vec<(String, String)> = Vec::new();
 
         for (binding_id, spec) in bindings {
-            let label = format_hotkey(
-                HotkeyPlatform::Windows,
-                spec.ctrl,
-                spec.alt,
-                spec.shift,
-                spec.meta,
-                &spec.key.label(),
-            );
+            let label = spec.canonical();
             if !spec.is_valid() {
                 warnings.push((
                     binding_id,
@@ -758,60 +759,53 @@ mod windows {
     mod tests {
         use super::super::{HotkeyKey, HotkeySpec};
         use super::*;
+        use pipit_platform_api::hotkey::format_windows_hotkey;
+        use pipit_protocol::hotkey::HotkeyPlatform as SpecPlatform;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F8, VK_OEM_3, VK_SPACE,
         };
 
         #[test]
         fn hotkey_formatting_uses_windows_modifier_names() {
-            assert_eq!(HotkeySpec::default_alt_space().canonical(), "Alt+Space");
             assert_eq!(
-                format_hotkey(
-                    HotkeyPlatform::Windows,
-                    false,
-                    true,
-                    false,
-                    false,
-                    &HotkeyKey::Space.label()
-                ),
+                HotkeySpec::default_for(SpecPlatform::Windows).canonical(),
                 "Alt+Space"
             );
             assert_eq!(
-                format_hotkey(
-                    HotkeyPlatform::Windows,
-                    true,
-                    true,
-                    true,
-                    true,
-                    &HotkeyKey::Letter('F').label()
-                ),
+                format_windows_hotkey(false, true, false, false, &HotkeyKey::Space.label()),
+                "Alt+Space"
+            );
+            assert_eq!(
+                format_windows_hotkey(true, true, true, true, &HotkeyKey::Letter('F').label()),
                 "Ctrl+Alt+Shift+Win+F"
             );
         }
 
         #[test]
         fn modifier_masks_and_virtual_keys_match_win32_constants() {
-            let alt_space = HotkeySpec::default_alt_space();
+            let alt_space = HotkeySpec::default_for(SpecPlatform::Windows);
             assert_eq!(
                 super::super::hotkey_modifiers(alt_space),
-                MOD_ALT | MOD_NOREPEAT
+                Some(MOD_ALT | MOD_NOREPEAT)
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(alt_space.key),
                 Some(u32::from(VK_SPACE))
             );
 
-            let ctrl_alt_space = HotkeySpec::parse("Ctrl+Alt+Space").unwrap();
+            let ctrl_alt_space =
+                HotkeySpec::parse(SpecPlatform::Windows, "Ctrl+Alt+Space").unwrap();
             assert_eq!(
                 super::super::hotkey_modifiers(ctrl_alt_space),
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+                Some(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT)
             );
 
-            let custom = HotkeySpec::parse("ctrl + shift + win + F8").unwrap();
-            assert_eq!(custom.canonical(), "Ctrl+Shift+Meta+F8");
+            let custom =
+                HotkeySpec::parse(SpecPlatform::Windows, "ctrl + shift + win + F8").unwrap();
+            assert_eq!(custom.canonical(), "Ctrl+Shift+Win+F8");
             assert_eq!(
                 super::super::hotkey_modifiers(custom),
-                MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
+                Some(MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT)
             );
             assert_eq!(
                 super::super::hotkey_virtual_key(custom.key),
@@ -835,22 +829,42 @@ mod windows {
                 super::super::hotkey_virtual_key(HotkeyKey::Letter('1')),
                 None
             );
+            assert_eq!(
+                super::super::hotkey_modifiers(HotkeySpec::default_for(SpecPlatform::MacOs)),
+                None
+            );
+            assert_eq!(
+                super::super::hotkey_modifiers(HotkeySpec::windows(
+                    false,
+                    false,
+                    false,
+                    false,
+                    HotkeyKey::Space
+                )),
+                None
+            );
         }
 
         #[test]
         fn hotkey_spec_parsing_validates_modifiers_and_keys() {
-            let parsed = HotkeySpec::parse("alt + q").unwrap();
+            let parsed = HotkeySpec::parse(SpecPlatform::Windows, "alt + q").unwrap();
             assert_eq!(parsed.canonical(), "Alt+Q");
             assert!(parsed.is_valid());
-            assert!(HotkeySpec::parse("Space").is_err());
-            assert!(HotkeySpec::parse("Ctrl+Alt").is_err());
-            assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
-            assert!(HotkeySpec::parse("Ctrl+F13").is_err());
-            assert_eq!(HotkeySpec::parse("Ctrl+`").unwrap().canonical(), "Ctrl+`");
+            assert!(HotkeySpec::parse(SpecPlatform::Windows, "Space").is_err());
+            assert!(HotkeySpec::parse(SpecPlatform::Windows, "Ctrl+Alt").is_err());
+            assert!(HotkeySpec::parse(SpecPlatform::Windows, "Ctrl+A+B").is_err());
+            assert!(HotkeySpec::parse(SpecPlatform::Windows, "Ctrl+F13").is_err());
             assert_eq!(
-                HotkeySpec::parse("Win+Space").unwrap(),
-                HotkeySpec::parse("Meta+Space").unwrap()
+                HotkeySpec::parse(SpecPlatform::Windows, "Ctrl+`")
+                    .unwrap()
+                    .canonical(),
+                "Ctrl+`"
             );
+            assert_eq!(
+                HotkeySpec::parse(SpecPlatform::Windows, "Win+Space").unwrap(),
+                HotkeySpec::windows(false, false, false, true, HotkeyKey::Space)
+            );
+            assert!(HotkeySpec::parse(SpecPlatform::Windows, "Command+Space").is_err());
         }
 
         #[test]

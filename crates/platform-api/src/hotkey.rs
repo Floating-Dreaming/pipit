@@ -44,7 +44,52 @@ impl HotkeyModifier {
     }
 }
 
-/// Formats a hotkey with the platform's modifier names in canonical order.
+/// Formats a chord with native Windows modifier names.
+pub fn format_windows_hotkey(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// Formats a chord with native macOS modifier names.
+pub fn format_macos_hotkey(
+    control: bool,
+    option: bool,
+    shift: bool,
+    command: bool,
+    key: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if control {
+        parts.push("Control");
+    }
+    if option {
+        parts.push("Option");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if command {
+        parts.push("Command");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// Formats a hotkey with the platform's labels. Positions are platform-native:
+/// Windows uses ctrl/alt/shift/win and macOS uses control/option/shift/command.
 pub fn format_hotkey(
     platform: HotkeyPlatform,
     ctrl: bool,
@@ -53,21 +98,12 @@ pub fn format_hotkey(
     meta: bool,
     key: &str,
 ) -> String {
-    let mut parts = Vec::with_capacity(5);
-    if ctrl {
-        parts.push(HotkeyModifier::Ctrl.label(platform));
+    match platform {
+        HotkeyPlatform::MacOs => format_macos_hotkey(ctrl, alt, shift, meta, key),
+        HotkeyPlatform::Windows | HotkeyPlatform::Linux => {
+            format_windows_hotkey(ctrl, alt, shift, meta, key)
+        }
     }
-    if alt {
-        parts.push(HotkeyModifier::Alt.label(platform));
-    }
-    if shift {
-        parts.push(HotkeyModifier::Shift.label(platform));
-    }
-    if meta {
-        parts.push(HotkeyModifier::Meta.label(platform));
-    }
-    parts.push(key);
-    parts.join("+")
 }
 
 /// Returns the platform modifier display names in canonical order.
@@ -108,19 +144,19 @@ pub const WINDOWS_PRESETS: [HotkeyPresetDef; 4] = [
 
 pub const MACOS_PRESETS: [HotkeyPresetDef; 4] = [
     HotkeyPresetDef {
-        canonical: "Alt+Space",
+        canonical: "Option+Space",
         label: "Option+Space",
     },
     HotkeyPresetDef {
-        canonical: "Ctrl+Alt+Space",
+        canonical: "Control+Option+Space",
         label: "Control+Option+Space",
     },
     HotkeyPresetDef {
-        canonical: "Alt+Q",
+        canonical: "Option+Q",
         label: "Option+Q",
     },
     HotkeyPresetDef {
-        canonical: "Ctrl+Alt+Q",
+        canonical: "Control+Option+Q",
         label: "Control+Option+Q",
     },
 ];
@@ -249,15 +285,15 @@ mod tests {
         assert_eq!(
             macos_pairs,
             [
-                ("Alt+Space", "Option+Space"),
-                ("Ctrl+Alt+Space", "Control+Option+Space"),
-                ("Alt+Q", "Option+Q"),
-                ("Ctrl+Alt+Q", "Control+Option+Q"),
+                ("Option+Space", "Option+Space"),
+                ("Control+Option+Space", "Control+Option+Space"),
+                ("Option+Q", "Option+Q"),
+                ("Control+Option+Q", "Control+Option+Q"),
             ]
         );
         assert!(macos.iter().all(|preset| {
-            preset.canonical != "Meta+Space"
-                && preset.canonical != "Ctrl+Space"
+            preset.canonical != "Command+Space"
+                && preset.canonical != "Control+Space"
                 && !preset.label.contains("Win")
                 && !preset.label.contains("Ctrl")
         }));

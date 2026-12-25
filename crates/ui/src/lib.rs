@@ -21,7 +21,7 @@ pub use pipit_protocol::view::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsHotkeyPreset {
-    /// Canonical platform-neutral token sent back when the preset is clicked.
+    /// Physical platform-native token sent back when the preset is clicked.
     pub spec: String,
     /// Platform-specific display label for the preset button.
     pub label: String,
@@ -34,6 +34,7 @@ pub struct SettingsHotkeySnapshot {
     pub status_text: String,
     pub warning: String,
     pub presets: Vec<SettingsHotkeyPreset>,
+    pub recording: bool,
 }
 
 /// UI-facing settings snapshot with hotkey registration state and presets.
@@ -120,6 +121,8 @@ pub enum UiEvent {
         behavior: String,
     },
     SettingsApplyHotkey(String),
+    SettingsStartHotkeyRecording,
+    SettingsCancelHotkeyRecording,
     SettingsTogglePlugin {
         id: String,
         enabled: bool,
@@ -2340,6 +2343,15 @@ fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_row_radius(p.row_radius);
 }
 
+fn settings_window_event_cancels_hotkey_capture(event: &winit::event::WindowEvent) -> bool {
+    matches!(
+        event,
+        winit::event::WindowEvent::Focused(false)
+            | winit::event::WindowEvent::CloseRequested
+            | winit::event::WindowEvent::Occluded(true)
+    )
+}
+
 fn wire_settings_callbacks(
     settings: &Rc<PipitSettings>,
     state: &Rc<LauncherState>,
@@ -2353,6 +2365,7 @@ fn wire_settings_callbacks(
     settings.window().on_close_requested(move || {
         if let Some(state) = close_state.upgrade() {
             state.perf_timer.stop();
+            state.emit(UiEvent::SettingsCancelHotkeyRecording);
         }
         if let (Some(tab_slot), Some(settings)) =
             (close_tab_slot.upgrade(), close_win_weak.upgrade())
@@ -2376,6 +2389,7 @@ fn wire_settings_callbacks(
     settings.on_close_requested(move || {
         if let Some(state) = close_state_cb.upgrade() {
             state.perf_timer.stop();
+            state.emit(UiEvent::SettingsCancelHotkeyRecording);
         }
         if let Some(settings) = close_weak.upgrade() {
             if let Some(tab_slot) = close_tab_slot_cb.upgrade() {
@@ -2389,6 +2403,16 @@ fn wire_settings_callbacks(
                 *slot.borrow_mut() = None;
             }
         });
+    });
+
+    let focus_state = Rc::downgrade(state);
+    settings.window().on_winit_window_event(move |_, event| {
+        if settings_window_event_cancels_hotkey_capture(event)
+            && let Some(state) = focus_state.upgrade()
+        {
+            state.emit(UiEvent::SettingsCancelHotkeyRecording);
+        }
+        EventResult::Propagate
     });
 
     let tab_state = Rc::downgrade(state);
@@ -2477,6 +2501,11 @@ fn wire_settings_callbacks(
     }));
     settings.on_apply_hotkey(emit_event!(state, |spec| {
         UiEvent::SettingsApplyHotkey(spec.to_string())
+    }));
+    settings
+        .on_start_hotkey_recording(emit_event!(state, || UiEvent::SettingsStartHotkeyRecording));
+    settings.on_cancel_hotkey_recording(emit_event!(state, || {
+        UiEvent::SettingsCancelHotkeyRecording
     }));
     settings.on_toggle_plugin(emit_event!(state, |id, enabled| {
         UiEvent::SettingsTogglePlugin {
@@ -2666,11 +2695,6 @@ fn apply_base_settings_snapshot(
     settings.set_web_wiki(snapshot.web_search.wiki);
 
     settings.set_current_hotkey(snapshot.current_hotkey.into());
-    settings.set_mod_ctrl(snapshot.mod_ctrl);
-    settings.set_mod_alt(snapshot.mod_alt);
-    settings.set_mod_shift(snapshot.mod_shift);
-    settings.set_mod_meta(snapshot.mod_win);
-    settings.set_hotkey_key(snapshot.hotkey_key.into());
 
     let plugin_rows = snapshot
         .plugins
@@ -2827,6 +2851,7 @@ fn apply_hotkey_settings_snapshot(settings: &PipitSettings, hotkey: SettingsHotk
     settings.set_hotkey_registered(hotkey.registered);
     settings.set_hotkey_status_text(hotkey.status_text.into());
     settings.set_hotkey_warning(hotkey.warning.into());
+    settings.set_recording_hotkey(hotkey.recording);
     let preset_rows = hotkey
         .presets
         .into_iter()
@@ -3575,11 +3600,6 @@ mod tests {
                         wiki: false,
                     },
                     current_hotkey: "Ctrl+Shift+Space".into(),
-                    mod_ctrl: true,
-                    mod_alt: false,
-                    mod_shift: true,
-                    mod_win: false,
-                    hotkey_key: "Space".into(),
                     plugins: vec![SettingsPluginItem {
                         id: "builtin.apps".into(),
                         name: "应用搜索".into(),
@@ -3659,6 +3679,7 @@ mod tests {
                             label: "Alt+Space".into(),
                         },
                     ],
+                    recording: false,
                 },
                 bundled_warning: "随附插件同步警告：bad.pipitpkg（坏包）".into(),
             },
@@ -3673,6 +3694,7 @@ mod tests {
             "Ctrl+Shift+Space"
         );
         assert!(settings.get_hotkey_registered());
+        assert!(!settings.get_recording_hotkey());
         assert_eq!(settings.get_hotkey_status_text().as_str(), "当前已注册");
         assert!(settings.get_hotkey_warning().is_empty());
         assert_eq!(settings.get_hotkey_presets().row_count(), 2);
@@ -3705,27 +3727,75 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_recorder_composes_meta_tokens() {
+    fn hotkey_recording_is_host_driven_and_escape_only_cancels() {
         i_slint_backend_testing::init_no_event_loop();
         let settings = PipitSettings::new().unwrap();
-        assert_eq!(
-            settings
-                .invoke_compose_hotkey(false, false, false, true, " ".into())
-                .as_str(),
-            "Meta+Space"
-        );
-        assert_eq!(
-            settings
-                .invoke_compose_hotkey(true, true, true, true, "K".into())
-                .as_str(),
-            "Ctrl+Alt+Shift+Meta+K"
-        );
-        assert_eq!(
-            settings
-                .invoke_compose_hotkey(false, true, false, false, " ".into())
-                .as_str(),
-            "Alt+Space"
-        );
+        let applied = Rc::new(RefCell::new(0));
+        let applied_cb = Rc::clone(&applied);
+        settings.on_apply_hotkey(move |_| *applied_cb.borrow_mut() += 1);
+        let cancelled = Rc::new(RefCell::new(0));
+        let cancelled_cb = Rc::clone(&cancelled);
+        settings.on_cancel_hotkey_recording(move || *cancelled_cb.borrow_mut() += 1);
+        settings.set_recording_hotkey(true);
+        settings
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "k".into() });
+        assert_eq!(*applied.borrow(), 0);
+        assert_eq!(*cancelled.borrow(), 0);
+        settings
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+        assert_eq!(*cancelled.borrow(), 1);
+        assert_eq!(*applied.borrow(), 0);
+    }
+
+    #[test]
+    fn settings_hotkey_recording_emits_start_and_cancel_on_close() {
+        i_slint_backend_testing::init_no_event_loop();
+        let settings = Rc::new(PipitSettings::new().unwrap());
+        let state = Rc::new(LauncherState::new());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorder = Rc::clone(&events);
+        state.set_event_handler(move |event| recorder.borrow_mut().push(event));
+        let slot = Rc::new(RefCell::new(Some(Rc::clone(&settings))));
+        let last_tab = Rc::new(RefCell::new(0));
+        wire_settings_callbacks(&settings, &state, &slot, &last_tab);
+
+        settings.invoke_start_hotkey_recording();
+        settings.invoke_cancel_hotkey_recording();
+        settings.invoke_close_requested();
+        let events = events.borrow();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                UiEvent::SettingsStartHotkeyRecording,
+                UiEvent::SettingsCancelHotkeyRecording,
+                UiEvent::SettingsCancelHotkeyRecording
+            ]
+        ));
+    }
+
+    #[test]
+    fn settings_window_hide_and_focus_loss_cancel_hotkey_capture() {
+        use winit::event::WindowEvent;
+
+        assert!(settings_window_event_cancels_hotkey_capture(
+            &WindowEvent::Focused(false)
+        ));
+        assert!(settings_window_event_cancels_hotkey_capture(
+            &WindowEvent::CloseRequested
+        ));
+        assert!(settings_window_event_cancels_hotkey_capture(
+            &WindowEvent::Occluded(true)
+        ));
+        assert!(!settings_window_event_cancels_hotkey_capture(
+            &WindowEvent::Focused(true)
+        ));
+        assert!(!settings_window_event_cancels_hotkey_capture(
+            &WindowEvent::Occluded(false)
+        ));
     }
 
     #[test]
@@ -3735,7 +3805,7 @@ mod tests {
         apply_hotkey_settings_snapshot(
             &settings,
             SettingsHotkeySnapshot {
-                canonical: "Meta+Space".into(),
+                canonical: "Command+Space".into(),
                 registered: false,
                 status_text: "当前未注册 · 热键不可用".into(),
                 warning:
@@ -3743,25 +3813,27 @@ mod tests {
                         .into(),
                 presets: vec![
                     SettingsHotkeyPreset {
-                        spec: "Alt+Space".into(),
+                        spec: "Option+Space".into(),
                         label: "Option+Space".into(),
                     },
                     SettingsHotkeyPreset {
-                        spec: "Ctrl+Alt+Space".into(),
+                        spec: "Control+Option+Space".into(),
                         label: "Control+Option+Space".into(),
                     },
                     SettingsHotkeyPreset {
-                        spec: "Alt+Q".into(),
+                        spec: "Option+Q".into(),
                         label: "Option+Q".into(),
                     },
                     SettingsHotkeyPreset {
-                        spec: "Ctrl+Alt+Q".into(),
+                        spec: "Control+Option+Q".into(),
                         label: "Control+Option+Q".into(),
                     },
                 ],
+                recording: true,
             },
         );
-        assert_eq!(settings.get_current_hotkey_spec().as_str(), "Meta+Space");
+        assert_eq!(settings.get_current_hotkey_spec().as_str(), "Command+Space");
+        assert!(settings.get_recording_hotkey());
         assert!(!settings.get_hotkey_registered());
         assert_eq!(
             settings.get_hotkey_status_text().as_str(),

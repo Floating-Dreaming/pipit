@@ -779,7 +779,7 @@ export component PipitSettings inherits Window {
 
     in property <string> feedback-text: "";
     in property <bool> feedback-error: false;
-    in-out property <bool> recording-hotkey: false;
+    in property <bool> recording-hotkey: false;
 
     // General & appearance
     in property <bool> compact-mode: false;
@@ -806,11 +806,6 @@ export component PipitSettings inherits Window {
     in property <string> hotkey-status-text: "";
     in property <string> hotkey-warning: "";
     in property <[SettingsHotkeyPresetRow]> hotkey-presets;
-    in-out property <bool> mod-ctrl: false;
-    in-out property <bool> mod-alt: true;
-    in-out property <bool> mod-shift: false;
-    in-out property <bool> mod-meta: false;
-    in-out property <string> hotkey-key: "Space";
 
     // Home recent fallback
     in property <bool> suggest-apps: true;
@@ -904,6 +899,8 @@ export component PipitSettings inherits Window {
     callback set-display-mode(mode: string);
     callback set-launch-behavior(target: string, behavior: string);
     callback apply-hotkey(spec: string);
+    callback start-hotkey-recording();
+    callback cancel-hotkey-recording();
     callback toggle-plugin(id: string, enabled: bool);
     callback toggle-clipboard-persist(enabled: bool);
     callback toggle-clipboard-page(enabled: bool);
@@ -932,10 +929,6 @@ export component PipitSettings inherits Window {
     callback reset-frecency();
     callback open-about();
 
-    public function compose-hotkey(ctrl: bool, alt: bool, shift: bool, meta: bool, key: string) -> string {
-        return (ctrl ? "Ctrl+" : "") + (alt ? "Alt+" : "") + (shift ? "Shift+" : "") + (meta ? "Meta+" : "") + (key == " " ? "Space" : key);
-    }
-
     key-scope := FocusScope {
         width: 100%;
         height: 100%;
@@ -959,16 +952,7 @@ export component PipitSettings inherits Window {
         key-pressed(event) => {
             if (root.recording-hotkey) {
                 if (event.text == Key.Escape) {
-                    root.recording-hotkey = false;
-                    return accept;
-                }
-                if (event.text == Key.Control || event.text == Key.Alt || event.text == Key.Shift || event.text == Key.Meta) {
-                    return accept;
-                }
-                if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) {
-                    root.recording-hotkey = false;
-                    root.apply-hotkey(root.compose-hotkey(event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, event.text));
-                    return accept;
+                    root.cancel-hotkey-recording();
                 }
                 return accept;
             }
@@ -1210,7 +1194,7 @@ export component PipitSettings inherits Window {
                         label: "常规";
                         active: root.active-tab == 0;
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.active-tab = 0;
                             root.tab-changed(0);
                         }
@@ -1220,7 +1204,7 @@ export component PipitSettings inherits Window {
                         label: "外观";
                         active: root.active-tab == 1;
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.active-tab = 1;
                             root.tab-changed(1);
                         }
@@ -1230,7 +1214,7 @@ export component PipitSettings inherits Window {
                         label: "搜索";
                         active: root.active-tab == 2;
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.active-tab = 2;
                             root.tab-changed(2);
                         }
@@ -1241,7 +1225,7 @@ export component PipitSettings inherits Window {
                         badge: "\{root.builtin-extensions-count + root.functional-plugins-count}";
                         active: root.active-tab == 3;
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.selected-extension = "";
                             root.selected-plugin-id = "";
                             root.active-tab = 3;
@@ -1253,7 +1237,7 @@ export component PipitSettings inherits Window {
                         label: "性能监控";
                         active: root.active-tab == 4;
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.active-tab = 4;
                             root.tab-changed(4);
                         }
@@ -1316,7 +1300,7 @@ export component PipitSettings inherits Window {
 
                     close-touch := TouchArea {
                         clicked => {
-                            root.recording-hotkey = false;
+                            root.cancel-hotkey-recording();
                             root.close-requested();
                         }
                     }
@@ -1660,8 +1644,10 @@ export component PipitSettings inherits Window {
                                 label: root.recording-hotkey ? "取消录制" : "点击录制";
                                 primary: !root.recording-hotkey;
                                 clicked => {
-                                    root.recording-hotkey = !root.recording-hotkey;
                                     if (root.recording-hotkey) {
+                                        root.cancel-hotkey-recording();
+                                    } else {
+                                        root.start-hotkey-recording();
                                         key-scope.focus();
                                     }
                                 }

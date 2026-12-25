@@ -59,8 +59,9 @@ use context_actions::{
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use pipit_platform_windows::{
-    GlobalHotkey, HotkeyPlatform, HotkeyRegistrationError, HotkeySpec, hotkey_label,
-    hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
+    GlobalHotkey, HotkeyCapture, HotkeyCaptureEvent, HotkeyPlatform, HotkeyRegistrationError,
+    HotkeySpec, hotkey_label, hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
+    start_hotkey_capture,
 };
 use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
 use pipit_ui::{
@@ -110,6 +111,7 @@ struct AppState {
     perf: perf_monitor::PerfMonitor,
     hotkey_guard: Option<GlobalHotkey>,
     hotkey_warning: Option<String>,
+    hotkey_capture: Option<HotkeyCapture>,
     scope_hotkeys_guards: HashMap<String, GlobalHotkey>,
     activation_handle: LauncherActivationHandle,
     content_generation: Arc<AtomicU64>,
@@ -509,6 +511,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         perf: perf_monitor::PerfMonitor::new(),
         hotkey_guard: None,
         hotkey_warning: None,
+        hotkey_capture: None,
         scope_hotkeys_guards: HashMap::new(),
         activation_handle,
         content_generation: Arc::new(AtomicU64::new(0)),
@@ -623,6 +626,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                     state_ref.status_hint = status.clone();
                 }
                 view.set_status(&status);
+                persist_hotkey_migration(&state);
             }
             Err(error) => {
                 let message = error.user_message(platform, &desired_label);
@@ -2334,6 +2338,16 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 apply_hotkey_setting(&view, state, &spec_text);
             }
         }
+        UiEvent::SettingsStartHotkeyRecording => {
+            if let Some(view) = weak_view.upgrade() {
+                start_hotkey_recording(&view, state);
+            }
+        }
+        UiEvent::SettingsCancelHotkeyRecording => {
+            if let Some(view) = weak_view.upgrade() {
+                cancel_hotkey_recording(&view, state);
+            }
+        }
         UiEvent::SettingsTogglePlugin { id, enabled } => {
             if let Some(view) = weak_view.upgrade() {
                 toggle_plugin_setting(&view, state, &id, enabled);
@@ -2732,7 +2746,10 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         scope_id: id.clone(),
                     }
                 } else {
-                    let parsed = match HotkeySpec::parse(trimmed) {
+                    let parsed = match HotkeySpec::parse(
+                        crate::settings::current_hotkey_platform(),
+                        trimmed,
+                    ) {
                         Ok(s) if s.is_valid() => s,
                         Ok(_) => {
                             view.set_settings_feedback(
@@ -3317,7 +3334,7 @@ fn apply_scope_hotkey_edit<G>(
                 }
             };
             let mut candidate = settings.clone();
-            candidate.scope_hotkeys.insert(scope_id.clone(), spec);
+            candidate.set_scope_hotkey(scope_id.clone(), spec);
             if let Err(error) = save(&candidate) {
                 drop(new_guard);
                 return Err(ScopeHotkeyEditFailure {
@@ -3346,7 +3363,7 @@ fn apply_scope_hotkey_edit<G>(
                 });
             }
             let mut candidate = settings.clone();
-            candidate.scope_hotkeys.remove(&scope_id);
+            candidate.clear_scope_hotkey(&scope_id);
             if let Err(error) = save(&candidate) {
                 return Err(ScopeHotkeyEditFailure {
                     scope_id,
@@ -3465,6 +3482,7 @@ fn rebuild_scopes_and_hotkeys(
     let Some(bindings) = bindings else {
         return Vec::new();
     };
+    let expected: HashMap<String, HotkeySpec> = bindings.iter().cloned().collect();
     let platform = HotkeyPlatform::current();
     let (new_guards, warnings) = sync_scope_hotkeys(
         old_guards,
@@ -3473,7 +3491,34 @@ fn rebuild_scopes_and_hotkeys(
         |scope_id, spec| register_scope_hotkey(&activation, scope_id, spec),
         platform,
     );
+    let active_scope_ids: Vec<String> = new_guards
+        .iter()
+        .filter(|(scope_id, guard)| {
+            expected
+                .get(*scope_id)
+                .is_some_and(|spec| guard.spec() == *spec)
+        })
+        .map(|(scope_id, _)| scope_id.clone())
+        .collect();
     state.borrow_mut().scope_hotkeys_guards = new_guards;
+    let migration_candidate = {
+        let state_ref = state.borrow();
+        let mut candidate = state_ref.settings.clone();
+        let mut changed = false;
+        for scope_id in &active_scope_ids {
+            if candidate.scope_hotkey_needs_migration(scope_id) {
+                candidate.mark_scope_hotkey_migrated(scope_id);
+                changed = true;
+            }
+        }
+        changed.then_some(candidate)
+    };
+    if let Some(candidate) = migration_candidate {
+        match candidate.save() {
+            Ok(()) => state.borrow_mut().settings = candidate,
+            Err(error) => eprintln!("pipit: unable to persist migrated scope hotkeys: {error}"),
+        }
+    }
     for (scope_id, warning) in &warnings {
         eprintln!("pipit: scope hotkey `{scope_id}` warning: {warning}");
     }
@@ -7206,6 +7251,7 @@ fn hotkey_snapshot_for(
     spec: HotkeySpec,
     registered: bool,
     warning: Option<&str>,
+    recording: bool,
 ) -> SettingsHotkeySnapshot {
     let warning_text = warning.unwrap_or_default().to_owned();
     let status_text = if registered {
@@ -7228,6 +7274,7 @@ fn hotkey_snapshot_for(
         status_text,
         warning: warning_text,
         presets,
+        recording,
     }
 }
 
@@ -7467,11 +7514,6 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 wiki: state.settings.web_search.wiki,
             },
             current_hotkey: hotkey_label_for(platform, hotkey),
-            mod_ctrl: hotkey.ctrl,
-            mod_alt: hotkey.alt,
-            mod_shift: hotkey.shift,
-            mod_win: hotkey.meta,
-            hotkey_key: hotkey.key.label(),
             plugins,
             installed_plugins,
             plugin_settings,
@@ -7516,6 +7558,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             hotkey,
             state.hotkey_guard.is_some(),
             state.hotkey_warning.as_deref(),
+            state.hotkey_capture.is_some(),
         ),
         bundled_warning: state.bundled_warning.clone().unwrap_or_default(),
     }
@@ -7704,6 +7747,69 @@ fn save_settings_with_feedback(view: &LauncherWindow, settings: &AppSettings, ok
     }
 }
 
+fn persist_hotkey_migration(state: &Rc<RefCell<AppState>>) {
+    let candidate = {
+        let state_ref = state.borrow();
+        if !state_ref.settings.hotkey_needs_migration() {
+            return;
+        }
+        let mut candidate = state_ref.settings.clone();
+        candidate.mark_hotkey_migrated();
+        candidate
+    };
+    match candidate.save() {
+        Ok(()) => state.borrow_mut().settings = candidate,
+        Err(error) => eprintln!("pipit: unable to persist migrated hotkey: {error}"),
+    }
+}
+
+fn cancel_hotkey_recording(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let capture = state.borrow_mut().hotkey_capture.take();
+    let had_capture = capture.is_some();
+    drop(capture);
+    if had_capture {
+        view.update_settings(build_settings_snapshot(&state.borrow()));
+    }
+}
+
+fn handle_hotkey_capture_event(
+    weak_view: &LauncherHandle,
+    weak_state: &std::rc::Weak<RefCell<AppState>>,
+    event: HotkeyCaptureEvent,
+) {
+    let (Some(view), Some(state)) = (weak_view.upgrade(), weak_state.upgrade()) else {
+        return;
+    };
+    let capture = state.borrow_mut().hotkey_capture.take();
+    drop(capture);
+    match event {
+        HotkeyCaptureEvent::Captured(spec) => apply_hotkey_spec(&view, &state, spec),
+        HotkeyCaptureEvent::Cancelled => {
+            view.update_settings(build_settings_snapshot(&state.borrow()));
+        }
+    }
+}
+
+fn start_hotkey_recording(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    if state.borrow().hotkey_capture.is_some() {
+        return;
+    }
+    let weak_view = view.downgrade();
+    let weak_state = Rc::downgrade(state);
+    match start_hotkey_capture(move |event| {
+        handle_hotkey_capture_event(&weak_view, &weak_state, event);
+    }) {
+        Ok(capture) => {
+            state.borrow_mut().hotkey_capture = Some(capture);
+            view.update_settings(build_settings_snapshot(&state.borrow()));
+        }
+        Err(error) => {
+            view.set_settings_feedback(&format!("无法开始录制快捷键：{error}"), true);
+            view.update_settings(build_settings_snapshot(&state.borrow()));
+        }
+    }
+}
+
 fn hotkey_parse_feedback(error: &str) -> String {
     if error == "快捷键至少需要一个修饰键" {
         format!("{error}（{}）", hotkey_modifier_hint())
@@ -7781,7 +7887,7 @@ fn transactional_rebind_hotkey<G>(
 }
 
 fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, spec_text: &str) {
-    let new_spec = match HotkeySpec::parse(spec_text) {
+    let new_spec = match HotkeySpec::parse(crate::settings::current_hotkey_platform(), spec_text) {
         Ok(spec) if spec.is_valid() => spec,
         Ok(_) => {
             view.set_settings_feedback(
@@ -7795,6 +7901,14 @@ fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, sp
             return;
         }
     };
+    apply_hotkey_spec(view, state, new_spec);
+}
+
+fn apply_hotkey_spec(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, new_spec: HotkeySpec) {
+    if new_spec.platform() != crate::settings::current_hotkey_platform() {
+        view.set_settings_feedback("快捷键平台与当前系统不匹配", true);
+        return;
+    }
     let platform = HotkeyPlatform::current();
     let requested_label = hotkey_label_for(platform, new_spec);
     let (current_spec, current_guard, activation) = {
@@ -7816,7 +7930,7 @@ fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, sp
         },
         |spec| {
             let mut updated = state.borrow().settings.clone();
-            updated.hotkey = spec;
+            updated.set_hotkey(spec);
             updated.save()
         },
     );
@@ -7831,7 +7945,7 @@ fn apply_hotkey_setting(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, sp
             let status = format!("{label} 唤起 · Esc 隐藏");
             {
                 let mut state_ref = state.borrow_mut();
-                state_ref.settings.hotkey = spec;
+                state_ref.settings.set_hotkey(spec);
                 state_ref.hotkey_guard = Some(guard);
                 state_ref.hotkey_warning = None;
                 state_ref.status_hint = status.clone();
@@ -8312,12 +8426,21 @@ mod tests {
     use crate::search_history::SearchHistory;
     use crate::settings::AppSettings;
     use pipit_platform_windows::{HotkeyPlatform, HotkeyRegistrationError, HotkeySpec};
+    use pipit_protocol::hotkey::HotkeyPlatform as HotkeySpecPlatform;
     use pipit_ui::{LauncherItem, UiAction};
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
         rc::Rc,
     };
+
+    fn windows_spec(text: &str) -> HotkeySpec {
+        HotkeySpec::parse(HotkeySpecPlatform::Windows, text).unwrap()
+    }
+
+    fn macos_spec(text: &str) -> HotkeySpec {
+        HotkeySpec::parse(HotkeySpecPlatform::MacOs, text).unwrap()
+    }
 
     fn result(action: Action, title: &str) -> SearchResult {
         SearchResult {
@@ -9049,7 +9172,7 @@ mod tests {
 
     #[test]
     fn startup_hotkey_failure_does_not_try_a_fallback_or_rewrite_settings() {
-        let saved = HotkeySpec::parse("Alt+Space").unwrap();
+        let saved = windows_spec("Alt+Space");
         let settings_hotkey = saved;
         let attempts = Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = Rc::clone(&attempts);
@@ -9059,13 +9182,13 @@ mod tests {
         });
         assert!(matches!(result, Err(HotkeyRegistrationError::Conflict)));
         assert_eq!(attempts.borrow().as_slice(), ["Alt+Space"]);
-        assert_eq!(settings_hotkey, HotkeySpec::default_alt_space());
+        assert_eq!(settings_hotkey, HotkeySpec::default_windows());
     }
 
     #[test]
     fn transactional_rebind_keeps_old_guard_and_settings_when_register_fails() {
-        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
-        let new_spec = HotkeySpec::parse("Ctrl+Alt+Q").unwrap();
+        let old_spec = windows_spec("Alt+Space");
+        let new_spec = windows_spec("Ctrl+Alt+Q");
         let old_guard = FakeHotkeyGuard::new(old_spec);
         let old_dropped = Rc::clone(&old_guard.dropped);
         let saves = Rc::new(Cell::new(0));
@@ -9102,8 +9225,8 @@ mod tests {
 
     #[test]
     fn transactional_rebind_keeps_old_guard_when_save_fails() {
-        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
-        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let old_spec = windows_spec("Alt+Space");
+        let new_spec = windows_spec("Alt+Q");
         let old_guard = FakeHotkeyGuard::new(old_spec);
         let old_dropped = Rc::clone(&old_guard.dropped);
         let new_dropped = Rc::new(Cell::new(false));
@@ -9142,7 +9265,7 @@ mod tests {
 
     #[test]
     fn transactional_rebind_same_active_spec_is_idempotent() {
-        let spec = HotkeySpec::parse("Meta+Space").unwrap();
+        let spec = windows_spec("Win+Space");
         let guard = FakeHotkeyGuard::new(spec);
         let dropped = Rc::clone(&guard.dropped);
         let register_called = Rc::new(Cell::new(false));
@@ -9179,8 +9302,8 @@ mod tests {
 
     #[test]
     fn transactional_rebind_replaces_guard_only_after_save_succeeds() {
-        let old_spec = HotkeySpec::parse("Alt+Space").unwrap();
-        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let old_spec = windows_spec("Alt+Space");
+        let new_spec = windows_spec("Alt+Q");
         let old_guard = FakeHotkeyGuard::new(old_spec);
         let old_dropped = Rc::clone(&old_guard.dropped);
         let old_dropped_for_register = Rc::clone(&old_dropped);
@@ -9218,7 +9341,7 @@ mod tests {
 
     #[test]
     fn hotkey_snapshot_uses_platform_labels_presets_and_warning() {
-        let mac_spec = HotkeySpec::parse("Command+Space").unwrap();
+        let mac_spec = macos_spec("Command+Space");
         let warning =
             HotkeyRegistrationError::Conflict.user_message(HotkeyPlatform::MacOs, "Command+Space");
         let mac = hotkey_snapshot_for(
@@ -9226,8 +9349,10 @@ mod tests {
             mac_spec,
             false,
             Some(warning.as_str()),
+            true,
         );
-        assert_eq!(mac.canonical, "Meta+Space");
+        assert_eq!(mac.canonical, "Command+Space");
+        assert!(mac.recording);
         assert!(!mac.registered);
         assert!(mac.status_text.contains("未注册"));
         assert!(mac.warning.contains("Command+Space"));
@@ -9241,10 +9366,10 @@ mod tests {
         assert_eq!(
             mac_presets,
             [
-                ("Alt+Space", "Option+Space"),
-                ("Ctrl+Alt+Space", "Control+Option+Space"),
-                ("Alt+Q", "Option+Q"),
-                ("Ctrl+Alt+Q", "Control+Option+Q"),
+                ("Option+Space", "Option+Space"),
+                ("Control+Option+Space", "Control+Option+Space"),
+                ("Option+Q", "Option+Q"),
+                ("Control+Option+Q", "Control+Option+Q"),
             ]
         );
         assert!(
@@ -9255,11 +9380,13 @@ mod tests {
 
         let windows = hotkey_snapshot_for(
             HotkeyPlatform::Windows,
-            HotkeySpec::default_alt_space(),
+            HotkeySpec::default_for(HotkeySpecPlatform::Windows),
             true,
             None,
+            false,
         );
         assert_eq!(windows.canonical, "Alt+Space");
+        assert!(!windows.recording);
         assert!(windows.registered);
         assert_eq!(windows.status_text, "当前已注册");
         assert!(windows.warning.is_empty());
@@ -9332,13 +9459,13 @@ mod tests {
         let mut settings = AppSettings::default();
         settings
             .scope_hotkeys
-            .insert(scope_id.to_owned(), HotkeySpec::parse(spec).unwrap());
+            .insert(scope_id.to_owned(), windows_spec(spec));
         settings
     }
 
     #[test]
     fn scope_hotkey_cross_scope_conflict_keeps_old_guard_and_settings() {
-        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let files_spec = windows_spec("Alt+F");
         let mut settings = settings_with_scope("files", "Alt+F");
         let before = settings.clone();
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
@@ -9398,9 +9525,9 @@ mod tests {
         let mut guards = HashMap::new();
         guards.insert(
             "files".to_owned(),
-            fake_scope_registrar(&backend)("files", HotkeySpec::parse("Alt+F").unwrap()).unwrap(),
+            fake_scope_registrar(&backend)("files", windows_spec("Alt+F")).unwrap(),
         );
-        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let new_spec = windows_spec("Alt+Q");
         let candidate_checked = Rc::new(Cell::new(false));
         let checked = Rc::clone(&candidate_checked);
         let result = apply_scope_hotkey_edit(
@@ -9452,8 +9579,8 @@ mod tests {
 
     #[test]
     fn scope_hotkey_rebind_success_replaces_old_guard_and_saves() {
-        let old_spec = HotkeySpec::parse("Alt+F").unwrap();
-        let new_spec = HotkeySpec::parse("Alt+Q").unwrap();
+        let old_spec = windows_spec("Alt+F");
+        let new_spec = windows_spec("Alt+Q");
         let mut settings = settings_with_scope("files", "Alt+F");
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
         let mut guards = HashMap::new();
@@ -9504,7 +9631,7 @@ mod tests {
 
     #[test]
     fn scope_hotkey_clear_save_failure_keeps_old_guard_active() {
-        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let files_spec = windows_spec("Alt+F");
         let mut settings = settings_with_scope("files", "Alt+F");
         let before = settings.clone();
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
@@ -9545,7 +9672,7 @@ mod tests {
 
     #[test]
     fn scope_hotkey_clear_success_releases_old_guard() {
-        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let files_spec = windows_spec("Alt+F");
         let mut settings = settings_with_scope("files", "Alt+F");
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
         let mut guards = HashMap::new();
@@ -9588,7 +9715,7 @@ mod tests {
 
     #[test]
     fn scope_hotkey_same_spec_is_idempotent_without_reregister_or_save() {
-        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let files_spec = windows_spec("Alt+F");
         let mut settings = settings_with_scope("files", "Alt+F");
         let before = settings.clone();
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
@@ -9632,17 +9759,17 @@ mod tests {
     #[test]
     fn scope_hotkey_main_conflict_and_rebuild_warnings_are_visible() {
         let mut settings = AppSettings::default();
-        settings.hotkey = HotkeySpec::parse("Command+Space").unwrap();
+        settings.hotkey = macos_spec("Command+Space");
         assert!(scope_hotkey_conflicts_with_main(
             &settings,
-            HotkeySpec::parse("Meta+Space").unwrap()
+            macos_spec("Command+Space")
         ));
         assert!(!scope_hotkey_conflicts_with_main(
             &settings,
-            HotkeySpec::parse("Option+Space").unwrap()
+            macos_spec("Option+Space")
         ));
 
-        let files_spec = HotkeySpec::parse("Alt+F").unwrap();
+        let files_spec = windows_spec("Alt+F");
         let backend = Rc::new(RefCell::new(FakeHotkeyBackend::default()));
         let mut old_guards = HashMap::new();
         old_guards.insert(

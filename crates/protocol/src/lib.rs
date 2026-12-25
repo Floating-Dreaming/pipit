@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! UI-agnostic, platform-independent data contracts for Pipit.
-//!
-//! This crate owns shared view models, hotkey specifications, `.pipitpkg`
-//! archive reading, and manifest v1-v4 parsing and validation.
+//! UI-agnostic contracts for Pipit, including platform-native hotkey
+//! specifications, shared view models, `.pipitpkg` archive reading, and
+//! manifest v1-v4 parsing and validation.
 
 pub mod archive;
 pub mod context_action;
@@ -13,5 +12,8 @@ pub mod plugin;
 pub mod rpc;
 pub mod view;
 
-pub use hotkey::{HotkeyKey, HotkeySpec};
+pub use hotkey::{
+    HotkeyCaptureEvent, HotkeyKey, HotkeyModifiers, HotkeyPlatform, HotkeySpec, MacOsModifiers,
+    WindowsModifiers,
+};
 pub use view::*;
