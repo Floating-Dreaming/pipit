@@ -1,5 +1,38 @@
 # 项目状态
 
+## v0.7.0 正式发布收口（2026-12-26）
+
+### 发布与工作流
+
+- 最终 tag `v0.7.0`（annotated tag object `9529e66826b669037e7315dae4981bdedb68aa17`）指向 commit `029ad0b6838b5edd60c82b0bd4a2106209b70c29`；`main` 与 `origin/main` 也指向 `029ad0b`。
+- 首次 tag 指向 `25e6053a5c6d84d9e5d08d038917116d837c5abe` 时，`Release package` run `51894479379` 的 `windows-x64` 仍在构建、`macos-arm64 / macos-arm64` 在 `Run tests` 失败：`pipit-plugin-ide-projects` 的 `tests::context_action_handler_maps_all_providers_and_passes_only_path_argv` 仍按「只传路径」断言所有 provider 的 argv，而 macOS 上 Zed 走 `--stable` 参数（实现正确，是测试期望未按平台生成）；`publish-release` 被跳过，未创建 Release，该 run 已取消。
+- 修复 commit `029ad0b` 仅改 `plugins/first-party/ide-projects/src/main.rs` 测试模块：期望 argv 改由 `launch::launch_arguments(provider, Directory, path, cfg!(windows))` 生成；合并 `main` 后将 `v0.7.0` 标签重打到该提交，触发最终工作流。
+- 最终正式工作流 `Release package` run `51896123874`（https://github.com/Floating-Dreaming/pipit/actions/runs/51896123874），`attempt=1`，结论 success，`event=push`，`head_sha=029ad0b`：`windows-x64` 成功（18m48s，job `160448685655`）；`macos-arm64 / macos-arm64` 成功（11m10s，job `160448685938`）；`publish-release` 成功（15s，job `160455010704`）。
+- Windows clean runner `cargo test --workspace --locked` 613 passed / 0 failed；macOS clean runner 600 passed / 0 failed（平台门控测试数差异）；两平台均 0 failed。两平台 clean runner 均实跑格式/Clippy、release 构建、`VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`（含 IDE v0.4.0 包）与「Verify bundled first-party plugins on first run」并成功；macOS clean runner 另实跑 `tools/build-macos.sh`、包校验和与 `.app/Contents/Resources/plugin-packages` 资源布局验证。
+- GitHub Release：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0，`name` 为 `Pipit v0.7.0`，`publishedAt` 为 `2026-12-26T04:41:44Z`；正式版本、非草稿、非 prerelease，10 个资产齐全，发布正文无 `{{...}}` 占位符。
+- 关联 issue Floating-Dreaming/pipit#2（Support GPUI and Zed IDE）已于 2026-12-26T04:42:16Z 以 completed 关闭，留言指向本 Release 并写明 Zed Preview、其他 fork、GPUI 独立支持与 Remote/自定义目录不在本版范围。
+
+### 正式发布资产（GitHub API 资产清单与 digest）
+
+- Windows x64：
+  - `Pipit-v0.7.0-windows-x64.zip`：12,389,102 bytes，SHA-256 `daf07fec0f7be81b5516c451e725e799d12d0d3c8678a677b48e1c4daef71074`
+  - `pipit.exe`：17,401,344 bytes，SHA-256 `0f18ae44548091a11fdfbd1bf05d7b0398749c11ff344b909ca09d6f82c4d818`
+  - `pipit-plugin-host.exe`：1,448,960 bytes，SHA-256 `417d3ba8e50a4aea13454cdb6d58141e4fd72e5ed1066b6e0446729145a23060`
+  - `com.pipit.agent-sessions.pipitpkg`：2,501,172 bytes，SHA-256 `34a96777f4a6bf9e1db6575c85184f8e68a9f2ccd3892da163a2423e980e1c02`
+  - `com.pipit.developer-tools.pipitpkg`：432,220 bytes，SHA-256 `6be8c9f309d9f2a495d7337bcf1ca6fb06cc3845936aa32fc2c131137564e067`
+  - `com.pipit.ide-projects.pipitpkg`：2,685,818 bytes，SHA-256 `87bb6376f8d8d43375fc76f37857c631e4655580231d30e0b13e7ee52efa0abf`
+  - `com.pipit.system-tools.pipitpkg`：467,140 bytes，SHA-256 `361c10741abf1471c7db51bf2fd97d1991647dce6d006ef071c70401f2cc6b7e`
+  - `SHA256SUMS.txt`：663 bytes，SHA-256 `73233ed67921ebf47a281facc68bdf46aa1151c6e375ffc9da4e25f0fcd61d33`
+- macOS Apple Silicon（实验性，ad hoc 临时签名、未公证）：
+  - `Pipit-v0.7.0-macOS-arm64.zip`：16,336,022 bytes，SHA-256 `9ae07503547294e994bf84fc62ca7949f0b6b0f1c688731c945bd3be6dabc197`
+  - `SHA256SUMS-macOS-arm64.txt`：95 bytes，SHA-256 `94a5b554f6b2295d5184ee74b27c3965f5e8cba75112a9ed995b1bf21b40c66a`
+
+### 验收边界
+
+- 真实 Mac 上的 Zed/Sublime Text 数据读取、`zed` CLI 启动与窗口聚焦、GUI 人工交互仍未人工验收；macOS 构建/测试仅在 GitHub `macos-latest` arm64 clean runner 上实测通过（含 bundled SQLite 链接与 `tools/build-macos.sh`）；macOS 包仍为 ad hoc 临时签名、未公证，Windows 未代码签名。
+- 未支持范围：Zed Preview、Cursor/Windsurf 等其他 fork、GPUI 独立支持、Remote/SSH/WSL/Dev Container 与自定义数据目录；Sublime session 私有布局为 best-effort。
+- 本次收口 commit 仅更新 `docs/status.md` 与 `docs/decisions.md`，位于 `v0.7.0` tag 之后，不改变已发布 tag、Release 或资产。
+
 ## v0.7.0 发布准备（2026-12-26，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.6.2 → 0.7.0`，`Cargo.lock` 仅同步继承 workspace 版本的 15 个项目包条目（第三方依赖版本与校验和零变化）；`plugins/first-party/ide-projects/manifest.pipit` 版本 `0.3.0 → 0.4.0`（`host_api = ^2` 不变），`src/main.rs` 的 manifest 版本断言同步为 `0.4.0`。本机 `target/debug/pipit.exe --version` 输出 `pipit 0.7.0 (Slint 1.19.1)`。
@@ -8,7 +41,7 @@
 - 发布阻塞修复：`scripts/validate-first-party-plugins.sh`（macOS `tools/build-macos.sh` 调用的隔离验证）原先引用不存在的 `/Users/fixture/vscode-project` 等路径，在存在性过滤下会 smoke 得 0 结果；已在隔离 `$HOME` 下创建 `projects/vscode-project` 与 `IdeaProjects/fixture-idea`，用实际 `$HOME` 路径生成 VS Code `storage.json` 的 `file://` URI（与 `.ps1` 的修复一致）。
 - `1b9ac37` 独立审查 PASS（无阻塞；报告 `review-issue7-report.md`）：23 条唯一精确 `filesystem_read`（≤24）、25 项 `process_spawn`、6 个 scope、15 条动作（≤16）、按 scope 选源与每来源 5 秒 TTL、500 探测/400 保留、Zed 固定只读 SQL 与 WAL 字节不变、Sublime 头 64 KiB + 尾 1 MiB 不读中段。
 - 本机（Windows）`main` 发布准备工作区实测：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**613 passed / 0 failed / 0 ignored**，33 组 test result；`pipit-plugin-ide-projects` 110）、`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\validate-first-party-plugins.ps1`（`VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`；IDE v0.4.0，6 scopes / 23 权限）与 `git diff --check` 均通过。本机重打包 IDE worker 2,700,288 bytes、包 2,706,810 bytes（≤6/8 MiB）；最终资产以 tag 工作流为准。
-- 未验证边界：真实 Zed/ST4 数据与 CLI 启动/窗口聚焦、真实 macOS clean build/测试（含 bundled SQLite 链接）与 GUI 人工验收仍待 tag 上的 `Release package` 或真机确认；本阶段未 push、未创建 `v0.7.0` tag、未创建 GitHub Release。
+- 未验证边界：真实 Zed/ST4 数据与 CLI 启动/窗口聚焦、真实 macOS clean build/测试（含 bundled SQLite 链接）与 GUI 人工验收仍待 tag 上的 `Release package` 或真机确认；本阶段未 push、未创建 `v0.7.0` tag、未创建 GitHub Release。以上为 tag 前阶段状态；后续已由上方「v0.7.0 正式发布收口」取代（tag 与 Release 已发布，macOS clean runner 已实跑测试与打包验证，真实 Mac GUI 仍待人工验收）。
 
 ## 平台原生输入、单窗路由与本地记录修复（2026-12-25，已纳入 `v0.7.0`）
 
@@ -72,11 +105,11 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-26（v0.7.0 发布准备）
+更新时间：2026-12-26（v0.7.0 正式发布）
 
 ## 当前阶段
 
-**当前版本 0.7.0（发布日期：2026-12-26；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；`v0.7.0` 发布准备中）。**
+**当前版本 0.7.0（发布日期：2026-12-26；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；已发布 tag `v0.7.0` 与 GitHub Release）。**
 
 `Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.7.0`，`com.pipit.ide-projects` 为 `0.4.0`；版本说明见 `docs/release-notes/v0.7.0.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038；`v0.6.2` 之后合入 `main` 的平台原生输入、单窗生命周期、本地记录、搜索框与 Zed/Sublime 按需 IDE 扩展见 ADR-0039 至 ADR-0045。
 
@@ -434,6 +467,10 @@ macOS 支持处于实验阶段，见 ADR-0030 和 ADR-0031。构建使用本机 
 - 功能或验证状态变化时更新本页与对应 benchmark 记录。
 - 不把内部状态计时写成真实上屏延迟。
 - UI 路线、安全边界或范围顺序变化时同步更新 `docs/decisions.md`。
+- 2026-12-26 v0.7.0 正式发布收口（`main`）：
+  - 新增 v0.7.0 正式发布记录：最终 tag `v0.7.0`（annotated tag object `9529e66826b669037e7315dae4981bdedb68aa17`）指向 `029ad0b6838b5edd60c82b0bd4a2106209b70c29`，`main` 与 `origin/main` 同指向 `029ad0b`；首次 tag 指向 `25e6053` 时 run `51894479379` 的 macOS 测试期望失败且未发布，修复 commit `029ad0b`（仅 `plugins/first-party/ide-projects/src/main.rs` 测试模块按平台生成期望 argv）合并并重打标签后，最终 `Release package` run `51896123874` 成功（`windows-x64`、`macos-arm64`、`publish-release` 均 success），GitHub Release `v0.7.0` 正式发布（10 个资产，无占位符），issue #2 已 completed 关闭。
+  - 将 v0.7.0 发布准备段补注为 tag 前历史；ADR-0039 至 ADR-0045 更新为已随 `v0.7.0` 正式发布并保留真实 Zed/ST4 数据、CLI 启动/窗口聚焦、真实 macOS GUI、ad hoc 未公证与 Windows 未签名边界。
+  - 验证：本次仅修改 `docs/status.md` 与 `docs/decisions.md`，`git diff --check` 通过；未修改 release notes、tag、Release 或资产。
 - 2026-12-24 v0.6.2 正式发布收口（分支 `record/v0.6.2-release`）：
   - 新增 v0.6.2 正式发布记录：最终 tag `v0.6.2`（annotated tag object `e8999470d2f31159adde0f50de7ea40df07ea780`）指向 `ab1fa141387e2ff75afa713c27c8e1499836db23`，`main` 与 `origin/main` 同指向 `ab1fa14`；首次 tag 指向 `d842ee1` 时 run `51561862894` 的 macOS 路径测试失败且未发布，修复 commit `ab1fa14`（仅 `crates/platform-api/src/paths.rs` 测试 `#[cfg(windows)]` + 注释）经独立审查 PASS 后合并并重打标签；最终 `Release package` run `51565517701` attempt 3 成功（`windows-x64` attempt 1 成功 20m32s，`macos-arm64` attempt 3 成功 12m36s，前两次因 GitHub runner 排队 15 分钟取消后工作流队列重跑，`publish-release` 16s）。Windows clean runner 执行 `cargo test --workspace --locked` 518 passed / 0 failed，macOS clean runner 执行同命令 508 passed / 0 failed（平台门控测试数差异），两平台均 0 failed 且 macOS 路径测试实测通过；两个平台 clean runner 实际执行首方插件打包/隔离、首启与停用持久化验证，Windows clean runner 执行 `install.ps1` 安装器布局验证，macOS clean runner 执行 `.app/Contents/Resources/plugin-packages` 资源布局验证。GitHub Release 正式发布（`publishedAt` 2026-12-24T11:16:45Z）、10 项资产齐全且正文无占位符；记录 10 个资产字节数与 SHA-256，以及独立下载复核（Windows 清单 7 项、macOS 清单 1 项、ZIP 条目与内部哈希、`pipit.exe --version` 输出 `pipit 0.6.2 (Slint 1.19.1)`）与 Windows 隔离 profile 首启同步/停用保留/卸载拒绝/裸目录烟测结果。
   - 将 v0.6.2 发布准备段标为 tag 前历史（当时未 push/tag/Release，最终已由上方正式发布收口取代）；ADR-0037 与 ADR-0038 更新为已随 `v0.6.2` 正式发布并保留真实 Mac GUI/人工交互、ad hoc 未公证、Windows 未签名与原生 worker 受信边界；CI 实跑通过不等同于真实 Mac 人工验收。

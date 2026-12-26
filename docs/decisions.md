@@ -2,7 +2,7 @@
 
 ## ADR-0045：IDE 插件按需加载 Zed 与 Sublime Text 本地项目
 
-**状态：** 已实现、独立审查 PASS（2026-12-26），纳入 `v0.7.0` 发布准备；真实 Zed/ST4 应用数据与 macOS clean runner 验证待真机或 tag 工作流补充。
+**状态：** 已实现、独立审查 PASS，并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功，macOS clean runner 已实跑 workspace 测试、`tools/build-macos.sh` 打包校验与首方包隔离验证）；真实 Zed/ST4 应用数据、真实 CLI 启动/窗口聚焦与真实 macOS GUI 仍待人工验收。
 
 **背景：** ADR-0044 后 `com.pipit.ide-projects` 已精确覆盖 VS Code 系、JetBrains 和 24 条读取上限。用户要求继续支持常见本地 IDE，并只在选中相关 scope/provider 时读取来源、只返回本地仍存在的项目。Zed 的官方数据库与 Sublime 的私有 session 的风险和格式不同，不能以递归扫描或读整个 session 换取覆盖。
 
@@ -22,7 +22,7 @@
 
 ## ADR-0044：VS Code 最近项目采用精确 SQLite 只读适配
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** 较新 VS Code 将 `history.recentlyOpenedPathsList` 从 profile/global storage 迁移到 application-shared storage；只读 `storage.json` 会漏掉真实最近项目。数据库同时包含 secrets 与其他扩展状态，不能授权目录、泛读 key 或复制整库。
 
@@ -40,7 +40,7 @@
 
 ## ADR-0043：搜索框采用单一表面与克制的状态层级
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** 用户反馈主搜索框边框与状态表现廉价；旧实现用半透明填充切换、accent 边框和图标染色制造焦点感，状态层级显眼但不够克制，也更容易受主题混色影响。
 
@@ -55,7 +55,7 @@
 
 ## ADR-0042：IDE 最近项目搜索采用 POSIX 大小写身份与宿主 HOME 一致性
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** IDE 最近项目搜索在 macOS 可能漏掉真实记录：POSIX 路径被错误地整体小写去重，插件自行展开的 HOME 可能与宿主 `filesystem_read` 权限根不一致，JetBrains 较新的 `recentProjectDirectories.xml` 与更多 VS Code JSON 结构未被完整识别。
 
@@ -73,7 +73,7 @@
 
 ## ADR-0041：本地 OpenCode 会话经宿主授权路径做 SQLite 只读读取
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** 当前 OpenCode 把会话放在 `~/.local/share/opencode/opencode.db`（`session` / `session_v2`，WAL）而不再只写旧 `storage/session/**/*.json`；主进程不能直接理解插件数据，插件也不能绕过宿主权限根自行放宽读取范围。
 
@@ -89,7 +89,7 @@
 
 ## ADR-0040：Settings/About 内嵌为单顶层窗口并统一路由生命周期
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** Settings/About 使用独立窗口并常驻 `always-on-top` 导致焦点、层级和托盘/快捷键唤出行为割裂；同时需要保留逐级 `Esc`、自动隐藏、性能页按需计时与现有设置功能。
 
@@ -105,7 +105,7 @@
 
 ## ADR-0039：Windows 与 macOS 使用独立物理修饰键和瞬时本地录制
 
-**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
+**状态：** 已实现并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功）。
 
 **背景：** 旧模型用中性修饰位和字符串别名表达热键，UI 又依赖 Slint/winit 的 `event.modifiers/text` 合成；在 Apple 平台上 Control/Meta 被错误映射，导致 Command 被当作 Control、Ctrl 无法录制，且别名无法保证用户按下的物理键真实生效。
 
