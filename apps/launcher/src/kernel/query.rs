@@ -686,7 +686,7 @@ pub(crate) fn compute_scoped_view(
             // ADR-0047: required settings are missing, so the host shows a
             // guidance row instead of querying, caching, debouncing or
             // starting a worker.
-            if dynamic_query_fields(state).cancel_pending().is_some() {}
+            let _ = dynamic_query_fields(state).cancel_pending();
             state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
             state.dynamic_plugin_query = request.query.clone();
             state.dynamic_plugin_items.clear();
@@ -722,7 +722,7 @@ pub(crate) fn compute_scoped_view(
             match decision {
                 DynamicQueryDecision::KeepCurrent => {}
                 DynamicQueryDecision::UseCache => {
-                    if dynamic_query_fields(state).cancel_pending().is_some() {}
+                    let _ = dynamic_query_fields(state).cancel_pending();
                     state.dynamic_plugin_scope_id = request.resolved_scope_id;
                     state.dynamic_plugin_query = request.query;
                     state.dynamic_plugin_items = cached_items.unwrap_or_default();
@@ -738,7 +738,7 @@ pub(crate) fn compute_scoped_view(
                     state.dynamic_query_debounce.schedule(request);
                 }
                 DynamicQueryDecision::SubmitNow => {
-                    if dynamic_query_fields(state).cancel_pending().is_some() {}
+                    let _ = dynamic_query_fields(state).cancel_pending();
                     state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
                     state.dynamic_plugin_query = request.query.clone();
                     state.dynamic_plugin_items.clear();
