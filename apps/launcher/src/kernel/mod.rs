@@ -18,9 +18,13 @@
 
 pub(crate) mod actions;
 pub(crate) mod clipboard;
+pub(crate) mod helpers;
+pub(crate) mod history;
 pub(crate) mod hotkeys;
+pub(crate) mod launch;
 pub(crate) mod navigation;
 pub(crate) mod pages;
+pub(crate) mod plugin_cli;
 pub(crate) mod plugins;
 pub(crate) mod query;
 pub(crate) mod settings;
