@@ -14,12 +14,10 @@ path = "src/main.rs"
 arboard.workspace = true
 pinyin.workspace = true
 qrcode.workspace = true
-pipit-devtools-core = { path = "../../crates/devtools-core" }
 pipit-kernel = { path = "../../crates/kernel" }
 pipit-platform = { path = "../../crates/platform" }
 pipit-processes = { path = "../../crates/processes" }
 pipit-protocol = { path = "../../crates/protocol" }
-pipit-system-settings = { path = "../../crates/system-settings" }
 pipit-ui = { path = "../../crates/ui" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

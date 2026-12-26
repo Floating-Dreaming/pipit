@@ -1,7 +1,7 @@
 //! Shell adapters: view/platform-facing functions moved out of main.rs.
 //! They hold Slint/platform handles and delegate domain logic to `kernel/`.
 
-use pipit_devtools_core::devtools;
+use pipit_kernel::devtools;
 
 use std::{
     cell::RefCell,
@@ -2893,8 +2893,6 @@ pub(crate) fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSn
         auto_start_enabled: pipit_platform_windows::is_auto_start_enabled(),
         hotkey_registered: state.hotkey_guard.is_some(),
         hotkey_recording: state.hotkey_capture.is_some(),
-        system_settings_plugin_id: pipit_system_settings::active()
-            .map_or_else(String::new, |spec| spec.id.to_owned()),
     };
     kernel::settings::build_settings_snapshot_for(&state.core, &host)
 }

@@ -1,3 +1,5 @@
+pub mod catalog;
+
 use pipit_plugin_sdk::{ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest, host};
 use serde::{Deserialize, Serialize};
 
@@ -201,7 +203,7 @@ fn process_items(needle: &str, limit: usize) -> Vec<QueryItem> {
 }
 
 fn settings_items(needle: &str, limit: usize) -> Vec<QueryItem> {
-    let Some(plugin) = pipit_system_settings::active() else {
+    let Some(plugin) = catalog::active() else {
         return Vec::new();
     };
     plugin
@@ -466,12 +468,85 @@ mod tests {
     #[test]
     fn settings_use_the_platform_injected_catalog() {
         let settings = settings_items("", 50);
-        if pipit_system_settings::active().is_some() {
+        if catalog::active().is_some() {
             assert!(!settings.is_empty());
             assert!(settings.len() <= 50);
             assert!(settings.iter().all(|item| item.action_value == "settings"));
         } else {
             assert!(settings.is_empty());
+        }
+    }
+
+    #[test]
+    fn manifest_settings_scope_answers_every_catalog_page() {
+        let manifest = include_str!("../manifest.pipit");
+        assert!(manifest.contains("[scope.settings]"));
+        for scope in ["windows", "layouts", "processes", "settings", "power"] {
+            assert!(
+                manifest.contains(&format!("[scope.{scope}]")),
+                "manifest must declare scope {scope}"
+            );
+        }
+        let Some(active) = catalog::active() else {
+            return;
+        };
+        let mut plugin = SystemToolsPlugin;
+        let all = plugin.query(QueryRequest {
+            scope_id: "settings".into(),
+            query: String::new(),
+            limit: 50,
+        });
+        assert_eq!(all.len(), active.settings.len().min(50));
+        assert!(
+            all.iter()
+                .all(|item| item.action_kind == "plugin_command"
+                    && item.action_value == "settings")
+        );
+
+        // Every catalog page keeps its stable id and URI in the plugin
+        // response, and remains reachable through the manifest scope.
+        let first = active.settings[0];
+        let by_title = plugin.query(QueryRequest {
+            scope_id: "settings".into(),
+            query: first.title.to_lowercase(),
+            limit: 50,
+        });
+        assert!(
+            by_title.iter().any(|item| {
+                item.id == format!("setting:{}", first.id)
+                    && item.title == first.title
+                    && item.subtitle == first.subtitle
+                    && matches!(
+                        serde_json::from_str::<ActionReference>(&item.action_argument),
+                        Ok(ActionReference::Settings { uri }) if uri == first.uri
+                    )
+            }),
+            "plugin must return the same title, subtitle and URI as the catalog"
+        );
+
+        // Every catalog page is answered by its own title with the same
+        // stable id, subtitle and URI as the host-included catalog.
+        for setting in active.settings {
+            let items = plugin.query(QueryRequest {
+                scope_id: "settings".into(),
+                query: setting.title.to_lowercase(),
+                limit: 50,
+            });
+            let item = items
+                .iter()
+                .find(|item| item.id == format!("setting:{}", setting.id))
+                .unwrap_or_else(|| panic!("settings scope must answer {}", setting.id));
+            assert_eq!(item.title, setting.title);
+            assert_eq!(item.subtitle, setting.subtitle);
+            assert_eq!(item.action_value, "settings");
+            assert!(
+                matches!(
+                    serde_json::from_str::<ActionReference>(&item.action_argument),
+                    Ok(ActionReference::Settings { uri }) if uri == setting.uri
+                ),
+                "settings URI mismatch for {}",
+                setting.id
+            );
         }
     }
 

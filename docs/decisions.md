@@ -1,5 +1,31 @@
 # 架构决策记录
 
+## ADR-0052：首方工具纯代码归位插件 crate，移除重复的 devtools-core / system-settings crates
+
+**状态：** 已实现（2026-12-26，分支 `refactor/first-party-sdk-only`，基于 `main` `40c7c70`，尚未合入 `main`）。
+
+**背景：** `crates/devtools-core`（计算器、单位换算、转换工具、JSON/Diff 纯函数）与 `crates/system-settings`（Windows/macOS 设置页目录与 `active()`/`is_settings_uri()`）既是 `pipit-kernel` / `apps/launcher` 的 Cargo 依赖，又作为首方插件 `developer-tools` / `system-tools` 的 workspace 内部依赖被链接；第三方插件作者无法获得这些内部 crate，首方插件因此不是 SDK-only。同时宿主仍保留一套可达的全局内置路径（内联计算/换算/转换、JSON/Diff 页面、全局系统设置目录），而两个随附 Required 插件默认启用却只在自身 scope 内回答动态查询，直接删除宿主路径会破坏全局搜索与设置页的既有 UX。
+
+**决策：**
+
+- 采用单份纯源码归属插件：`crates/devtools-core/src/*` 移入 `plugins/first-party/developer-tools/src/engine/`，`crates/system-settings/src/*` 移入 `plugins/first-party/system-tools/src/catalog/`；两个模块保持仅依赖标准库（`catalog/mod.rs` 与 `engine/mod.rs` 文档注明），插件二进制以普通 `mod` 使用。
+- 删除 `crates/devtools-core` 与 `crates/system-settings` 两个 workspace 成员及 `Cargo.lock` 条目；`pipit-kernel` 与 `apps/launcher` 移除两条 Cargo 依赖。`pipit-kernel` 通过 `#[path]` 直接包含两个插件 crate 内的源码文件并重导出（`calculator`、`devtools`、`transform_tools`、`units`、`system_settings`），`apps/launcher` 通过 `pipit_kernel::devtools` 使用同一实现；`SettingsHostFacts` 删除 `system_settings_plugin_id`，由 kernel 内部调用 `crate::system_settings::active()`。
+- 按任务的选项 (c) 保留宿主内置路径与既有开关/页面/目录（不静默回退 UX）；两个首方插件仍随附、默认启用并在各自 scope 回答相同查询。是否收缩宿主路径、让首方插件参与全局内联搜索或贡献宿主目录，单独留作产品决策。
+- 不修改插件清单版本/SDK 版本/RPC 版本/应用版本；`plugins/first-party/developer-tools` 依赖仅 `pipit-plugin-sdk`，`plugins/first-party/system-tools` 依赖 `pipit-plugin-sdk` + 既有外部通用 `serde`/`serde_json`。
+
+**原因：** 满足“首方插件 SDK-only、单份实现、无 UX 回归”三项约束：插件不再依赖 workspace 内部宿主 crate，宿主与插件编译同一份纯源码避免双实现漂移，且无需为本轮引入首方插件全局内联搜索的协议/安全模型变更。
+
+**后果：**
+
+- `pipit-kernel` 对插件源码存在 `#[path]` 源码级耦合（路径改动会影响两侧编译），由两侧测试与 `cargo tree` 约束；插件 crate 仍是独立可打包二进制，不依赖 kernel/SDK 外宿主内部类型。
+- 内置路径与插件动态结果仍为两套输出形态（宿主同步内联结果 / 插件 worker `QueryItem`），由测试证明查询结果一致；能力扩展留待后续决策。
+- 全工作区测试数变化：移除两个独立 crate 后其 46 个单元测试在插件与 kernel 中分别编译运行；新增 3 个回归/边界测试。
+
+**验收与边界：**
+
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline` 通过（861 passed / 0 failed / 0 ignored）；`cargo tree` 证明两个首方插件无 workspace 内部宿主依赖、kernel 直接依赖仅 5 个平台无关 crate。
+- 未验证：macOS 上编译/运行、release 构建与首方插件隔离验证脚本、性能基准（未改热路径算法）、真实 GUI 人工验收；未 push、未创建 PR、未改版本号。
+
 ## ADR-0051：kernel 独立 crate 与宿主 / 动作 effect 端口
 
 **状态：** 已实现（2026-12-26，分支 `refactor/kernel-crate`，基于 `main` `6698442`，尚未合入 `main`）。完成 `v0.9.0` 后首次将 `kernel` 边界变为编译器强制约束。

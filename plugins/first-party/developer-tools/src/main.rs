@@ -1,4 +1,6 @@
-use pipit_devtools_core::{calculator, devtools, transform_tools, units};
+pub mod engine;
+
+use engine::{calculator, devtools, transform_tools, units};
 use pipit_plugin_sdk::{ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest};
 
 const MAX_RESULT_BYTES: usize = 60 * 1024;
@@ -214,5 +216,108 @@ mod tests {
         });
         assert!(!items.is_empty());
         assert!(items.iter().all(|item| item.action_kind == "fill_query"));
+    }
+
+    #[test]
+    fn manifest_scopes_answer_the_same_queries_as_the_shared_engine() {
+        let manifest = include_str!("../manifest.pipit");
+        let mut plugin = DeveloperToolsPlugin;
+        let cases: &[(&str, &str, &str)] = &[
+            ("encode", "hello", "aGVsbG8="),
+            ("encode", "base64 hello", "aGVsbG8="),
+            ("encode", "b64d aGVsbG8=", "hello"),
+            ("encode", "urlencode a b", "a%20b"),
+            ("encode", "unhex 6869", "hi"),
+            ("generate", "ts 0", "1970-01-01 00:00:00 UTC"),
+            ("calculate", "1+2*3", "7"),
+            ("calculate", "sqrt(9)", "3"),
+            ("convert", "1 m in cm", "100 cm"),
+            ("convert", "12 in to ft", "1 ft"),
+            ("convert", "20°C 转 华氏", "68 °F"),
+            ("json", "pretty {\"a\":1}", "{\n  \"a\": 1\n}"),
+            ("json", "compact { \"a\": 1 }", "{\"a\":1}"),
+        ];
+        for (scope, query, expected) in cases {
+            assert!(
+                manifest.contains(&format!("[scope.{scope}]")),
+                "manifest must declare scope {scope}"
+            );
+            let direct = evaluate(scope, query)
+                .unwrap_or_else(|| panic!("{scope}: {query} should evaluate"));
+            assert_eq!(&direct.output, expected, "{scope}: {query}");
+            let items = plugin.query(QueryRequest {
+                scope_id: (*scope).into(),
+                query: (*query).into(),
+                limit: 10,
+            });
+            assert_eq!(items.len(), 1, "{scope}: {query}");
+            assert_eq!(items[0].id, format!("{scope}:{}", direct.id));
+            assert_eq!(items[0].title, *expected);
+            assert_eq!(items[0].subtitle, direct.detail);
+            assert_eq!(items[0].action_kind, "copy_text");
+            assert_eq!(items[0].action_value, *expected);
+        }
+
+        for (scope, query, expected_detail) in [
+            ("json", "validate {\"a\":1}", "JSON · validate"),
+            ("diff", "old || new", "Diff · +1 -1"),
+        ] {
+            assert!(manifest.contains(&format!("[scope.{scope}]")));
+            let direct = evaluate(scope, query).expect("query should evaluate");
+            let items = plugin.query(QueryRequest {
+                scope_id: scope.into(),
+                query: query.into(),
+                limit: 10,
+            });
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, direct.output);
+            assert_eq!(items[0].subtitle, expected_detail);
+            assert_eq!(items[0].action_value, direct.output);
+        }
+
+        // Time- and randomness-dependent generators cannot be compared byte
+        // for byte across two calls; check output shape and action wiring.
+        for (scope, query, check) in [
+            (
+                "generate",
+                "uuid",
+                (|output: &str| output.len() == 36 && output.chars().nth(14) == Some('4'))
+                    as fn(&str) -> bool,
+            ),
+            ("generate", "ts", |output: &str| {
+                output
+                    .parse::<u64>()
+                    .is_ok_and(|seconds| seconds > 1_700_000_000)
+            }),
+        ] {
+            assert!(manifest.contains(&format!("[scope.{scope}]")));
+            let direct = evaluate(scope, query).expect("query should evaluate");
+            assert!(check(&direct.output), "{scope}: {query}");
+            let items = plugin.query(QueryRequest {
+                scope_id: scope.into(),
+                query: query.into(),
+                limit: 10,
+            });
+            assert_eq!(items.len(), 1);
+            assert!(check(&items[0].title), "{scope}: {query}");
+            assert_eq!(items[0].subtitle, direct.detail);
+            assert_eq!(items[0].action_kind, "copy_text");
+            assert_eq!(items[0].action_value, items[0].title);
+        }
+
+        if let Some(direct) = evaluate("generate", "color #ff8800") {
+            assert!(manifest.contains("[scope.generate]"));
+            let items = plugin.query(QueryRequest {
+                scope_id: "generate".into(),
+                query: "color #ff8800".into(),
+                limit: 10,
+            });
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, direct.output);
+            assert_eq!(items[0].subtitle, direct.detail);
+            assert_eq!(items[0].action_value, direct.output);
+        } else {
+            panic!("color #ff8800 should evaluate");
+        }
     }
 }

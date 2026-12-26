@@ -13,11 +13,9 @@ path = "src/lib.rs"
 [dependencies]
 pipit-capability-broker = { path = "../capability-broker" }
 pipit-catalog = { path = "../catalog" }
-pipit-devtools-core = { path = "../devtools-core" }
 pipit-plugin-supervisor = { path = "../plugin-supervisor" }
 pipit-processes = { path = "../processes" }
 pipit-protocol = { path = "../protocol" }
-pipit-system-settings = { path = "../system-settings" }
 
 [lints]
 workspace = true

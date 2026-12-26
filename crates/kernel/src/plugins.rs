@@ -181,7 +181,7 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
 /// system settings plugin injected for the target operating system.
 pub fn builtin_plugins() -> Vec<PluginDescriptor> {
     let mut plugins = BUILTIN_PLUGINS.to_vec();
-    if let Some(spec) = pipit_system_settings::active()
+    if let Some(spec) = crate::system_settings::active()
         && let Some(id) = BuiltinPluginId::parse(spec.id)
     {
         plugins.push(PluginDescriptor {
@@ -208,7 +208,7 @@ mod tests {
         let plugins = builtin_plugins();
         assert_eq!(
             plugins.len(),
-            10 + usize::from(pipit_system_settings::active().is_some())
+            10 + usize::from(crate::system_settings::active().is_some())
         );
         for descriptor in &plugins {
             assert_eq!(
