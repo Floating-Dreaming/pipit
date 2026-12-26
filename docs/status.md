@@ -1,5 +1,44 @@
 # 项目状态
 
+## 内置可卸载翻译插件 + suggest 来源提示 + 动态详情（2026-12-26，实现完成，待发布）
+
+### 范围与已确认决策
+
+- 用户需求：输入任意文字后结果下方出现翻译插件入口 → Enter 翻译 → 再 Enter 复制 → 点击应用内动态详情 → 可切换语种。
+- 用户拍板：翻译为**内置可卸载**插件（随包分发、首启自动安装、默认启用；可停用/卸载；卸载后跨重启/升级不自动重装；设置页可恢复；卸载清除设置/密钥/缓存）；后端为**有道智云官方文本翻译 API + 用户自填 AppKey/AppSecret**（secret 设置，DPAPI/Keychain 加密）；详情页只展示文本翻译 API 实际返回内容（原文、译文、语种、可复制块、复制/切语种/重试；不展示音标/释义/例句）；来源提示本地结果优先、位于「在其他来源」末尾、本地无结果时默认选中；**Windows 先行，macOS 不随附/不注册翻译插件**（macOS 保持 4 个随附包）。
+- 契约与文档：`docs/decisions.md` ADR-0046～0050（含 ADR-0005/0007/0029/0038 修订注记）、`docs/product-brief.md` §5.6/§6、`docs/architecture-and-mvp.md` 2026-12-26 增补、`docs/plugin-package-spec.md` V5 增补、`docs/plugin-sdk-guide.md` SDK v4 增补、`THIRD_PARTY_NOTICES.md` 翻译 worker 依赖节与 `LICENSES/*-MIT.txt`。
+
+### 主要实现（main 提交）
+
+- `6a17787`、`0fac9f4`：协议层清单 V5（scope 级 `surfaces=suggest`/`suggest_label`/`suggest_priority`、`[setting] required`、`[plugin] query_timeout_ms`、拒绝 V5 command surfaces、V1–V4 兼容与 V5 字段提示）、动态详情块/动态动作类型与上限校验、RPC v4 编解码（`encode_for(3|4)`、v4 QueryResult 扩展、512 KiB 帧限自检、v3 旧布局保持）。
+- `29b4137`：SDK v4（`pipit_plugin_sdk::detail` 类型/校验/`encoded_bytes` 镜像、`QueryItem.secondary_actions/detail`、WASM ABI v4 `pipit_abi_version` 与 v4 guest 布局、native v3/v4 协商与 512 KiB/校验错误处理）、plugin-host 可选 ABI 探测与 v4 解码（v3 回退）、WIT 0.2.0、首方插件/示例 QueryItem 字段补全。
+- `84a62d6`（含审查返工）：`HostCapabilityCall` tag 18 带 `Content-Type` HTTP 能力；Content-Type 精确白名单 `application/x-www-form-urlencoded`/`application/json`（≤64 字节、无控制字符，先于传输校验）；WinHTTP 设置 `Content-Type` 头并禁用重定向；SDK `http_request_with_content_type`/`http_post_form`；plugin-host tag 18 与 v3/v4 guest 帧超限预检（避免进程退出）。
+- `df2ca0a`：每插件有界 lane（调度器 + 每插件独立线程/supervisor/有界邮箱；活跃上限 4、空闲 30s 回收、全局队列上限 64 队首淘汰、purge 队列 256；取消/被取代/unload 不发事件）；supervisor RPC 版本选择（native 按 `manifest_version`、WASM 恒 v4）与 `query_timeout_ms`（翻译 8000ms，execute 仍 5s）；取消不计熔断、3 次真实超时熔断 30s。
+- `6dee186`：`BundledPolicy::{Required, Optional}`（Optional 仅 `com.pipit.translate`）；`state.conf` 支持仅 Optional 的 `uninstalled` 墓碑（与 `disabled` 互斥、原子写、卸载先写墓碑再清理包/worker/设置/密钥/KV、删包失败回滚、启动/加载对账清理）；同步遇墓碑跳过不重装；显式安装 Optional 任意版本清墓碑并保留 disabled；设置页「已卸载的内置插件」恢复区与 `SettingsRestoreBundledPlugin`；CLI `plugin list` 增加 `bundled=required|optional|none` 列；Optional 卸载原生确认框。
+- `8729264`：suggest 来源提示（`source_hints.rs` 纯函数：仅 all scope/非 inline/非空 query/开关开启；每插件 ≤1、总 ≤3、priority 降序 + plugin_id/scope_id 决胜、同目标去重；`{query}` 替换与 48/96 字符截断；`在其他来源` 组追加在本地结果之后，不占限额、不进 `current_results`；本地无结果默认选中提示；Enter/点击进入目标 scope 保留 query；右键不弹面板）；`search.source_hints` 设置（默认开）+ 搜索页开关。
+- `bd8c90d`：动态查询 300ms 单次防抖（仅 `QueryEdited`；进入 scope/切换/刷新/retry 立即提交并 flush pending）；会话内存缓存 8 项/256 KiB/60s LRU（key = plugin+raw scope+query，成功才写，命中不启 worker，清空于 reload/隐藏不保留会话/离开 scope 等）；generation/request_id 复用无碰撞论证与测试。
+- `0b073f9`：`RowClicked`/`RowActivated` 分离（单击或 `single-click-open=false` 双击；带 detail 的动态结果开应用内详情，其余等价 Enter；Enter 仍默认动作复制并隐藏）；7 种动态动作映射/校验（copy_text/open_url/notify/enter_scope/retry_query/open_plugin_settings/plugin_command）；动作面板顺序 host → 查看详情 → 动态 secondary；`plugin_dynamic_detail` 页面块模型与 Slint 渲染（6 种块、滚动、可复制块、工具栏动作、Enter 主操作、Esc 返回保留 query/scope/选中）；`retry_query` 绕缓存立即重查；required 设置配置引导（缺失不查缓存/不排防抖/不启 worker，宿主导引行打开插件设置）；`show_settings_plugin` 路由返回栈。
+- `d345c36`：翻译插件 `plugins/first-party/translate`（`com.pipit.translate` 0.1.0，native worker，清单 V5，`query_timeout_ms=8000`，权限仅 `network=openapi.youdao.com` + `secrets=true`，13 scopes：根 `translate` + 6 自动目标 + 6 固定互译对；smart 默认目标；有道 v3 签名/表单编码/5000 字符上限/错误分类为 `retry_query` 结果项；成功项含完整译文 copy_text、5 个辅助动作、16 KiB 预算内 `DynamicDetail`；进程级 16 条/TTL 5min/≤256 KiB 内存缓存；未配置密钥 0 HTTP 引导）；依赖 `sha2 = "=0.10.9"`（仅翻译 worker 链接，传递依赖 6 个）。
+- `4ee54b4`：Windows 五包打包/安装器/发布 CI/许可（`validate-first-party-plugins.ps1` 5 包含无密钥 smoke；`tools/install.ps1` 5 包；`release.yml` 资产/`SHA256SUMS`/`{{TRANSLATE_SHA256}}`/首启 required+optional 断言/卸载不重装/显式安装恢复/Required 卸载拒绝；macOS 保持 4 包并修复 `plugin list` 第 8 列 awk 偏移；`THIRD_PARTY_NOTICES.md` + 7 个 `LICENSES/*-MIT.txt`）。
+
+### 验证（main 合并后）
+
+- 本机 Windows 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**775 passed / 0 failed**，34 组）、`cargo check --workspace --locked`、`git diff --check` 通过。
+- 交叉检查：`cargo check -p pipit-plugin-translate -p pipit -p pipit-ui -p pipit-protocol -p pipit-plugin-supervisor -p pipit-capability-broker -p pipit-platform-macos -p pipit-platform -p pipit-plugin-host --target aarch64-apple-darwin --all-targets --locked` 通过。
+- 翻译插件：清单 `pipit plugin validate` 输出 `VALID com.pipit.translate v0.1.0 (native, 0 commands, 13 scopes, 0 pages, permissions: network: openapi.youdao.com · secrets)`；插件 24 单测通过；未调用真实有道 API。
+- 五包隔离验证（T11 worktree，树与 main 合并结果一致）：`VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`；`release.yml` 的 Package release assets 与 Verify bundled first-run 两个 Windows 步骤已被提取本地实跑通过（5 包资产/8 行 SHA256SUMS/首启 4 required + 1 optional、disable 持久化、Required 卸载拒绝、Optional 卸载后不重装、显式安装恢复）。
+- UI 基准烟测（main release `pipit 0.7.0`，隔离 profile，`--items 10 --samples 10 --idle-ms 500`，退出码 0）：`visible_warm` 私有工作集 7,036,928 bytes（约 6.71 MiB）、工作集 29,171,712 bytes（约 27.82 MiB）；10 次查询 injection→model commit 31–209 µs；event-loop probe 104,664 µs；记录见 `docs/benchmarks/2026-12-26-translate-windows.md`。
+- 独立审查：T2/T2.1、T3、T4（1 轮返工后）、T5、T6、T7（1 轮返工后）、T8、T9、T10、T11 均获 evaluator PASS；最终收口审查见任务板 T14。
+
+### 未验证边界与残余项
+
+- **真实有道智云 API 未实测**：需真实 AppKey/AppSecret 人工验收成功翻译、错误码 108/411 与重试/检查密钥、非 BMP（emoji/扩展 B）签名字符计数口径、频率与额度提示；`chars().count()` 按任务单采用 Unicode 标量，若服务端按 UTF-16 码元（Java 示例）需以真实 key 确认并调整。
+- **真实 Windows GUI 人工验收未执行**：suggest 入口呈现与点击/Enter、翻译 scope 加载与结果、Enter 复制隐藏、单击详情（6 种块/滚动/复制按钮/Enter 主操作/Esc 返回）、Alt/子 tab 切语种、动作面板顺序、设置页开关即时刷新、API 密钥配置引导、卸载原生确认框/「已卸载的内置插件」恢复视觉、Rust 中 IME 输入中文等。
+- **macOS 运行时未验证**：本轮仅交叉 `check`；macOS 不随附/不注册翻译插件，保持 4 包；真实 macOS CI 工作流未在本机执行（脚本已做语法/列格式核对）。
+- **真实 GitHub Actions 未运行**：`release.yml`/`macos-package.yml` 仅本地提取执行 Windows 两步与静态核对，未推 tag/Release。
+- 已知非阻塞遗留（backlog）：`ClipboardCaptured` 路径未清 `more_scopes`；详情页标题回退刷新不一致（`refresh_page_dynamic` 传空 scope_label）；详情页键盘滚动与 Ctrl+Enter 修饰键收紧；`open_url` 详情动作复用 `record_success(key=0)`；裸 exe 与安装版共用 profile 的陈旧墓碑 `disable` 边界；`remove_installed_package_artifacts_in` 对 data 清理错误静默；`validate-first-party-plugins.ps1` bare 列表断言重复；`plugin list` 脚本断言列偏移已修复。
+- **未做发布动作**：版本号仍为 `0.7.0`，未写 `docs/release-notes/v0.8.0.md`、未改 README 当前版本/下载资产、未更新 `THIRD_PARTY_NOTICES.md` 顶部版本文字、未 tag/push/发布；是否准备 v0.8.0 由用户决定。
+
 ## v0.7.0 正式发布收口（2026-12-26）
 
 ### 发布与工作流
