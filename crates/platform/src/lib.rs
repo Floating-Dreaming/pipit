@@ -74,7 +74,7 @@ pub use adapter::{
 
 /// Icon extraction and host secret protection.
 #[cfg(any(windows, target_os = "macos"))]
-pub use adapter::{dpapi, icons, load_or_extract_icon_raster};
+pub use adapter::{IconRaster, dpapi, icons, load_or_extract_icon_raster};
 
 /// Executable materialization and atomic file replacement.
 #[cfg(any(windows, target_os = "macos"))]
