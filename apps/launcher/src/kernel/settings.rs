@@ -67,7 +67,7 @@ pub(crate) fn hotkey_snapshot_for(
     }
 }
 
-pub(crate) fn build_settings_snapshot(
+pub(crate) fn build_settings_snapshot_for(
     state: &KernelState,
     host: &SettingsHostFacts,
 ) -> SettingsSnapshot {
