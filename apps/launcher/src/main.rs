@@ -9,6 +9,7 @@ mod commands;
 mod content_search;
 mod context_actions;
 mod demo_data;
+mod dynamic_query;
 mod file_index;
 pub use pipit_catalog::frecency;
 mod ime_log;
@@ -56,6 +57,11 @@ use commands::{
 use context_actions::{
     ActionPagePlan, CONTEXT_ACTION_STALE_MESSAGE, ContextActionChoice, ContextActionSnapshot,
     HostContextTarget,
+};
+use dynamic_query::{
+    DYNAMIC_QUERY_DEBOUNCE, DynamicQueryCache, DynamicQueryCacheKey, DynamicQueryDebounce,
+    DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, PendingDynamicQuery,
+    decide_dynamic_query,
 };
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
@@ -141,6 +147,9 @@ struct AppState {
     dynamic_plugin_items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
     dynamic_plugin_error: Option<String>,
     plugin_query_generation: u64,
+    dynamic_query_debounce: DynamicQueryDebounce,
+    dynamic_query_cache: DynamicQueryCache,
+    dynamic_query_timer: Option<Timer>,
     last_theme_key: String,
     idle_reap_timer: Option<Timer>,
     full_results_query: String,
@@ -247,6 +256,179 @@ fn accept_plugin_query_result(
     *cached_items = response.items;
     *cached_error = response.error;
     true
+}
+
+struct PluginQueryAcceptContext<'a> {
+    current_generation: u64,
+    request_id: u64,
+    owner_matches: bool,
+    current_resolved_scope_id: &'a str,
+    event_plugin_id: &'a str,
+    event_raw_scope_id: &'a str,
+    event_query: &'a str,
+    event_items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    event_error: Option<String>,
+}
+
+/// Accepts a `PluginQueryFinished` event and writes successful results that
+/// belong to the current dynamic snapshot into the session cache.
+fn accept_and_cache_plugin_query(
+    cache: &mut DynamicQueryCache,
+    cached_query: &mut String,
+    cached_items: &mut Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    cached_error: &mut Option<String>,
+    context: PluginQueryAcceptContext<'_>,
+    now: Instant,
+) -> bool {
+    let expected_scope_id = format!("{}:{}", context.event_plugin_id, context.event_raw_scope_id);
+    let matches_current = context.owner_matches
+        && context.current_resolved_scope_id == expected_scope_id
+        && cached_query == context.event_query;
+    let accepted = accept_plugin_query_result(
+        context.current_generation,
+        context.request_id,
+        cached_query,
+        cached_items,
+        cached_error,
+        PluginQueryResponse {
+            query: context.event_query.to_owned(),
+            items: context.event_items,
+            error: context.event_error,
+        },
+    );
+    if accepted && cached_error.is_none() && matches_current {
+        cache.insert(
+            DynamicQueryCacheKey::new(
+                context.event_plugin_id.to_owned(),
+                context.event_raw_scope_id.to_owned(),
+                context.event_query.to_owned(),
+            ),
+            cached_items.clone(),
+            now,
+        );
+    }
+    accepted
+}
+
+/// Disjoint mutable view of the dynamic query fields of `AppState`, so the
+/// cleanup paths can be shared and unit-tested without a Slint window.
+struct DynamicQueryFieldsMut<'a> {
+    owner: &'a mut Option<Arc<plugin_packages::InstalledPlugin>>,
+    resolved_scope_id: &'a mut String,
+    query: &'a mut String,
+    items: &'a mut Vec<pipit_protocol::rpc::DynamicPluginItem>,
+    error: &'a mut Option<String>,
+    generation: &'a mut u64,
+    debounce: &'a mut DynamicQueryDebounce,
+    cache: &'a mut DynamicQueryCache,
+    timer: &'a Option<Timer>,
+}
+
+fn dynamic_query_fields(state: &mut AppState) -> DynamicQueryFieldsMut<'_> {
+    DynamicQueryFieldsMut {
+        owner: &mut state.dynamic_plugin_owner,
+        resolved_scope_id: &mut state.dynamic_plugin_scope_id,
+        query: &mut state.dynamic_plugin_query,
+        items: &mut state.dynamic_plugin_items,
+        error: &mut state.dynamic_plugin_error,
+        generation: &mut state.plugin_query_generation,
+        debounce: &mut state.dynamic_query_debounce,
+        cache: &mut state.dynamic_query_cache,
+        timer: &state.dynamic_query_timer,
+    }
+}
+
+impl DynamicQueryFieldsMut<'_> {
+    fn stop_timer(&self) {
+        if let Some(timer) = self.timer {
+            timer.stop();
+        }
+    }
+
+    fn cancel_pending(&mut self) -> Option<PendingDynamicQuery> {
+        let pending = self.debounce.cancel();
+        if pending.is_some() {
+            self.stop_timer();
+        }
+        pending
+    }
+
+    /// Clears the current dynamic snapshot and invalidates in-flight results
+    /// while keeping the session cache (used when leaving a dynamic scope).
+    fn reset_snapshot(&mut self) {
+        self.debounce.cancel();
+        self.stop_timer();
+        *self.owner = None;
+        *self.generation = (*self.generation).wrapping_add(1);
+        self.resolved_scope_id.clear();
+        self.query.clear();
+        self.items.clear();
+        *self.error = None;
+    }
+
+    /// Clears the dynamic snapshot, pending debounce and session cache.
+    fn clear_session(&mut self) {
+        self.cache.clear();
+        self.reset_snapshot();
+    }
+}
+
+fn submit_dynamic_plugin_query(
+    state: &mut AppState,
+    plugin: &Arc<plugin_packages::InstalledPlugin>,
+    raw_scope_id: String,
+    query: String,
+) {
+    let request_id = state.plugin_service.query(
+        Arc::clone(plugin),
+        state.plugin_settings_cache.clone(),
+        raw_scope_id,
+        query,
+        20,
+    );
+    // Request ids are allocated monotonically by `plugin_service.query`, so
+    // assigning the new id invalidates every older in-flight response.
+    state.plugin_query_generation = request_id;
+}
+
+fn arm_dynamic_query_debounce(state: &mut AppState, owner: &Rc<RefCell<AppState>>) {
+    let Some(token) = state.dynamic_query_debounce.pending_token() else {
+        return;
+    };
+    let weak_state = Rc::downgrade(owner);
+    let timer = state.dynamic_query_timer.get_or_insert_with(Timer::default);
+    timer.start(TimerMode::SingleShot, DYNAMIC_QUERY_DEBOUNCE, move || {
+        if let Some(state) = weak_state.upgrade() {
+            let mut state_ref = state.borrow_mut();
+            fire_dynamic_query_debounce(&mut state_ref, token);
+        }
+    });
+}
+
+fn fire_dynamic_query_debounce(state: &mut AppState, token: u64) {
+    let Some(pending) = state.dynamic_query_debounce.pending().cloned() else {
+        return;
+    };
+    if state.dynamic_plugin_scope_id != pending.request.resolved_scope_id
+        || state.dynamic_plugin_query != pending.request.query
+    {
+        return;
+    }
+    let Some(request) = state
+        .dynamic_query_debounce
+        .take_if_current(token, &pending.request)
+    else {
+        return;
+    };
+    let Some(plugin) = state
+        .dynamic_plugin_owner
+        .as_ref()
+        .filter(|plugin| plugin.package.id == request.plugin_id)
+        .map(Arc::clone)
+    else {
+        return;
+    };
+    submit_dynamic_plugin_query(state, &plugin, request.raw_scope_id, request.query);
 }
 
 fn status_for_state(state: &AppState) -> String {
@@ -546,6 +728,9 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         dynamic_plugin_items: Vec::new(),
         dynamic_plugin_error: None,
         plugin_query_generation: 0,
+        dynamic_query_debounce: DynamicQueryDebounce::default(),
+        dynamic_query_cache: DynamicQueryCache::new(),
+        dynamic_query_timer: None,
         last_theme_key: String::new(),
         idle_reap_timer: None,
         full_results_query: initial_query_key,
@@ -1026,6 +1211,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
+            let state_owner = Rc::clone(state);
             let mut state = state.borrow_mut();
             invalidate_action_panel(Some(&view), &mut state);
             let pending_injection_at = state
@@ -1145,7 +1331,15 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let query_started = Instant::now();
             let show_home = text.trim().is_empty() && state.active_scope_id == "all";
             let (rows, current_results, primary_chips, sub_chips, active_label, scope_placeholder) =
-                compute_scoped_view(&mut state, &text, &resolved, show_home, false);
+                compute_scoped_view(
+                    &mut state,
+                    &text,
+                    &resolved,
+                    show_home,
+                    false,
+                    DynamicQueryMode::Debounced,
+                );
+            arm_dynamic_query_debounce(&mut state, &state_owner);
             let matched_rows = rows.iter().filter(|row| !row.is_header).count();
             // Always default selection to the first selectable item when query changes so Enter opens it directly.
             let selected_key = default_selection_for_rows(&rows, &state.source_hints);
@@ -1889,8 +2083,8 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         }
         UiEvent::PluginQueryFinished {
             request_id,
-            plugin_id: _,
-            scope_id: _,
+            plugin_id,
+            scope_id,
             query,
             items,
             error,
@@ -1902,22 +2096,34 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let mut state_ref = state.borrow_mut();
                 let AppState {
                     plugin_query_generation,
+                    dynamic_plugin_owner,
+                    dynamic_plugin_scope_id,
                     dynamic_plugin_query,
                     dynamic_plugin_items,
                     dynamic_plugin_error,
+                    dynamic_query_cache,
                     ..
                 } = &mut *state_ref;
-                accept_plugin_query_result(
-                    *plugin_query_generation,
-                    request_id,
+                let owner_matches = dynamic_plugin_owner
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.package.id == plugin_id);
+                accept_and_cache_plugin_query(
+                    dynamic_query_cache,
                     dynamic_plugin_query,
                     dynamic_plugin_items,
                     dynamic_plugin_error,
-                    PluginQueryResponse {
-                        query,
-                        items,
-                        error: error.clone(),
+                    PluginQueryAcceptContext {
+                        current_generation: *plugin_query_generation,
+                        request_id,
+                        owner_matches,
+                        current_resolved_scope_id: dynamic_plugin_scope_id.as_str(),
+                        event_plugin_id: &plugin_id,
+                        event_raw_scope_id: &scope_id,
+                        event_query: &query,
+                        event_items: items,
+                        event_error: error.clone(),
                     },
+                    Instant::now(),
                 )
             };
             if accepted {
@@ -1948,6 +2154,14 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             state_ref.content_cancel.store(true, Ordering::Relaxed);
             invalidate_action_panel(view.as_ref(), &mut state_ref);
             state_ref.plugin_service.reap_idle();
+            {
+                let mut fields = dynamic_query_fields(&mut state_ref);
+                if fields.cancel_pending().is_some() {
+                    // Hiding cancels the pending debounce; reset the snapshot so
+                    // the next show re-evaluates instead of staying empty.
+                    fields.reset_snapshot();
+                }
+            }
             let windows_page_open =
                 matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
             if session::should_clear_volatile_on_hide(windows_page_open)
@@ -1971,6 +2185,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state_ref.source_hints.clear();
                 state_ref.content_hit_count = 0;
                 state_ref.content_hits.clear();
+                dynamic_query_fields(&mut state_ref).clear_session();
             }
         }
         UiEvent::LauncherShown => {
@@ -1989,6 +2204,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     if had_tool {
                         state_ref.query.clear();
                     }
+                    dynamic_query_fields(&mut state_ref).clear_session();
                     had_tool
                 };
                 let active_page_kind = match &state_ref.active_page {
@@ -6440,12 +6656,7 @@ fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
     }
     state_ref.plugin_runtime.reload(&installed);
     state_ref.plugin_service.unload_all();
-    state_ref.dynamic_plugin_owner = None;
-    state_ref.plugin_query_generation = state_ref.plugin_query_generation.wrapping_add(1);
-    state_ref.dynamic_plugin_scope_id.clear();
-    state_ref.dynamic_plugin_query.clear();
-    state_ref.dynamic_plugin_items.clear();
-    state_ref.dynamic_plugin_error = None;
+    dynamic_query_fields(&mut state_ref).clear_session();
     state_ref.last_theme_key.clear();
     state_ref.installed_plugins = installed;
     state_ref.plugin_settings_cache = cache;
@@ -6662,6 +6873,7 @@ fn compute_scoped_view(
     resolved: &scopes::ResolvedQuery,
     show_home: bool,
     reuse_cached_base: bool,
+    dynamic_query_mode: DynamicQueryMode,
 ) -> (
     Vec<LauncherItem>,
     Vec<SearchResult>,
@@ -6687,6 +6899,12 @@ fn compute_scoped_view(
         state.content_hits.clear();
         state.visible_primary_scope_ids.clear();
         state.visible_sub_scope_ids.clear();
+        if !state.dynamic_plugin_scope_id.is_empty()
+            || state.dynamic_plugin_owner.is_some()
+            || state.dynamic_query_debounce.pending().is_some()
+        {
+            dynamic_query_fields(state).reset_snapshot();
+        }
         return (
             all_rows,
             all_results,
@@ -6807,21 +7025,57 @@ fn compute_scoped_view(
             Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
             _ => resolved.scope_id.clone(),
         };
-        let cache_miss = state.dynamic_plugin_scope_id != resolved.scope_id
-            || state.dynamic_plugin_query != resolved.effective_query;
-        if cache_miss {
-            state.dynamic_plugin_scope_id = resolved.scope_id.clone();
-            state.dynamic_plugin_query = resolved.effective_query.clone();
-            state.dynamic_plugin_items.clear();
-            state.dynamic_plugin_error = None;
-            let request_id = state.plugin_service.query(
-                Arc::clone(&plugin),
-                state.plugin_settings_cache.clone(),
-                raw_scope_id,
-                resolved.effective_query.clone(),
-                20,
-            );
-            state.plugin_query_generation = request_id;
+        let request = DynamicQueryRequest::new(
+            plugin.package.id.clone(),
+            resolved.scope_id.clone(),
+            raw_scope_id,
+            resolved.effective_query.clone(),
+        );
+        let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
+            && state.dynamic_plugin_query == request.query;
+        let pending_matches = state
+            .dynamic_query_debounce
+            .pending()
+            .is_some_and(|pending| pending.request == request);
+        let cached_items = if snapshot_matches {
+            None
+        } else {
+            state
+                .dynamic_query_cache
+                .get(&request.cache_key(), Instant::now())
+        };
+        let decision = decide_dynamic_query(
+            snapshot_matches,
+            dynamic_query_mode,
+            cached_items.is_some(),
+            pending_matches,
+        );
+        match decision {
+            DynamicQueryDecision::KeepCurrent => {}
+            DynamicQueryDecision::UseCache => {
+                dynamic_query_fields(state).cancel_pending();
+                state.dynamic_plugin_scope_id = request.resolved_scope_id;
+                state.dynamic_plugin_query = request.query;
+                state.dynamic_plugin_items = cached_items.unwrap_or_default();
+                state.dynamic_plugin_error = None;
+                state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+            }
+            DynamicQueryDecision::ScheduleDebounce => {
+                state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                state.dynamic_plugin_query = request.query.clone();
+                state.dynamic_plugin_items.clear();
+                state.dynamic_plugin_error = None;
+                state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+                state.dynamic_query_debounce.schedule(request);
+            }
+            DynamicQueryDecision::SubmitNow => {
+                dynamic_query_fields(state).cancel_pending();
+                state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                state.dynamic_plugin_query = request.query.clone();
+                state.dynamic_plugin_items.clear();
+                state.dynamic_plugin_error = None;
+                submit_dynamic_plugin_query(state, &plugin, request.raw_scope_id, request.query);
+            }
         }
         let icon = state.plugin_runtime.icon_for(&plugin.package.id);
         for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
@@ -6867,13 +7121,11 @@ fn compute_scoped_view(
                 telemetry_id: Some(plugin.package.id.clone()),
             });
         }
-    } else if !state.dynamic_plugin_scope_id.is_empty() {
-        state.dynamic_plugin_owner = None;
-        state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-        state.dynamic_plugin_scope_id.clear();
-        state.dynamic_plugin_query.clear();
-        state.dynamic_plugin_items.clear();
-        state.dynamic_plugin_error = None;
+    } else if !state.dynamic_plugin_scope_id.is_empty()
+        || state.dynamic_plugin_owner.is_some()
+        || state.dynamic_query_debounce.pending().is_some()
+    {
+        dynamic_query_fields(state).reset_snapshot();
     }
 
     // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
@@ -7420,7 +7672,14 @@ fn refresh_current_view_cached(
         };
         let show_home = query.trim().is_empty() && state.active_scope_id == "all";
         let (rows, results, primary_chips, sub_chips, active_label, scope_placeholder) =
-            compute_scoped_view(&mut state, &query, &resolved, show_home, reuse_cached_base);
+            compute_scoped_view(
+                &mut state,
+                &query,
+                &resolved,
+                show_home,
+                reuse_cached_base,
+                DynamicQueryMode::Immediate,
+            );
         let selected = if query.trim().is_empty() {
             default_selection_for_rows(&rows, &state.source_hints)
         } else {
@@ -8719,8 +8978,9 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, HotkeyRebindError, ScopeHotkeyEdit,
-        ScopeHotkeyEditError, accept_plugin_query_result, action_options_for,
+        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, DynamicQueryFieldsMut, HotkeyRebindError,
+        PluginQueryAcceptContext, ScopeHotkeyEdit, ScopeHotkeyEditError,
+        accept_and_cache_plugin_query, accept_plugin_query_result, action_options_for,
         action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
         format_plugin_list_entry, host_action_options_for, hotkey_snapshot_for,
         optional_uninstall_confirmation_message, paginated_action_options,
@@ -8734,6 +8994,10 @@ mod tests {
     use crate::commands::{Action, ClipboardEntry, SearchResult};
     use crate::context_actions::{
         ContextActionChoice, ContextActionSnapshot, HostContextKind, HostContextTarget,
+    };
+    use crate::dynamic_query::{
+        DYNAMIC_QUERY_CACHE_MAX_BYTES, DYNAMIC_QUERY_CACHE_TTL, DynamicQueryCache,
+        DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryRequest,
     };
     use crate::plugin_packages::{
         ContextActionPlatform, ContextActionTargetKind, PluginContextActionSpec, PluginPermissions,
@@ -8828,6 +9092,258 @@ mod tests {
             },
         ));
         assert_eq!(cached_items.len(), 1);
+    }
+
+    fn dynamic_item(id: &str, title: &str) -> pipit_protocol::rpc::DynamicPluginItem {
+        pipit_protocol::rpc::DynamicPluginItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            icon_kind: "text".into(),
+            action_kind: "copy_text".into(),
+            action_value: title.into(),
+            action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn plugin_query_finished_caches_success_and_rejects_stale_or_error_results() {
+        let now = std::time::Instant::now();
+        let mut cache = DynamicQueryCache::new();
+        let mut cached_query = "hello".to_owned();
+        let mut cached_items = Vec::new();
+        let mut cached_error = None;
+        let success_items = vec![dynamic_item("r1", "你好")];
+
+        let accepted = accept_and_cache_plugin_query(
+            &mut cache,
+            &mut cached_query,
+            &mut cached_items,
+            &mut cached_error,
+            PluginQueryAcceptContext {
+                current_generation: 5,
+                request_id: 5,
+                owner_matches: true,
+                current_resolved_scope_id: "com.pipit.translate:translate",
+                event_plugin_id: "com.pipit.translate",
+                event_raw_scope_id: "translate",
+                event_query: "hello",
+                event_items: success_items.clone(),
+                event_error: None,
+            },
+            now,
+        );
+        assert!(accepted);
+        assert_eq!(cached_items, success_items);
+        assert_eq!(cache.len(), 1);
+        let request = DynamicQueryRequest::new(
+            "com.pipit.translate",
+            "com.pipit.translate:translate",
+            "translate",
+            "hello",
+        );
+        assert_eq!(
+            cache.get(&request.cache_key(), now),
+            Some(success_items.clone())
+        );
+
+        // Error results are accepted into the UI state but never cached.
+        cached_query = "bad".to_owned();
+        let accepted = accept_and_cache_plugin_query(
+            &mut cache,
+            &mut cached_query,
+            &mut cached_items,
+            &mut cached_error,
+            PluginQueryAcceptContext {
+                current_generation: 5,
+                request_id: 5,
+                owner_matches: true,
+                current_resolved_scope_id: "com.pipit.translate:translate",
+                event_plugin_id: "com.pipit.translate",
+                event_raw_scope_id: "translate",
+                event_query: "bad",
+                event_items: Vec::new(),
+                event_error: Some("network failed".to_owned()),
+            },
+            now,
+        );
+        assert!(accepted);
+        assert_eq!(cached_error.as_deref(), Some("network failed"));
+        assert_eq!(cache.len(), 1);
+
+        // A generation bump on keyboard edit rejects the in-flight response.
+        cached_query = "stale".to_owned();
+        let accepted = accept_and_cache_plugin_query(
+            &mut cache,
+            &mut cached_query,
+            &mut cached_items,
+            &mut cached_error,
+            PluginQueryAcceptContext {
+                current_generation: 4_u64.wrapping_add(1),
+                request_id: 4,
+                owner_matches: true,
+                current_resolved_scope_id: "com.pipit.translate:translate",
+                event_plugin_id: "com.pipit.translate",
+                event_raw_scope_id: "translate",
+                event_query: "stale",
+                event_items: vec![dynamic_item("r2", "stale")],
+                event_error: None,
+            },
+            now,
+        );
+        assert!(!accepted);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cached_query, "stale");
+
+        // Accepted results for a snapshot that already moved on (scope/query or
+        // owner mismatch) are not cached either.
+        let mismatched: [(&str, bool, &str, &str); 3] = [
+            ("com.pipit.translate", true, "other:translate", "hello"),
+            (
+                "com.pipit.translate",
+                false,
+                "com.pipit.translate:translate",
+                "hello",
+            ),
+            (
+                "com.pipit.translate",
+                true,
+                "com.pipit.translate:translate",
+                "other",
+            ),
+        ];
+        for (index, (owner, owner_matches, resolved, current_query)) in
+            mismatched.into_iter().enumerate()
+        {
+            let generation = 10 + index as u64;
+            let mut query = current_query.to_owned();
+            let mut items = Vec::new();
+            let mut error = None;
+            let accepted = accept_and_cache_plugin_query(
+                &mut cache,
+                &mut query,
+                &mut items,
+                &mut error,
+                PluginQueryAcceptContext {
+                    current_generation: generation,
+                    request_id: generation,
+                    owner_matches,
+                    current_resolved_scope_id: resolved,
+                    event_plugin_id: owner,
+                    event_raw_scope_id: "translate",
+                    event_query: "hello",
+                    event_items: vec![dynamic_item("r3", "mismatch")],
+                    event_error: None,
+                },
+                now,
+            );
+            assert!(accepted);
+            assert_eq!(cache.len(), 1, "case {index} must not write the cache");
+        }
+    }
+
+    struct DynamicQueryFixture {
+        owner: Option<std::sync::Arc<crate::plugin_packages::InstalledPlugin>>,
+        resolved_scope_id: String,
+        query: String,
+        items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
+        error: Option<String>,
+        generation: u64,
+        debounce: DynamicQueryDebounce,
+        cache: DynamicQueryCache,
+        timer: Option<super::Timer>,
+    }
+
+    impl DynamicQueryFixture {
+        fn new() -> Self {
+            Self {
+                owner: None,
+                resolved_scope_id: "com.pipit.translate:translate".into(),
+                query: "你好".into(),
+                items: vec![dynamic_item("r1", "你好")],
+                error: None,
+                generation: 7,
+                debounce: DynamicQueryDebounce::default(),
+                cache: DynamicQueryCache::new(),
+                timer: None,
+            }
+        }
+
+        fn fields(&mut self) -> DynamicQueryFieldsMut<'_> {
+            DynamicQueryFieldsMut {
+                owner: &mut self.owner,
+                resolved_scope_id: &mut self.resolved_scope_id,
+                query: &mut self.query,
+                items: &mut self.items,
+                error: &mut self.error,
+                generation: &mut self.generation,
+                debounce: &mut self.debounce,
+                cache: &mut self.cache,
+                timer: &self.timer,
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_query_cleanup_cancels_pending_and_clears_cache_only_for_session_clear() {
+        let now = std::time::Instant::now();
+        let mut fixture = DynamicQueryFixture::new();
+        fixture.error = Some("old error".into());
+        let request = DynamicQueryRequest::new(
+            "com.pipit.translate",
+            "com.pipit.translate:translate",
+            "translate",
+            "你好",
+        );
+        let entry_key = DynamicQueryCacheKey::new("com.pipit.translate", "translate", "你好");
+        assert!(
+            fixture
+                .cache
+                .insert(entry_key.clone(), vec![dynamic_item("r1", "你好")], now,)
+        );
+        let token = fixture.debounce.schedule(request.clone());
+
+        // Hiding with preserve_session cancels pending and resets the snapshot
+        // but keeps the session cache for the next show.
+        {
+            let mut fields = fixture.fields();
+            assert!(fields.cancel_pending().is_some());
+            fields.reset_snapshot();
+        }
+        assert_eq!(fixture.debounce.pending_token(), None);
+        assert_eq!(fixture.debounce.take_if_current(token, &request), None);
+        assert!(fixture.owner.is_none());
+        assert!(fixture.resolved_scope_id.is_empty());
+        assert!(fixture.query.is_empty());
+        assert!(fixture.items.is_empty());
+        assert!(fixture.error.is_none());
+        assert_eq!(fixture.generation, 8);
+        assert_eq!(fixture.cache.len(), 1);
+        assert!(fixture.cache.get(&entry_key, now).is_some());
+
+        // Reload / hide without preserve_session / settings save clear the
+        // session cache as well as the snapshot and pending debounce.
+        fixture.query = "你好".into();
+        fixture.items = vec![dynamic_item("r1", "你好")];
+        fixture.debounce.schedule(request);
+        fixture.fields().clear_session();
+        assert!(fixture.debounce.pending().is_none());
+        assert!(fixture.cache.is_empty());
+        assert_eq!(fixture.generation, 9);
+        assert!(fixture.items.is_empty());
+        assert!(fixture.resolved_scope_id.is_empty());
+
+        // Sanity-check the cache constants remain within ADR-0049 bounds.
+        assert!((250..=300).contains(&super::DYNAMIC_QUERY_DEBOUNCE.as_millis()));
+        assert_eq!(
+            super::DYNAMIC_QUERY_DEBOUNCE,
+            std::time::Duration::from_millis(300)
+        );
+        assert_eq!(super::dynamic_query::DYNAMIC_QUERY_CACHE_MAX_ENTRIES, 8);
+        assert_eq!(DYNAMIC_QUERY_CACHE_MAX_BYTES, 256 * 1024);
+        assert_eq!(DYNAMIC_QUERY_CACHE_TTL, std::time::Duration::from_secs(60));
     }
 
     #[test]
