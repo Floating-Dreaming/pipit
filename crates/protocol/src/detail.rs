@@ -197,8 +197,11 @@ fn check_non_empty_single_line(field: &str, value: &str, max_bytes: usize) -> Re
     check_single_line(field, value, Some(max_bytes))
 }
 
-/// Validates one dynamic action spec (label, whitelisted kind, and bounded
-/// single-line action fields).
+/// Validates one dynamic action spec: a non-empty single-line `label`, a
+/// whitelisted `action_kind`, and bounded `action_value` / `action_argument`
+/// text fields. The text fields allow newlines and tabs so text payloads such
+/// as multi-paragraph translations can be copied verbatim, and reject other
+/// control characters and NUL.
 pub fn validate_dynamic_action_spec(spec: &DynamicActionSpec) -> Result<(), String> {
     if spec.label.trim().is_empty() {
         return Err("action label must not be empty".to_owned());
@@ -219,15 +222,15 @@ pub fn validate_dynamic_action_spec(spec: &DynamicActionSpec) -> Result<(), Stri
             spec.action_kind
         ));
     }
-    check_single_line(
+    check_text(
         "action value",
         &spec.action_value,
-        Some(MAX_DYNAMIC_ACTION_VALUE_BYTES),
+        MAX_DYNAMIC_ACTION_VALUE_BYTES,
     )?;
-    check_single_line(
+    check_text(
         "action argument",
         &spec.action_argument,
-        Some(MAX_DYNAMIC_ACTION_ARGUMENT_BYTES),
+        MAX_DYNAMIC_ACTION_ARGUMENT_BYTES,
     )?;
     Ok(())
 }
@@ -471,11 +474,43 @@ mod tests {
         };
         assert!(validate_dynamic_action_spec(&nul_value).is_err());
 
-        let multiline_value = DynamicActionSpec {
-            action_value: "a\nb".into(),
+        let carriage_return_value = DynamicActionSpec {
+            action_value: "a\rb".into(),
             ..sample_action("copy_text")
         };
-        assert!(validate_dynamic_action_spec(&multiline_value).is_err());
+        assert!(validate_dynamic_action_spec(&carriage_return_value).is_err());
+
+        let multiline_value = DynamicActionSpec {
+            action_value: "line1\nline2\tTab".into(),
+            ..sample_action("copy_text")
+        };
+        validate_dynamic_action_spec(&multiline_value)
+            .expect("action value allows newlines and tabs");
+
+        let multiline_argument = DynamicActionSpec {
+            action_argument: "line1\nline2\tTab".into(),
+            ..sample_action("copy_text")
+        };
+        validate_dynamic_action_spec(&multiline_argument)
+            .expect("action argument allows newlines and tabs");
+
+        let carriage_return_argument = DynamicActionSpec {
+            action_argument: "a\rb".into(),
+            ..sample_action("copy_text")
+        };
+        assert!(validate_dynamic_action_spec(&carriage_return_argument).is_err());
+
+        let nul_argument = DynamicActionSpec {
+            action_argument: "a\0b".into(),
+            ..sample_action("copy_text")
+        };
+        assert!(validate_dynamic_action_spec(&nul_argument).is_err());
+
+        let tab_label = DynamicActionSpec {
+            label: "bad\tlabel".into(),
+            ..sample_action("copy_text")
+        };
+        assert!(validate_dynamic_action_spec(&tab_label).is_err());
 
         let empty_label = DynamicActionSpec {
             label: "   ".into(),

@@ -837,14 +837,27 @@ impl WorkerResponse {
 
     /// Encodes this response with the given protocol version header. Version 4
     /// adds `secondary_actions` and `detail` to every `QueryResult` item and
-    /// validates all v4 bounds instead of truncating.
+    /// validates all v4 bounds instead of truncating. The encoded frame must fit
+    /// `MAX_RPC_FRAME_BYTES`; oversized responses are rejected rather than
+    /// truncated.
     pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, String> {
-        match version {
-            RPC_PROTOCOL_VERSION_V3 | RPC_PROTOCOL_VERSION_V4 => self.encode_with_version(version),
-            other => Err(format!(
-                "unsupported RPC protocol version {other} (expected {RPC_PROTOCOL_VERSION_V3} or {RPC_PROTOCOL_VERSION_V4})"
-            )),
+        let encoded = match version {
+            RPC_PROTOCOL_VERSION_V3 | RPC_PROTOCOL_VERSION_V4 => {
+                self.encode_with_version(version)?
+            }
+            other => {
+                return Err(format!(
+                    "unsupported RPC protocol version {other} (expected {RPC_PROTOCOL_VERSION_V3} or {RPC_PROTOCOL_VERSION_V4})"
+                ));
+            }
+        };
+        if encoded.len() > MAX_RPC_FRAME_BYTES {
+            return Err(format!(
+                "RPC frame is {} bytes, exceeding maximum {MAX_RPC_FRAME_BYTES} bytes (512 KiB)",
+                encoded.len()
+            ));
         }
+        Ok(encoded)
     }
 
     fn encode_with_version(&self, version: u16) -> Result<Vec<u8>, String> {
@@ -2101,5 +2114,63 @@ mod tests {
             items,
         };
         assert!(invalid.encode_for(4).is_err());
+    }
+
+    #[test]
+    fn v4_round_trips_multiline_action_text_and_rejects_oversized_frames() {
+        let mut detail_action = action_spec("copy_text");
+        detail_action.action_value = "第一段\n第二段\t译".into();
+        detail_action.action_argument = "arg line 1\narg line 2".into();
+        let mut secondary_action = action_spec("copy_text");
+        secondary_action.action_value = "secondary\nline".into();
+        let mut item = base_item();
+        item.secondary_actions = vec![secondary_action];
+        item.detail = Some(DynamicDetail {
+            title: "Translation".into(),
+            subtitle: String::new(),
+            blocks: vec![DetailBlock::Copyable {
+                label: "Copy".into(),
+                text: "第一段\n第二段\t译".into(),
+            }],
+            actions: vec![DynamicDetailAction {
+                spec: detail_action,
+                primary: true,
+            }],
+        });
+        let response = WorkerResponse::QueryResult {
+            generation: 7,
+            items: vec![item],
+        };
+        let encoded = response
+            .encode_for(4)
+            .expect("multiline action text encodes");
+        assert!(encoded.len() <= MAX_RPC_FRAME_BYTES);
+        let decoded = WorkerResponse::decode(&encoded).expect("multiline action text decodes");
+        assert_eq!(decoded, response);
+
+        // A valid v4 QueryResult whose encoded frame exceeds 512 KiB is rejected
+        // instead of being truncated.
+        let oversized = WorkerResponse::QueryResult {
+            generation: 1,
+            items: (0..9)
+                .map(|index| {
+                    let mut item = base_item();
+                    item.id = format!("item-{index}");
+                    item.action_value = "a".repeat(MAX_DYNAMIC_ACTION_VALUE_BYTES);
+                    item
+                })
+                .collect(),
+        };
+        let err = oversized
+            .encode_for(4)
+            .expect_err("oversized response frame must be rejected");
+        assert!(
+            err.contains("512 KiB") || err.contains("exceeding"),
+            "{err}"
+        );
+        assert!(err.contains(&MAX_RPC_FRAME_BYTES.to_string()), "{err}");
+
+        // `encode()` (the legacy v3 entry point) keeps its previous behavior.
+        assert!(!oversized.encode().is_empty());
     }
 }

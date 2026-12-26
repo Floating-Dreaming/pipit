@@ -1287,6 +1287,11 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                     }
                     query_timeout_ms = parsed;
                 }
+                "query_timeout_ms" => {
+                    return Err(format!(
+                        "第 {line_no} 行: `query_timeout_ms` 需要 `{MAGIC_HEADER_V5}` 清单头"
+                    ));
+                }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知插件字段 `{other}`"));
                 }
@@ -1584,6 +1589,11 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                         }
                     };
                 }
+                "required" => {
+                    return Err(format!(
+                        "第 {line_no} 行: `required` 需要 `{MAGIC_HEADER_V5}` 清单头"
+                    ));
+                }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知配置字段 `{other}`"));
                 }
@@ -1657,11 +1667,26 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                     }
                     sc.surfaces = parsed;
                 }
+                "surfaces" => {
+                    return Err(format!(
+                        "第 {line_no} 行: `surfaces` 需要 `{MAGIC_HEADER_V5}` 清单头"
+                    ));
+                }
                 "suggest_label" if manifest_version >= 5 => {
                     sc.suggest_label = Some(parse_suggest_label(line_no, val)?);
                 }
+                "suggest_label" => {
+                    return Err(format!(
+                        "第 {line_no} 行: `suggest_label` 需要 `{MAGIC_HEADER_V5}` 清单头"
+                    ));
+                }
                 "suggest_priority" if manifest_version >= 5 => {
                     sc.suggest_priority = Some(parse_suggest_priority(line_no, val)?);
+                }
+                "suggest_priority" => {
+                    return Err(format!(
+                        "第 {line_no} 行: `suggest_priority` 需要 `{MAGIC_HEADER_V5}` 清单头"
+                    ));
                 }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知作用域字段 `{other}`"));
@@ -3803,10 +3828,20 @@ targets = file, folder
             assert!(error.contains("query_timeout_ms"), "{error}");
             assert!(error.contains("1000-8000"), "{error}");
         }
-        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\nquery_timeout_ms = 2000\n";
-        let error = parse_package(old).expect_err("v4 rejects query_timeout_ms");
-        assert!(error.contains("未知插件字段"), "{error}");
-        assert!(error.contains("query_timeout_ms"), "{error}");
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let old = format!(
+                "{header}\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\nquery_timeout_ms = 2000\n"
+            );
+            let error = parse_package(&old).expect_err("v1-v4 reject query_timeout_ms");
+            assert!(error.contains("query_timeout_ms"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
     }
 
     #[test]
@@ -3851,10 +3886,20 @@ targets = file, folder
             assert!(error.contains("required"), "{error}");
         }
 
-        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\n[setting.key]\ntype = string\nrequired = true\n";
-        let error = parse_package(old).expect_err("v4 rejects required");
-        assert!(error.contains("未知配置字段"), "{error}");
-        assert!(error.contains("required"), "{error}");
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let old = format!(
+                "{header}\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\n[setting.key]\ntype = string\nrequired = true\n"
+            );
+            let error = parse_package(&old).expect_err("v1-v4 reject required");
+            assert!(error.contains("required"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
     }
 
     #[test]
@@ -3920,9 +3965,20 @@ value = hi
             assert!(error.contains("suggest"), "invalid {invalid:?}: {error}");
         }
 
-        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old-scope\nname = Old\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsurfaces = suggest\n";
-        let error = parse_package(old).expect_err("v4 rejects scope surfaces");
-        assert!(error.contains("未知作用域字段"), "{error}");
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let old = format!(
+                "{header}\n[plugin]\nid = com.example.old-scope\nname = Old\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsurfaces = suggest\n"
+            );
+            let error = parse_package(&old).expect_err("v1-v4 reject scope surfaces");
+            assert!(error.contains("surfaces"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
     }
 
     #[test]
@@ -3969,6 +4025,21 @@ value = hi
 
         let no_surfaces = manifest("suggest_label = 搜索 {query}");
         assert_v5_error(&no_surfaces, &["surfaces = suggest", "suggest_label"]);
+
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let old = format!(
+                "{header}\n[plugin]\nid = com.example.old-label\nname = Old\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsuggest_label = 搜索 {{query}}\n"
+            );
+            let error = parse_package(&old).expect_err("v1-v4 reject suggest_label");
+            assert!(error.contains("suggest_label"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
     }
 
     #[test]
@@ -4002,5 +4073,20 @@ value = hi
 
         let no_surfaces = manifest("suggest_priority = 80");
         assert_v5_error(&no_surfaces, &["surfaces = suggest", "suggest_priority"]);
+
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let old = format!(
+                "{header}\n[plugin]\nid = com.example.old-priority\nname = Old\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsuggest_priority = 80\n"
+            );
+            let error = parse_package(&old).expect_err("v1-v4 reject suggest_priority");
+            assert!(error.contains("suggest_priority"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
     }
 }
