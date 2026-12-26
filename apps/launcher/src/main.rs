@@ -62,7 +62,9 @@ use dynamic_query::{
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use kernel::actions::*;
+use kernel::clipboard::*;
 use kernel::navigation::*;
+use kernel::pages::*;
 use kernel::plugins::*;
 use kernel::query::*;
 use kernel::state::{
@@ -77,7 +79,7 @@ use pipit_platform_windows::{
 use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
 use pipit_ui::{
     LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
-    PageActionItem, PageDiffLineItem, PageRowItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
+    PageActionItem, PageDiffLineItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
     SettingsInstalledPluginItem, SettingsPluginItem, SettingsPluginSettingItem,
     SettingsPriorityItem, SettingsQuickLinkItem, SettingsRestorableBundledPlugin,
     SettingsScopeItem, SettingsSnapshot, SettingsSuggestionsState, SettingsThemeItem,
@@ -3331,25 +3333,6 @@ fn activate_row(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) 
     }
 }
 
-fn push_clipboard_entry(entries: &mut Vec<ClipboardEntry>, entry: ClipboardEntry) {
-    const MAX_ENTRIES: usize = 100;
-    const MAX_BYTES: usize = 512 * 1024;
-
-    entries.retain(|existing| existing.text != entry.text);
-    entries.insert(0, entry);
-    entries.truncate(MAX_ENTRIES);
-    let mut total_bytes = 0usize;
-    let mut keep = entries.len();
-    for (index, item) in entries.iter().enumerate() {
-        total_bytes = total_bytes.saturating_add(item.text.len());
-        if total_bytes > MAX_BYTES {
-            keep = index.max(1);
-            break;
-        }
-    }
-    entries.truncate(keep);
-}
-
 fn invalidate_action_panel(view: Option<&LauncherWindow>, state: &mut AppState) -> bool {
     let had_panel = clear_action_panel(state);
     if let Some(view) = view
@@ -3360,245 +3343,6 @@ fn invalidate_action_panel(view: Option<&LauncherWindow>, state: &mut AppState) 
     had_panel
 }
 
-fn page_action(
-    key: &str,
-    label: &str,
-    primary: bool,
-    danger: bool,
-    align_right: bool,
-) -> PageActionItem {
-    PageActionItem {
-        key: key.to_owned(),
-        label: label.to_owned(),
-        primary,
-        danger,
-        align_right,
-    }
-}
-
-fn json_page_actions() -> Vec<PageActionItem> {
-    vec![
-        page_action("format", "格式化", true, false, false),
-        page_action("minify", "压缩", false, false, false),
-        page_action("validate", "校验", false, false, false),
-        page_action("escape", "转义", false, false, false),
-        page_action("unescape", "去转义", false, false, false),
-        page_action("pick_file", "读取文件", false, false, true),
-        page_action("clear", "清空", false, false, true),
-        page_action("copy", "复制结果", false, false, true),
-    ]
-}
-
-fn diff_page_actions() -> Vec<PageActionItem> {
-    vec![
-        page_action("compare", "对比", true, false, false),
-        page_action("pick_left", "读取原文", false, false, true),
-        page_action("pick_right", "读取对比", false, false, true),
-        page_action("clear", "清空", false, false, true),
-        page_action("copy", "复制 Patch", false, false, true),
-    ]
-}
-
-fn clipboard_page_actions() -> Vec<PageActionItem> {
-    vec![
-        page_action("unpin_all", "取消全部固定", false, false, true),
-        page_action("clear", "清空历史", false, true, true),
-    ]
-}
-
-fn windows_page_actions() -> Vec<PageActionItem> {
-    #[cfg(target_os = "macos")]
-    if !pipit_platform_windows::window_access() {
-        return vec![page_action(
-            "accessibility",
-            "打开辅助功能设置",
-            true,
-            false,
-            true,
-        )];
-    }
-    vec![
-        page_action("maximize", "最大化", true, false, false),
-        page_action("minimize", "最小化", false, false, false),
-        page_action("restore", "恢复", false, false, false),
-        page_action("left", "左半屏", false, false, false),
-        page_action("right", "右半屏", false, false, false),
-        page_action("top_left", "左上", false, false, false),
-        page_action("top_right", "右上", false, false, false),
-        page_action("center", "居中", false, false, true),
-    ]
-}
-
-fn json_page(input: String, output: String, status: String, output_is_error: bool) -> LauncherPage {
-    LauncherPage {
-        kind: "json".to_owned(),
-        title: "JSON 工具".to_owned(),
-        subtitle: "本地处理 · 不上传内容 · 校验、格式化、压缩、转义与去转义".to_owned(),
-        input_a: input,
-        output,
-        placeholder_a: "在此粘贴 JSON，或点击「读取文件」载入 UTF-8 文本…".to_owned(),
-        status,
-        note: "Ctrl+Enter 格式化".to_owned(),
-        primary_key: "format".to_owned(),
-        output_is_error,
-        actions: json_page_actions(),
-        ..LauncherPage::default()
-    }
-}
-
-struct DiffViewData {
-    lines: Vec<PageDiffLineItem>,
-    added: usize,
-    removed: usize,
-}
-
-fn diff_page(
-    input_a: String,
-    input_b: String,
-    output: String,
-    status: String,
-    output_is_error: bool,
-    diff: DiffViewData,
-) -> LauncherPage {
-    LauncherPage {
-        kind: "diff".to_owned(),
-        title: "文本 / 文件 Diff".to_owned(),
-        subtitle: "git diff 统一差异视图 · 双栏行号 · 复制输出标准 patch".to_owned(),
-        input_a,
-        input_b,
-        output,
-        placeholder_a: "粘贴原始文本，或点击「读取原文」选择文件…".to_owned(),
-        placeholder_b: "粘贴对比文本，或点击「读取对比」选择文件…".to_owned(),
-        status,
-        note: "Ctrl+Enter 对比".to_owned(),
-        primary_key: "compare".to_owned(),
-        output_is_error,
-        actions: diff_page_actions(),
-        diff_lines: diff.lines,
-        diff_added: diff.added,
-        diff_removed: diff.removed,
-        ..LauncherPage::default()
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
-}
-
-fn clipboard_preview(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        "（空白文本）".to_owned()
-    } else {
-        truncate_chars(&collapsed, 110)
-    }
-}
-
-fn clipboard_text_stats(text: &str) -> (usize, usize) {
-    (text.chars().count(), text.lines().count().max(1))
-}
-
-fn clipboard_page_model(
-    state: &AppState,
-    filter: &str,
-    selected: Option<u64>,
-    status: Option<&str>,
-) -> (LauncherPage, Option<u64>) {
-    let terms = filter
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>();
-    let pinned_state = match &state.backend {
-        SearchBackend::Commands(catalog) => Some(catalog),
-        SearchBackend::Demo(_) => None,
-    };
-    let mut matching = state
-        .clipboard_entries
-        .iter()
-        .filter(|entry| {
-            let text = entry.text.to_lowercase();
-            terms.iter().all(|term| text.contains(term))
-        })
-        .map(|entry| {
-            (
-                entry,
-                pinned_state.is_some_and(|catalog| catalog.is_clipboard_pinned(entry.sequence)),
-            )
-        })
-        .collect::<Vec<_>>();
-    matching.sort_by_key(|(entry, pinned)| (!*pinned, std::cmp::Reverse(entry.sequence)));
-
-    let effective_selected = selected
-        .filter(|sequence| {
-            matching
-                .iter()
-                .any(|(entry, _)| entry.sequence == *sequence)
-        })
-        .or_else(|| matching.first().map(|(entry, _)| entry.sequence));
-    let selected_row = effective_selected
-        .and_then(|sequence| {
-            matching
-                .iter()
-                .position(|(entry, _)| entry.sequence == sequence)
-        })
-        .map_or(-1, |index| index as i32);
-    let rows = matching
-        .iter()
-        .map(|(entry, pinned)| {
-            let (chars, lines) = clipboard_text_stats(&entry.text);
-            let subtitle = if *pinned {
-                format!("固定 · {chars} 字符 · {lines} 行")
-            } else {
-                format!("{chars} 字符 · {lines} 行")
-            };
-            PageRowItem {
-                id: entry.sequence,
-                title: clipboard_preview(&entry.text),
-                subtitle,
-                icon_kind: "clipboard".to_owned(),
-                icon_text: "剪".to_owned(),
-                accent: 4,
-                selected: effective_selected == Some(entry.sequence),
-                pinned: *pinned,
-                icon: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    let default_status = if state.clipboard_entries.is_empty() {
-        "暂无记录 · 在任意应用复制文本后会自动出现".to_owned()
-    } else if filter.trim().is_empty() {
-        format!("共 {} 条 · Enter 复制 · 右键固定或取消固定", rows.len())
-    } else {
-        format!("筛选到 {} 条", rows.len())
-    };
-    let page = LauncherPage {
-        kind: "clipboard".to_owned(),
-        title: "剪贴板历史".to_owned(),
-        subtitle: format!(
-            "内置剪贴板插件 · {} 条文本记录",
-            state.clipboard_entries.len()
-        ),
-        filter: filter.to_owned(),
-        placeholder_filter: "筛选剪贴板内容…".to_owned(),
-        status: status
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or(default_status),
-        note: "Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".to_owned(),
-        actions: clipboard_page_actions(),
-        rows,
-        selected_row,
-        ..LauncherPage::default()
-    };
-    (page, effective_selected)
-}
-
 fn window_row_id(hwnd: isize) -> u64 {
     hwnd as usize as u64
 }
@@ -3607,99 +3351,43 @@ fn hwnd_from_row_id(id: u64) -> isize {
     id as usize as isize
 }
 
+fn windows_window_access() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        pipit_platform_windows::window_access()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 fn windows_page_model(
     state: &AppState,
     filter: &str,
     selected: Option<u64>,
     status: Option<&str>,
 ) -> (LauncherPage, Option<u64>) {
-    let terms = filter
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>();
     let windows = match &state.backend {
         SearchBackend::Commands(catalog) => catalog.window_entries(),
         SearchBackend::Demo(_) => &[],
     };
-    let matching = windows
+    let rows = windows
         .iter()
-        .filter(|window| {
-            let title = window.title.to_lowercase();
-            let process = window.process_name.to_lowercase();
-            terms
-                .iter()
-                .all(|term| title.contains(term) || process.contains(term))
+        .map(|window| kernel::pages::WindowRowView {
+            id: window_row_id(window.hwnd),
+            title: &window.title,
+            process_name: &window.process_name,
         })
         .collect::<Vec<_>>();
-    let effective_selected = selected
-        .filter(|id| {
-            matching
-                .iter()
-                .any(|window| window_row_id(window.hwnd) == *id)
-        })
-        .or_else(|| matching.first().map(|window| window_row_id(window.hwnd)));
-    let selected_row = effective_selected
-        .and_then(|id| {
-            matching
-                .iter()
-                .position(|window| window_row_id(window.hwnd) == id)
-        })
-        .map_or(-1, |index| index as i32);
-    let rows = matching
-        .iter()
-        .map(|window| {
-            let title = if window.title.trim().is_empty() {
-                "未命名窗口".to_owned()
-            } else {
-                truncate_chars(window.title.trim(), 90)
-            };
-            PageRowItem {
-                id: window_row_id(window.hwnd),
-                title,
-                subtitle: window.process_name.clone(),
-                icon_kind: "window".to_owned(),
-                icon_text: "窗".to_owned(),
-                accent: 5,
-                selected: effective_selected == Some(window_row_id(window.hwnd)),
-                pinned: false,
-                icon: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    let default_status = if rows.is_empty() {
-        "未检测到可管理窗口 · 打开应用后会自动刷新".to_owned()
-    } else if filter.trim().is_empty() {
-        format!("{} 个窗口 · Enter 切换 · 右键最大化", rows.len())
-    } else {
-        format!("筛选到 {} 个窗口", rows.len())
-    };
-    #[cfg(target_os = "macos")]
-    let default_status = if pipit_platform_windows::window_access() {
-        default_status
-    } else {
-        "当前可切换应用。分屏需在辅助功能中允许 Pipit，授权后重新打开此页。".into()
-    };
-    let page = LauncherPage {
-        kind: "windows".to_owned(),
-        title: "窗口管理".to_owned(),
-        subtitle: format!(
-            "首方内置原生插件 builtin.windows · {} 个可管理窗口",
-            windows.len()
-        ),
-        filter: filter.to_owned(),
-        placeholder_filter: "筛选窗口标题或进程名…".to_owned(),
-        status: status
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or(default_status),
-        note: "Enter 切换 · 右键最大化 · ↑↓ 选择".to_owned(),
-        primary_key: "maximize".to_owned(),
-        actions: windows_page_actions(),
-        rows,
-        selected_row,
-        ..LauncherPage::default()
-    };
-    (page, effective_selected)
+    kernel::pages::windows_page_model_for_rows(
+        &rows,
+        windows.len(),
+        filter,
+        selected,
+        status,
+        windows_window_access(),
+    )
 }
 
 fn close_active_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
