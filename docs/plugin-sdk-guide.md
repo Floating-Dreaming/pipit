@@ -66,6 +66,7 @@ impl PipitPlugin for MyPlugin {
             icon_kind: "code".into(),
             action_kind: "copy_text".into(),
             action_value: format!("Hello, {}", req.query),
+            action_argument: String::new(),
             secondary_actions: Vec::new(),
             detail: None,
         }]
@@ -121,11 +122,10 @@ default_enabled = true
 
 ## 完整示例
 
-- 声明式 v3 综合示例：[dev-workbench.pipitpkg](file:///d:/code/pipit/plugins/examples/dev-workbench.pipitpkg)
-- WASM 插件模板：[plugins/examples/wasm-hello/](file:///d:/code/pipit/plugins/examples/wasm-hello/)
-- 规范文档：[plugin-package-spec.md](file:///d:/code/pipit/docs/plugin-package-spec.md)
-- WIT 接口定义：[pipit-plugin.wit](file:///d:/code/pipit/wit/pipit-plugin.wit)
-- WIT 定义：[pipit-plugin.wit](file:///d:/code/pipit/wit/pipit-plugin.wit)
+- 声明式 v3 综合示例：[dev-workbench.pipitpkg](../plugins/examples/dev-workbench.pipitpkg)
+- WASM 插件模板：[plugins/examples/wasm-hello/](../plugins/examples/wasm-hello/)
+- 规范文档：[plugin-package-spec.md](plugin-package-spec.md)
+- WIT 契约定义：[pipit-plugin.wit](../wit/pipit-plugin.wit)（当前构建不直接消费）
 
 ## 原生 Rust worker 与协议 v3 补充
 

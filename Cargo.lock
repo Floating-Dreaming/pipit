@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "pipit-plugin-ide-projects"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "pipit-plugin-sdk",
  "rusqlite",

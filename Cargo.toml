@@ -22,7 +22,6 @@ members = [
     "sdk/rust",
     "workers/plugin-host",
 ]
-default-members = ["apps/launcher"]
 
 [workspace.package]
 version = "0.8.0"

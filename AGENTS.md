@@ -1,10 +1,23 @@
 # Repository Instructions
 
-Project: Pipit. Product, package, CLI, and executable identifiers use `pipit`.
+Project: Pipit (v0.8.x). Product, package, CLI, and executable identifiers use `pipit`.
 
 ## Scope
 
-These instructions apply to the entire repository.
+These instructions apply to the entire repository. Code comments, docs, and UI copy mix English and Simplified Chinese; match the surrounding language when editing.
+
+## Current State
+
+- Pipit is a local-first desktop keyboard launcher written in Rust with a Slint UI. Windows 11 x64 is the first-class target; macOS Apple Silicon is experimental (ad hoc signed, not notarized). No Node, Chromium, WebView, or JavaScript runtime.
+- `apps/launcher` builds the main `pipit` executable: search backend, settings, CLI (`pipit plugin init/pack/validate/install/list/smoke/uninstall`), plugin wiring, and UI integration. `crates/ui` holds the Slint views.
+- Plugins always run out of process and are never loaded into the main process:
+  - `wasm`: `wasm32-unknown-unknown` modules run by `workers/plugin-host` (`pipit-plugin-host`, wasmi 2.0.6). The guest ABI is a raw binary ABI (v3/v4, ABI version probed via optional `pipit_abi_version()` export), not the Component Model. `wit/pipit-plugin.wit` is contract documentation only and is not consumed by the build. The host enforces the capability sandbox and fuel/memory/time limits.
+  - `native`: trusted Rust workers built with `sdk/rust` (`serve_native`), supervised as separate executables over versioned binary RPC (v3/v4). Permissions are host-mediated, not a security sandbox.
+  - `declarative` / theme plugins: manifest-only, no code.
+- Manifests use `PIPIT-PLUGIN-V5` (with V1–V4 still accepted). Manifest V5 pairs with RPC v4, SDK v4, and WASM ABI v4; keep documented backward compatibility for older packages and workers.
+- First-party plugins under `plugins/first-party/*` are bundled `.pipitpkg` packages built with the same manifest/SDK contracts as external plugins. Windows bundles five (four Required: `agent-sessions`, `developer-tools`, `ide-projects`, `system-tools`; one Optional: `translate`); macOS bundles four (no `translate`). `scripts/validate-first-party-plugins.ps1` / `.sh` verify pack/validate/install/query/uninstall in isolation.
+- Only part of the originally planned crate split exists: `catalog`, `protocol`, `capability-broker`, `plugin-supervisor`, `platform*`, `processes`, `system-settings`, `devtools-core`, and `ui` are separate crates; there are no `kernel`, `storage`, `plugins/builtin/*`, or `workers/builtin-*` crates, and their responsibilities currently live mainly in `apps/launcher`.
+- `docs/m0-work-plan.md` is historical; M0 is complete. Current state and verification records are in `docs/status.md` and `docs/decisions.md` (ADRs).
 
 ## Read First
 
@@ -15,62 +28,61 @@ Before making architectural or implementation decisions, read:
 3. `docs/architecture-and-mvp.md`
 4. `docs/implementation-guide.md`
 5. `docs/decisions.md`
-6. `docs/m0-work-plan.md`
-7. `docs/status.md`
+6. `docs/status.md`
+7. `docs/plugin-sdk-guide.md` and `docs/plugin-package-spec.md` for plugin work
 
 The design documents are the source of truth. If implementation reveals a conflict or an unverified assumption, update the relevant document and `docs/decisions.md` rather than silently diverging.
 
-## Current Assignment
+## Workspace Layout
 
-Start with `M0-01` in `docs/m0-work-plan.md`. Do not jump ahead to file indexing, macOS, marketplace, sync, AI, or legacy plugin compatibility before M0 exit gates pass.
-
-The repository is intentionally documentation-only at handoff. The first implementation task is creating the minimal Cargo workspace and vertical slice.
+- `apps/launcher` (`pipit`): launcher executable, search orchestration, settings (`settings.rs`), CLI, benchmark harness (`benchmark.rs`).
+- `crates/ui` (`pipit-ui`): Slint views and rendering adapters; depends on `pipit-protocol` and `pipit-platform` view types.
+- `crates/protocol` (`pipit-protocol`): UI-agnostic, platform-independent contracts: plugin manifests, descriptors, binary RPC frames, dynamic detail/action types, hotkeys, view types.
+- `crates/catalog` (`pipit-catalog`): pinyin/search text normalization and frecency ranking.
+- `crates/capability-broker` (`pipit-capability-broker`): permission checks and host-mediated capabilities (network allowlist + SSRF blocking, secrets, filesystem reads, process spawn, window/process/system actions, notifications).
+- `crates/plugin-supervisor` (`pipit-plugin-supervisor`): out-of-process worker lifecycle, bounded per-plugin lanes, timeouts, idle exit, circuit breakers, graceful termination.
+- `crates/platform`, `crates/platform-api`, `crates/platform-windows`, `crates/platform-macos`: target-selected host services and OS adapters (hotkeys, clipboard, window activation, apps, icons, autostart, HTTP, DPAPI/Keychain). Keep platform-specific code in the platform crates.
+- `crates/processes`, `crates/system-settings`, `crates/devtools-core`: process enumeration/termination, injected system-settings plugin data, shared developer-tool evaluators.
+- `workers/plugin-host` (`pipit-plugin-host`): wasmi host running one activated WASM plugin instance per process.
+- `sdk/rust` (`pipit-plugin-sdk`): plugin author SDK (zero host/runtime internals; do not leak wasmi, protocol internals, or supervisor types). Modules: root (`PipitPlugin`, `QueryItem` with 9 fields, `export_plugin!`), `detail` (dynamic detail/action types and validation), `context` (fixed JSON context-action contract), `native` (`serve_native`), `host` (capability calls).
+- `plugins/first-party/*`: bundled native first-party plugin workers (`agent-sessions`, `developer-tools`, `ide-projects`, `system-tools`, `translate`). `plugins/examples/` holds declarative `.pipitpkg` examples and the `wasm-hello` WASM example.
 
 ## Non-Negotiable Constraints
 
-- Use Rust for the core, UI, workers, and plugin SDK.
-- The UI uses Slint as the primary candidate. Confirm license suitability, Chinese IME behavior, hidden memory, and first-frame latency during M0. Record the go/no-go result.
+- Use Rust for core, UI, workers, and plugin SDK; the UI uses Slint. No Node, Chromium, WebView, JavaScript runtime, Electron/DOM compatibility, or uTools/Raycast compatibility.
 - Keep third-party code out of the main process. The UI thread must never synchronously call a plugin.
-- A normal keystroke must not start a third-party worker. Global search reads host-owned hot catalog data and trusted native evaluators only.
-- Third-party dynamic providers use `suggest` and/or `scoped`. They do not participate in global `inline` search.
-- Logical built-in plugins and third-party plugins share the same registration model. Built-ins may be statically linked or use native workers when trust and latency justify it.
-- Plugins use the Rust SDK and run out of process, either as WASM Component Model workers with an enforced capability sandbox or as user-trusted native workers with host-mediated capability checks. Never load plugin code into the main process.
-- No Node, Chromium, WebView, JavaScript runtime, Electron compatibility, DOM plugins, or uTools/Raycast compatibility in v0.1.
-- v0.1 targets Windows 11 x64 first. Keep the core platform-independent so macOS can be added later.
+- A normal keystroke must not start a third-party worker. Global search reads host-owned catalog data and trusted native evaluators only. Dynamic providers are async, cancellable, bounded, and use `suggest`/`scoped`; they do not participate in global `inline` search.
+- Plugins use the Rust SDK and run out of process: WASM with an enforced capability sandbox, or user-trusted native workers with host-mediated capability checks. Never load plugin code into the main process.
 - Local-first: no account, cloud sync, marketplace backend, telemetry upload, or remote dependency for core use.
-- Clipboard history is opt-in, ignores sensitive clipboard formats, and never enters logs.
-- HTML-like arbitrary plugin UI is prohibited. Plugins use the host's declarative views and capability broker.
+- Clipboard history is opt-in, ignores sensitive clipboard formats, and never enters logs; encrypted persistence is opt-in only.
+- HTML-like arbitrary plugin UI is prohibited. Plugins use declarative metadata/views, typed dynamic detail blocks, and the capability broker.
+- Windows 11 x64 comes first; keep core crates platform-independent and gate OS-specific code to the platform crates or tightly scoped `#[cfg(...)]` modules.
 
 ## Engineering Rules
 
 - The hot path is synchronous only inside the main process and trusted native code. Every external provider is asynchronous, cancellable, and bounded.
-- Use generation-based cancellation for queries. Never allow stale plugin results to overwrite a newer query.
+- Use generation/request-ID cancellation for queries. Never allow stale plugin results to overwrite a newer query.
 - No unbounded queue, cache, result list, worker count, catalog contribution, log, or plugin storage.
-- The kernel must remain UI-framework agnostic. Slint types do not appear in `kernel`, `catalog`, `protocol`, `storage`, or provider APIs.
-- Prefer explicit versioned data structures over generic dynamic maps for cross-process contracts.
-- Keep platform-specific code under the Windows platform crate or tightly scoped `#[cfg(windows)]` modules.
-- Do not add a dependency for convenience without checking binary size, memory behavior, license, and whether it pulls in a runtime or event loop.
-- Do not add an async runtime to the main hot path unless profiling demonstrates a need. A small fixed scheduler and channels are preferred.
+- Core crates (`catalog`, `protocol`, `platform-api`, `capability-broker`, `plugin-supervisor`) stay UI-framework agnostic; Slint types do not appear outside `crates/ui` and `apps/launcher`.
+- Prefer explicit versioned data structures over generic dynamic maps for cross-process contracts; when adding fields, follow the manifest/RPC/SDK/ABI compatibility rules in `docs/plugin-package-spec.md`.
+- Do not add a dependency for convenience without checking binary size, memory behavior, license, and whether it pulls in a runtime or event loop. Update `THIRD_PARTY_NOTICES.md` and `LICENSES/` when adding a third-party dependency.
+- Do not add an async runtime to the main hot path unless profiling demonstrates a need; small fixed threads, channels, and bounded queues are preferred.
 - No background polling when an OS event source exists. Clipboard, app changes, and hotkeys are event-driven.
-- Every performance-sensitive change must update or run the benchmark harness when the harness exists.
+- Every performance-sensitive change must update or run the benchmark harness (`apps/launcher/src/benchmark.rs`) and record results under `docs/benchmarks/`.
 - Add tests for behavior and invariants, not only snapshots.
-- Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and relevant tests before marking a work item complete.
+- Keep changes focused on the active work item. Mention unrelated defects instead of fixing them silently.
 
-## Architecture Boundaries
+## Build and Gates (Windows)
 
-- `crates/ui`: Slint views and rendering adapters. It may depend on `kernel` public view models, but `kernel` never depends on Slint.
-- `crates/kernel`: query sessions, scopes, ranking orchestration, action dispatch, view stack, result merging. No OS UI APIs and no third-party execution.
-- `crates/catalog`: hot catalog, aliases, pinyin fields, frecency, pinning.
-- `crates/protocol`: manifest, descriptors, Frame/Event, binary RPC, WIT-facing types and compatibility rules.
-- `crates/storage`: SQLite migrations, namespaces, blob storage, quotas.
-- `crates/platform-windows`: hotkey, window activation, app enumeration, clipboard event source, system actions.
-- `crates/plugin-supervisor`: installation validation, Worker processes, health, circuit breakers, graceful termination.
-- `crates/capability-broker`: permission checks and host-mediated network, secrets, opening resources, notifications.
-- `workers/plugin-host`: Wasmtime host for exactly one activated third-party plugin instance in v0.1.
-- `plugins/first-party/*`: separately packaged Rust workers exercising the same manifest, scope, action, capability and packaging contracts as external plugins. Native workers are supervised as separate executables and are trusted code, never loaded in-process.
-- `workers/builtin-*`: trusted native background/query Workers for built-ins such as clipboard.
-- `plugins/builtin/*`: first-party providers, actions, and declarative views using the same logical contracts.
-- `sdk/rust`: plugin author SDK. Do not leak Wasmtime or host-internal types into the SDK.
+Prerequisites (see `README.md`, "从源码构建 → Windows"): Rust 1.100.1 with the `x86_64-pc-windows-gnu` target (`rustup override set 1.100.1-x86_64-pc-windows-gnu`) and MinGW-w64 `dlltool.exe` / `windres.exe` on `PATH`. `.cargo/config.toml` selects `rust-lld` as the linker.
+
+Run before marking work complete:
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace --locked`
+
+The root workspace has no `default-members`, so bare `cargo test` / `cargo build` cover every member (launcher, crates, first-party plugins, SDK, plugin-host). Use `-p <package>` for a single target, e.g. `cargo build --release -p pipit -p pipit-plugin-host`. For bundled plugin changes, also run `scripts/validate-first-party-plugins.ps1` (Windows) or `.sh` (macOS).
 
 ## Performance and Safety Gates
 
@@ -80,14 +92,12 @@ The repository is intentionally documentation-only at handoff. The first impleme
 - Keystroke to next-frame hot result: P95 `<= 16 ms`.
 - Hot-catalog matching for 20,000 entries: P95 `<= 4 ms` on the benchmark machine.
 - Idle CPU: `< 0.1%` average over 10 minutes with no polling.
-- Third-party WASM Worker idle exit: 30 seconds by default.
-- Default plugin limits are in `docs/architecture-and-mvp.md`; changes require documented evidence.
+- Third-party WASM worker idle exit: 30 seconds by default.
+- Default plugin limits are in `docs/architecture-and-mvp.md` and `docs/plugin-package-spec.md`; changes require documented evidence.
 - A hostile test plugin that loops, allocates, crashes, floods messages, or hangs on network must not block the main search loop.
 
 ## Working Method
 
-- Update `docs/status.md` when a milestone or work item changes state.
-- Keep changes focused on the active work item. Mention unrelated defects instead of fixing them silently.
-- Record benchmark commands, machine details, and raw measurements under `docs/benchmarks/` once the harness exists.
+- Update `docs/status.md` when a milestone or work item changes state; record decisions as ADRs in `docs/decisions.md`.
+- Record benchmark commands, machine details, and raw measurements under `docs/benchmarks/`.
 - Do not copy code, assets, branding, or proprietary plugin implementations from uTools or Raycast.
-
