@@ -9,8 +9,9 @@ use std::io::{self, BufReader, BufWriter};
 
 use pipit_protocol::rpc::{
     DynamicActionOutcome, DynamicPluginItem, HostCapabilityCall, HostCapabilityResult,
-    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, RPC_PROTOCOL_VERSION_V3, RPC_PROTOCOL_VERSION_V4,
-    SystemActionKind, WindowControlAction, WorkerRequest, WorkerResponse, read_frame, write_frame,
+    MAX_INIT_FRAME_BYTES, MAX_LIST_ITEMS, MAX_RPC_FRAME_BYTES, RPC_PROTOCOL_VERSION_V3,
+    RPC_PROTOCOL_VERSION_V4, SystemActionKind, WindowControlAction, WorkerRequest, WorkerResponse,
+    read_frame, write_frame,
 };
 use wasmi::{
     Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -748,7 +749,12 @@ fn decode_v4_guest_query_items(
 
 fn decode_v3_guest_query_items(raw: &[u8]) -> Result<Vec<DynamicPluginItem>, String> {
     let mut r = WireReader::new(raw);
-    let count = usize::from(r.u16()?).min(128);
+    let count = usize::from(r.u16()?);
+    if count > MAX_LIST_ITEMS {
+        return Err(format!(
+            "QueryResult items {count} exceeds {MAX_LIST_ITEMS}"
+        ));
+    }
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         items.push(DynamicPluginItem {
@@ -819,22 +825,11 @@ mod tests {
         DetailBlock, DynamicActionSpec, DynamicDetail, DynamicDetailAction, NoticeTone,
     };
 
-    /// Shared fixed ABI v4 / RPC v4 `QueryResult` item-section fixture. The
-    /// same byte sequence is asserted in the SDK unit tests.
-    const V4_GUEST_FIXTURE: &[u8] = &[
-        0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x69, 0x31, 0x01, 0x00, 0x00, 0x00, 0x54, 0x01, 0x00,
-        0x00, 0x00, 0x53, 0x04, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x64, 0x65, 0x09, 0x00, 0x00, 0x00,
-        0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74, 0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x76, 0x00,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x06, 0x00, 0x00, 0x00, 0x6e,
-        0x6f, 0x74, 0x69, 0x66, 0x79, 0x01, 0x00, 0x00, 0x00, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x01,
-        0x01, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00,
-        0x00, 0x48, 0x02, 0x01, 0x00, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x00, 0x00, 0x6b, 0x01,
-        0x00, 0x00, 0x00, 0x76, 0x01, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x02, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x61, 0x01, 0x00, 0x00, 0x00, 0x62, 0x05, 0x01, 0x00, 0x00, 0x00, 0x43,
-        0x01, 0x00, 0x00, 0x00, 0x54, 0x06, 0x02, 0x01, 0x00, 0x00, 0x00, 0x57, 0x01, 0x00, 0x02,
-        0x00, 0x00, 0x00, 0x47, 0x6f, 0x09, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74,
-        0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x01,
-    ];
+    /// Shared ABI v4 / RPC v4 `QueryResult` item-section fixture. The single
+    /// source of truth lives in the protocol crate and is asserted in the
+    /// protocol, SDK, and plugin-host tests.
+    const V4_GUEST_FIXTURE: &[u8] =
+        include_bytes!("../../../crates/protocol/test-data/v4_query_items.bin");
 
     fn fixture_item() -> DynamicPluginItem {
         DynamicPluginItem {
@@ -916,16 +911,10 @@ mod tests {
         }
     }
 
-    /// Shared fixed tag 18 guest request fixture. The same byte sequence is
-    /// asserted in the SDK unit tests.
-    const HTTP_FORM_REQUEST_FIXTURE: &[u8] = &[
-        0x12, 0x04, 0x00, 0x00, 0x00, 0x50, 0x4f, 0x53, 0x54, 0x1e, 0x00, 0x00, 0x00, 0x68, 0x74,
-        0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x6f, 0x70, 0x65, 0x6e, 0x61, 0x70, 0x69, 0x2e, 0x79,
-        0x6f, 0x75, 0x64, 0x61, 0x6f, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x70, 0x69, 0x04, 0x00,
-        0x00, 0x00, 0x71, 0x3d, 0x68, 0x69, 0x21, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69,
-        0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x78, 0x2d, 0x77, 0x77, 0x77, 0x2d, 0x66, 0x6f,
-        0x72, 0x6d, 0x2d, 0x75, 0x72, 0x6c, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x65, 0x64,
-    ];
+    /// Shared tag 18 guest request fixture; the same protocol test-data file is
+    /// included by the SDK unit tests.
+    const HTTP_FORM_REQUEST_FIXTURE: &[u8] =
+        include_bytes!("../../../crates/protocol/test-data/http_form_request.bin");
 
     fn push_bytes(raw: &mut Vec<u8>, bytes: &[u8]) {
         raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -1233,23 +1222,61 @@ mod tests {
             other => panic!("expected QueryResult, got {other:?}"),
         }
 
-        // Legacy v3 decoding ignored trailing bytes and capped the count at 128.
+        // Legacy v3 decoding keeps ignoring trailing bytes.
         raw.push(0xFF);
         assert!(matches!(
             decode_query_result_payload(&raw, 9, RPC_PROTOCOL_VERSION_V3),
             WorkerResponse::QueryResult { .. }
         ));
+    }
 
-        let mut many = Vec::new();
-        many.extend_from_slice(&129u16.to_le_bytes());
-        for _ in 0..129 {
-            for _ in 0..7 {
-                push_str(&mut many, "");
+    #[test]
+    fn v3_guest_payload_rejects_more_than_256_items_instead_of_truncating() {
+        let v3_payload = |count: usize| {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(count as u16).to_le_bytes());
+            for _ in 0..count {
+                for _ in 0..7 {
+                    push_str(&mut raw, "");
+                }
             }
-        }
+            raw
+        };
+
+        // 129 items are within the consistent 256-item limit and none are
+        // silently dropped at the old 128-item cap.
+        let many = v3_payload(129);
         match decode_query_result_payload(&many, 10, RPC_PROTOCOL_VERSION_V3) {
-            WorkerResponse::QueryResult { items, .. } => assert_eq!(items.len(), 128),
+            WorkerResponse::QueryResult { items, .. } => assert_eq!(items.len(), 129),
             other => panic!("expected QueryResult, got {other:?}"),
         }
+
+        let too_many = v3_payload(MAX_LIST_ITEMS + 1);
+        let err = decode_v3_guest_query_items(&too_many).unwrap_err();
+        assert!(err.contains("exceeds 256"), "{err}");
+        match decode_query_result_payload(&too_many, 11, RPC_PROTOCOL_VERSION_V3) {
+            WorkerResponse::Error {
+                generation,
+                code,
+                message,
+            } => {
+                assert_eq!(generation, 11);
+                assert_eq!(code, "decode");
+                assert!(message.contains("exceeds 256"), "{message}");
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sdk_limits_match_protocol_limits() {
+        assert_eq!(
+            pipit_plugin_sdk::MAX_RPC_FRAME_BYTES,
+            pipit_protocol::rpc::MAX_RPC_FRAME_BYTES
+        );
+        assert_eq!(
+            pipit_plugin_sdk::MAX_QUERY_ITEMS,
+            pipit_protocol::rpc::MAX_LIST_ITEMS
+        );
     }
 }

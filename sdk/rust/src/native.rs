@@ -2,15 +2,13 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::{
-    ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest,
+    ActionRequest, ActionResponse, MAX_QUERY_ITEMS, MAX_RPC_FRAME_BYTES, PipitPlugin, QueryItem,
+    QueryRequest,
     wire::{Reader, encode_action_response as encode_action_payload, push_str},
 };
 
 const RPC_PROTOCOL_VERSION_V3: u16 = 3;
 const RPC_PROTOCOL_VERSION_V4: u16 = 4;
-const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_QUERY_ITEMS: usize = 256;
 const MAX_ERROR_CODE_BYTES: usize = 64;
 const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 const MAX_FILESYSTEM_READ_ROOTS: usize = 24;
@@ -18,9 +16,9 @@ static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 static NEGOTIATED_VERSION: AtomicU16 = AtomicU16::new(RPC_PROTOCOL_VERSION_V3);
 
 fn write_frame_to<W: Write>(writer: &mut W, frame: &[u8]) -> Result<(), String> {
-    if frame.len() > MAX_FRAME_BYTES {
+    if frame.len() > MAX_RPC_FRAME_BYTES {
         return Err(format!(
-            "RPC frame length {} is outside 1..={MAX_FRAME_BYTES}",
+            "RPC frame length {} is outside 1..={MAX_RPC_FRAME_BYTES}",
             frame.len()
         ));
     }
@@ -46,9 +44,9 @@ fn read_frame() -> Result<Option<Vec<u8>>, String> {
         Err(error) => return Err(format!("read RPC frame length: {error}")),
     }
     let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > MAX_RPC_FRAME_BYTES {
         return Err(format!(
-            "RPC frame length {len} is outside 1..={MAX_FRAME_BYTES}"
+            "RPC frame length {len} is outside 1..={MAX_RPC_FRAME_BYTES}"
         ));
     }
     let mut frame = vec![0u8; len];
@@ -152,30 +150,31 @@ fn encode_query_result_frame(
     generation: u64,
     items: &[QueryItem],
 ) -> Result<Vec<u8>, String> {
-    match version {
-        RPC_PROTOCOL_VERSION_V3 => Ok(encode_query_result_v3(generation, items)),
+    if items.len() > MAX_QUERY_ITEMS {
+        return Err(format!(
+            "QueryResult items {} exceeds {MAX_QUERY_ITEMS}",
+            items.len()
+        ));
+    }
+    let frame = match version {
+        RPC_PROTOCOL_VERSION_V3 => encode_query_result_v3(generation, items),
         RPC_PROTOCOL_VERSION_V4 => {
-            if items.len() > MAX_QUERY_ITEMS {
-                return Err(format!(
-                    "QueryResult items {} exceeds {MAX_QUERY_ITEMS}",
-                    items.len()
-                ));
-            }
             crate::validate_query_items(items)
                 .map_err(|err| format!("invalid v4 QueryResult: {err}"))?;
             let mut frame = frame_with_version(RPC_PROTOCOL_VERSION_V4, 2);
             frame.extend_from_slice(&generation.to_le_bytes());
             frame.extend_from_slice(&crate::wire::encode_query_items(items));
-            if frame.len() > MAX_RPC_FRAME_BYTES {
-                return Err(format!(
-                    "RPC frame is {} bytes, exceeding maximum {MAX_RPC_FRAME_BYTES} bytes (512 KiB)",
-                    frame.len()
-                ));
-            }
-            Ok(frame)
+            frame
         }
-        other => Err(format!("unsupported RPC protocol version {other}")),
+        other => return Err(format!("unsupported RPC protocol version {other}")),
+    };
+    if frame.len() > MAX_RPC_FRAME_BYTES {
+        return Err(format!(
+            "RPC frame is {} bytes, exceeding maximum {MAX_RPC_FRAME_BYTES} bytes (512 KiB)",
+            frame.len()
+        ));
     }
+    Ok(frame)
 }
 
 fn encode_action_response(version: u16, generation: u64, response: ActionResponse) -> Vec<u8> {
@@ -622,17 +621,31 @@ mod tests {
     }
 
     #[test]
-    fn write_frame_allows_up_to_two_mebibytes() {
+    fn write_frame_allows_up_to_the_shared_rpc_frame_limit() {
+        assert_eq!(MAX_RPC_FRAME_BYTES, 512 * 1024);
         let mut sink = Vec::new();
-        let max_frame = vec![0u8; MAX_FRAME_BYTES];
-        write_frame_to(&mut sink, &max_frame).expect("2 MiB frame is allowed");
-        assert_eq!(sink.len(), 4 + MAX_FRAME_BYTES);
+        let max_frame = vec![0u8; MAX_RPC_FRAME_BYTES];
+        write_frame_to(&mut sink, &max_frame).expect("frame at the limit is allowed");
+        assert_eq!(sink.len(), 4 + MAX_RPC_FRAME_BYTES);
         assert_eq!(
             u32::from_le_bytes([sink[0], sink[1], sink[2], sink[3]]) as usize,
-            MAX_FRAME_BYTES
+            MAX_RPC_FRAME_BYTES
         );
 
-        let too_big = vec![0u8; MAX_FRAME_BYTES + 1];
+        let too_big = vec![0u8; MAX_RPC_FRAME_BYTES + 1];
         assert!(write_frame_to(&mut Vec::new(), &too_big).is_err());
+    }
+
+    #[test]
+    fn v3_query_results_enforce_item_limit_and_frame_limit() {
+        let too_many = vec![base_item(); MAX_QUERY_ITEMS + 1];
+        let err = encode_query_result_frame(RPC_PROTOCOL_VERSION_V3, 1, &too_many).unwrap_err();
+        assert!(err.contains("exceeds 256"), "{err}");
+
+        let mut oversized = base_item();
+        oversized.action_value = "a".repeat(64 * 1024);
+        let items = vec![oversized; 8];
+        let err = encode_query_result_frame(RPC_PROTOCOL_VERSION_V3, 2, &items).unwrap_err();
+        assert!(err.contains("512 KiB"), "{err}");
     }
 }
