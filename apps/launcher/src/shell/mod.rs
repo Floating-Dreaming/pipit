@@ -7,3 +7,4 @@
 //! in `kernel/`; new domain logic goes there, not in these modules.
 
 pub(crate) mod adapters;
+pub(crate) mod events;
