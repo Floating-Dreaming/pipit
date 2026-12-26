@@ -17,4 +17,5 @@
 //! - New domain logic goes in `kernel/`, not `main.rs`.
 
 pub(crate) mod navigation;
+pub(crate) mod plugins;
 pub(crate) mod state;
