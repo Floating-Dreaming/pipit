@@ -6,7 +6,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 
 ## 当前版本
 
-当前是 **v0.9.0**（2026-12-26），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.9.0 汇总 v0.8.0 之后的架构与运行时加固：将启动器 `main.rs`（13,075 行）按边界拆分为 `apps/launcher/src/kernel/`（纯领域状态与逻辑）与 `shell/`（Slint/平台句柄与事件适配），`main.rs` 仅保留启动、接线与事件循环入口（832 行），262 个启动器单元测试保持不变；插件运行时校验响应 generation、以查询剩余预算约束宿主能力调用（含 HTTP 超时）、为每个 worker 使用单一长驻读取线程并在终止时回收；WASM SDK 插件实例在 worker 生命周期内保持状态并复用调用缓冲区（修复跨调用内存泄漏），协议编码必须显式指定版本，SDK/协议统一 512 KiB 帧上限与 256 条结果上限并共享 golden 字节夹具；`Frecency` 写盘防抖（5 秒合并、退出刷新），设置文件新增 `schema_version=1` 并对未来版本安全回退；根工作区移除 `default-members`，`cargo test`/`cargo build` 默认覆盖全部 20 个 workspace 成员。随附插件、插件清单 V5 / RPC v4 / SDK v4 兼容性、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）均与 v0.8.0 相同。macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.9.0**（2026-12-26），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.9.0 汇总 v0.8.0 之后的架构与运行时加固：将启动器 `main.rs`（13,075 行）按边界拆分为 `apps/launcher/src/kernel/`（纯领域状态与逻辑）与 `shell/`（Slint/平台句柄与事件适配），`main.rs` 仅保留启动、接线与事件循环入口（832 行；`main` 上 kernel 已迁入独立 `crates/kernel`，`main.rs` 为 815 行，见「当前边界」），262 个启动器单元测试保持不变；插件运行时校验响应 generation、以查询剩余预算约束宿主能力调用（含 HTTP 超时）、为每个 worker 使用单一长驻读取线程并在终止时回收；WASM SDK 插件实例在 worker 生命周期内保持状态并复用调用缓冲区（修复跨调用内存泄漏），协议编码必须显式指定版本，SDK/协议统一 512 KiB 帧上限与 256 条结果上限并共享 golden 字节夹具；`Frecency` 写盘防抖（5 秒合并、退出刷新），设置文件新增 `schema_version=1` 并对未来版本安全回退；根工作区移除 `default-members`，`cargo test`/`cargo build` 默认覆盖全部 workspace 成员（v0.9.0 发布时为 20 个；`main` 新增 `crates/kernel` 后为 21 个）。随附插件、插件清单 V5 / RPC v4 / SDK v4 兼容性、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）均与 v0.8.0 相同。macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -47,7 +47,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 | 常用度 | 只保存条目标识、次数和时间到 `%LOCALAPPDATA%\Pipit\frecency.tsv`，不保存查询文本；连续使用时的写盘最多每 5 秒合并一次，退出/清空时立即刷新 |
 | 托盘与单实例 | Windows：隐藏后保持热键监听；托盘可显示或退出；再次启动只唤醒已有窗口。macOS 尚未实现单实例唤醒 |
 | 插件与主题 | 声明式/主题/混合 `.pipitpkg`（v1–v4 兼容、v5），支持类型化配置（含 DPAPI 加密密钥与 `required` 配置引导）、多动作、宿主渲染页面、作用域、主题覆写、V4 静态上下文动作与严格 JSON 参数契约、V5 动态详情/动态动作与 `query_timeout_ms`；统一插件中心管理内置与第三方插件 |
-| WASM 动态插件 | 独立 `pipit-plugin-host.exe` + wasmi 运行时；权限代理限制网络白名单、KV 存储、通知与剪贴板写入；燃料/内存限额、超时强杀、空闲 30 秒回收与熔断；插件实例在 worker 生命周期内保持状态，guest 调用缓冲区每次复用（单次上限 2 MiB），宿主能力调用受查询剩余预算约束；Rust SDK 与 WIT 定义位于 `sdk/rust`、`wit/` |
+| WASM 动态插件 | 独立 `pipit-plugin-host.exe` + wasmi 运行时（原始二进制 ABI v3/v4，非 Component Model）；权限代理限制网络白名单、KV 存储、通知与剪贴板写入；燃料/内存限额、超时强杀、空闲 30 秒回收与熔断；插件实例在 worker 生命周期内保持状态，guest 调用缓冲区每次复用（单次上限 2 MiB），宿主能力调用受查询剩余预算约束；Rust SDK 位于 `sdk/rust`，`wit/pipit-plugin.wit` 仅为契约文档、不参与构建 |
 | 系统集成 | 当前用户开机自启（Windows `HKCU\...\Run`，macOS `LaunchAgents`）、可配置任务栏托盘/菜单栏快捷入口（插件可注入）与 Windows 通知 |
 
 ### 快捷入口
@@ -155,7 +155,7 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 翻译插件仅 Windows 随附（macOS 不随附、不注册翻译 scope 与来源提示），使用有道智云官方文本翻译 API（需用户自备 AppKey/AppSecret，未显式进入翻译 scope 不联网、不落盘译文）；有道 `basic`/`web` 词典字段已于 2024-04-22 下线，详情不含音标、释义或例句。其他翻译/词典服务、TTS、OCR 文档翻译、剪贴板自动翻译与翻译历史不在本版范围；真实有道 API 与真实 Windows GUI 人工验收仍待完成。
 - IDE 静态文件夹上下文动作不按本机是否安装对应 IDE 动态隐藏；窗口标题匹配与聚焦是 best-effort，Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配，JetBrains Toolbox 可能需要启用 Shell scripts。Zed 仅支持稳定版（不纳入 Preview），Sublime Text 按官方优先级读取 ST4 或 ST3 数据目录；Sublime session 为私有格式，布局变化时可能无结果；不恢复 Zed 多根分组，映射网络盘无法保证 50ms 返回。宿主上下文目标路径上限为 2048 字节，协议字段上限为 4096 字节。
 - macOS Apple Silicon 仍为实验性支持：ad hoc 临时签名且未公证，不随附翻译插件（macOS 原生 HTTP 未实现），真实 GUI/IDE 窗口聚焦与启动仍需人工验收。
-- `kernel` / `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆为独立 crate；`crates/kernel`（`pipit-kernel`）通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，`apps/launcher/src/shell/` 实现端口，`main.rs` 仅保留启动与接线（815 行）；`storage` 尚未拆为独立 crate。
+- `kernel` / `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆为独立 crate；`crates/kernel`（`pipit-kernel`）通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，`apps/launcher/src/shell/` 实现端口，`main.rs` 仅保留启动与接线（815 行）；原 `apps/launcher/src/kernel/` 与 19 个宿主域模块已迁入 `crates/kernel`，启动器以重导出保持调用路径。当前 workspace 共 21 个成员（`apps/launcher`、13 个 `crates/*`、`workers/plugin-host`、`sdk/rust`、5 个首方插件）；`crates/storage` 尚未拆出，宿主元数据使用 `settings.conf`、`quicklinks.tsv`、`frecency.tsv`、`search-history.tsv`、`clipboard.dat` 与插件 KV `.kv.dat` 等文件而非 SQLite；没有 `workers/builtin-*` 或 `plugins/builtin/*`，`builtin.*` 是宿主内置模块描述符（`crates/kernel/src/plugins.rs`）。
 
 设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0051），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
 

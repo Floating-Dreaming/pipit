@@ -4,6 +4,103 @@
 状态：可进入技术验证和原型开发  
 产品名：Pipit
 
+> **实现状态说明（2026-12-26，`main`，v0.9.0 + `pipit-kernel`）**
+> §1–§14 保留 v1.0 目标设计与验收门槛，不删除目标愿景。当前仓库的真实 crate 划分、依赖方向、kernel 端口、插件运行时与存储格式见 §0；各节中的差异以 **【实现状态】** 注记标明。最新实测与决策见 `docs/status.md` 与 `docs/decisions.md`（尤其 ADR-0029、ADR-0046–ADR-0051）。
+
+## 0. 实现状态（2026-12-26，对照当前 `main`）
+
+### 0.1 目标与当前实现对照
+
+| 主题 | v1.0 目标（本文 §1–§14） | 当前 `main` 实现 | 状态 |
+|---|---|---|---|
+| 主进程 UI | Slint 统一 UI，封装在 `crates/ui` | `crates/ui`（Slint 1.19.1）+ `apps/launcher/src/shell/`；Windows 软件渲染，macOS 实验性 Skia/WGPU | 已实现，macOS 实验性 |
+| Kernel 边界 | 独立于 UI 与平台的内核 | 独立 crate `crates/kernel`（`pipit-kernel`）；通过 `host::KernelHost` 与 `kernel::effects::ActionEffects` 两个编译器强制端口连接宿主；`apps/launcher/src/shell/` 实现端口；`main.rs` 仅启动/接线/事件循环（815 行） | 已实现 |
+| 第三方插件运行时 | Rust SDK + WIT/WebAssembly Component Model + Wasmtime | 原始二进制 ABI v3/v4（guest 可选导出 `pipit_abi_version()` 探测，v4 为当前）；`wasmi 2.0.6`，独立 `workers/plugin-host`（`pipit-plugin-host`）；`wit/pipit-plugin.wit` 仅为契约文档，不参与构建；SDK v4 位于 `sdk/rust`；宿主↔native worker 按清单版本协商 RPC v3（V1–V4）或 v4（V5） | 部分实现，技术选型不同 |
+| 原生 worker | 受信原生 Provider 独立 Rust Worker | `runtime = native` 首方插件作为独立进程运行（`serve_native` + RPC v3/v4）；原生可执行文件从已校验包释放到 `plugin-workers/<id>.<digest>[.exe]`；不是安全沙箱，权限由宿主 API 检查 | 已实现（首方） |
+| 内置插件 | `plugins/builtin/*` 以 `builtin.*` 打包并走注册流程 | 无 `plugins/builtin/*`；应用/文件/计算/单位/转换/网页/剪贴板/窗口/进程/系统/系统设置等是宿主内置模块（`crates/kernel/src/plugins.rs` 的 `BuiltinPluginId`）；随附首方插件在 `plugins/first-party/*`，为独立 `.pipitpkg` 原生 worker | 不同，已用宿主内置模块 + 首方包实现 |
+| 剪贴板 | 独立 `workers/builtin-clipboard` 原生 Worker | 宿主内置：平台事件驱动 `ClipboardWatcher` + kernel 有界条目（内存默认 100 条 / 512 KiB）+ 可选 DPAPI/Keychain `clipboard.dat` 加密保存；默认关闭，不写日志 | 不同，功能已实现 |
+| 存储 | SQLite WAL `metadata.db` + `crates/storage` + 内容寻址对象存储 | 无 `crates/storage`，无宿主 SQLite 数据库；持久化为配置文件/TSV/二进制（见 §0.4）；`rusqlite` 仅链接进 `agent-sessions`、`ide-projects` 首方 worker 以只读上游会话/IDE 数据库 | 目标未实现（按文件存储替代） |
+| 插件包签名 | 发布者密钥签名、普通/开发模式区别 | `.pipitpkg` 校验容器/清单/目标/大小与哈希，但**未实现签名与发布者密钥校验**，也无开发模式警告 | 目标未实现 |
+| 声明式 View | 任意组合的 List/Grid/Detail/Form/Confirm/Toast/Table/Markdown/Code/Image 组件树 | 声明式 `[page.*]` 仅 list/detail；动态结果可带内嵌详情（6 种纯文本块，见 §0.3）；设置项表单由宿主渲染；插件不能提交任意 View 树 | 部分实现（模型更窄） |
+| 能力权限 | `storage`/`http`/`clipboard.write`/`open`/`notify`/`secrets`/`ui`/`scheduler` 等 | 实际权限字段：`network`、`storage`、`secrets`、`clipboard_write`、`open`、`notify`、`filesystem_read`、`process_spawn`、`window_control`、`process_control`、`system_actions`；`ui`/`scheduler`/结构化存储未实现 | 部分实现并扩展（native 信任边界见 §6.5） |
+| 构建/打包工具 | `tools/xtask` | `tools/*.ps1`/`.sh`/`.swift` 脚本 + `crates/kernel/src/cli.rs`（`pipit plugin pack/validate/install/smoke/uninstall`）；无 `xtask` crate | 不同 |
+
+### 0.2 真实 crate map 与依赖方向（21 个 workspace 成员）
+
+```text
+apps/launcher（pipit）             启动、接线、事件循环（main.rs 815 行）、benchmark、IME 日志、
+                                   plugin 页面、QR 预览、session、Windows 指标；shell/ 适配 Slint/平台句柄与端口
+crates/kernel（pipit-kernel）      宿主域逻辑：搜索编排、热目录视图组装、作用域、动作规划、
+                                   设置快照、页面模型、插件包/运行时域逻辑、host 端口、ActionEffects 端口
+crates/ui（pipit-ui）              Slint 视图与渲染适配（含 render_preview 示例）
+crates/protocol（pipit-protocol）  清单 V1–V5、RPC 帧 v3/v4、.pipitpkg 归档读取、动态详情/动作白名单、
+                                   视图类型、hotkey 与 hotkey_presentation；#![forbid(unsafe_code)]
+crates/catalog（pipit-catalog）    搜索文本规范化/拼音与 frecency 排序
+crates/capability-broker           权限检查、网络白名单+SSRF 阻断、独立 KV 存储、密钥、文件读取、
+                                   进程启动、窗口/进程/系统动作、通知
+crates/plugin-supervisor           进程外 worker 生命周期：每插件有界 lane、超时强杀、空闲 30s 回收、熔断
+crates/platform-api                平台无关的路径、能力状态与热键契约
+crates/platform（pipit-platform）  目标选择的宿主服务门面（显式白名单重导出；Linux 走显式未支持回退）
+crates/platform-windows            Windows 热键/窗口/剪贴板/应用枚举/图标/DPAPI/HTTP/通知/自启/单实例
+crates/platform-macos              macOS AppKit/Accessibility/Keychain/热键/剪贴板/图标/自启/通知（实验性）
+crates/processes                   进程枚举、搜索与受保护进程终止规则
+crates/system-settings             平台注入的系统设置页数据（Windows/macOS）
+crates/devtools-core               共享计算器/单位换算/转换工具求值器
+workers/plugin-host（pipit-plugin-host）  wasmi 2.0.6，每进程一个激活的 WASM 插件实例，
+                                   原始 ABI v3/v4，燃料/内存/宿主调用限额
+sdk/rust（pipit-plugin-sdk）       插件作者 SDK（零宿主/运行时内部依赖）：PipitPlugin、QueryItem、
+                                   detail、context、native::serve_native、host 能力调用
+plugins/first-party/*              5 个原生首方插件包：agent-sessions 0.2.1、developer-tools 0.1.0、
+                                   ide-projects 0.4.0、system-tools 0.1.0（Required）、translate 0.1.0
+                                   （Optional，仅 Windows 随附）；macOS 随附 4 个、不含 translate
+plugins/examples/                  声明式 .pipitpkg 示例与 wasm-hello WASM 示例（V3）
+```
+
+依赖方向（当前）：
+
+```text
+apps/launcher -> pipit-kernel, pipit-ui, pipit-platform, pipit-protocol, pipit-processes,
+                 pipit-system-settings, pipit-devtools-core（以及 slint、arboard、pinyin、qrcode）
+pipit-kernel -> pipit-protocol, pipit-catalog, pipit-capability-broker, pipit-plugin-supervisor,
+                pipit-processes, pipit-system-settings, pipit-devtools-core
+pipit-ui -> pipit-protocol, pipit-platform, slint, raw-window-handle
+pipit-platform -> pipit-platform-api, pipit-protocol
+  cfg(windows) -> pipit-platform-windows；cfg(macos) -> pipit-platform-macos；其余 -> 显式未支持回退
+pipit-plugin-supervisor -> pipit-protocol, pipit-capability-broker
+pipit-catalog -> pinyin
+workers/plugin-host -> pipit-protocol, wasmi
+plugins/first-party/agent-sessions、ide-projects 另依赖 rusqlite（只读上游数据库）
+sdk/rust -> 无外部依赖
+```
+
+约束现状：`pipit-kernel` 不依赖 `slint`、`pipit-ui`、任何 `pipit-platform*` 或 `apps/launcher`；`pipit-protocol` 仅依赖 `miniz_oxide`；Slint 类型只出现在 `crates/ui` 与 `apps/launcher`。当前没有 `crates/storage`、`workers/builtin-*`、`plugins/builtin/*` 或 `tools/xtask`。
+
+### 0.3 Kernel 端口与插件运行时（当前）
+
+- `pipit_kernel::host::KernelHost`：kernel 访问 OS 服务的唯一出口——路径解析、密钥保护（Windows DPAPI / macOS Keychain）、图标提取/解码、进程指标采样、HTTP、通知、剪贴板写入、进程/终端启动、窗口/进程枚举与控制、确认框、系统动作、系统设置 URI，以及原子文件替换/可执行权限。启动器在 `run()` 起始安装 `ShellHost`；未安装时使用纯 std 且 OS 能力 fail-closed 的 `DefaultHost`（单元测试/嵌入调用）。
+- `pipit_kernel::kernel::effects::ActionEffects`：kernel 决定动作对应的 effect、参数、确认文案、启动策略与记录，shell 的 `ShellActionEffects` 执行 Slint 视图反馈与平台 OS 调用；视图/页面/导航/状态变更分支仍在 shell。
+- 插件运行时：`plugin_runtime` 管理懒启动的进程外 worker；每个激活插件一个 worker（WASM 为 `pipit-plugin-host`，native 为释放后的独立可执行文件），经 stdin/stdout 长度前缀二进制帧通信（RPC 帧上限 512 KiB、Init 帧 2 MiB）。最多 4 个活跃 lane（每 lane 独立线程 + 有界邮箱）、全局排队上限 64、空闲 30 秒回收；连续 3 次失败/30 秒熔断；查询超时默认 2 秒（V5 `query_timeout_ms` 1000..=8000，>2000 需声明 `network`）。WASM 实例内存上限 16 MiB、燃料预算 50,000,000、单次调用最多 32 次宿主能力；动态 scope 输入防抖 250–300 ms（`DYNAMIC_QUERY_DEBOUNCE = 300 ms`），会话缓存仅内存（8 项、总字节 ≤256 KiB、TTL 60 秒）。
+- 动态导航/查询：manifest 的 scope 树构成静态入口；进入动态 scope 后才提交 query；generation/request ID 丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。
+- 动态结果限制：每条结果最多 6 个次要动作；内嵌详情 `DynamicDetail { title, subtitle, blocks ≤24, actions ≤6 }` ≤16 KiB，纯文本块类型 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`；每查询最多 16 条带详情结果、总详情字节 ≤64 KiB；动态动作白名单为 `copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/插件设置引导/`plugin_command`。查询结果最多 256 项。
+
+### 0.4 存储格式（当前，替代目标 SQLite/对象存储）
+
+| 数据 | 位置（Windows `%LOCALAPPDATA%\Pipit\`；macOS `~/Library/Application Support/Pipit/`，缓存 `~/Library/Caches/Pipit/`） | 格式 |
+|---|---|---|
+| 设置 | `settings.conf` | 文本 `key=value`，首行 `schema_version=1`，≤64 KiB；无版本键的旧格式按 v0 读取，未来版本回退默认值 |
+| 快捷链接 | `quicklinks.tsv` | `keyword<TAB>title<TAB>url-template` 文本 |
+| 文件搜索目录 | `folders.txt` | 每行一个绝对目录（最多 32 个） |
+| 常用度 | `frecency.tsv` | 条目 ID/次数/最后使用时间；最多 500 条；写盘合并间隔 5 秒，退出/清空刷新；不保存查询文本 |
+| 搜索历史 | `search-history.tsv` | 文本记录（有界） |
+| 剪贴板历史（可选加密） | `clipboard.dat` | 默认仅内存；显式开启加密保存后由 DPAPI/Keychain 保护；≤100 条且 ≤512 KiB；关闭/清空即删除 |
+| 图标缓存 | `icons/<schema>/` | 磁盘缓存（按格式 schema 隔离并迁移旧缓存） |
+| 已安装插件 | `installed-plugins/` | 校验后的 `.pipitpkg` 包；`state.conf` 启用/停用与 Optional 卸载墓碑（必需插件不写卸载墓碑） |
+| 插件设置与密钥 | `plugin-data/` | `<id>.conf` 非密钥设置（key=value，≤32 KiB）；`<id>.secrets.dat` 平台密钥保护（DPAPI/Keychain） |
+| 插件 KV 存储 | `plugin-data/<id>.kv.dat` | 二进制 `PIPKV01\0`；键名 ≤64 字节、值 ≤4 KiB、键数 ≤64、总量 ≤256 KiB；原子写入；卸载时按策略清除 |
+| 插件 native worker | `plugin-workers/<id>.<digest>[.exe]` | 从包释放的已校验可执行文件，按内容摘要命名，升级不覆盖运行中旧文件；清理陈旧版本 |
+
+宿主持久化是直接且同步的文件读写（设置/TSV/二进制），无后台持久化线程、无外键/迁移框架；frecency 写盘防抖 5 秒。`capability-broker` 负责插件 KV 配额与卸载清理，`platform-api` 定义路径。
+
 ## 1. 一页结论
 
 产品定义为：**一个可插件化的统一搜索宿主**。
@@ -28,6 +125,8 @@
 | 数据 | 本地优先；SQLite WAL 保存元数据，大对象按内容寻址存磁盘 |
 | 账号与云 | MVP 不支持账号、同步、在线市场和团队空间 |
 | 旧生态兼容 | MVP 不做 Raycast/uTools 兼容层 |
+
+**【实现状态】** 上表为冻结的 v1.0 目标决策。当前实现的差异：第三方插件是 Rust SDK 编译为 `wasm32-unknown-unknown` 的原始二进制 ABI v3/v4（由 `wasmi` 解释执行，非 WebAssembly Component/WIT 构建）；数据使用配置文件/TSV/二进制文件（见 §0.4），没有 SQLite WAL；macOS Apple Silicon 已作为实验性支持落地（ad hoc 签名、未公证），Windows 11 x64 仍是一等目标；Slint 1.19.1 仍在 `crates/ui`，Windows 使用软件渲染器、macOS 使用 Skia/WGPU；无在线市场/账号/同步。
 
 UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文输入法、内存和首帧指标。若许可证不适合闭源产品，改用 Iced；若跨平台 UI 架构无法达到硬指标，再改用两套原生 Rust Shell，Core 与协议均不改变。
 
@@ -54,6 +153,8 @@ UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文
 
 ## 4. 总体架构
 
+以下为 v1.0 目标形态示意；当前 `main` 的真实 crate 图、端口与进程见 §0。
+
 ```text
 ┌────────────────────────── Rust 主进程 ──────────────────────────┐
 │ UI Shell（Slint）                                                │
@@ -75,6 +176,8 @@ UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文
       └────────────────────┘        └─────────────────────────┘
 ```
 
+**【实现状态】** 图中 `Wasmtime` 与 `builtin clipboard host` 不是当前实现：WASM 宿主是 `pipit-plugin-host`（wasmi 2.0.6，单插件实例）；剪贴板是宿主内置模块 + 平台 `ClipboardWatcher`，没有 `workers/builtin-clipboard`；没有 SQLite/对象存储服务；`Storage/Secrets` 能力由 `capability-broker` 与 `KernelHost` 提供；UI/事件循环与 kernel 已拆为 `crates/ui`、`crates/kernel`、`apps/launcher/src/shell`。
+
 ### 4.1 主进程
 
 主进程负责：
@@ -85,6 +188,8 @@ UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文
 - 存储、密钥、系统打开动作和后台调度。
 
 主进程不加载第三方机器码。`unsafe` 尽量限制在平台绑定和必要 FFI 边界，Kernel 可通过 `#![forbid(unsafe_code)]` 约束。
+
+**【实现状态】** 主进程当前由 `apps/launcher`（Slint 句柄、平台句柄、事件循环、`shell/` 端口实现）、`crates/ui`（Slint 视图与渲染适配）、`crates/kernel`（宿主域逻辑）组成。`pipit-kernel` 通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，并由 Cargo 依赖图强制不依赖 Slint/`pipit-ui`/`pipit-platform*`；kernel 当前未声明 `#![forbid(unsafe_code)]`，`pipit-protocol`、`pipit-capability-broker`、`pipit-plugin-supervisor`、`pipit-platform` 已声明。主进程不加载任何第三方机器码（包括 native worker，均在独立进程运行）。
 
 ### 4.2 逻辑插件与物理形态
 
@@ -97,7 +202,7 @@ UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文
 
 内置应用、计算器、剪贴板和网页搜索都注册为 `builtin.*` 插件，不写进 Kernel 业务分支。Kernel 只知道 Provider 接口、热目录记录和结果模型。
 
-## 5. 搜索模型
+**【实现状态】** 上表是目标形态。当前：`Declarative`（manifest 驱动命令/scope/page/theme）与 `Native Worker`/`WASM Worker` 已实现；`Native In-Process` 的“首方热能力”实际上就是宿主内置模块（`crates/kernel`、`crates/devtools-core` 等），使用 `BuiltinPluginId` 描述符（`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`、`builtin.system_settings.*`），不是 `.pipitpkg` 包；随附首方插件是 `plugins/first-party/*` 的 `runtime = native` 独立 worker（必需：agent-sessions、developer-tools、ide-projects、system-tools；Windows 可选：translate）。剪贴板是宿主内置 + 平台事件监听，不是独立 `builtin-clipboard` worker。WASM 首方插件不在随附包中，示例为 `plugins/examples/wasm-hello`（V3）。
 
 ### 5.1 Provider 描述
 
@@ -190,6 +295,8 @@ View 不是任意 UI 树。宿主限制节点类型、数量、嵌套深度和�
 - 禁止以动态库方式把 Rust 插件加载到主进程。
 - 外部 RPC 使用版本化二进制协议，不使用 localhost HTTP。
 
+**【实现状态】** 当前未使用 WIT/Component Model/Wasmtime。WASM 插件由 Rust SDK v4 编译为 `wasm32-unknown-unknown`，通过原始二进制 ABI（当前 v4，兼容 v3；guest 可用可选导出 `pipit_abi_version()` 返回 4 探测）与 `pipit-plugin-host` 交互；宿主↔native worker 按清单版本协商 RPC v3（V1–V4）或 v4（V5），宿主↔`pipit-plugin-host` 固定 v4。`wit/pipit-plugin.wit` 仅为契约文档，不参与构建；`sdk/rust` 不依赖任何宿主/运行时内部 crate。SDK/协议统一 512 KiB 帧上限、256 条结果上限；编码必须显式指定版本。
+
 ### 6.3 Manifest 基本字段
 
 ```toml
@@ -213,6 +320,8 @@ storage = true
 
 最终字段以 `crates/protocol` 和 WIT 文件为准。
 
+**【实现状态】** 上面的 TOML 是目标示意，不是当前解析格式。当前清单是行式文本，首行魔数为 `PIPIT-PLUGIN-V5`（兼容 V1–V4），字段以 `[plugin]`、`[permissions]`、`[scope.*]`、`[command.*]`、`[page.*]`、`[setting.*]`、`[theme]`、`[tray.*]`、`[context_action.*]` 分节；完整字段与 V5 增补见 `docs/plugin-package-spec.md`。V5 配对 RPC v4/SDK v4/WASM ABI v4，并新增 scope 级 `surfaces = suggest`、`suggest_label`、`suggest_priority`、`[setting.*] required`、`[plugin] query_timeout_ms`；V1–V4 旧包继续解析，V5 拒绝 command 级 `surfaces`。
+
 ### 6.4 生命周期
 
 ```text
@@ -223,7 +332,11 @@ install -> validate -> index descriptors -> disabled
 
 插件启用后，宿主只读取 Manifest 和已发布目录。第三方 WASM Worker 和按需原生 Worker 仅在命令、Provider 或 View 真正需要时启动。WASM Worker 默认空闲 30 秒退出；存在运行中的用户任务时可延长，任务结束重新计时。需要持续接收系统事件的内置服务单独定义常驻预算，不能借此变成第三方插件的默认能力。
 
+**【实现状态】** 懒启动、空闲 30 秒回收、连续失败熔断（3 次/30 秒冷却）、超时强杀已实现；当前每插件一个 worker 进程/有界 lane（最多 4 个活跃 lane、全局排队上限 64，队列满时拒绝/降级）。启用/停用与 Optional 卸载墓碑写入 `installed-plugins/state.conf`；必需随附插件可停用不可卸载，Optional 可停用/卸载并清除包、worker、设置、密钥与 KV 存储。清单的静态 scope/命令/页面只描述能力，不启动 worker。
+
 ### 6.5 能力权限
+
+**【实现状态】以下为 v1.0 目标能力集；当前实际权限字段见本节末尾注记。**
 
 MVP 提供最小能力集：
 
@@ -238,30 +351,36 @@ MVP 提供最小能力集：
 
 MVP 不向第三方插件开放通用文件系统遍历、原始进程执行、全局热键监听或剪贴板监听。这些能力在接口和威胁模型完成后再逐项增加。
 
+**【实现状态】** 当前 `[permissions]` 实际字段（`crates/protocol/src/plugin.rs` 的 `PluginPermissions`）：`network`（域名白名单，最多 16 个，SSRF 阻断）、`storage`（独立 KV，配额见 §6.6）、`secrets`（DPAPI/Keychain 保护）、`clipboard_write`（写剪贴板，≤64 KiB）、`open`、`notify`、`filesystem_read`（按精确根授权、单次有界读取，上限 24 个根）、`process_spawn`（可执行文件名/结构化 argv，不经 shell 拼接）、`window_control`、`process_control`、`system_actions`（逐项声明）。`http` 对应 `network` 能力；`scheduler`、通用 `ui` 与结构化插件存储尚未实现。对 WASM 插件这些检查是执行边界；对 native（首方/受信原生）插件是宿主 API 合约与审计点，**不是安全沙箱**——恶意原生代码可绕过宿主 API 直接调用 OS；原生插件安装即信任决策。
+
 ### 6.6 隔离与配额
 
 v0.1 默认值，后续通过基准调整：
 
-| 项目 | 默认限制 |
-|---|---|
-| 每插件进程 | 一个被激活第三方插件对应一个 Worker |
-| WASM 线性内存 | 32 MB，可由用户在明确提示后提高到 64 MB |
-| Host 进程内存 | 软限制 96 MB，硬限制 128 MB |
-| 单次查询 CPU | 默认 50 ms；超限可中断 |
-| 单次本地查询墙钟 | 300 ms |
-| 网络请求 | 独立超时，可取消，不计为 CPU 阻塞 |
-| 单批结果 | 最多 10 条，单批不超过 256 KiB |
-| 单次查询总结果 | 默认最多 50 条，继续加载需要用户操作 |
-| View 限制 | 2000 个节点、深度 32、单字符串 64 KiB |
-| 更新频率 | 最多 20 次/秒，由宿主合并到渲染帧 |
-| 存储配额 | 默认 50 MB，敏感和大对象由宿主管理 |
-| 静态目录贡献 | 默认每插件最多 2000 条，超出的内容必须通过动态 Provider 查询 |
+| 项目 | v0.1 目标默认限制 | 当前实现（2026-12-26） |
+|---|---|---|
+| 每插件进程 | 一个被激活第三方插件对应一个 Worker | 每激活插件一个 worker 进程；每插件有界 lane（全局最多 4 个活跃 lane、排队上限 64）、空闲 30 秒回收 |
+| WASM 线性内存 | 32 MB，可由用户在明确提示后提高到 64 MB | `wasmi` StoreLimits 16 MiB（更严，无用户上调入口） |
+| Host 进程内存 | 软限制 96 MB，硬限制 128 MB | 未实现 Job Object 或 96/128 MB 主机进程限制；WASM 16 MiB + 超时强杀 + 熔断 |
+| 单次查询 CPU | 默认 50 ms；超限可中断 | 燃料预算 50,000,000/调用，单次最多 32 次宿主能力调用；无 50 ms 墙钟上限 |
+| 单次本地查询墙钟 | 300 ms | 查询超时默认 2000 ms（V5 `query_timeout_ms` 1000..=8000，>2000 需声明 `network`），超时强杀 worker |
+| 网络请求 | 独立超时，可取消，不计为 CPU 阻塞 | 5 秒超时；请求 ≤64 KiB、响应 ≤256 KiB；受查询剩余预算约束；Windows 传输不跟随重定向；SSRF/白名单校验 |
+| 单批结果 | 最多 10 条，单批不超过 256 KiB | RPC 单次结果最多 256 项（超限解码拒绝），帧上限 512 KiB |
+| 单次查询总结果 | 默认最多 50 条，继续加载需要用户操作 | 协议上限 256 项；本地结果条数由设置控制（10–50，建议 3–20） |
+| View 限制 | 2000 个节点、深度 32、单字符串 64 KiB | 无任意 View 树；声明式页面最多 8 页/64 项/6 动作、正文 ≤16 KiB；动态详情 ≤24 块/16 KiB/详情、≤6 动作、每查询 ≤16 条带详情且总量 ≤64 KiB |
+| 更新频率 | 最多 20 次/秒，由宿主合并到渲染帧 | 动态查询防抖 300 ms；会话缓存仅内存（8 项、≤256 KiB、60 秒）；无显式 20 次/秒上限 |
+| 存储配额 | 默认 50 MB，敏感和大对象由宿主管理 | 仅独立 KV：≤64 键、键 ≤64 字节、值 ≤4 KiB、总量 ≤256 KiB；无结构化存储/大对象配额 |
+| 静态目录贡献 | 默认每插件最多 2000 条，超出的内容必须通过动态 Provider 查询 | 无第三方静态目录贡献 API；清单静态项上限：16 scope、64 command、16 setting、8 page、8 tray、16 context action（插件总数 ≤64） |
 
 超过硬限制立即终止 Worker。连续超时进入慢插件状态，只保留直接作用域访问；重复崩溃或超限后暂停并通知用户。
+
+**【实现状态】** 当前落地的是上表右列的参数化限制：超时/熔断/强杀/燃料与内存限额/帧与结果上限/详情与 KV 配额已实现；Job Object、96/128 MB 主机进程限制、用户可调 WASM 内存、20 次/秒合并上限与 50 MB 结构化存储配额未实现（目标项）。
 
 ### 6.7 安装包与签名
 
 插件包包含 `manifest.toml`、`plugin.wasm`、图标资源和校验清单。宿主在安装时校验版本、WIT 兼容范围、文件大小和签名。普通模式只接受由已导入发布者密钥签名的包；开发模式允许加载本地未签名包并持续显示警告。MVP 不建设在线市场，只支持内置安装和本地安装。
+
+**【实现状态】** 实际容器为 `.pipitpkg`：单文件 UTF-8 文本包（≤256 KiB，首行 `PIPIT-PLUGIN-V5`，兼容 V1–V4）或 ZIP 归档（≤8 MiB、总解压 ≤8 MiB、≤64 条目、Stored/Deflate + CRC-32，拒绝目录穿越/重复/加密条目）；根清单为 `manifest.pipit`/`manifest.txt`/`manifest.ini`，可选 `plugin.wasm`、`assets/icon.png`、`native/<target-triple>/plugin[.exe]`（旧根 `plugin.exe` 仅作 Windows 兼容）。安装校验清单/版本/运行时/目标架构/归档与字段上限；**签名校验、发布者密钥导入与开发模式警告未实现**。当前只支持随附安装与本地 `pipit plugin install`，无在线市场。
 
 ## 7. UI 与交互
 
@@ -290,6 +409,8 @@ v0.1 默认值，后续通过基准调整：
 
 根页面是搜索。插件只能通过 `ViewHost` 推入详情、表单、表格、选择器和确认页面。View 栈由 Kernel 管理，任何页面都能通过 `Esc` 返回上一层或根搜索。
 
+**【实现状态】** 当前页面模型由 kernel（`crates/kernel/src/kernel/pages.rs`、`navigation.rs`）与 shell 共同管理，插件页面仅支持清单声明式 `list`/`detail` 页（最多 8 页、每页 64 项、最多 6 个页面动作，正文 ≤16 KiB）及动态结果的纯文本详情块（`heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`）；没有通用 `ViewHost` 组件树、表单/表格/Markdown/图片插件视图。设置页、插件中心、确认框、Toast 由宿主 Slint 渲染。
+
 ## 8. 数据与存储
 
 ### 8.1 宿主数据
@@ -299,15 +420,23 @@ v0.1 默认值，后续通过基准调整：
 - 图标和缩略图不直接常驻内存，使用磁盘缓存和固定大小内存 LRU。
 - 搜索历史和剪贴板内容不进入普通日志。
 
+**【实现状态】** 没有 `metadata.db`、SQLite WAL、外键或迁移框架，也没有 `crates/storage`；当前使用配置文件/TSV/二进制文件与平台密钥保护，完整清单见 §0.4。`rusqlite` 只被 `agent-sessions`、`ide-projects` 两个首方原生 worker 链接，用于只读上游 Agent/IDE 数据库，不属于宿主元数据存储。
+
 ### 8.2 插件数据
 
 插件只通过 `storage` 能力访问自己的命名空间。卸载时默认询问是否保留数据；禁用插件不删除数据，但立即停止 Worker、后台任务和搜索贡献。
+
+**【实现状态】** 当前只有独立 KV（`plugin-data/<id>.kv.dat`，二进制 `PIPKV01\0`，键/值/总量配额见 §6.6），没有结构化存储或多命名空间对象存储；禁用插件保留数据并停止 worker/贡献；卸载（含 Optional 内置卸载）按流程删除 KV 与 `.conf`/`.secrets.dat`；无“卸载时询问保留数据”的 UI。
 
 ### 8.3 敏感数据
 
 剪贴板插件默认关闭，首次启用明确说明记录范围。默认忽略 Window 标记为敏感或禁止剪贴板监听的格式，并允许用户暂停记录。MVP 数据保存在当前用户 ACL 保护的应用目录，不进入云同步；静态加密列为后续安全增强项。
 
+**【实现状态】** 已实现默认关闭、敏感格式/禁止历史标记跳过、暂停/清空、只读 `CF_UNICODETEXT`、不写日志；可选加密保存使用 Windows DPAPI（macOS Keychain）写入 `clipboard.dat`（≤100 条/512 KiB），关闭或清空即删除。插件密钥 `secrets` 使用 DPAPI/Keychain 保护写入 `plugin-data/<id>.secrets.dat`，不回显、不进入日志。
+
 ## 9. 仓库结构
+
+**【实现状态】** 下面的目录树是 v1.0 目标结构，其中 `crates/storage`、`workers/builtin-clipboard`、`plugins/builtin/*`、`tools/xtask`、`docs/wit` 当前**均不存在**；真实结构见 §0.2（21 个 workspace 成员：`apps/launcher`、13 个 `crates/*`、`workers/plugin-host`、`sdk/rust`、`plugins/first-party` 下 5 套原生插件；`plugins/examples` 为示例包；`tools/` 仅脚本；`wit/` 为契约文档）。
 
 ```text
 apps/
@@ -346,6 +475,8 @@ tools/
 
 内置插件使用 `builtin.*` 命名空间，和第三方注册流程一致。应用与计算器可以是静态链接的 `Native In-Process` 实现；剪贴板是原生 Worker；DevKit 用 Rust/WASM 构建，作为 WASM 链路的金丝雀插件。
 
+**【实现状态】** 当前 `builtin.*` 命名空间是宿主内置模块的描述符（`crates/kernel/src/plugins.rs`），不是 `.pipitpkg` 包，也不走第三方安装流程；随附首方插件使用 `com.pipit.*` ID，位于 `plugins/first-party/*`（原生 worker）。WASM 金丝雀示例为 `plugins/examples/wasm-hello`（V3），不是随附 `builtin.devkit` 包。
+
 ## 10. MVP 初始功能
 
 ### 10.1 核心功能
@@ -374,6 +505,13 @@ tools/
 
 剪贴板 v0.1 只记录文本。图片、文件列表、富文本和 OCR 放到后续版本，避免首版存储、加密和缩略图复杂度拖慢主线。
 
+**【实现状态】** 上表是 v0.1 目标清单，当前实现已扩展并部分调整形态：
+- 宿主内置模块（`BuiltinPluginId`）：`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`，以及按平台注入的 `builtin.system_settings.windows`/`builtin.system_settings.macos`。应用/计算器/网页/剪贴板/系统动作均为宿主实现；剪贴板不是 `builtin.clipboard` 独立 worker；**DevKit（`builtin.devkit`）未作为内置模块或随附包实现**。
+- 插件中心（原 `builtin.plugins`）以设置页「插件」呈现（安装/启停/卸载 Optional/权限/顺序/恢复内置），不是 `BuiltinPluginId` 或独立包。
+- 随附首方插件包（`plugins/first-party/*`，全部 `runtime = native`）：Required `agent-sessions` 0.2.1、`developer-tools` 0.1.0、`ide-projects` 0.4.0、`system-tools` 0.1.0；Optional `translate` 0.1.0（仅 Windows 随附）。macOS 随附 4 个 Required、不含 translate。
+- 示例：`plugins/examples/` 下声明式 `.pipitpkg`（dev-workbench、hello-tools 与 6 套主题）和 `wasm-hello`（V3 WASM 示例）。WASM 动态插件示例未随应用发布为必需首方包。
+- 文件搜索是常用目录 + `folders.txt` 的有界快照（非完整 NTFS 索引）；OCR、完整文件索引 worker、图片剪贴板等仍为目标/后续项。
+
 ### 10.3 明确延后
 
 | 版本方向 | 功能 |
@@ -400,6 +538,8 @@ tools/
 | 后台工作 | 索引、缓存整理和预取在查询期间主动让路 |
 
 这些是构建门槛，不是宣传数字。若 Slint 统一 UI 无法达到，先记录基线和差距，再决定优化、更换渲染后端或切换到原生 Rust Shell。
+
+**【实现状态】** 基准采样与记录在 `apps/launcher/src/benchmark.rs`、`windows_metrics.rs`，历史结果位于 `docs/benchmarks/`（含 M0-01、v0.1、v0.4.0 内存、macOS arm64、translate 等记录）；本轮文档对齐未重跑基准，当前门槛验证边界见 `docs/status.md`。
 
 ### 11.2 插件性能与故障门槛
 
@@ -444,6 +584,8 @@ tools/
 | M2 v0.1 发布 | 第 11–14 周 | 安装包、首次运行、权限说明、迁移、恢复、性能与泄漏测试、SDK 示例、发布说明 |
 | v0.2 | 后续 | 文件搜索、文本片段、图片剪贴板、索引 Worker 和稳定性增强 |
 | v0.3 | 后续 | macOS、窗口管理、OCR、脚本能力和更多首方插件 |
+
+**【实现状态】** §12.2 的里程碑/时间表是 2026 年 12 月中的 v1.0 计划记录；实际里程碑与验证结果（v0.9.0 已发布、kernel crate 提取、首方插件包、macOS 实验性支持等）以 `docs/status.md` 与 `docs/decisions.md` 为准。本表保留为目标历史，不代表当前未完成项清单。
 
 ### 12.3 v0.1 发布定义
 
