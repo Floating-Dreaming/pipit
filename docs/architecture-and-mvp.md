@@ -509,3 +509,23 @@ Agent 会话插件是这条链路的首个完整样例：宿主只提供有界�
 ## 验收架构
 
 协议和 broker 用纯 Rust round-trip/拒绝/配额测试覆盖；系统动作映射用 mock `SystemHost` 覆盖，禁止自动化触发真实锁屏或关机。首方包通过 `scripts/validate-first-party-plugins.ps1` 在临时 `LOCALAPPDATA`/`USERPROFILE` 中构建、打包、校验、安装、造会话文件、执行 `pipit plugin smoke` 并卸载，证明包不依赖宿主编译期链接即可运行。
+
+## 2026-12-26 架构增补：V5 来源提示、动态详情与有界插件执行
+
+本增补与 ADR-0046 至 ADR-0050 一起解释当前设计；早期只列 `inline`、单插件服务线程或四个随附首方的段落不再代表完整边界。
+
+### 内置 Optional 随附插件
+
+随附插件分两类：`Required`（现有四个首方：Agent 会话、开发者工具、IDE 项目、系统工具）与 `Optional`（白名单仅 `com.pipit.translate`，当前仅 Windows 随附）。两类都满足 `bundled=true`，可信身份仍只来自随附目录中通过校验的固定 ID。`Optional` 可停用、可卸载；卸载写入 `state.conf` 的 `<id>=uninstalled` 墓碑并删除包、worker、设置、密钥与 KV 存储，启动/CLI 同步遇到墓碑跳过自动安装/升级；设置页「恢复内置插件」或显式安装随附包可恢复，恢复后默认启用且需重新配置密钥。macOS 构建、安装器与发布资产继续只有四个随附包，不注册翻译 scope/来源提示；待 `platform-macos` 原生 HTTP 实现后再放开。`plugin list` 新增 `bundled=required|optional|none` 列，末列保持 `source=bundled|user`。
+
+### 清单 V5、来源提示与动态详情
+
+- `PIPIT-PLUGIN-V5` 允许 `[scope.<id>] surfaces = suggest`、`suggest_label`、`suggest_priority`，`[setting.<key>] required`（仅 String/Secret），以及 `[plugin] query_timeout_ms`；V5 拒绝 command 级 `surfaces`，V1–V4 旧包继续解析但宿主不消费。
+- 宿主仅基于静态清单与设置缓存生成来源提示：本地结果优先，入口追加在「在其他来源」分组末尾，最多 3 条（每插件最多 1 条），不启动 worker、不联网、不占结果数量上限、不进入“查看全部”、不受 `hide_empty_tabs` 影响。本地无结果时默认选中首条提示（Enter 直接进入翻译 scope）；有本地结果时需 `↓` 选中，或用 `fy 你好`/翻译 tab。进入 scope 保留当前输入并立即查询；设置项 `search.source_hints` 默认开启。
+- V5 动态结果可携带 `secondary_actions`（≤6）与内嵌 `detail`：`DynamicDetail { title, subtitle, blocks ≤24, actions ≤6 }`，编码总大小 ≤16 KiB；每条查询最多 16 个结果带 detail、总 detail 字节 ≤64 KiB，RPC 帧上限保持 512 KiB。块类型限定 `heading`、`paragraph`、`key_value`、`list`、`copyable`、`notice`，全部为纯文本，禁止 HTML、Markdown 链接、图片或任意视图树；宿主用既有声明式页面/主题渲染并处理滚动、复制与键盘。
+- 动态动作白名单：`copy_text`、`open_url`（仅安全 http/https）、`notify`、`enter_scope`（只能指向同插件已声明 scope，保留 query）、`retry_query`（绕过缓存重查当前 scope/query）、`open_plugin_settings`（只能打开当前插件设置）、`plugin_command`。未知 kind 在 V5 中拒绝。带 detail 的结果指针单击打开应用内详情（`single_click_open=false` 时双击），Enter 执行默认动作；无 detail 结果行为不变。
+
+### 版本协商与执行边界
+
+- 版本协商：宿主↔native worker 按清单版本发送 RPC v3（V1–V4）或 v4（V5）；SDK v4 native 从 Init 帧读取版本并同时支持 v3/v4；旧 SDK v3 worker 继续可用；宿主↔随包 `pipit-plugin-host` 统一使用 v4；WASM guest 用可选导出 `pipit_abi_version() == 4` 探测，无导出按 v3 解码；`host_api = ^3` 为 V5 兼容元数据。V5 包只能由支持 V5 的新宿主加载。
+- `pipit-plugin-service` 从单一共享线程改为每插件有界 lane：每 lane 独立线程拥有该插件 worker/supervisor 与有界邮箱，全局活跃上限 4、空闲 30 秒回收、全局调度队列有界；unload/shutdown 广播并取消在途调用。`query_timeout_ms` 范围 1000..=8000、默认 2000，超过 2000 仅允许声明了 `network` 的插件；HTTP 超时 5 秒、响应 ≤256 KiB、请求 ≤64 KiB 不变。动态 scope 输入采用 250–300 ms 单次防抖，进入 scope/切语种/重试立即查询；会话缓存仅内存（8 项、总字节 ≤256 KiB、60 秒），不落盘。网络/业务错误由插件作为普通结果返回，不计熔断；取消不计熔断；真正 worker 超时/协议错误按现有 3 次/30 秒规则熔断。

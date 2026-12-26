@@ -29,7 +29,7 @@ ZIP 包根目录结构：
 
 ```text
 my-plugin/
-├── manifest.pipit        # 必填：PIPIT-PLUGIN-V4 清单（兼容 V1–V3）
+├── manifest.pipit        # 必填：PIPIT-PLUGIN-V5 清单（兼容 V4–V1）
 ├── assets/icon.png       # 可选：≤ 128 KiB PNG（宿主自动规范化为 48×48）
 ├── plugin.wasm           # runtime = wasm 时必填：≤ 1 MiB WASM 模块
 └── native/<target-triple>/plugin[.exe]  # runtime = native 时至少携带一个匹配目标
@@ -66,6 +66,8 @@ impl PipitPlugin for MyPlugin {
             icon_kind: "code".into(),
             action_kind: "copy_text".into(),
             action_value: format!("Hello, {}", req.query),
+            secondary_actions: Vec::new(),
+            detail: None,
         }]
     }
 
@@ -95,7 +97,7 @@ pipit plugin install my-plugin.pipitpkg
 ## 安全与限额（宿主强制执行）
 
 - **进程隔离**：每个激活的 WASM 插件独占一个 `pipit-plugin-host` 子进程；空闲 30 秒自动退出，异常连续 3 次触发熔断。
-- **CPU / 内存**：单次调用燃料预算 `50_000_000`；线性内存上限 `16 MiB`；查询超时 `2s`，动作超时 `5s`。
+- **CPU / 内存**：单次调用燃料预算 `50_000_000`；线性内存上限 `16 MiB`；查询超时默认 `2s`（V5 可由 `[plugin] query_timeout_ms` 设为 1000..=8000），动作超时 `5s`。
 - **权限门控**（`[permissions]`）：
   - `network`：精确域名或 `*.domain` 白名单，强制阻断 `localhost` / 私网 / 链路本地 / 元数据 IP（防 SSRF）；单响应 ≤ `256 KiB`、超时 `5s`。
   - `storage`：独立 KV 文件（≤ `64` 键、单值 ≤ `4 KiB`、总计 ≤ `256 KiB`）；卸载自动清理。
@@ -166,6 +168,8 @@ impl PipitPlugin for MyPlugin {
             action_kind: "copy_text".into(),
             action_value: req.query,
             action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
         }]
     }
 
@@ -359,3 +363,198 @@ fn main() -> Result<(), String> {
 执行前宿主已重验选中项、目标与插件元数据（清单/版本/名称/权限/动作声明未变化），失效时显示“目标或插件已变化，请重试”且不调用 worker；插件仍必须校验 `action_id` 精确映射、`target.kind` 与 `target.path`，不要因未知 action 回退到其他命令，也不要把目标路径拼进 shell 字符串。宿主与协议细节见 [plugin-package-spec.md](plugin-package-spec.md) 的 V4 增补。
 
 发布前至少验证：`cargo test`、`pipit plugin validate`、隔离安装、`pipit plugin smoke` 查询，以及卸载后的文件清理。任何会锁屏、关机、重启、清空回收站或结束进程的路径都应使用 mock 宿主测试，不用自动化真实触发；上下文动作另需覆盖清单解析、严格 JSON 解码、目标路径上限与执行前重验。
+
+## SDK v4 增补（2026-12-26）
+
+> 本节对应清单 `PIPIT-PLUGIN-V5`、RPC v4 与 WASM ABI v4；完整包格式与上限见 `plugin-package-spec.md` 的「V5 清单增补（2026-12-26）」。旧 V1–V4 插件与旧 SDK v3 二进制继续可用。
+
+### `QueryItem`、动态辅助动作与详情
+
+SDK v4 的 `QueryItem` 在原有字段之后增加：
+
+```rust
+pub struct DynamicActionSpec {
+    pub label: String,
+    pub action_kind: String,
+    pub action_value: String,
+    pub action_argument: String,
+}
+
+pub enum DetailBlock {
+    Heading { text: String },
+    Paragraph { text: String },
+    KeyValue { key: String, value: String, copyable: bool },
+    List { title: Option<String>, items: Vec<String> },
+    Copyable { label: String, text: String },
+    Notice { tone: NoticeTone, text: String }, // info / warning / error
+}
+
+pub struct DynamicDetailAction {
+    pub spec: DynamicActionSpec,
+    pub primary: bool,
+}
+
+pub struct DynamicDetail {
+    pub title: String,
+    pub subtitle: String,
+    pub blocks: Vec<DetailBlock>,
+    pub actions: Vec<DynamicDetailAction>,
+}
+
+pub struct QueryItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon_kind: String,
+    pub action_kind: String,
+    pub action_value: String,
+    pub action_argument: String,
+    pub secondary_actions: Vec<DynamicActionSpec>, // 最多 6 项
+    pub detail: Option<DynamicDetail>,             // 总编码 ≤16 KiB
+}
+```
+
+- 所有文本块均为纯文本，禁止 HTML、Markdown 链接、图片或任意 UI 树；`DetailBlock` 允许 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`，宿主统一渲染负责滚动、复制与键盘导航。
+- 上限：`blocks` ≤24；`detail` 编码总大小 ≤16 KiB；`actions` ≤6；`list` ≤16 项且总文本 ≤4096 字节；`title` ≤256 字节、`subtitle` ≤512 字节；单条查询最多 16 个结果带 detail，总 detail 字节 ≤64 KiB。宿主解码器拒绝未知块/动作、超限数量、超长字段与尾随字节。
+- 动态动作白名单：`copy_text`、`open_url`（仅安全 http/https）、`notify`、`enter_scope`（`action_value` 必须是同插件清单中的 raw scope id）、`retry_query`、`open_plugin_settings`、`plugin_command`。未知 kind 在 V5 中拒绝，不要依赖旧的“未知降级为复制”行为。
+- 结果行为：带 `detail` 的项，单击（`single_click_open=false` 时双击）打开应用内详情，Enter 执行默认动作；`secondary_actions` 进入 `Ctrl+K`/右键动作面板。无 `detail` 的结果保持既有行为。
+
+示例（V5 翻译结果片段）：
+
+```rust
+QueryItem {
+    id: "translation".into(),
+    title: translation_line.clone(),
+    subtitle: format!("{} → {}", source_label, target_label),
+    icon_kind: "convert".into(),
+    action_kind: "copy_text".into(),
+    action_value: full_translation.clone(),
+    action_argument: String::new(),
+    secondary_actions: vec![
+        DynamicActionSpec {
+            label: "复制原文".into(),
+            action_kind: "copy_text".into(),
+            action_value: query.clone(),
+            action_argument: String::new(),
+        },
+        DynamicActionSpec {
+            label: "切换为英文".into(),
+            action_kind: "enter_scope".into(),
+            action_value: "to-en".into(),
+            action_argument: String::new(),
+        },
+    ],
+    detail: Some(DynamicDetail {
+        title: "翻译".into(),
+        subtitle: format!("{} → {}", source_label, target_label),
+        blocks: vec![
+            DetailBlock::Copyable { label: "原文".into(), text: query.clone() },
+            DetailBlock::Copyable { label: "译文".into(), text: full_translation.clone() },
+            DetailBlock::KeyValue {
+                key: "语种".into(),
+                value: format!("{} → {}", source_label, target_label),
+                copyable: false,
+            },
+        ],
+        actions: vec![DynamicDetailAction {
+            spec: DynamicActionSpec {
+                label: "复制译文".into(),
+                action_kind: "copy_text".into(),
+                action_value: full_translation.clone(),
+                action_argument: String::new(),
+            },
+            primary: true,
+        }],
+    }),
+}
+```
+
+### HTTP 能力：带 Content-Type 的表单请求
+
+SDK v4 新增：
+
+```rust
+// 发送 POST，自动设置 Content-Type: application/x-www-form-urlencoded
+pub fn http_post_form(url: &str, body: &str) -> Result<(u16, Vec<u8>), String>;
+
+// 指定受控 Content-Type；拒绝 CR/LF、超长值与非白名单值
+pub fn http_request_with_content_type(
+    method: &str,
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<(u16, Vec<u8>), String>;
+```
+
+- 仍受既有 `[permissions] network` 域名白名单、SSRF 阻断、请求 ≤64 KiB、响应 ≤256 KiB、超时 5 秒与禁止私网地址约束；HTTP 传输不跟随重定向。
+- 现有 `host::http_get` / `host::http_post` / `host::http_request` 保持原语义与无 Content-Type 行为不变。
+- 插件调用有道时应在签名**之后**再对表单字段做 URL 编码，发送到 `https://openapi.youdao.com/api`；不要把签名原文、AppSecret 或请求体写入日志/错误提示。
+
+### V5 清单示例（翻译 scope、来源提示、必填密钥、超时）
+
+```ini
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.pipit.translate
+name = 翻译
+version = 0.1.0
+author = Pipit
+description = 使用有道智云在应用内翻译文本；需要用户填写自己的 AppKey 与 AppSecret。
+icon = convert
+runtime = native
+host_api = ^3
+query_timeout_ms = 8000
+
+[permissions]
+network = openapi.youdao.com
+secrets = true
+
+[setting.app_key]
+label = 有道智云 AppKey
+description = 在 ai.youdao.com 控制台创建应用并绑定文本翻译服务后查看；未配置时显示配置引导。
+required = true
+placeholder = 填写应用 ID（AppKey）
+
+[setting.app_secret]
+label = 有道智云 AppSecret
+description = 仅经当前用户系统密钥加密保存，不写入配置文件或回显。
+type = secret
+required = true
+placeholder = 填写应用密钥
+
+[setting.default_target]
+label = 默认目标语言
+type = select
+options = smart, zh-CHS, en, ja, ko, fr, es
+default = smart
+
+[scope.translate]
+label = 翻译
+keywords = fy, fanyi, translate, 翻译
+pinned = false
+surfaces = suggest
+suggest_label = 翻译 “{query}”
+suggest_priority = 60
+placeholder = 输入要翻译的文本，或切换语种…
+```
+
+说明：
+
+- `surfaces = suggest` 只允许写在 `[scope.<id>]`；V5 禁止在 `[command.<id>]` 写 `surfaces`。`suggest_label` 只支持 `{query}`，`suggest_priority` 为 0..=100。
+- `required = true` 只允许用于 `string`/`secret`；缺值时宿主显示配置引导并打开插件设置页，不启动 worker。
+- `query_timeout_ms` 范围 1000..=8000，默认 2000；超过 2000 必须同时声明 `[permissions] network`。
+- 翻译插件通过静态子 scope 切换语种（示例：根 `translate` + 目标/互译对子 scope，总数 ≤16）；子 scope 不需要 `surfaces`。
+
+### 版本协商（清单 V5 ↔ RPC v4 ↔ ABI v4）
+
+- 清单 V5 是硬门：旧宿主会在清单头阶段拒绝 V5 包。V5 包必须使用 SDK v4；升级顺序为先升级宿主，再安装/更新 V5 包。
+- 宿主↔native worker：`manifest_version < 5` 发送 RPC v3，`>= 5` 发送 RPC v4。SDK v4 的 `native::serve_native` 从 Init 帧读取版本并同时支持 3/4，按相同版本回复；旧 SDK v3 worker 继续只接受 v3，可在新宿主运行 V1–V4 包。
+- 宿主↔随包 `pipit-plugin-host` 统一使用 RPC v4；WASM guest ABI 由可选导出 `pipit_abi_version()` 探测，返回 `4` 使用 v4 布局（含 `secondary_actions`/`detail`），无导出按 v3 解码兼容旧 WASM 插件。
+- `host_api = ^3` 为 V5 兼容元数据；实际能力由清单头与宿主版本决定。`wit/pipit-plugin.wit` 已同步为 `0.2.0` 作为契约文档，但当前构建不直接消费 WIT。
+- 源码升级注意：SDK v4 的 `QueryItem` 增加了字段，旧源码中的结构体字面量需补 `secondary_actions: Vec::new()` 与 `detail: None`；旧 SDK v3 已编译的 native/WASM 二进制无需重建即可继续被新宿主加载。
+
+### 错误处理约定（避免误熔断）
+
+- 网络超时、HTTP 非 2xx、响应解析失败与有道业务 `errorCode != 0` 应作为**正常的 `Vec<QueryItem>` 结果**返回（例如一项错误说明，`action_kind = "retry_query"` 或 `open_plugin_settings`），不要返回 `WorkerResponse::Error`/worker 协议错误。只有这样才不会计入连续失败熔断。
+- 取消、用户切换 query/scope 或离开 scope 由宿主丢弃过期结果，不计熔断；只有真正 worker 协议错误、崩溃、强杀或超过 `query_timeout_ms` 才按 3 次/30 秒规则熔断。
+- 未配置 required 设置时宿主会在调用 worker 前显示配置引导；插件自身在 `query`/`smoke` 路径也应安全返回引导项，不得尝试发起网络请求或读取不存在的密钥。

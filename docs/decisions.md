@@ -1,5 +1,158 @@
 # 架构决策记录
 
+## ADR-0050：内置可卸载翻译插件与在线翻译边界
+
+**状态：** 已接受，待实现（2026-12-26，用户确认相关取舍）。
+
+**背景：** 用户要求提供“有道翻译式”的内置翻译体验：输入任意文字后出现来源入口，显式回车进入翻译、回车复制译文、单击在应用内查看详情，并可切换源/目标语种。原有本地优先边界禁止默认联网使用后端密钥，且首方插件固定为四个不可卸载包；需要在不改变核心本地优先、无账号、无预置密钥与无遥测的前提下，引入一个由用户显式触发、可停用、可卸载、用户自填密钥的翻译插件。
+
+**决策：**
+
+- 随附可选插件 `com.pipit.translate`，版本 `0.1.0`，`runtime = native`，清单 `PIPIT-PLUGIN-V5`，`host_api = ^3`，`query_timeout_ms = 8000`。Windows 随应用分发并首启同步；**macOS 本轮不随附、不注册该插件**，macOS 构建与发布继续只有四个随附包，待 `platform-macos` 原生 HTTP 实现后再放开。Windows 安装包 `plugin-packages/` 与发布资产包含五个首方包（四个 Required + 一个 Optional）。
+- 权限仅声明 `network = openapi.youdao.com` 与 `secrets = true`；不声明 `storage`、`notify`、`open`、`clipboard_write`；不落盘翻译内容或翻译历史。AppKey/AppSecret 由用户在插件设置中填写，使用现有 `secret` 设置与平台密钥保护（Windows DPAPI / macOS Keychain）保存，不写入配置文件、不回显、不进入错误提示或日志；未配置时由宿主显示配置引导并打开该插件设置页，不启动 worker。
+- 语种通过静态子 scope 表达，共 13 个 scope（≤16）：根 `translate`（带 `surfaces = suggest` 与 `pinned = false`）+ 6 个自动检测目标子 scope（`to-zh`、`to-en`、`to-ja`、`to-ko`、`to-fr`、`to-es`）+ 6 个固定互译对子 scope（`zh-en`、`en-zh`、`zh-ja`、`ja-zh`、`zh-ko`、`ko-zh`）。`[setting.default_target]` 支持 `smart`（含汉字→`en`，否则→`zh-CHS`）及 `zh-CHS/en/ja/ko/fr/es`；子 scope 不声明短关键词，避免 `en`/`zh` 等劫持全局搜索。
+- 后端仅使用有道智云官方文本翻译 API（`https://openapi.youdao.com/api`，POST 表单，`signType=v3`，`q` 单次最多 5000 字符）。仅当用户显式进入翻译 scope 并提交当前文本时联网；请求包含当前查询文本，不包含剪贴板、搜索历史或后台数据。详情页只展示该 API 实际返回的原文、译文、语种与可复制块，并提供复制、切语种、重试动作；**不展示音标、释义、例句或网络释义**（`basic`/`web` 词典字段已于 2024-04-22 下线），不接入独立词典服务，也不以跳转浏览器作为详情替代。
+- 翻译结果使用内嵌 `detail` 与动态辅助动作：列表默认动作是 `copy_text`（回车复制完整译文并隐藏面板）；单击（或 `single_click_open=false` 时双击）打开应用内详情页；详情页与动作面板提供 `enter_scope` 切语种、`retry_query` 重试、`open_plugin_settings` 配置引导。网络/业务错误作为普通查询结果返回并支持重试，不以 `WorkerResponse::Error` 触发熔断。
+- 该插件受 ADR-0046 的 Optional 随附生命周期约束：可停用、可卸载；卸载写入 `state.conf` 的 `uninstalled` 墓碑并清除设置、密钥与缓存；卸载后下次启动不自动重装；设置页「恢复内置插件」或从随附目录显式安装可恢复，恢复后需重新填写密钥。翻译内容/历史仅允许有界内存缓存，退出、隐藏或插件重载时清理。
+- 修订 `docs/product-brief.md` §6 与 ADR-0007 的边界措辞：核心与默认搜索仍本地优先、无账号、无预置密钥、无遥测，普通按键不启动第三方 worker、不联网；翻译是显式进入、可停用/可卸载的内置插件，联网与密钥边界由本 ADR 限定。
+
+**原因：** 用户明确要求内置但可卸载的翻译入口，且“应用内详情”不能被浏览器跳转或列表多行替代；把在线能力限制在显式进入的 Optional 插件中，可以保留本地优先、空载低内存与无后台轮询，不让联网或密钥进入主搜索热路径。
+
+**后果：**
+
+- 首次启动/CLI 同步在 Windows 安装 5 个首方包；macOS 保持 4 个。应用升级时已卸载的翻译因墓碑继续跳过，未卸载的按 Optional 版本规则同步并保留 disabled。
+- 用户需要自行在有道智云控制台创建应用并绑定文本翻译服务；免费体验金、按源字符计费、频率限制（`401`/`411`/`412` 等）由服务商与用户账户决定，Pipit 不代管额度或密钥。
+- 详情页能力受官方 API 当前字段限制；后续如需音标/释义/例句，必须另行立项并重新评估供应商、费用与隐私边界，不能复用本 ADR 默认为已支持。
+
+**验收与边界：**
+
+- Windows 安装包/发布资产含 5 个首方包且翻译默认启用；macOS 构建与发布保持 4 包且不出现翻译 scope/来源提示。
+- 未配置密钥不联网并显示配置引导；配置后可翻译、回车复制、单击详情、切语种、重试；卸载删除设置/密钥/缓存并跨重启、跨升级不重装；恢复入口与显式安装可恢复。
+- 自动化测试使用签名向量、录制 JSON 或 mock 传输，不使用真实密钥；真实有道 API 仅做人工验收，需验证非 BMP 签名截断、`strict` 行为、时间戳容错和错误码映射。
+- 非目标：其他翻译服务、词典服务、TTS/语音、OCR/文档翻译、剪贴板自动翻译、账号/云同步、翻译历史落盘与后台预翻译。
+
+## ADR-0049：动态查询调度、网络超时与每插件有界执行
+
+**状态：** 已接受，待实现（2026-12-26）。
+
+**背景：** 当前动态 scope 每次输入变化立即调用插件服务且无防抖；单一 `pipit-plugin-service` 线程串行处理所有插件，HTTP 能力（5 秒）在该线程的 supervisor 调用循环中同步执行，而默认查询超时仅 2 秒。慢网络或逐键请求会占住共享线程，返回后触发超时与连续 3 次熔断，并阻塞其他插件的查询/动作。
+
+**决策：**
+
+- **Launcher 防抖与立即触发：** 动态 scope 内由键盘编辑触发的查询采用 250–300 ms 单次防抖（一次性 Timer，不轮询）；新输入覆盖旧待执行查询；进入 scope（来源提示/作用域 tab/热键/子 scope 切换）、切换语种、显式重试立即提交，不等待防抖。
+- **会话缓存：** Launcher 仅内存缓存 `(plugin_id, scope_id, query)` 结果，最多 8 项、总字节 ≤256 KiB、TTL 60 秒；插件重载/卸载、设置变更、不保留会话或隐藏清理时清空；不落盘翻译文本或历史。缓存命中仍受请求 generation/request_id 保护。
+- **每插件有界 lane：** 将单一共享服务线程改为“调度器 + 每插件 lane”，每个 lane 独立线程拥有该插件的 worker/supervisor 与有界邮箱，保留“只保留最新待执行查询/动作、优先卸载”的合并语义；全局活跃 lane 上限 4（对应现有活跃 worker 上限），空闲 30 秒回收；所有 lane 忙时进入有界调度队列，不得无界增长；unload/shutdown 广播并取消各 lane 的在途调用。
+- **超时预算：** V5 清单新增 `[plugin] query_timeout_ms`（1000..=8000，默认 2000），仅 `[permissions] network` 非空时允许超过 2000；翻译插件设 8000。HTTP 超时保持 5 秒、响应 ≤256 KiB、请求 ≤64 KiB；动作超时保持 5 秒。HTTP 同步实现无法安全中途取消的边界以 lane 隔离 + deadline 兜底，记录为残余限制。
+- **取消与熔断：** 取消不计熔断失败；HTTP 传输失败、HTTP 非 2xx 或有道业务 `errorCode != 0` 由插件转为普通查询结果项，不触发熔断；仅 worker 协议错误、崩溃、worker 强杀与真正查询超时按现有 3 次/30 秒规则熔断。`retry_query` 绕过缓存并重新查询当前 scope/query。
+- **HTTP 能力扩展：** 新增带 `Content-Type` 的 HTTP capability 与 SDK `http_post_form` / `http_request_with_content_type`；Content-Type 仅允许受控值、禁止 CR/LF；保留现有 `http_post`/`http_get` 调用与大小/域名/SSRF/超时限制不变；HTTP 传输禁用重定向（避免把请求体/签名重放到其他主机）。
+
+**原因：** 翻译等网络插件必须有独立于本地热路径的超时和隔离；逐键联网既浪费额度也会放大取消与熔断问题。每插件 lane 把最坏阻塞限制在单个插件内，符合 ADR-0029 已指出的“后续应引入按插件的有界调度”。
+
+**后果：**
+
+- 插件服务实现与测试量增加，需覆盖 lane 生命周期、邮箱合并、取消、卸载、空闲回收与全局上限；`plugin_runtime` 现有单线程测试需迁移或扩展。
+- 动态 scope 查询比原先增加 250–300 ms 防抖延迟，但本地搜索/首帧路径不受影响；来源提示进入、切语种与重试不增加该延迟。
+- 不实现同步 WinHTTP 的真正中途取消；最坏情况下单个 lane 仍被一次 HTTP 调用占用至 5 秒超时，但不再阻塞其他插件 lane。
+
+**验收与边界：**
+
+- 慢/挂起网络插件不延迟另一插件的查询或动作；取消不计熔断；HTTP 业务错误不触发熔断；真实超时连续 3 次触发 30 秒熔断；lane 活跃数 ≤4、空闲 30 秒回收、队列有界；缓存条目/字节/TTL 上限与清理路径通过测试。
+- 普通搜索的输入到下一帧热结果性能门禁不退化；动态网络延迟不计入 16 ms 本地热路径门禁，但必须验证输入、滚动与隐藏不被网络阻塞；记录基准数据于 `docs/benchmarks/`。
+- 边界：不引入后台轮询；不新增异步 runtime 到主热路径；不放开无界 worker/队列/缓存。
+
+## ADR-0048：结果指针激活与 Enter 语义分离
+
+**状态：** 已接受，待实现（2026-12-26）。
+
+**背景：** 当前单击结果行与 Enter 都触发同一 `row-activated`，而 `single-click-open` 默认开启。用户明确要求翻译结果“Enter 复制、单击在应用内查看详情”；若直接改变全局点击语义，会破坏应用、文件、命令等既有结果的行为。
+
+**决策：**
+
+- UI 区分两种激活：指针激活（`row-clicked` / `RowClicked`）与键盘/默认激活（`row-activated` / `RowActivated`，Enter）。`single-click-open = true` 时单击发 `RowClicked`；`single-click-open = false` 时单击仅选中，双击发 `RowClicked`。`Ctrl+Enter`、右键继续打开动作面板。
+- V5 带 `detail` 的动态结果：`RowClicked` 打开应用内 `plugin_dynamic_detail` 页面；`RowActivated`（Enter）执行默认动作（翻译为 `copy_text`，复制译文并隐藏面板）。
+- 无 `detail` 的所有既有结果（宿主应用/文件/命令/网页/计算器、V1–V4 动态结果）保持原语义：`RowClicked` 与 `RowActivated` 都执行默认动作。
+- V5 结果的动作面板固定追加宿主项“查看详情”（仅带 `detail` 项），随后为动态 `secondary_actions` 与原有辅助动作；详情页工具栏执行 `DynamicDetailAction`，可复制块由宿主复制并保留详情页、更新状态。
+- 翻译详情页的“复制/切语种/重试/配置引导”分别映射 `copy_text`、`enter_scope`、`retry_query`、`open_plugin_settings`；`enter_scope` 关闭详情并保留当前 query 进入同插件已声明 scope。
+
+**原因：** 在不改变大多数结果点击习惯的前提下满足“Enter 复制、单击详情”；`single_click_open=false` 用户仍可用双击打开详情、Enter 复制，并提供动作面板兜底。
+
+**后果：**
+
+- UI 行组件、`UiEvent`、launcher 结果查找与动作面板需增加指针激活路径；现有 UI 行与动作面板测试需补充 `RowClicked` 与“查看详情”断言。
+- 带 detail 的动态结果单击含义与普通结果不同，状态栏/详情按钮/文档需提示“Enter 复制 · 点击查看详情”。
+
+**验收与边界：**
+
+- 点击、Enter、双击、右键、`Ctrl+K` 在 `single_click_open` 开/关下的行为表全部由单元/UI 测试覆盖；无 detail 结果回归通过；详情页 `Esc` 返回搜索并保留 query/scope；插件卸载或重载时动态详情页关闭。
+- 不改变声明式静态 `[page]` 页面与列表页的现有 Enter/单击语义；不引入右键长按新菜单体系。
+
+## ADR-0047：清单 V5：scope 级来源提示与动态详情/动态动作契约
+
+**状态：** 已接受，待实现（2026-12-26）。
+
+**背景：** 现行 `surfaces` 只在 command 上解析且宿主未消费，无法表达“进入某个 scope 并保留当前文本”；动态结果只有单行固定字段，无法承载应用内详情或辅助动作；RPC v3 的严格版本校验使新增字段会破坏旧 native worker。需要一套带硬门的 V5 清单、RPC/ABI v4 与宿主渲染契约。
+
+**决策：**
+
+- 新增 `PIPIT-PLUGIN-V5` 清单头，继续兼容 V1–V4；V5 才允许：
+  - `[scope.<id>] surfaces = suggest`（scope 级仅允许 `suggest`；`scoped` 为 scope 固有语义，`inline` 永远拒绝）、`suggest_label`（≤64 字符，只允许 `{query}` 占位符）、`suggest_priority`（0..=100，默认 50）；
+  - `[setting.<key>] required = true`（仅 `string`/`secret`，默认 false）；
+  - `[plugin] query_timeout_ms`（见 ADR-0049）。
+  - V5 **拒绝 command 级 `surfaces`** 并提示迁移到 scope；V1–V4 继续接受旧 command `surfaces` 以保证旧包可校验/安装，但宿主不生成提示。
+- **来源提示：** 宿主只读已加载静态清单与设置缓存生成，不向插件服务提交查询、不启动 worker。提示只在非空查询、未锁定 scope、未命中内联关键词与工具 token 时生成；每个插件最多 1 条，总上限 3 条，按 `suggest_priority` 降序、`plugin_id`、`scope_id` 排序；追加在本地结果之后的「在其他来源」分组末尾，不占结果数量上限、不进入“查看全部”预览、不受 `hide_empty_tabs` 影响。本地无结果时默认选中首条提示（Enter 直接进入翻译 scope）；有本地结果时需 `↓` 选中，或使用 `fy 你好`/翻译 tab 进入。进入后保留当前输入并立即查询。设置项 `search.source_hints` 默认开启。
+- **动态结果扩展：** V5 的 `QueryItem` 增加 `secondary_actions: Vec<DynamicActionSpec>`（≤6）与内嵌 `detail: Option<DynamicDetail>`。`DynamicDetail { title, subtitle, blocks, actions }`：最多 24 个块、编码后总大小 ≤16 KiB、最多 6 个动作；每条查询最多 16 个结果带 detail，总 detail 字节 ≤64 KiB；单条 RPC 帧上限保持 512 KiB。
+- **详情块：** 仅 `heading`、`paragraph`、`key_value`、`list`、`copyable`、`notice` 六种纯文本块；禁止 HTML、Markdown 链接、图片或任意视图树。宿主使用既有声明式页面/主题渲染，负责滚动、键盘、节点与文本上限；可复制块由宿主复制。
+- **动态动作白名单：** `copy_text`、`open_url`（仅安全 http/https）、`notify`、`enter_scope`（`action_value` 必须是同插件清单已声明的 raw scope id；宿主映射完整 scope id、保留 query、关闭详情/切 scope）、`retry_query`（绕过缓存重查当前 scope/query）、`open_plugin_settings`（只能打开当前插件设置）、`plugin_command`（沿用现有 execute）。未知 kind 在 V5 中拒绝，不再静默降级为复制；V1–V4 旧行为保持不变。
+- **版本协商：** `PluginPackage` 记录 `manifest_version`。宿主↔native worker：`manifest_version < 5` 使用 RPC v3，`>= 5` 使用 RPC v4；SDK v4 native 从 Init 帧版本同时支持 v3/v4 并回复同版本布局；旧 SDK v3 worker 继续工作。宿主↔随包 `pipit-plugin-host` 统一使用 RPC v4；WASM guest 通过可选导出 `pipit_abi_version()` 返回 4 探测，无导出按 v3 解码。`host_api = ^3` 为 V5 兼容元数据（不替代 V5 清单头硬门）；`wit/pipit-plugin.wit` 文档同步到 `0.2.0` 反映 V5 类型。V5 包只能由支持 V5 的新宿主加载，升级顺序为先升级宿主再安装/更新 V5 插件。
+
+**原因：** 来源提示必须在按键热路径零 worker、零网络；详情与辅助动作必须跨进程类型化且可由宿主安全渲染；V5 头与版本协商保证旧宿主不会误解析、旧 native/WASM 插件不因新字段失效。
+
+**后果：**
+
+- 旧 V1–V4 包与旧 SDK v3 native worker 保持可用；V5 插件/翻译插件必须使用新宿主与 SDK v4。
+- 宿主新增详情页模型、Slint 渲染行、动态动作映射与动作面板集成；协议/SDK/plugin-host 需同步增加编解码、上限与拒绝测试。
+- V5 包中的动态 detail 不会向 V4/V3 包暴露；旧包中的 command `surfaces` 不会产生来源提示。
+
+**验收与边界：**
+
+- 解析/拒绝测试覆盖 V5 头、旧头拒绝 V5 字段、scope surfaces 取值、required 设置类型、query_timeout 范围与 network 约束、command surfaces 在 V5 被拒；来源提示纯函数测试覆盖排序/去重/上限/默认选中/不占限额/不启 worker。
+- 动态详情与动作 round-trip、超限拒绝、未知 kind 拒绝、旧 RPC v3 帧兼容、WASM ABI 探测、旧 SDK v3 fixture 通过；详情页 UI 软件渲染预览通过。
+- 边界：不提供任意 HTML/自定义插件页面；静态 `[page]` 模板语义不变；不改变 RPC 帧上限；WIT 当前不参与构建，仅作为同步后的契约文档。
+
+## ADR-0046：内置可卸载随附插件与卸载墓碑（修订 ADR-0038）
+
+**状态：** 已接受，待实现（2026-12-26，修订 ADR-0038 的固定四个/禁止卸载部分）。
+
+**背景：** ADR-0038 将随附首方固定为四个 ID，启动/CLI 自动同步且禁止卸载。用户要求新增一个随安装包分发、首启自动安装、默认启用、可停用、可卸载、卸载后不自动重装、可在设置页恢复或从安装目录重装的翻译插件。需要在不信任清单声明、不破坏现有四个 Required 插件规则的前提下区分两类随附插件。
+
+**决策：**
+
+- 宿主维护静态 `BundledPolicy::{Required, Optional}`：现有 `com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools` 为 `Required`；`com.pipit.translate` 为 `Optional`（Optional 白名单仅此一个，且当前仅 Windows 随附）。可信身份与发现仍只来自“随附目录中通过 archive/manifest/当前 target 校验的固定 ID”，不依据 `author = Pipit`、manifest 字段或 `state.conf` 单独授予身份。
+- `InstalledPlugin` 增加 `bundled_policy: Option<BundledPolicy>`；`bundled=true` 对 Required 与 Optional 均成立，`bundled_policy=None` 表示用户插件。设置页标签区分为“随附首方（必需）/随附可选（可卸载）”；`Required` 不显示卸载按钮，`Optional` 允许停用、卸载与恢复。
+- `state.conf` 在现有 `<id>=disabled` 基础上支持 `<id>=uninstalled` 卸载墓碑，仅 Optional 写入/承认；旧宿主忽略未知值。Optional 卸载流程先原子写入墓碑，再删除插件包、worker、`plugin-data/<id>.conf`、`<id>.secrets.dat` 与 KV 存储；删除失败则回滚墓碑并报错；若在两步之间崩溃，下次启动/加载发现“Optional 已墓碑但包仍在”时继续清理并不自动重装。卸载确认必须明示会删除设置、密钥与缓存，恢复后需重新配置。
+- 同步算法保持 GUI 启动前与 CLI `list/smoke/enable/disable/install/uninstall` 前触发（`validate/pack/init` 不触发）：
+  - `Required` 完全沿用 ADR-0038：缺失/低版本安装升级，同版本保留，高版本保留，disabled 保留，永不因卸载删除；
+  - `Optional` 若 `state.uninstalled` 含该 ID 则跳过自动安装/升级（应用升级也不重装）；否则按现有版本规则安装/升级/保留并保留 disabled；报告可增加有界的 `skipped_uninstalled` 字段，单包失败不阻塞其他包。
+- 显式管理命令：`plugin install <PATH>` 对 Required 仍只接受严格更高版本；对 Optional 接受任意有效包并清除墓碑、保留现有 disabled（原本已卸载则默认启用）。`plugin enable/disable` 语义不变；未安装时报错误。`plugin uninstall` 对 Required 继续非零拒绝且不删除任何文件；对 Optional 成功写墓碑并完成清理。CLI 通过显式安装随附目录中的翻译包恢复；设置页另提供「恢复内置插件」入口。
+- 设置页/快照：`SettingsSnapshot` 增加 `restorable_bundled_plugins`（随附目录中校验通过、属于 Optional、当前未安装的包列表）与 `SettingsRestoreBundledPlugin` 事件；恢复时校验可信包、清除墓碑、安装（同版本也允许，因当前未安装）、默认启用并重建 scope/runtime/theme；随附包缺失或校验失败时不出现在可恢复列表。
+- `plugin list` 保留原列顺序，在 `source=` 前增加 `bundled=required|optional|none`，末列仍为 `source=bundled|user`；空列表输出不变。`source=bundled` 同时覆盖 Required 与 Optional。
+- 打包与 CI：Windows 安装包 `plugin-packages/`、安装器、`scripts/validate-first-party-plugins.ps1/.sh`、`tools/install.ps1`、`release.yml` 更新为 5 包（4 Required + 1 Optional）并新增卸载不重装/恢复验证；macOS `tools/build-macos.sh`、`macos-package.yml` 保持 4 包且不含翻译；`THIRD_PARTY_NOTICES.md`/`LICENSES/` 记录翻译 worker 新增依赖。裸开发/便携 exe 无随附目录时翻译只能是普通用户插件（`bundled=none source=user`，无自动同步/墓碑）。
+
+**原因：** 保留 ADR-0038 的“可信身份不依赖清单作者”和现有四个首方稳定同步规则，同时给可选内置插件一个可撤回、可恢复且不会被升级反复复活的用户控制权。
+
+**后果：**
+
+- 首次启动/CLI 同步在 Windows 安装 5 包；卸载翻译后重启/升级不重装；恢复入口或显式安装可恢复且默认启用。
+- 旧宿主无法理解 V5 翻译包（会在清单头被拒绝），因此翻译随新宿主发布；V5 中文档需说明先升级宿主。
+- 旧 V1–V4 插件、Required 四插件的拒绝卸载/严格更高版本安装/停用持久化不变。
+
+**验收与边界：**
+
+- 状态矩阵测试覆盖 Optional 缺失/低/等/高版本本地包、墓碑跳过、disabled 保留、显式安装清墓碑、卸载写墓碑与失败回滚、崩溃后对账清理、孤儿 worker 回收、单包失败隔离；Required 回归全部通过。
+- CLI 测试覆盖 `plugin list` 的 `bundled=` 列、Optional 卸载成功且后续 list 不再出现、显式安装恢复、Required 卸载拒绝、Required 显式低/同版本拒绝；UI 快照测试覆盖必需/可选标签、卸载按钮、恢复卡片与恢复事件。
+- Windows 隔离安装器/首启同步/卸载不重装/恢复与 macOS 4 包布局由脚本与 CI 验证；真实 GUI 与 Windows 干净机器人工验收另行记录。
+- 边界：不恢复已卸载插件的设置/密钥/缓存；不新增在线更新/市场；不改变 Required 规则；macOS 暂不随附翻译。
+
 ## ADR-0045：IDE 插件按需加载 Zed 与 Sublime Text 本地项目
 
 **状态：** 已实现、独立审查 PASS，并随 `v0.7.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.7.0；最终 `Release package` run `51896123874` 的 Windows x64、macOS arm64 与 `publish-release` 均成功，macOS clean runner 已实跑 workspace 测试、`tools/build-macos.sh` 打包校验与首方包隔离验证）；真实 Zed/ST4 应用数据、真实 CLI 启动/窗口聚焦与真实 macOS GUI 仍待人工验收。
@@ -121,6 +274,8 @@
 ## ADR-0038：首方插件随应用打包、可信发现与启动同步
 
 **状态：** 已实现并随 `v0.6.2` 正式发布（2026-12-24，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.6.2；最终 `Release package` run `51565517701` 成功，Windows clean runner 的 `install.ps1` 安装器布局验证，Windows/macOS clean runner 的首方包打包/隔离、首次同步与停用持久化验证，以及 macOS clean runner 的 `.app` 资源布局验证均已实际执行通过）。单元测试、Windows 本机脚本与工作流配置通过，clean runner CI 已实跑通过；真实 macOS 上的首启同步、插件中心交互/视觉与 UI 人工验收仍待 Mac 真机完成；macOS 包仍为 ad hoc 临时签名、未公证。
+
+**后续注记（2026-12-26）：** 随附插件已由 ADR-0046 扩展为 `Required`/`Optional` 两类（Optional 白名单仅新增 `com.pipit.translate`）；卸载墓碑、恢复入口、五包 Windows/四包 macOS 布局与 `plugin list` 的 `bundled=required|optional|none` 列以 ADR-0046 及 `plugin-package-spec.md` V5 增补为准。Required 四插件的原规则不变。
 
 **背景：** 四个首方插件（`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`）已随 ZIP 附带在 `plugin-packages/` 或 `Pipit.app/Contents/Resources/plugin-packages/`，但运行时只扫描用户 `installed-plugins/`，安装后仍需手工 `pipit plugin install`。同时旧 `install_package_file()` 会清掉 `state.conf` 的 disabled 状态，原生 worker 物化会提前删除旧 worker，且没有原子替换、失败回滚或孤儿 worker 回收；插件中心也无法区分随附首方与用户插件，卸载操作可能删除随附模块。
 
@@ -511,6 +666,8 @@
 
 **状态：** 已接受。
 
+**后续注记（2026-12-26）：** 来源提示的 V5 清单声明、宿主静态生成规则、排序与默认选中规则由 ADR-0047 明确；宿主仍不得在按键时启动 worker 或联网。
+
 **决策：** 全局搜索只读宿主热目录和受信任即时求值器。第三方动态 Provider 默认支持 `suggest` 和 `scoped`，用户选择“在 X 中搜索”或输入关键词后才执行。
 
 **原因：** 安装插件数量不能线性放大每次按键的 CPU、进程和不可预测延迟。
@@ -537,6 +694,8 @@
 ## ADR-0007：本地优先，首版无账号和兼容层
 
 **状态：** 已接受。
+
+**后续注记（2026-12-26）：** 本地优先核心、无账号、无预置密钥与无遥测边界不变；可选内置翻译插件的显式联网、用户自填密钥与本地加密保存边界由 ADR-0050 修订说明。
 
 **决策：** 核心功能无账号可用，不上传查询；不做在线市场、同步、AI 后端，也不兼容 uTools/Raycast 插件。
 
@@ -844,6 +1003,8 @@
 ## ADR-0029：受信原生 worker、动态导航与首方插件独立包
 
 **状态：** 已接受，2026-12-20；属于 v0.4.0 之后、尚未发布的协议演进。
+
+**后续注记（2026-12-26）：** 动态查询的单服务线程串行模型将由 ADR-0049 的每插件有界 lane 替代；协议 v3 由 ADR-0047 的 RPC v4 版本协商扩展，旧 v3 native/WASM 插件继续兼容。
 
 **背景：** Agent 会话搜索需要在用户显式进入插件 scope 后读取本地会话文件，并把终端的精确恢复、IDE 的项目打开与桌面端仅启动应用分开处理。原协议只有进程内宿主功能和 WASM worker，不能在 WASM 沙箱外提供受信文件/进程能力；scope 父子关系也只能指向同插件 ID；动态查询又在视图路径中同步等待。与此同时，系统工具和开发者工具仍与宿主实现耦合，难以证明第三方包安装链路真的可用。
 

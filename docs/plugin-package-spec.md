@@ -1,8 +1,8 @@
-# Pipit 插件包格式规范 (`.pipitpkg` v4)
+# Pipit 插件包格式规范 (`.pipitpkg` v5)
 
-> 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。2026-12-23 增补：`PIPIT-PLUGIN-V4` 清单头、静态 `[context_action.<id>]` 与 `ContextActionArgument` 契约以文末“V4 清单与上下文动作增补”为准。
+> 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。2026-12-23 增补：`PIPIT-PLUGIN-V4` 清单头、静态 `[context_action.<id>]` 与 `ContextActionArgument` 契约以文末“V4 清单与上下文动作增补”为准。2026-12-26 增补：`PIPIT-PLUGIN-V5` 清单头、scope 级 `suggest`、`required` 设置、`query_timeout_ms`、动态详情/动态动作、RPC v4/SDK v4 与五首方 Optional 生命周期以文末“V5 清单增补（2026-12-26）”为准。
 
-Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 `PIPIT-PLUGIN-V3`，当前清单头为 **`PIPIT-PLUGIN-V4`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
+Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2`、`PIPIT-PLUGIN-V3` 与 `PIPIT-PLUGIN-V4`，当前清单头为 **`PIPIT-PLUGIN-V5`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
 
 ```powershell
 pipit plugin validate path\to\my-plugin.pipitpkg
@@ -13,7 +13,7 @@ pipit plugin install path\to\my-plugin.pipitpkg
 
 - 扩展名必须为 `.pipitpkg`。
 - 支持两种容器格式（按文件头自动识别）：
-  1. **UTF-8 纯文本包**：最大 `256 KiB`，首行非空内容必须为 `PIPIT-PLUGIN-V4`（兼容 `V3` / `V2` / `V1`），注释行以 `#` 开头。
+  1. **UTF-8 纯文本包**：最大 `256 KiB`，首行非空内容必须为 `PIPIT-PLUGIN-V5`（兼容 `V4` / `V3` / `V2` / `V1`），注释行以 `#` 开头。
   2. **ZIP 归档包**（`PK\x03\x04`）：归档文件最大 `8 MiB`、总解压大小上限 `8 MiB`、最多 64 个条目，支持 Stored 与 Deflate（Method 8）并逐项校验 IEEE CRC-32；拒绝目录穿越、重复条目与加密条目。根目录包含清单文件（`manifest.pipit` / `manifest.txt` / `manifest.ini`），可选 `assets/icon.png` 与未来预留的 `plugin.wasm`。
 
 ## 插件类型（`kind`）
@@ -32,9 +32,10 @@ pipit plugin install path\to\my-plugin.pipitpkg
 | `author` | 否 | 作者名称 |
 | `description` | 否 | 插件用途简介 |
 | `kind` | 否 | `command` / `theme` / `hybrid`（缺省自动推断） |
-| `host_api` | 否 | 兼容的宿主 API 版本范围，例如 `^2`（V4 建议）或旧包使用的 `^1` |
+| `host_api` | 否 | 兼容的宿主 API 版本范围，例如 `^3`（V5 建议）、`^2`（V4 建议）或旧包使用的 `^1` |
 | `icon` | 否 | 1–24 位小写字母/数字/`-` 组成的语义图标 token；缺省或未知时回退到内置图标或插件名首字符 |
 | `runtime` | 否 | `declarative`（默认）、`wasm`（需以 ZIP 打包并包含有效的 `plugin.wasm`；在独立 `pipit-plugin-host` 沙箱进程中运行）或 `native`（独立原生 worker，ZIP 需包含匹配目标的 `native/<target-triple>/plugin[.exe]`，详见下方 v3/V4 增补） |
+| `query_timeout_ms` | 否 | V5：查询超时毫秒，1000..=8000，默认 2000；超过 2000 必须声明非空 `[permissions] network`（详见下文 V5 增补） |
 
 ## 能力权限（`[permissions]`，v3）
 
@@ -70,11 +71,12 @@ pipit plugin install path\to\my-plugin.pipitpkg
 | `default` | 默认值（解析期按类型校验） |
 | `placeholder` | 输入框占位提示 |
 | `secret` | `true` 时等价于 `type = secret`；值经 **Windows DPAPI 加密** 存入 `plugin-data/<id>.secrets.dat`，不会明文写入 `.conf` 或回显到设置 UI |
+| `required` | V5：`true`/`false`，默认 `false`；仅允许用于 `string`/`secret`，生效值为空时宿主显示配置引导并打开该插件设置页，不启动 worker（详见下文 V5 增补） |
 
 ## 命令与多动作（`[command.<id>]` / `[command.<id>.action.<aid>]`）
 
 - 最多 64 个命令；`action` 支持 `open_url`（仅 `http://`/`https://`）、`copy_text`、`fill_query`、`open_page`（必须引用同包内已声明的 `[page.<id>]`）、`notify`（需 `[permissions] notify = true`）、`wasm_command`（仅允许 `runtime = wasm`）。
-- `surfaces`：允许 `suggest`、`scoped`（禁止第三方声明 `inline`）。
+- `surfaces`：V1–V4 允许在 command 上声明 `suggest`、`scoped`（禁止第三方声明 `inline`），但宿主不消费 command 级 `surfaces`；V5 拒绝 command 级 `surfaces`，来源提示改由 `[scope.<id>]` 的 `surfaces = suggest` 声明（详见下文 V5 增补）。
 - **辅助动作**：每个命令最多声明 6 个 `[command.<cmd_id>.action.<act_id>]`（字段：`label`、`action`、`value`），自动进入 `Ctrl+K` 动作面板。
 - 模板占位符：`{query}`、`{date}`、`{time}`、`{uuid}`、`{setting.<key>}`；展开 `open_url` 时会移除控制/空白字符并对查询参数位做百分号编码及二次安全 URL 校验。
 
@@ -90,6 +92,7 @@ pipit plugin install path\to\my-plugin.pipitpkg
 
 - 最多 16 个作用域，注册到宿主统一 `ScopeRegistry`；**严格禁止循环 `parent` 引用与超过 2 层的嵌套**。
 - 支持用户在 `settings.conf` 中通过 `scope.keywords.<scope_id>=kw1,kw2` 覆写触发词，冲突会在「设置 → 搜索」顶部横幅自动提示。
+- V5 允许 scope 级 `surfaces = suggest`、`suggest_label`、`suggest_priority` 声明宿主来源提示；scope 级仅接受 `suggest`，`inline` 永远拒绝，详见下文 V5 增补。
 
 ## 示例插件包
 
@@ -117,10 +120,10 @@ pipit plugin disable <plugin-id>
 pipit plugin uninstall <plugin-id>
 ```
 
-- `plugin list` 保留原有列顺序（`id`、版本、`enabled|disabled`、`kind`、`runtime`、命令数），在末列增加 `source=bundled|user`；空列表输出 `No plugins installed.`。
+- `plugin list` 保留原有列顺序（`id`、版本、`enabled|disabled`、`kind`、`runtime`、命令数），在 `source=` 前增加 `bundled=required|optional|none`，末列仍为 `source=bundled|user`；空列表输出 `No plugins installed.`。
 - `plugin list/smoke/enable/disable/install/uninstall` 会先执行随附首方插件同步；`validate`、`pack`、`init` 不同步。同步警告写入 stderr 后继续。
-- 随附首方插件（当前固定四个固定 ID）来自应用随附目录：Windows 为 `<pipit.exe 目录>\plugin-packages`，macOS 仅当可执行文件为 `.../<名称>.app/Contents/MacOS/<exe>` 时的 `.../<名称>.app/Contents/Resources/plugin-packages`；裸开发/便携 exe 无随附目录，所有插件 `source=user`，可正常卸载。
-- 随附插件在插件中心显示“随附首方”，可停用，不可卸载（CLI `plugin uninstall` 返回非零错误且不删除包、worker、state、设置或数据）；显式 `plugin install` 对随附 ID 仅接受严格高于当前已安装版本，低于/等于/无法比较返回非零错误；停用状态（`state.conf` 的 disabled）在自动同步、升级及显式安装中永久保留，只有显式 `enable` 清除。
+- 随附首方插件来自应用随附目录：Windows 为 `<pipit.exe 目录>\plugin-packages`，macOS 仅当可执行文件为 `.../<名称>.app/Contents/MacOS/<exe>` 时的 `.../<名称>.app/Contents/Resources/plugin-packages`；裸开发/便携 exe 无随附目录，所有插件 `source=user`，可正常卸载。当前 Windows 随附 5 个包（4 个 Required + `com.pipit.translate` Optional），macOS 保持 4 个包且不含翻译。
+- 随附插件分 `Required` 与 `Optional`：`Required` 在插件中心显示“随附首方”，可停用、不可卸载（CLI `plugin uninstall` 返回非零错误且不删除包、worker、state、设置或数据）；`Optional`（当前仅 `com.pipit.translate`）可停用、可卸载，卸载在 `state.conf` 写入 `<id>=uninstalled` 墓碑并删除设置/密钥/缓存，重启/升级不自动重装，设置页「恢复内置插件」或显式安装可恢复。显式 `plugin install` 对 Required ID 仅接受严格高于当前已安装版本，对 Optional ID 接受任意有效包并清除墓碑；停用状态（`state.conf` 的 disabled）在自动同步、升级及显式安装中永久保留，只有显式 `enable` 清除。完整规则见下文 V5 增补。
 
 开发动态 WASM 插件请参阅 [plugin-sdk-guide.md](file:///d:/code/pipit/docs/plugin-sdk-guide.md)。
 ## 原生 worker 与协议 v3 增补
@@ -172,9 +175,11 @@ pipit plugin uninstall <plugin-id>
 
 ## V4 清单与上下文动作增补
 
+> 2026-12-26 起当前清单头为 `PIPIT-PLUGIN-V5`（见文末「V5 清单增补（2026-12-26）」）；本节描述 V4 增补内容，对 V4 与 V5 包继续适用。
+
 ### 清单头与兼容性
 
-- `PIPIT-PLUGIN-V4` 是当前清单头；解析器仍接受 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 `PIPIT-PLUGIN-V3`。文本包和 ZIP 包使用同一套 V4 解析规则。
+- `PIPIT-PLUGIN-V4` 曾是 2026-12-23 至 2026-12-26 的清单头；解析器仍接受 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2` 与 `PIPIT-PLUGIN-V3`。文本包和 ZIP 包使用同一套 V4 解析规则。
 - V4 才允许声明 `[context_action.<action_id>]`。若 V1–V3 清单中出现 `context_action` 节，解析会明确拒绝并提示需要 `PIPIT-PLUGIN-V4` 头，不会静默忽略动作。
 - 旧宿主不能读取 V4 清单，因此用户必须先把 Pipit 宿主升级到支持 V4 的版本（v0.6.0 或更高），再安装或更新带 V4 上下文动作的插件；v0.6.0 宿主仍兼容旧 V1–V3 包。
 - 清单中的 `host_api` 是可选的兼容元数据，V4 示例为 `host_api = ^2`；真正的 V4 能力门是清单头版本。
@@ -249,8 +254,120 @@ SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](
 
 ## 随附首方插件与启动同步（bundled）
 
-- **发现来源与校验：** 仅从可执行文件推导随附目录（规则与 CLI 章节一致），不扫描 CWD、PATH 或环境变量；目录不存在视为空。只检查最多 8 个直接条目，仅接受普通文件、非符号链接、`.pipitpkg`、文件名 stem 等于包 ID、包 ID 属于 `com.pipit.agent-sessions` / `com.pipit.developer-tools` / `com.pipit.ide-projects` / `com.pipit.system-tools` 且通过 archive、manifest 与当前 `NativeTarget` 校验的包。未知 ID、文件名不符、重复 ID、坏包、错误目标、符号链接或非普通文件一律跳过并报告，不删除未知文件，不在宿主中执行不可信包。
-- **可信身份：** `InstalledPlugin.bundled` 仅由当前应用随附目录中通过校验的上述 ID 计算（非持久化）；不依据 `author = Pipit` 或 `state.conf` 判断。用户目录已有更高版本仍为 bundled；裸 exe 下全部 `bundled=false`；卸载 bundled 插件在 CLI 与宿主 UI handler 均被拒绝，普通用户插件卸载保持原语义。
-- **同步规则：** GUI 正常启动在插件目录扫描/catalog/runtime 之前同步一次；CLI 管理命令在动作前同步。无同 ID 安装或既有文件无法解析时安装随附包；已有有效版本低于随附版本时升级；版本相等保留现有包（即使字节/摘要不同）；已有更高版本或版本号无法按数值点分比较时保留现有有效包。`state.conf` 的 disabled 集合在安装/升级/显式安装中保留；新装默认 enabled。
+- **发现来源与校验：** 仅从可执行文件推导随附目录（规则与 CLI 章节一致），不扫描 CWD、PATH 或环境变量；目录不存在视为空。只检查最多 8 个直接条目，仅接受普通文件、非符号链接、`.pipitpkg`、文件名 stem 等于包 ID、包 ID 属于 `com.pipit.agent-sessions` / `com.pipit.developer-tools` / `com.pipit.ide-projects` / `com.pipit.system-tools` / `com.pipit.translate` 且通过 archive、manifest 与当前 `NativeTarget` 校验的包。前四个 ID 为 `Required`，`com.pipit.translate` 为 `Optional`（仅 Windows 随附）；未知 ID、文件名不符、重复 ID、坏包、错误目标、符号链接或非普通文件一律跳过并报告，不删除未知文件，不在宿主中执行不可信包。
+- **可信身份：** `InstalledPlugin.bundled` 仅由当前应用随附目录中通过校验的上述 ID 计算（非持久化）；不依据 `author = Pipit`、manifest 字段或 `state.conf` 判断。用户目录已有更高版本仍为 bundled；裸 exe 下全部 `bundled=false`；`Required` 卸载在 CLI 与宿主 UI handler 均被拒绝，`Optional` 允许停用、卸载并受 `uninstalled` 墓碑保护；普通用户插件卸载保持原语义。
+- **同步规则：** GUI 正常启动在插件目录扫描/catalog/runtime 之前同步一次；CLI 管理命令在动作前同步。无同 ID 安装或既有文件无法解析时安装随附包；已有有效版本低于随附版本时升级；版本相等保留现有包（即使字节/摘要不同）；已有更高版本或版本号无法按数值点分比较时保留现有有效包。`state.conf` 的 disabled 集合在安装/升级/显式安装中保留；新装默认 enabled。`uninstalled` 墓碑仅对 `Optional` 生效，遇到墓碑跳过自动安装/升级并跨应用升级保留；完整状态机、恢复与列表规则见下文 V5 增补。
 - **原子性与 worker：** 原生包先物化新 `plugin-workers/<id>.<digest>[.exe]` 而不删除旧 worker；包写入安装目录同文件系统临时文件并 `sync_all`，随后原子替换目标（Windows `ReplaceFileW`/`MoveFileExW`，macOS 同目录 `rename`），成功后才清理该 ID 的旧 worker。失败时清理新临时文件与新 worker，保留旧包与旧 worker；单包失败不阻塞其他包。加载/同步时按当前包引用摘要回收该 ID 的孤儿 worker，清理不影响其他插件。
 - **可观测性：** 同步返回有界报告（installed/upgraded/kept/failed，失败项含插件 ID 与裁剪错误）；CLI 将警告写到 stderr 后继续，GUI 在插件中心通过 `SettingsSnapshot.bundled_warning` 非阻塞显示。`validate`、`pack`、`init` 不触发同步。
+
+## V5 清单增补（2026-12-26）
+
+> 本节与 ADR-0046～ADR-0050 对应；V1–V4 清单继续按原有规则解析与安装。V5 是硬门：旧宿主无法解析 `PIPIT-PLUGIN-V5`，必须先把宿主升级到支持 V5 的版本，再安装或更新 V5 插件包。
+
+### 清单头与兼容性
+
+- 当前清单头为 `PIPIT-PLUGIN-V5`；解析器继续接受 `PIPIT-PLUGIN-V1`～`PIPIT-PLUGIN-V4`，文本包与 ZIP 包使用同一解析规则。
+- 下列 V5 字段在 V1–V4 清单中出现时明确拒绝并提示需要 `PIPIT-PLUGIN-V5`：
+  - `[scope.<id>] surfaces`、`suggest_label`、`suggest_priority`；
+  - `[setting.<key>] required`；
+  - `[plugin] query_timeout_ms`。
+- V5 **拒绝 command 级 `[command.<id>] surfaces`** 并提示迁移到 `[scope.<id>]`；V1–V4 继续接受旧 command `surfaces`（如 v3 示例包），但宿主不会据此生成来源提示。
+- `host_api = ^3` 是 V5 的兼容元数据与文档约定；实际能力门仍是 `PIPIT-PLUGIN-V5` 清单头。`host_api` 不替代版本校验。
+- 解析器在 `PluginPackage` 中记录 `manifest_version`（1..=5），供宿主选择 RPC/WASM ABI 版本。
+
+### `[plugin] query_timeout_ms`（V5）
+
+- 可选整数，单位毫秒，范围 `1000..=8000`，缺省 `2000`。
+- 取值 `> 2000` 时必须同时声明非空 `[permissions] network`；否则解析拒绝。
+- 仅影响该插件的动态 `query` 调用超时；动作 `execute` 超时保持 5 秒，HTTP capability 超时保持 5 秒、响应上限 256 KiB、请求体上限 64 KiB。
+- 超过 8000、非整数或在无网络权限时超过 2000 均拒绝并报告具体字段。
+
+### `[setting.<key>] required`（V5）
+
+- 可选布尔值，`true` / `false`，缺省 `false`；仅允许用于 `type = string` 或 `type = secret`（含 `secret = true` 等价写法），其他类型声明 `required` 直接拒绝。
+- `required = true` 表示生效值为空时宿主在进入该插件任意 scope 前显示配置引导行，并提供 `open_plugin_settings` 动作打开该插件设置页；此时宿主不提交查询、不启动 worker。
+- 来源提示仍可显示该插件的静态入口；设置保存后重新加载插件设置缓存，返回搜索即可使用。
+- 配置引导不新增权限；密钥仍按现有 `secret` 设置经 Windows DPAPI / macOS Keychain 保存，不写入 `.conf`、不回显到设置 UI 与日志。
+
+### `[scope.<id>] surfaces / suggest_label / suggest_priority`（V5）
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `surfaces` | 否 | 逗号分隔；scope 级仅允许 `suggest`；`inline` 永远拒绝，`scoped` 不在此声明（scope 自身即 scoped 入口）。 |
+| `suggest_label` | 否 | 仅当 `surfaces` 含 `suggest` 时允许；去除首尾空白后非空，≤64 个字符，不得含控制字符；只允许 `{query}` 占位符，拒绝 `{setting.*}` 等其他占位符。 |
+| `suggest_priority` | 否 | 仅当 `surfaces` 含 `suggest` 时允许；0–100 的整数（ASCII 数字），缺省 `50`。 |
+
+- 来源提示由宿主根据已加载的静态清单与插件启用状态生成；`disabled`、未安装或被墓碑标记的插件不进入候选。
+- 生成条件：查询文本 trim 后非空；当前解析为全局 `all` 且未命中内联关键词或工具 token；目标 scope 不等于当前 scope。
+- 选择与排序：每个插件最多保留 1 条提示；按 `suggest_priority` 降序、`plugin_id` 升序、`scope_id` 升序排序；总上限 3 条；同目标 scope 去重。
+- 文案：有 `suggest_label` 时将其中的 `{query}` 替换为截断后的显示用 query（最多 48 字符，超出加 `…`）；否则使用宿主默认 `在「{scope.label}」中搜索 “{query}”`；整行标题不超过 96 字符；实际传给 scope 的是完整 trimmed query。
+- 展示：追加在本地结果之后的「在其他来源」分组末尾，不占用 `results.limit`，不参与 `section_limit` 预览与“查看全部”，不受 `hide_empty_tabs` 影响；不启动 worker、不联网、不进入搜索历史或常用度。
+- 默认选中：本地结果为空时默认选中首条来源提示（Enter 直接进入对应 scope）；存在本地结果时提示行不自动选中，需用 `↓` 选中或使用作用域关键词/tab（例如 `fy 你好`/翻译 tab）。
+- 交互：Enter 或点击提示行后锁定目标 scope、保留当前输入与光标并立即发起该 scope 的动态查询；`Esc`/清空作用域仍按现有规则返回全局搜索。
+- 设置：`search.source_hints=true` 默认开启；关闭后不生成任何来源提示，其他行为不变。
+
+### 动态结果、`secondary_actions` 与 `detail`（V5）
+
+V5 的 `QueryItem` / `DynamicPluginItem` 在原有字段之后增加：
+
+- `secondary_actions: Vec<DynamicActionSpec>`：可选，最多 6 项；进入动作面板（`Ctrl+K`/右键）并排在宿主上下文动作之后。
+- `detail: Option<DynamicDetail>`：可选，内嵌在查询结果中随 `QueryResult` 一次返回；宿主点击详情时不再向 worker 发起额外请求。
+
+类型与上限：
+
+| 类型/字段 | 约束 |
+| --- | --- |
+| `DynamicActionSpec.label` | 非空，≤64 字符/256 字节，不得含控制字符。 |
+| `DynamicActionSpec.action_kind` | 白名单：`copy_text`、`open_url`、`notify`、`enter_scope`、`retry_query`、`open_plugin_settings`、`plugin_command`。未知 kind 在 V5 中拒绝。 |
+| `DynamicActionSpec.action_value` | 按 kind 解释；`copy_text`/`open_url`/`notify` 沿用 RPC 字符串上限；`enter_scope` 为同插件 raw scope ID（≤48 字节）；`retry_query` 可为空；`open_plugin_settings` 可为空；`plugin_command` 为命令 ID。 |
+| `DynamicActionSpec.action_argument` | ≤8192 字节；`plugin_command` 沿用现有 `ActionRequest.argument` 契约。 |
+| `DynamicDetail.title` / `subtitle` | title ≤256 字节；subtitle ≤512 字节。 |
+| `DynamicDetail.blocks` | 最多 24 个块；全部块编码后 `detail` 总大小 ≤16 KiB；仅允许下列纯文本块，禁止 HTML/Markdown 链接/图片。 |
+| `heading` | `text` ≤256 字节。 |
+| `paragraph` | `text` ≤4096 字节。 |
+| `key_value` | `key` ≤128 字节，`value` ≤4096 字节，`copyable` 布尔。 |
+| `list` | 可选 `title` ≤128 字节；最多 16 项，单项 ≤512 字节，总文本 ≤4096 字节。 |
+| `copyable` | `label` ≤64 字符，`text` ≤4096 字节；宿主提供复制按钮。 |
+| `notice` | `tone` 为 `info`/`warning`/`error`，`text` ≤1024 字节。 |
+| `DynamicDetail.actions` | 最多 6 项，每项为 `DynamicActionSpec` + `primary: bool`；详情页工具栏由宿主渲染。 |
+| 单次查询总约束 | 最多 16 个结果可携带 detail；所有 detail 总字节 ≤64 KiB；RPC 帧上限仍为 512 KiB，Init 帧 2 MiB。 |
+
+动作语义（宿主执行前逐项校验）：
+
+- `copy_text`：复制 `action_value`。列表默认动作复制后隐藏面板；详情页动作复制后保留详情并更新状态。
+- `open_url`：仅允许 `http://`/`https://` 且通过现有安全 URL 校验；不用于替代“查看详情”。
+- `notify`：显示宿主通知；沿用既有通知语义。
+- `enter_scope`：`action_value` 必须是**同一插件清单已声明的 raw scope id**；宿主映射到完整 `plugin_id:scope_id`，关闭详情（若在详情页）、保留当前 query 并立即进入/查询该 scope；不允许跨插件或未声明 scope。
+- `retry_query`：绕过结果缓存重新查询当前 scope/query；仅对当前插件当前 scope 有效。
+- `open_plugin_settings`：只能打开当前插件自身的设置详情页；不接受任意插件 ID。
+- `plugin_command`：沿用现有 `execute` 流程，`action_value` 为 `command_id`，`action_argument` 为 `ActionRequest.argument`；不自动刷新详情。
+
+详情页与点击语义：
+
+- 宿主用声明式页面渲染 `DynamicDetail`（heading/paragraph/key_value/list/copyable/notice），负责滚动、文本换行、可复制块复制与键盘导航；不执行插件提供的任意 UI。
+- 带 `detail` 的结果：指针单击打开应用内详情（`single_click_open=false` 时单击仅选中、双击打开）；Enter 始终执行默认动作（翻译为 `copy_text`，复制并隐藏）；`Ctrl+K`/右键动作面板追加宿主“查看详情”项与动态 `secondary_actions`。
+- 无 `detail` 的结果（含 V1–V4 动态结果）保持原有点击/Enter 行为不变。
+- 详情页 `Esc` 关闭并返回搜索，保留当前 query/scope；插件被卸载或重载后对应详情页关闭。
+
+### RPC v4 / SDK v4 / ABI v4 与升级顺序
+
+- RPC 协议版本在原有 v3 基础上增加 v4；帧头仍为 2 字节 LE 版本 + 消息体，帧上限保持 512 KiB（Init 2 MiB）。
+- 宿主↔native worker 按 `PluginPackage.manifest_version` 选择：`< 5` 发版本 3，`>= 5` 发版本 4。SDK v4 的 native worker 从 Init 帧读取版本并同时支持 3/4，回复同版本布局；旧 SDK v3 worker 只接受 v3，继续可与新宿主工作。V5 包必须使用 SDK v4。
+- 宿主与随包发布的 `pipit-plugin-host` 统一使用 RPC v4；`plugin-host` 对 WASM guest 通过可选导出 `pipit_abi_version()` 探测：返回 `4` 时按 ABI v4 解码（含 `secondary_actions`/`detail`），无导出按 v3 布局解码以兼容旧 WASM 插件。新 SDK 的 WASM 模块导出 `pipit_abi_version() = 4`。
+- `wit/pipit-plugin.wit` 同步到 `0.2.0`，增加详情块/动态动作/query-item 新字段与带 Content-Type 的 HTTP 调用说明；当前构建不直接消费 WIT，实际 ABI 以 SDK 导出与 RPC 编解码为准。
+- 升级顺序：V5 包只能安装到支持 V5 的宿主；旧宿主会在清单头阶段拒绝。V1–V4 包继续由新宿主加载；新宿主不会把 V5 的 detail/secondary 字段暴露给旧包。
+- 旧 SDK v3 源码/Cargo 工程升级到 SDK v4 时，`QueryItem` 字面量需补 `secondary_actions: Vec::new()` 与 `detail: None`；已编译的旧 native/SDK v3 二进制无需重建即可在新宿主运行。
+
+### 五首方包、Optional 生命周期与 CLI
+
+- 随附目录中可信 ID 为五个：`com.pipit.agent-sessions`、`com.pipit.developer-tools`、`com.pipit.ide-projects`、`com.pipit.system-tools`（以上 `Required`）与 `com.pipit.translate`（`Optional`，白名单仅此一个）。`Optional` 当前仅 Windows 随附；macOS 构建、安装包与发布资产保持四个包且不包含翻译。
+- Windows 安装包 `plugin-packages/` 与发布资产包含五个 `.pipitpkg`（`com.pipit.agent-sessions.pipitpkg`、`com.pipit.developer-tools.pipitpkg`、`com.pipit.ide-projects.pipitpkg`、`com.pipit.system-tools.pipitpkg`、`com.pipit.translate.pipitpkg`）；`scripts/validate-first-party-plugins.ps1`、`tools/install.ps1`、`release.yml` 同步为 5 包。macOS 的 `tools/build-macos.sh`、`scripts/validate-first-party-plugins.sh`、`macos-package.yml` 保持 4 包且不含翻译。
+- `com.pipit.translate` 使用 V5 清单、`runtime = native`、`host_api = ^3`、`query_timeout_ms = 8000`；权限仅 `network = openapi.youdao.com` 与 `secrets = true`；不声明 `storage`，不落盘翻译内容/历史。插件清单、scope 列表与详情内容由插件实现负责。
+- `state.conf` 墓碑：仅 Optional ID 使用 `<id>=uninstalled`；`disabled` 与 `uninstalled` 互斥。Optional 卸载时先原子写入墓碑，再删除包、worker、`plugin-data/<id>.conf`、`<id>.secrets.dat` 与 KV 存储；失败回滚墓碑并报错，进程中断后下次启动/加载发现“已墓碑但包仍在”时完成清理且不自动重装。卸载确认必须提示设置、密钥与缓存将删除。
+- 同步规则：Optional 有墓碑时跳过自动安装/升级并跨应用升级保留；无墓碑时按 Required 的版本比较规则安装/升级/保留，并保留 `disabled`。显式 `plugin install <PATH>` 对 Optional 接受任意有效包，成功后清除墓碑（原本 disabled 仍保留；原本已卸载则默认启用）。Required 显式安装仍只接受严格更高版本；Required 卸载仍被拒绝。设置页「恢复内置插件」列出随附目录中校验通过且当前未安装的 Optional 包；恢复时清除墓碑、安装并默认启用。
+- `plugin list` 输出格式：
+  ```text
+  <id>\t<version>\t<enabled|disabled>\t<kind>\t<runtime>\t<N> commands\tbundled=<required|optional|none>\tsource=<bundled|user>
+  ```
+  `Required`：`bundled=required source=bundled`；`Optional`：`bundled=optional source=bundled`；用户插件（含裸 exe 无随附目录下的翻译）：`bundled=none source=user`。空列表仍输出 `No plugins installed.`。
+- CLI 行为：`plugin uninstall <optional-id>` 成功输出 `UNINSTALLED <id>` 并写墓碑；后续 `plugin list`（同步后）不再列出且不会自动重装；显式 `plugin install <随附目录>/<id>.pipitpkg` 可恢复。`plugin smoke` 在翻译未配置密钥时只返回配置引导/空结果，不联网。
