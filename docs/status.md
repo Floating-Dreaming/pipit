@@ -1,5 +1,14 @@
 # 项目状态
 
+## v0.9.0 发布准备（2026-12-26，tag 前阶段）
+
+- 版本收口：`Cargo.toml` `[workspace.package] version` `0.8.0 → 0.9.0`；`Cargo.lock` 仅同步 15 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-devtools-core`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-system-settings`、`pipit-ui`）的版本行 `0.8.0 → 0.9.0`，无第三方依赖版本或校验和变化；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.1.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.8.0 → Pipit v0.9.0`。
+- 发布范围：自 `v0.8.0` 收口提交 `28268ec` 以来合入 `main` 的四个分支与本次发布准备：`fix/runtime-deadline`（`1010a33` → merge `9609335`，supervisor generation 校验、宿主调用 deadline 预算、单 `FrameReader` 长驻读取线程；Capability Broker 以剩余预算约束 HTTP 超时）、`fix/sdk-wire`（`9b650ce` → merge `4dcdcb4`，WASM SDK 持久插件实例与缓冲区复用修复泄漏、协议 `encode_for` 显式版本、统一 512 KiB 帧 / 256 条结果上限、协议/SDK/plugin-host 共享 golden 夹具）、`fix/hygiene`（`08abae99` → merge `f79ab0b`，根 `Cargo.toml` 移除 `default-members` 使 `cargo test`/`build` 覆盖全部 20 个成员、`Frecency` 写盘防抖、设置 `schema_version=1`、SDK 指南示例与链接修正、`AGENTS.md` 刷新、`pipit-plugin-ide-projects` Cargo 版本对齐 0.4.0）与 `refactor/kernel-extract`（`5ed934e`，14 个提交 → merge `cabe339`，`main.rs` 13,075 → 832 行，新增 `apps/launcher/src/kernel/` 与 `shell/` 模块，启动器 262 个测试保持不变），一并纳入 `v0.9.0`；本版未新增 ADR（最新仍为 ADR-0046～0050，`docs/decisions.md` 未改动）。
+- 文档：新增 `docs/release-notes/v0.9.0.md`（`**Pipit {{TAG}}**` 开头、2026-12-26，包含 `Release package` 所需且仅有的 10 个校验占位符，文件校验表 9 个资产行：Windows ZIP、`pipit.exe`、`pipit-plugin-host.exe`、5 个 `.pipitpkg` 与 macOS ZIP，`SHA256SUMS.txt` 不含占位符）；已发布的 `v0.8.0.md` 及更早说明未改动。`README.md` 当前版本、下载资产、升级顺序与 WASM 插件行为说明、常用度写盘与 kernel 边界说明更新到 v0.9.0。
+- 本机门禁（发布准备工作区，Windows）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（**796 passed / 0 failed**，21 个测试二进制与 13 个 doc-test 套件）、`cargo build --release --locked -p pipit -p pipit-plugin-host`、`target/release/pipit.exe --version`（`pipit 0.9.0 (Slint 1.19.1)`）、`scripts/validate-first-party-plugins.ps1`（`VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`）与 `git diff --check` 均通过；`git diff Cargo.lock` 核对仅 15 个 workspace 包版本行变化。
+- 未验证边界：未运行 macOS 构建/测试（无 macOS 环境）；未运行性能基准（本轮未改动热路径搜索算法）；真实 Windows GUI 人工验收与真实有道智云 API 人工验收沿用 v0.8.0 边界未执行；双平台 clean runner 的完整门禁、打包与最终资产哈希以 tag 上 `Release package` 工作流结果为准。
+- 当前阶段：改动提交在本地 `main`，随后 push `main`、创建并推送 `v0.9.0` tag 以触发 `Release package`；发布结果与正式资产清单见后续收口记录。
+
 ## v0.8.0 正式发布收口（2026-12-26）
 
 ### 发布与工作流

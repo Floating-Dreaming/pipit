@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file records the principal third-party notices for Pipit v0.8.0. It is not yet the complete transitive notice bundle for an external binary release; release packaging must generate and review notices for all transitive Rust crates before distribution.
+This file records the principal third-party notices for Pipit v0.9.0. It is not yet the complete transitive notice bundle for an external binary release; release packaging must generate and review notices for all transitive Rust crates before distribution.
 
 ## Slint 1.19.1
 
