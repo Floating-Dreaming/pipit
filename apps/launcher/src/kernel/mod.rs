@@ -22,4 +22,5 @@ pub(crate) mod navigation;
 pub(crate) mod pages;
 pub(crate) mod plugins;
 pub(crate) mod query;
+pub(crate) mod settings;
 pub(crate) mod state;
