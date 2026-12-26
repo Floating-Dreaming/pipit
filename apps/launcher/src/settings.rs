@@ -14,6 +14,9 @@ pub fn current_hotkey_platform() -> HotkeyPlatform {
 }
 
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+/// Current on-disk settings schema version, written as `schema_version=N`.
+/// Files without the key are the legacy (version 0) `key=value` format.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MIN_SUGGESTION_LIMIT: usize = 3;
 pub const MAX_SUGGESTION_LIMIT: usize = 20;
 pub const MIN_RESULT_LIMIT: usize = 10;
@@ -297,6 +300,7 @@ impl Default for WebSearchSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
+    schema_version: u32,
     pub hotkey: HotkeySpec,
     pub display_mode: DisplayMode,
     pub color_mode: ColorMode,
@@ -334,6 +338,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         let platform = current_hotkey_platform();
         Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
             hotkey: HotkeySpec::default_for(platform),
             display_mode: DisplayMode::Expanded,
             color_mode: ColorMode::Dark,
@@ -459,6 +464,7 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
         hotkey: HotkeySpec::default_for(platform),
         ..AppSettings::default()
     };
+    let mut declared_schema_version: Option<u32> = None;
     let mut platform_hotkey = None;
     let mut legacy_hotkey: Option<String> = None;
     let mut legacy_hotkey_spec = None;
@@ -514,6 +520,11 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
             continue;
         }
         match key {
+            "schema_version" => {
+                if let Ok(version) = value.parse::<u32>() {
+                    declared_schema_version = Some(version);
+                }
+            }
             "ui.display_mode" => {
                 if let Some(mode) = DisplayMode::parse(value) {
                     settings.display_mode = mode;
@@ -774,7 +785,27 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
             settings.scope_hotkeys.insert(scope_id, spec);
         }
     }
+    let declared_version = declared_schema_version.unwrap_or(0);
+    if declared_version > SETTINGS_SCHEMA_VERSION {
+        // A newer Pipit wrote this file; fall back to defaults rather than
+        // guessing at semantics we do not know.
+        return AppSettings {
+            hotkey: HotkeySpec::default_for(platform),
+            ..AppSettings::default()
+        };
+    }
+    migrate_settings(&mut settings, declared_version);
     settings
+}
+
+/// Upgrades settings loaded from an older on-disk schema in memory. Version 0
+/// is the legacy `key=value` format without a `schema_version` key; its keys
+/// parse identically, so migration only stamps the current version, which is
+/// written on the next save.
+fn migrate_settings(settings: &mut AppSettings, from_version: u32) {
+    if from_version < SETTINGS_SCHEMA_VERSION {
+        settings.schema_version = SETTINGS_SCHEMA_VERSION;
+    }
 }
 
 pub fn serialize(settings: &AppSettings) -> String {
@@ -782,7 +813,10 @@ pub fn serialize(settings: &AppSettings) -> String {
 }
 
 pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String {
-    let mut lines = vec!["# Pipit settings (key=value)".to_owned()];
+    let mut lines = vec![
+        "# Pipit settings (key=value)".to_owned(),
+        format!("schema_version={SETTINGS_SCHEMA_VERSION}"),
+    ];
     if let Some(raw) = &settings.hotkey_legacy {
         lines.push(format!("hotkey={raw}"));
     }
@@ -1261,5 +1295,46 @@ mod tests {
             "search.priority=word_initials,prefix,exact,keyword_exact,pinyin_full,pinyin_initials,substring,keyword,context"
         ));
         assert_eq!(parse(&encoded).match_priority, parsed.match_priority);
+    }
+
+    #[test]
+    fn legacy_settings_without_schema_version_load_and_save_current_version() {
+        let legacy = "# Pipit settings (key=value)\nui.display_mode=compact\nsearch.source_hints=false\nsuggestions.limit=15\n";
+        let parsed = parse_for(HotkeyPlatform::Windows, legacy);
+        assert_eq!(parsed.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(parsed.display_mode, DisplayMode::Compact);
+        assert!(!parsed.source_hints);
+        assert_eq!(parsed.suggestions.limit, 15);
+
+        let encoded = serialize_for(HotkeyPlatform::Windows, &parsed);
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == format!("schema_version={SETTINGS_SCHEMA_VERSION}")),
+            "saving must write the schema version: {encoded}"
+        );
+        let reloaded = parse_for(HotkeyPlatform::Windows, &encoded);
+        assert_eq!(reloaded, parsed);
+        assert_eq!(reloaded.display_mode, DisplayMode::Compact);
+        assert!(!reloaded.source_hints);
+    }
+
+    #[test]
+    fn schema_version_round_trips_and_future_versions_fall_back_to_defaults() {
+        let default = AppSettings::default();
+        let current = serialize(&default);
+        assert!(current.contains(&format!("schema_version={SETTINGS_SCHEMA_VERSION}\n")));
+        assert_eq!(parse(&current), default);
+
+        let malformed = parse_for(
+            HotkeyPlatform::Windows,
+            "schema_version=abc\nui.display_mode=compact\n",
+        );
+        assert_eq!(malformed.display_mode, DisplayMode::Compact);
+        assert_eq!(malformed.schema_version, SETTINGS_SCHEMA_VERSION);
+
+        let future = parse("schema_version=2\nui.display_mode=compact\n");
+        assert_eq!(future, AppSettings::default());
+        assert_ne!(future.display_mode, DisplayMode::Compact);
     }
 }
