@@ -491,3 +491,7 @@ pub(crate) fn select_result_in_state(state: &mut KernelState, key: u64) -> bool 
     } = state;
     select_result_key(selected_key, action_options, action_panel, key)
 }
+
+#[cfg(test)]
+#[path = "tests/actions.rs"]
+mod tests;

@@ -897,3 +897,7 @@ pub(crate) fn plan_scope_selection(
 pub(crate) fn scope_needs_content_scan(scope_id: &str) -> bool {
     scope_id == "files" || scope_id == "files:content"
 }
+
+#[cfg(test)]
+#[path = "tests/query.rs"]
+mod tests;

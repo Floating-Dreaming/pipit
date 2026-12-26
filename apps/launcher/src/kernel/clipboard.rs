@@ -36,3 +36,7 @@ pub(crate) fn clipboard_preview(text: &str) -> String {
 pub(crate) fn clipboard_text_stats(text: &str) -> (usize, usize) {
     (text.chars().count(), text.lines().count().max(1))
 }
+
+#[cfg(test)]
+#[path = "tests/clipboard.rs"]
+mod tests;

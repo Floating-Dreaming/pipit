@@ -309,3 +309,7 @@ pub(crate) fn transactional_rebind_hotkey<G>(
 pub(crate) fn release_hotkey_capture<C>(capture: &mut Option<C>) -> bool {
     capture.take().is_some()
 }
+
+#[cfg(test)]
+#[path = "tests/hotkeys.rs"]
+mod tests;

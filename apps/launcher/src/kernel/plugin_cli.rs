@@ -179,3 +179,7 @@ pub(crate) fn run_plugin_cli_with_paths(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/plugin_cli.rs"]
+mod tests;

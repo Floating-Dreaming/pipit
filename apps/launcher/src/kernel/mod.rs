@@ -29,3 +29,6 @@ pub(crate) mod plugins;
 pub(crate) mod query;
 pub(crate) mod settings;
 pub(crate) mod state;
+
+#[cfg(test)]
+pub(crate) mod test_support;

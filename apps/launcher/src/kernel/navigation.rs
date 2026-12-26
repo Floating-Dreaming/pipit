@@ -117,3 +117,7 @@ pub(crate) fn result_is_dynamic_detail(state: &KernelState, result: &SearchResul
             .and_then(|index| state.dynamic_plugin_items.get(index))
             .is_some_and(|item| item.detail.is_some())
 }
+
+#[cfg(test)]
+#[path = "tests/navigation.rs"]
+mod tests;

@@ -602,3 +602,7 @@ pub(crate) fn restore_selection_after_page_close(
         *selected_key = Some(*result_key);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/plugins.rs"]
+mod tests;

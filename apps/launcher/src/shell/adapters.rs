@@ -3762,3 +3762,7 @@ pub(crate) fn open_plugin_settings_page(
         show_action_error(view, format!("无法打开插件设置：{error}"));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/adapters.rs"]
+mod tests;
