@@ -1,0 +1,436 @@
+//! Unit tests for `kernel::query`.
+
+use super::*;
+use crate::commands::Action;
+use crate::kernel::actions::action_options_for;
+use crate::kernel::state::ActionKind;
+use crate::kernel::test_support::*;
+use crate::search_history::SearchHistory;
+use crate::settings::AppSettings;
+
+#[test]
+fn fill_query_prefixes_with_trailing_whitespace_become_tool_tokens() {
+    assert_eq!(tool_prefix_label("base64 "), Some("base64"));
+    assert_eq!(tool_prefix_label("b64d "), Some("b64d"));
+    assert_eq!(
+        tool_prefix_label("opencode search "),
+        Some("opencode search")
+    );
+    assert_eq!(tool_prefix_label("uuid"), None);
+    assert_eq!(tool_prefix_label("   "), None);
+}
+
+#[test]
+fn history_rows_have_unique_ids_and_fill_without_trailing_space() {
+    let mut history = SearchHistory::default();
+    for index in 0..5 {
+        let query = format!("z{index}");
+        history.record(&query);
+        history.record(&query);
+    }
+    for index in 0..5 {
+        history.record(&format!("a{index}"));
+    }
+
+    let rows = search_history_rows(&history);
+    assert_eq!(rows.len(), 10);
+    let mut ids = std::collections::HashSet::new();
+    for row in &rows {
+        assert!(
+            ids.insert(row.item.id),
+            "duplicate history id: {}",
+            row.item.id
+        );
+        match &row.action {
+            Action::FillSearchQuery(query) => assert_eq!(query, &row.item.title),
+            other => panic!("unexpected history action: {other:?}"),
+        }
+    }
+    assert!(rows.iter().any(|row| row.item.group == "建议"));
+    assert!(rows.iter().any(|row| row.item.group == "最近"));
+}
+
+#[test]
+fn history_actions_offer_delete_for_the_selected_record() {
+    let history = SearchHistory::default();
+    let record = crate::search_history::HistoryRecord {
+        query: "pi".into(),
+        count: 1,
+        last_used: 1,
+        meta: None,
+    };
+    let selected = super::search_history_result(&record, "最近", 42, &history);
+    let options = action_options_for(&selected);
+    assert!(options.iter().any(|option| matches!(
+        &option.kind,
+        ActionKind::Primary(Action::DeleteSearchHistory(query)) if query == "pi"
+    )));
+}
+
+#[test]
+fn home_rows_are_compact_and_label_primary_actions() {
+    let catalog = crate::commands::Catalog::new();
+    let results = catalog.search("");
+
+    let home = super::rows_for_results(&results, "", 10);
+    assert_eq!(home.len(), 10);
+
+    let searched = super::rows_for_results(&results, "calc", 10);
+    assert!(searched.iter().any(|row| row.is_header));
+    assert_eq!(
+        searched.iter().filter(|row| !row.is_header).count(),
+        results.len()
+    );
+}
+
+#[test]
+fn history_rows_show_kind_label_and_keep_file_icon_metadata() {
+    let history = SearchHistory::default();
+    let record = crate::search_history::HistoryRecord {
+        query: "report".into(),
+        count: 3,
+        last_used: 10,
+        meta: Some(crate::search_history::HistoryMeta {
+            kind_label: "文件".into(),
+            icon_kind: "file".into(),
+            icon_text: "报".into(),
+            accent: 3,
+            group_label: "文件".into(),
+            target_path: Some(r"C:\docs\report.pdf".into()),
+        }),
+    };
+    let row = super::search_history_result(&record, "最近", 42, &history);
+    assert_eq!(row.item.title, "report");
+    assert_eq!(row.item.subtitle, "最近 · 文件");
+    assert_eq!(row.item.icon_kind, "file");
+    assert_eq!(row.item.icon_text, "报");
+    assert_eq!(row.item.accent, 3);
+
+    let legacy = crate::search_history::HistoryRecord {
+        query: "base64".into(),
+        count: 1,
+        last_used: 10,
+        meta: None,
+    };
+    let legacy_row = super::search_history_result(&legacy, "建议", 43, &history);
+    assert_eq!(legacy_row.item.subtitle, "建议 · 搜索记录");
+    assert_eq!(legacy_row.item.icon_kind, "history");
+}
+
+#[test]
+fn history_meta_maps_groups_and_records_local_target_paths() {
+    let local_path = if cfg!(windows) {
+        r"C:\docs\report.pdf"
+    } else {
+        "/docs/report.pdf"
+    };
+    let mut file = result(
+        Action::OpenPath(std::path::PathBuf::from(local_path)),
+        "report.pdf",
+    );
+    file.item.group = "文件".into();
+    file.item.icon_kind = "file".into();
+    file.item.icon_text = "R".into();
+    file.item.accent = 3;
+    let meta = crate::kernel::history::history_meta_for_result(&file).unwrap();
+    assert_eq!(meta.kind_label, "文件");
+    assert_eq!(meta.icon_kind, "file");
+    assert_eq!(meta.icon_text, "R");
+    assert_eq!(meta.accent, 3);
+    assert_eq!(meta.group_label, "文件");
+    assert_eq!(meta.target_path.as_deref(), Some(local_path));
+
+    let mut settings = result(Action::OpenSettings, "Pipit 设置");
+    settings.item.group = "Pipit".into();
+    let settings_meta = crate::kernel::history::history_meta_for_result(&settings).unwrap();
+    assert_eq!(settings_meta.kind_label, "软件设置");
+    assert_eq!(settings_meta.target_path, None);
+
+    let mut converted = result(Action::CopyText("1".into()), "转换结果");
+    converted.item.group = "转换".into();
+    assert_eq!(
+        crate::kernel::history::history_meta_for_result(&converted)
+            .unwrap()
+            .kind_label,
+        "工具"
+    );
+}
+
+#[test]
+fn rows_for_results_places_software_settings_last() {
+    let mut app = result(Action::Launch("zed.exe"), "Zed");
+    app.item.group = "应用".into();
+    let mut command = result(Action::Launch("notepad.exe"), "打开记事本");
+    command.item.group = "命令".into();
+    let mut pipit = result(Action::OpenSettings, "Pipit 设置");
+    pipit.item.group = "Pipit".into();
+
+    let rows = super::rows_for_results(&[app, command, pipit], "设置", 10);
+    let header_index = rows
+        .iter()
+        .rposition(|row| row.is_header)
+        .expect("grouped rows include section headers");
+    assert_eq!(rows[header_index].title, "软件设置");
+    assert_eq!(rows.len() - header_index - 1, 1);
+    assert_eq!(rows[header_index + 1].title, "Pipit 设置");
+}
+
+#[test]
+fn grouped_results_preview_each_file_section_and_add_navigation_rows() {
+    let mut results = Vec::new();
+    for (id, group, prefix) in [
+        (100u64, "文件夹", "folder"),
+        (200u64, "文件", "name"),
+        (300u64, "应用", "app"),
+    ] {
+        let count = if group == "应用" { 4 } else { 7 };
+        for index in 0..count {
+            let mut result = result(Action::Launch("demo.exe"), &format!("{prefix}-{index}"));
+            result.item.id = id + index as u64;
+            result.item.group = group.to_owned();
+            results.push(result);
+        }
+    }
+    let mut settings = crate::settings::AppSettings::default();
+    settings.results.section_limit = 3;
+    let registry = crate::scopes::ScopeRegistry::default();
+    let (rows, more) = super::rows_for_search_results(&results, &settings, &registry, "all");
+
+    assert_eq!(more.len(), 3);
+    assert!(more.values().any(|scope| scope == "files:folders"));
+    assert!(more.values().any(|scope| scope == "files:names"));
+    assert!(more.values().any(|scope| scope == "apps"));
+    let more_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| more.contains_key(&row.id))
+        .collect();
+    assert_eq!(more_rows.len(), 3);
+    assert!(
+        more_rows
+            .iter()
+            .all(|row| row.title.starts_with("查看全部"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.is_header && row.title == "文件名称")
+    );
+
+    let focused: Vec<_> = results
+        .iter()
+        .filter(|result| result.item.group == "文件")
+        .cloned()
+        .collect();
+    let (rows, more) =
+        super::rows_for_search_results(&focused, &settings, &registry, "files:names");
+    assert!(more.is_empty());
+    assert_eq!(rows.iter().filter(|row| !row.is_header).count(), 7);
+    assert!(rows.iter().all(|row| !row.is_header));
+}
+
+#[test]
+fn source_hints_append_after_local_results_without_using_result_limit() {
+    let registry = v5_translate_registry(true);
+    let mut settings = AppSettings::default();
+    settings.results.limit = 2;
+    settings.hide_empty_tabs = false;
+    let mut filtered = local_results(4);
+    filtered.truncate(settings.results.limit);
+    let resolved = all_resolved("你好");
+
+    let (rows, more_scopes, hints) =
+        super::assemble_scoped_rows(&filtered, &settings, &registry, &resolved, false, "你好");
+
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(hints.len(), 1);
+    assert!(more_scopes.is_empty());
+    let header_index = rows
+        .iter()
+        .position(|row| row.is_header && row.title == "在其他来源")
+        .expect("source hints header");
+    let hint_index = rows
+        .iter()
+        .position(|row| hints.contains_key(&row.id))
+        .expect("source hint row");
+    assert!(hint_index > header_index);
+    assert!(
+        rows[..header_index]
+            .iter()
+            .any(|row| row.id == filtered[0].item.id)
+    );
+    assert!(
+        rows[..header_index]
+            .iter()
+            .all(|row| !hints.contains_key(&row.id)),
+        "hint rows must be appended after local results"
+    );
+    let hint_row = &rows[hint_index];
+    assert_eq!(hint_row.title, "翻译 “你好”");
+    assert_eq!(hint_row.subtitle, "Enter 进入「翻译」");
+    assert_eq!(hint_row.group, "翻译");
+    assert!(!hint_row.is_header);
+    assert!(
+        filtered
+            .iter()
+            .all(|result| !hints.contains_key(&result.item.id)),
+        "hint rows must not be written into current_results"
+    );
+    assert_eq!(
+        hints.values().next().map(String::as_str),
+        Some("com.pipit.translate:translate")
+    );
+}
+
+#[test]
+fn default_selection_prefers_local_results_then_hint_rows() {
+    let registry = v5_translate_registry(true);
+    let settings = AppSettings::default();
+    let resolved = all_resolved("你好");
+
+    let local = local_results(2);
+    let (rows, _more, hints) =
+        super::assemble_scoped_rows(&local, &settings, &registry, &resolved, false, "你好");
+    assert_eq!(local.len(), 2);
+    assert_eq!(
+        super::default_selection_for_rows(&rows, &hints),
+        Some(local[0].item.id)
+    );
+
+    let (rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &resolved, false, "你好");
+    assert_eq!(hints.len(), 1);
+    let hint_key = *hints.keys().next().unwrap();
+    assert_eq!(
+        rows.first().map(|row| (row.title.as_str(), row.is_header)),
+        Some(("在其他来源", true))
+    );
+    assert_eq!(
+        super::default_selection_for_rows(&rows, &hints),
+        Some(hint_key)
+    );
+
+    let mut disabled = settings.clone();
+    disabled.source_hints = false;
+    let local = local_results(1);
+    let (rows, _more, hints) =
+        super::assemble_scoped_rows(&local, &disabled, &registry, &resolved, false, "你好");
+    assert!(hints.is_empty());
+    assert!(
+        rows.iter()
+            .all(|row| !(row.is_header && row.title == "在其他来源"))
+    );
+    assert_eq!(
+        super::default_selection_for_rows(&rows, &hints),
+        Some(local[0].item.id)
+    );
+}
+
+#[test]
+fn source_hints_suppressed_by_disabled_setting_inline_scope_and_tool() {
+    let registry = v5_translate_registry(true);
+    let mut settings = AppSettings::default();
+    settings.source_hints = false;
+    let resolved = all_resolved("你好");
+    let (_rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &resolved, false, "你好");
+    assert!(hints.is_empty());
+
+    let settings = AppSettings::default();
+    let inline = registry.parse_scoped_query("fy 你好", "all");
+    assert_eq!(inline.scope_id, "com.pipit.translate:translate");
+    assert!(inline.inline_triggered);
+    let (rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &inline, false, "fy 你好");
+    assert!(hints.is_empty());
+    assert!(rows.iter().all(|row| !row.is_header));
+
+    let locked = registry.parse_scoped_query("你好", "com.pipit.translate:translate");
+    let (_rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &locked, false, "你好");
+    assert!(hints.is_empty());
+
+    let all = all_resolved("你好");
+    let (_rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &all, true, "你好");
+    assert!(hints.is_empty());
+    let (_rows, _more, hints) = super::assemble_scoped_rows(
+        &[],
+        &settings,
+        &registry,
+        &all_resolved("   "),
+        false,
+        "   ",
+    );
+    assert!(hints.is_empty());
+
+    let no_plugin = crate::scopes::ScopeRegistry::default();
+    let (_rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &no_plugin, &all, false, "你好");
+    assert!(hints.is_empty());
+}
+
+#[test]
+fn escape_from_plugin_scope_back_to_all_regenerates_source_hints() {
+    let registry = v5_translate_registry(true);
+    let settings = AppSettings::default();
+    let target_scope = "com.pipit.translate:translate";
+
+    let inline = registry.parse_scoped_query("fy 你好", "all");
+    let (_rows, _more, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &inline, false, "fy 你好");
+    assert!(hints.is_empty(), "inline keyword entry shows no hints");
+
+    let plugin_resolved = registry.parse_scoped_query("你好", target_scope);
+    assert_eq!(plugin_resolved.scope_id, target_scope);
+    assert!(!plugin_resolved.inline_triggered);
+    let (_rows, _more, plugin_hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &plugin_resolved, false, "你好");
+    assert!(plugin_hints.is_empty());
+
+    let all_resolved = registry.parse_scoped_query("你好", "all");
+    assert_eq!(all_resolved.scope_id, "all");
+    assert!(!all_resolved.inline_triggered);
+    let (rows, more_scopes, hints) =
+        super::assemble_scoped_rows(&[], &settings, &registry, &all_resolved, false, "你好");
+    assert_eq!(hints.len(), 1);
+    assert_eq!(
+        more_scopes.get(&super::SOURCE_HINTS_HEADER_ID),
+        None,
+        "hint header is not a navigation row"
+    );
+    let hint_key = *hints.keys().next().unwrap();
+    assert_eq!(
+        super::default_selection_for_rows(&rows, &hints),
+        Some(hint_key)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.is_header && row.title == "在其他来源")
+    );
+}
+
+#[test]
+fn empty_query_scope_browsing_lists_complete_software_settings_scope() {
+    let backend = super::SearchBackend::Commands(Box::new(crate::commands::Catalog::new()));
+    let frecency = crate::frecency::Frecency::default();
+    let history = SearchHistory::default();
+    let settings = crate::settings::AppSettings::default();
+    let (rows, results) =
+        super::search_backend_with_home(&backend, &frecency, &history, &settings, "", false);
+    let registry = crate::scopes::ScopeRegistry::default();
+    let filtered = registry.filter_results(&results, "system");
+    let pipit_items: Vec<_> = filtered
+        .iter()
+        .filter(|result| result.item.group == "Pipit")
+        .collect();
+
+    assert!(!pipit_items.is_empty());
+    assert!(
+        pipit_items
+            .iter()
+            .any(|result| result.action == Action::OpenSettings)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.is_header && row.title == "软件设置")
+    );
+}
