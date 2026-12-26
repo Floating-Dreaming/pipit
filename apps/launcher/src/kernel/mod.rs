@@ -18,4 +18,5 @@
 
 pub(crate) mod navigation;
 pub(crate) mod plugins;
+pub(crate) mod query;
 pub(crate) mod state;

@@ -60,13 +60,13 @@ use context_actions::{
     HostContextTarget,
 };
 use dynamic_query::{
-    DYNAMIC_QUERY_DEBOUNCE, DynamicQueryCache, DynamicQueryDebounce, DynamicQueryDecision,
-    DynamicQueryMode, DynamicQueryRequest, decide_dynamic_query,
+    DYNAMIC_QUERY_DEBOUNCE, DynamicQueryCache, DynamicQueryDebounce, DynamicQueryMode,
 };
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
 use kernel::navigation::*;
 use kernel::plugins::*;
+use kernel::query::*;
 use kernel::state::{
     ActionKind, ActionOption, ActionPanelState, ActivePage, KernelState, SearchBackend,
     ToolQueryContext,
@@ -137,17 +137,20 @@ impl std::ops::DerefMut for AppState {
     }
 }
 
-/// 以尾随空白结尾的 `FillQuery` 表示“进入工具并等待参数”的导航 token。
-fn tool_prefix_label(prefix: &str) -> Option<&str> {
-    let label = prefix.trim_end();
-    (!label.is_empty() && label.len() < prefix.len()).then_some(label)
-}
-
 /// Shell owns the Slint timer; stop it when the kernel reports that the
 /// pending dynamic query debounce was cancelled/reset.
 fn stop_dynamic_query_timer(state: &AppState) {
     if let Some(timer) = &state.dynamic_query_timer {
         timer.stop();
+    }
+}
+
+/// After a kernel scoped-view refresh, the kernel no longer owns the Slint
+/// timer: if no new debounce is pending, stop any leftover timer.
+fn stop_stale_dynamic_query_timer(state: &AppState) {
+    if state.dynamic_query_timer.is_some() && state.dynamic_query_debounce.pending_token().is_none()
+    {
+        stop_dynamic_query_timer(state);
     }
 }
 
@@ -163,13 +166,6 @@ fn arm_dynamic_query_debounce(state: &mut AppState, owner: &Rc<RefCell<AppState>
             fire_dynamic_query_debounce(&mut state_ref, token);
         }
     });
-}
-
-fn status_for_state(state: &AppState) -> String {
-    match &state.active_tool {
-        Some(tool) => format!("{} · 输入参数后 Enter · Backspace 退出", tool.label),
-        None => state.status_hint.clone(),
-    }
 }
 
 fn apply_plain_query(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, query: &str) {
@@ -1080,6 +1076,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     false,
                     DynamicQueryMode::Debounced,
                 );
+            stop_stale_dynamic_query_timer(&state);
             arm_dynamic_query_debounce(&mut state, &state_owner);
             let matched_rows = rows.iter().filter(|row| !row.is_header).count();
             // Always default selection to the first selectable item when query changes so Enter opens it directly.
@@ -2977,394 +2974,6 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
     }
 }
 
-/// 首页空查询时的历史查询行。
-///
-/// 「建议」= 最常用，「最近」= 最近用过且不与「建议」重复。
-/// 回车把查询词填回输入框（`Action::FillSearchQuery`），不直接执行。
-fn search_history_rows(history: &search_history::SearchHistory) -> Vec<SearchResult> {
-    const PER_GROUP: usize = 5;
-    const SUGGESTED_ID_BASE: u64 = u64::MAX - 700;
-    const RECENT_ID_BASE: u64 = u64::MAX - 720;
-
-    let suggested = history.most_used_entries(PER_GROUP);
-    let mut rows = Vec::with_capacity(PER_GROUP * 2);
-    for (index, record) in suggested.iter().enumerate() {
-        rows.push(search_history_result(
-            record,
-            "建议",
-            SUGGESTED_ID_BASE - index as u64,
-            history,
-        ));
-    }
-    let mut recent_index = 0u64;
-    for record in history.recent_entries(PER_GROUP * 2) {
-        if suggested.iter().any(|item| item.query == record.query) {
-            continue;
-        }
-        if recent_index >= PER_GROUP as u64 {
-            break;
-        }
-        rows.push(search_history_result(
-            &record,
-            "最近",
-            RECENT_ID_BASE - recent_index,
-            history,
-        ));
-        recent_index += 1;
-    }
-    rows
-}
-
-fn search_history_result(
-    record: &search_history::HistoryRecord,
-    group: &str,
-    id: u64,
-    history: &search_history::SearchHistory,
-) -> SearchResult {
-    let meta = record.meta.as_ref();
-    let kind_label = meta
-        .map(|meta| meta.kind_label.trim())
-        .filter(|label| !label.is_empty());
-    let subtitle = match kind_label {
-        Some(label) => format!("{group} · {label}"),
-        None => format!("{group} · 搜索记录"),
-    };
-    let icon_kind = meta
-        .map(|meta| meta.icon_kind.as_str())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or("history");
-    let icon_text = meta
-        .map(|meta| meta.icon_text.as_str())
-        .filter(|text| !text.is_empty())
-        .unwrap_or("史");
-    let accent = meta.map_or(4, |meta| meta.accent);
-    SearchResult {
-        item: LauncherItem {
-            id,
-            title: record.query.clone(),
-            subtitle,
-            description: "你之前执行过的搜索词；回车填入搜索框，右键或 Ctrl+K 可删除这条记录。"
-                .to_owned(),
-            group: group.to_owned(),
-            icon_text: icon_text.to_owned(),
-            icon_kind: icon_kind.to_owned(),
-            accent,
-            shortcut: String::new(),
-            icon: history.icon_for_record(record),
-            is_header: false,
-        },
-        action: Action::FillSearchQuery(record.query.clone()),
-        plugin_id: None,
-        telemetry_id: None,
-        secondary_actions: Vec::new(),
-    }
-}
-
-fn search_backend(
-    backend: &SearchBackend,
-    frecency: &Frecency,
-    search_history: &search_history::SearchHistory,
-    settings: &AppSettings,
-    query: &str,
-) -> (Vec<LauncherItem>, Vec<SearchResult>) {
-    search_backend_with_home(
-        backend,
-        frecency,
-        search_history,
-        settings,
-        query,
-        query.trim().is_empty(),
-    )
-}
-
-fn search_backend_with_home(
-    backend: &SearchBackend,
-    frecency: &Frecency,
-    search_history: &search_history::SearchHistory,
-    settings: &AppSettings,
-    query: &str,
-    home: bool,
-) -> (Vec<LauncherItem>, Vec<SearchResult>) {
-    match backend {
-        SearchBackend::Demo(items) => (demo_data::filter(items, query), Vec::new()),
-        SearchBackend::Commands(catalog) => {
-            let (mut results, is_home) = if home {
-                (
-                    catalog.home_suggestions_with_settings(frecency, settings),
-                    true,
-                )
-            } else if query.trim().is_empty() {
-                (catalog.browse_with_settings(settings), false)
-            } else {
-                (
-                    catalog.search_with_settings(query, frecency, settings),
-                    false,
-                )
-            };
-            // 首页空查询时把历史查询前置：「建议」= 最常用，「最近」= 最近用过。
-            // 回车填充该查询词到输入框，复用已有的 FillQuery 动作。
-            if is_home && settings.search_history_enabled {
-                let mut history = search_history_rows(search_history);
-                if !history.is_empty() {
-                    history.extend(results);
-                    results = history;
-                }
-            }
-            let rows = rows_for_results_with_home(&results, settings.suggestions.limit, is_home);
-            (rows, results)
-        }
-    }
-}
-
-fn rows_for_results(results: &[SearchResult], query: &str, home_limit: usize) -> Vec<LauncherItem> {
-    rows_for_results_with_home(results, home_limit, query.trim().is_empty())
-}
-
-fn rows_for_results_with_home(
-    results: &[SearchResult],
-    home_limit: usize,
-    home: bool,
-) -> Vec<LauncherItem> {
-    if home {
-        let limit = home_limit.clamp(
-            settings::MIN_SUGGESTION_LIMIT,
-            settings::MAX_SUGGESTION_LIMIT,
-        );
-        return results
-            .iter()
-            .take(limit)
-            .map(|result| result.item.clone())
-            .collect();
-    }
-
-    // Group non-empty search results into Raycast-style categories with subtle section headers.
-    let mut sections: Vec<(&'static str, Vec<LauncherItem>)> = vec![
-        ("计算与转换", Vec::new()),
-        ("开发工具", Vec::new()),
-        ("应用", Vec::new()),
-        ("插件", Vec::new()),
-        ("文件夹", Vec::new()),
-        ("文件", Vec::new()),
-        ("文件内容", Vec::new()),
-        ("命令与系统", Vec::new()),
-        ("窗口与进程", Vec::new()),
-        ("剪贴板", Vec::new()),
-        ("网页与链接", Vec::new()),
-        ("软件设置", Vec::new()),
-    ];
-    for result in results {
-        let slot = section_index_for_group(&result.item.group);
-        sections[slot].1.push(result.item.clone());
-    }
-
-    let mut rows = Vec::with_capacity(results.len() + sections.len());
-    for (idx, (title, items)) in sections.into_iter().enumerate() {
-        if items.is_empty() {
-            continue;
-        }
-        rows.push(LauncherItem {
-            id: u64::MAX - 900 - idx as u64,
-            title: title.to_owned(),
-            subtitle: String::new(),
-            description: String::new(),
-            group: String::new(),
-            icon_text: String::new(),
-            icon_kind: String::new(),
-            accent: 0,
-            shortcut: String::new(),
-            icon: None,
-            is_header: true,
-        });
-        rows.extend(items);
-    }
-    rows
-}
-
-fn rows_for_search_results(
-    results: &[SearchResult],
-    settings: &AppSettings,
-    registry: &scopes::ScopeRegistry,
-    active_scope_id: &str,
-) -> (Vec<LauncherItem>, HashMap<u64, String>) {
-    let grouped = rows_for_results_with_home(results, settings.suggestions.limit, false);
-    let preview_limit = settings.results.section_limit;
-    let hide_section_headers = !results.is_empty()
-        && registry.get(active_scope_id).is_some_and(|scope| {
-            scope.parent_id.is_some() && registry.children_of(active_scope_id).is_empty()
-        })
-        && results
-            .iter()
-            .all(|result| registry.scope_for_group(&result.item.group) == Some(active_scope_id));
-    let mut rows = Vec::with_capacity(grouped.len() + 4);
-    let mut more_scopes = HashMap::new();
-    let mut index = 0usize;
-    let mut more_index = 0u64;
-    while index < grouped.len() {
-        if !grouped[index].is_header {
-            rows.push(grouped[index].clone());
-            index += 1;
-            continue;
-        }
-        let mut header = grouped[index].clone();
-        index += 1;
-        let section_start = index;
-        while index < grouped.len() && !grouped[index].is_header {
-            index += 1;
-        }
-        let items = &grouped[section_start..index];
-        if items
-            .iter()
-            .any(|item| item.group == "文件" || item.group == "路径")
-        {
-            header.title = if active_scope_id.starts_with("files") {
-                "名称".to_owned()
-            } else {
-                "文件名称".to_owned()
-            };
-        } else if items.iter().any(|item| item.group == "文件内容") {
-            header.title = if active_scope_id.starts_with("files") {
-                "内容".to_owned()
-            } else {
-                "文件内容".to_owned()
-            };
-        }
-        let target_scope = items
-            .iter()
-            .find_map(|item| registry.scope_for_group(&item.group))
-            .map(str::to_owned);
-        let should_preview = target_scope
-            .as_deref()
-            .is_some_and(|target| target != active_scope_id);
-        let shown = if should_preview {
-            items.len().min(preview_limit)
-        } else {
-            items.len()
-        };
-        if !hide_section_headers {
-            rows.push(header);
-        }
-        rows.extend(items.iter().take(shown).cloned());
-        if shown < items.len()
-            && let Some(target) = target_scope
-        {
-            let id = u64::MAX - 100_000 - more_index;
-            more_index += 1;
-            rows.push(LauncherItem {
-                id,
-                title: "查看全部".to_owned(),
-                subtitle: String::new(),
-                description: format!(
-                    "进入 {} 查看这一类的全部结果",
-                    registry.display_label(&target)
-                ),
-                group: registry.display_label(&target),
-                icon_text: "›".to_owned(),
-                icon_kind: "search".to_owned(),
-                accent: 4,
-                shortcut: "Enter".to_owned(),
-                icon: None,
-                is_header: false,
-            });
-            more_scopes.insert(id, target);
-        }
-    }
-    (rows, more_scopes)
-}
-
-const SOURCE_HINTS_HEADER_ID: u64 = u64::MAX - 200_100;
-
-fn append_source_hints(
-    rows: &mut Vec<LauncherItem>,
-    settings: &AppSettings,
-    registry: &scopes::ScopeRegistry,
-    resolved: &scopes::ResolvedQuery,
-    active_tool: bool,
-    raw_query: &str,
-) -> HashMap<u64, String> {
-    if !settings.source_hints
-        || active_tool
-        || resolved.inline_triggered
-        || resolved.scope_id != "all"
-        || raw_query.trim().is_empty()
-    {
-        return HashMap::new();
-    }
-    let candidates = registry.suggest_candidates();
-    let hints = source_hints::generate_source_hints(
-        settings.source_hints,
-        &resolved.scope_id,
-        resolved.inline_triggered,
-        active_tool,
-        raw_query,
-        &candidates,
-    );
-    if hints.is_empty() {
-        return HashMap::new();
-    }
-    rows.push(LauncherItem {
-        id: SOURCE_HINTS_HEADER_ID,
-        title: source_hints::SOURCE_HINTS_GROUP_TITLE.to_owned(),
-        subtitle: String::new(),
-        description: String::new(),
-        group: String::new(),
-        icon_text: String::new(),
-        icon_kind: String::new(),
-        accent: 0,
-        shortcut: String::new(),
-        icon: None,
-        is_header: true,
-    });
-    let mut map = HashMap::with_capacity(hints.len());
-    for hint in hints {
-        rows.push(hint.to_launcher_item());
-        map.insert(hint.row_id, hint.target_scope_id.clone());
-    }
-    map
-}
-
-fn assemble_scoped_rows(
-    filtered: &[SearchResult],
-    settings: &AppSettings,
-    registry: &scopes::ScopeRegistry,
-    resolved: &scopes::ResolvedQuery,
-    active_tool: bool,
-    raw_query: &str,
-) -> (
-    Vec<LauncherItem>,
-    HashMap<u64, String>,
-    HashMap<u64, String>,
-) {
-    let (mut rows, more_scopes) =
-        rows_for_search_results(filtered, settings, registry, &resolved.scope_id);
-    let source_hints = append_source_hints(
-        &mut rows,
-        settings,
-        registry,
-        resolved,
-        active_tool,
-        raw_query,
-    );
-    (rows, more_scopes, source_hints)
-}
-
-fn section_index_for_group(group: &str) -> usize {
-    match group {
-        "计算" | "换算" | "转换" => 0,
-        "开发工具" | "工具" => 1,
-        "应用" => 2,
-        "插件" => 3,
-        "文件夹" => 4,
-        "文件" | "路径" => 5,
-        "文件内容" => 6,
-        "系统" | "系统设置" | "电源" => 7,
-        "窗口" | "窗口管理" | "进程" => 8,
-        "剪贴板" => 9,
-        "网页" | "快捷链接" => 10,
-        "Pipit" | "设置" => 11,
-        _ => 10,
-    }
-}
-
 fn scope_hotkey_conflicts_with_main(settings: &AppSettings, spec: HotkeySpec) -> bool {
     settings.hotkey == spec
 }
@@ -3676,25 +3285,6 @@ fn rebuild_scopes_and_hotkeys(
     warnings
 }
 
-fn first_selectable_key(rows: &[LauncherItem]) -> Option<u64> {
-    rows.iter().find(|row| !row.is_header).map(|row| row.id)
-}
-
-fn default_selection_for_rows(
-    rows: &[LauncherItem],
-    source_hints: &HashMap<u64, String>,
-) -> Option<u64> {
-    rows.iter()
-        .find(|row| !row.is_header && !source_hints.contains_key(&row.id))
-        .map(|row| row.id)
-        .or_else(|| {
-            rows.iter()
-                .find(|row| !row.is_header && source_hints.contains_key(&row.id))
-                .map(|row| row.id)
-        })
-        .or_else(|| first_selectable_key(rows))
-}
-
 fn activate_row(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
     let activation = {
         let state_ref = state.borrow();
@@ -3740,33 +3330,6 @@ fn activate_row(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) 
     } else {
         view.set_status("演示数据项 · 不执行真实动作");
         view.request_redraw();
-    }
-}
-
-fn content_search_placeholder(needle: &str) -> SearchResult {
-    let item = LauncherItem {
-        id: u64::MAX - 60,
-        title: if needle.chars().count() < 2 {
-            "输入关键词以搜索文件内容".to_owned()
-        } else {
-            format!("正在文件内容中搜索 “{needle}”…")
-        },
-        subtitle: "支持 txt / md / rs / py / js / ts / json / toml / log 等文本文件".to_owned(),
-        description: "在后台线程有界扫描常用目录和自定义项目目录（≤512 KiB/文件）。".to_owned(),
-        group: "文件内容".to_owned(),
-        icon_text: "文".to_owned(),
-        icon_kind: "content".to_owned(),
-        accent: 0,
-        shortcut: String::new(),
-        icon: None,
-        is_header: false,
-    };
-    SearchResult {
-        item,
-        action: Action::OpenSearchFoldersFile,
-        plugin_id: None,
-        telemetry_id: None,
-        secondary_actions: Vec::new(),
     }
 }
 
@@ -6947,400 +6510,6 @@ fn spawn_content_search_worker(
         });
 }
 
-fn scope_count_overrides<'a>(
-    state: &AppState,
-    effective_query: &str,
-    scoped_override: Option<(&'a str, usize)>,
-) -> Vec<(&'a str, usize)> {
-    let mut overrides = Vec::with_capacity(4);
-    if state.content_hit_count > 0 {
-        let base_files = state
-            .scope_registry
-            .count_for_scope(&state.full_results, "files");
-        overrides.push(("files", base_files + state.content_hit_count));
-        overrides.push(("files:content", state.content_hit_count));
-        overrides.push(("all", state.full_results.len() + state.content_hit_count));
-    }
-    if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
-        let needle = effective_query.trim().to_lowercase();
-        let clip_count = if needle.is_empty() {
-            state.clipboard_entries.len()
-        } else {
-            state
-                .clipboard_entries
-                .iter()
-                .filter(|entry| entry.text.to_lowercase().contains(&needle))
-                .count()
-        };
-        overrides.push(("clipboard", clip_count));
-    }
-    if let Some((id, count)) = scoped_override {
-        if let Some(existing) = overrides.iter_mut().find(|(k, _)| *k == id) {
-            existing.1 = count;
-        } else {
-            overrides.push((id, count));
-        }
-    }
-    overrides
-}
-
-fn compute_scoped_view(
-    state: &mut AppState,
-    raw_query: &str,
-    resolved: &scopes::ResolvedQuery,
-    show_home: bool,
-    reuse_cached_base: bool,
-    dynamic_query_mode: DynamicQueryMode,
-) -> (
-    Vec<LauncherItem>,
-    Vec<SearchResult>,
-    Vec<pipit_ui::SearchScopeChipItem>,
-    Vec<pipit_ui::SearchScopeChipItem>,
-    String,
-    String,
-) {
-    if show_home {
-        let (all_rows, all_results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            raw_query,
-            true,
-        );
-        state.full_results = all_results.clone();
-        state.full_results_query.clear();
-        state.more_scopes.clear();
-        state.source_hints.clear();
-        state.content_hit_count = 0;
-        state.content_hits.clear();
-        state.visible_primary_scope_ids.clear();
-        state.visible_sub_scope_ids.clear();
-        if !state.dynamic_plugin_scope_id.is_empty()
-            || state.dynamic_plugin_owner.is_some()
-            || state.dynamic_query_debounce.pending().is_some()
-        {
-            dynamic_query_fields(state).reset_snapshot();
-            stop_dynamic_query_timer(state);
-        }
-        return (
-            all_rows,
-            all_results,
-            Vec::new(),
-            Vec::new(),
-            String::new(),
-            scopes::DEFAULT_PLACEHOLDER.to_owned(),
-        );
-    }
-
-    let base_query = if resolved.inline_triggered || resolved.scope_id != "all" {
-        resolved.effective_query.as_str()
-    } else {
-        raw_query
-    };
-    let can_reuse = reuse_cached_base
-        && state.full_results_query == base_query
-        && !state.full_results.is_empty();
-    let base_results = if can_reuse {
-        state.full_results.clone()
-    } else {
-        let (_, all_results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            base_query,
-            false,
-        );
-        if state.full_results_query != base_query {
-            state.content_hit_count = 0;
-            state.content_hits.clear();
-        }
-        state.full_results = all_results.clone();
-        state.full_results_query = base_query.to_owned();
-        all_results
-    };
-
-    let (mut filtered, mut scoped_override) = if resolved.scope_id == "clipboard" {
-        let clip_query = format!("clip {}", resolved.effective_query);
-        let (_, results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            &clip_query,
-            false,
-        );
-        let count = results.len();
-        (results, Some(("clipboard", count)))
-    } else if resolved.scope_id == "files" || resolved.scope_id == "files:content" {
-        let mut combined = if resolved.scope_id == "files:content" {
-            Vec::new()
-        } else {
-            state.scope_registry.filter_results(&base_results, "files")
-        };
-        combined.extend(state.content_hits.clone());
-        let count = combined.len();
-        let scope_id = if resolved.scope_id == "files:content" {
-            "files:content"
-        } else {
-            "files"
-        };
-        (combined, Some((scope_id, count)))
-    } else {
-        (
-            state
-                .scope_registry
-                .filter_results(&base_results, &resolved.scope_id),
-            None,
-        )
-    };
-
-    let plugin_scoped = state
-        .scope_registry
-        .build_plugin_scope_results(&resolved.scope_id, &resolved.effective_query);
-    for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
-        res.item.id = u64::MAX - 200 - idx as u64;
-        filtered.push(res);
-    }
-
-    let dynamic_owner_id = if resolved.scope_id == "all" {
-        None
-    } else {
-        state
-            .installed_plugins
-            .iter()
-            .find(|installed| {
-                installed.enabled
-                    && installed.package.runtime != plugin_packages::PluginRuntime::Declarative
-                    && installed.package.scopes.iter().any(|scope| {
-                        format!("{}:{}", installed.package.id, scope.id) == resolved.scope_id
-                    })
-            })
-            .map(|installed| installed.package.id.clone())
-    };
-    let dynamic_owner = dynamic_owner_id.and_then(|plugin_id| {
-        let snapshot_current = state
-            .dynamic_plugin_owner
-            .as_ref()
-            .is_some_and(|plugin| plugin.package.id == plugin_id);
-        if !snapshot_current {
-            state.dynamic_plugin_owner = state
-                .installed_plugins
-                .iter()
-                .find(|installed| installed.package.id == plugin_id)
-                .cloned()
-                .map(Arc::new);
-        }
-        state.dynamic_plugin_owner.as_ref().map(Arc::clone)
-    });
-    if let Some(plugin) = dynamic_owner {
-        let raw_scope_id = match state
-            .scope_registry
-            .get(&resolved.scope_id)
-            .map(|scope| &scope.provider)
-        {
-            Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
-            _ => resolved.scope_id.clone(),
-        };
-        let request = DynamicQueryRequest::new(
-            plugin.package.id.clone(),
-            resolved.scope_id.clone(),
-            raw_scope_id,
-            resolved.effective_query.clone(),
-        );
-        let preflight = dynamic_scope_preflight(
-            &plugin.package,
-            state.plugin_settings_cache.get(&plugin.package.id),
-        );
-        if let DynamicScopePreflight::Guidance(missing_required) = preflight {
-            // ADR-0047: required settings are missing, so the host shows a
-            // guidance row instead of querying, caching, debouncing or
-            // starting a worker.
-            if dynamic_query_fields(state).cancel_pending().is_some() {
-                stop_dynamic_query_timer(state);
-            }
-            state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-            state.dynamic_plugin_query = request.query.clone();
-            state.dynamic_plugin_items.clear();
-            state.dynamic_plugin_error = None;
-            state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-            filtered.clear();
-            filtered.push(guidance_result_for(
-                plugin.as_ref(),
-                &missing_required,
-                icon,
-            ));
-        } else {
-            let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
-                && state.dynamic_plugin_query == request.query;
-            let pending_matches = state
-                .dynamic_query_debounce
-                .pending()
-                .is_some_and(|pending| pending.request == request);
-            let cached_items = if snapshot_matches {
-                None
-            } else {
-                state
-                    .dynamic_query_cache
-                    .get(&request.cache_key(), Instant::now())
-            };
-            let decision = decide_dynamic_query(
-                snapshot_matches,
-                dynamic_query_mode,
-                cached_items.is_some(),
-                pending_matches,
-            );
-            match decision {
-                DynamicQueryDecision::KeepCurrent => {}
-                DynamicQueryDecision::UseCache => {
-                    if dynamic_query_fields(state).cancel_pending().is_some() {
-                        stop_dynamic_query_timer(state);
-                    }
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id;
-                    state.dynamic_plugin_query = request.query;
-                    state.dynamic_plugin_items = cached_items.unwrap_or_default();
-                    state.dynamic_plugin_error = None;
-                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-                }
-                DynamicQueryDecision::ScheduleDebounce => {
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                    state.dynamic_plugin_query = request.query.clone();
-                    state.dynamic_plugin_items.clear();
-                    state.dynamic_plugin_error = None;
-                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-                    state.dynamic_query_debounce.schedule(request);
-                }
-                DynamicQueryDecision::SubmitNow => {
-                    if dynamic_query_fields(state).cancel_pending().is_some() {
-                        stop_dynamic_query_timer(state);
-                    }
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                    state.dynamic_plugin_query = request.query.clone();
-                    state.dynamic_plugin_items.clear();
-                    state.dynamic_plugin_error = None;
-                    submit_dynamic_plugin_query(
-                        state,
-                        &plugin,
-                        request.raw_scope_id,
-                        request.query,
-                    );
-                }
-            }
-            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-            for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
-                let action = match item.action_kind.as_str() {
-                    "open_url" if pipit_protocol::plugin::is_safe_http_url(&item.action_value) => {
-                        Action::OpenUri(item.action_value.clone())
-                    }
-                    "fill_query" => Action::FillQuery(item.action_value.clone()),
-                    "notify" => Action::Notify {
-                        title: plugin.package.name.clone(),
-                        body: item.action_value.clone(),
-                    },
-                    "plugin_command" => Action::PluginCommand {
-                        plugin_id: plugin.package.id.clone(),
-                        command_id: item.action_value.clone(),
-                        argument: item.action_argument.clone(),
-                    },
-                    _ => Action::CopyText(item.action_value.clone()),
-                };
-                let secondary_actions = map_dynamic_secondary_actions(&plugin.package, item);
-                filtered.push(SearchResult {
-                    item: LauncherItem {
-                        id: dynamic_result_id(idx),
-                        title: item.title.clone(),
-                        subtitle: item.subtitle.clone(),
-                        description: String::new(),
-                        group: "插件".to_owned(),
-                        icon_text: plugin
-                            .package
-                            .name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "W".to_owned()),
-                        icon_kind: item.icon_kind.clone(),
-                        accent: 4,
-                        shortcut: "Enter".to_owned(),
-                        is_header: false,
-                        icon: icon.clone(),
-                    },
-                    action,
-                    secondary_actions,
-                    plugin_id: Some(plugin.package.id.clone()),
-                    telemetry_id: Some(plugin.package.id.clone()),
-                });
-            }
-        }
-    } else if !state.dynamic_plugin_scope_id.is_empty()
-        || state.dynamic_plugin_owner.is_some()
-        || state.dynamic_query_debounce.pending().is_some()
-    {
-        dynamic_query_fields(state).reset_snapshot();
-        stop_dynamic_query_timer(state);
-    }
-
-    // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
-    for res in &mut filtered {
-        if res.item.icon.is_none()
-            && let Some(pid) = res.plugin_id.as_deref()
-            && let Some(icon) = state.plugin_runtime.icon_for(pid)
-        {
-            res.item.icon = Some(icon);
-        }
-    }
-
-    if !state.dynamic_plugin_scope_id.is_empty() {
-        scoped_override = Some((resolved.scope_id.as_str(), filtered.len()));
-    }
-    let count_overrides = scope_count_overrides(state, base_query, scoped_override);
-    let primary_chips = state.scope_registry.primary_chips_with_overrides(
-        &base_results,
-        &resolved.scope_id,
-        &count_overrides,
-        state.settings.hide_empty_tabs,
-    );
-    state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-    let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
-        &base_results,
-        &resolved.scope_id,
-        &count_overrides,
-        state.settings.hide_empty_tabs,
-    );
-    state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
-    let scope_desc = state.scope_registry.get(&resolved.scope_id);
-    let active_label = if resolved.scope_id != "all" {
-        state.scope_registry.display_label(&resolved.scope_id)
-    } else {
-        String::new()
-    };
-    let scope_placeholder = scope_desc
-        .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
-        .to_owned();
-    filtered.truncate(state.settings.results.limit);
-    let active_tool = state.active_tool.is_some();
-    let (rows, more_scopes, source_hints) = assemble_scoped_rows(
-        &filtered,
-        &state.settings,
-        &state.scope_registry,
-        resolved,
-        active_tool,
-        raw_query,
-    );
-    state.more_scopes = more_scopes;
-    state.source_hints = source_hints;
-    (
-        rows,
-        filtered,
-        primary_chips,
-        sub_chips,
-        active_label,
-        scope_placeholder,
-    )
-}
-
 fn sync_tray_items(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let items = {
         let s = state.borrow();
@@ -7707,37 +6876,6 @@ fn cycle_visible_scope(
     ensure_content_scan_for_scope(view, state, &next_scope);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ScopeSelectionPlan {
-    target_scope_id: String,
-    replaced_query: bool,
-    updated_query: String,
-    needle: String,
-}
-
-fn plan_scope_selection(
-    registry: &scopes::ScopeRegistry,
-    active_scope_id: &str,
-    query: &str,
-    scope_key: &str,
-) -> ScopeSelectionPlan {
-    let target_scope_id = registry.normalize_scope_id(scope_key);
-    let resolved = registry.parse_scoped_query(query, active_scope_id);
-    let replaced_query = resolved.inline_triggered;
-    let updated_query = if replaced_query {
-        resolved.effective_query
-    } else {
-        query.to_owned()
-    };
-    let needle = updated_query.trim().to_owned();
-    ScopeSelectionPlan {
-        target_scope_id,
-        replaced_query,
-        updated_query,
-        needle,
-    }
-}
-
 fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, scope_key: &str) {
     dismiss_active_tool(view, state);
     let plan = {
@@ -7796,10 +6934,6 @@ fn ensure_content_scan_for_scope(
     spawn_content_search_worker(view.files_handle(), next_gen, cancel_flag, needle);
 }
 
-fn scope_needs_content_scan(scope_id: &str) -> bool {
-    scope_id == "files" || scope_id == "files:content"
-}
-
 fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     refresh_current_view_cached(view, state, false);
 }
@@ -7843,6 +6977,7 @@ fn refresh_current_view_with_mode(
                 reuse_cached_base,
                 dynamic_query_mode,
             );
+        stop_stale_dynamic_query_timer(&state);
         let selected = if query.trim().is_empty() {
             default_selection_for_rows(&rows, &state.source_hints)
         } else {
