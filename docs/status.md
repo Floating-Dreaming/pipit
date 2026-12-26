@@ -1,5 +1,14 @@
 # 项目状态
 
+## v0.8.0 发布准备（2026-12-26，tag 前阶段）
+
+- 版本收口：`Cargo.toml` `[workspace.package] version` `0.7.0 → 0.8.0`；`Cargo.lock` 仅同步 15 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-devtools-core`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-system-settings`、`pipit-ui`）的版本行 `0.7.0 → 0.8.0`，无第三方依赖版本或校验和变化；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.1.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.7.0 → Pipit v0.8.0`。
+- 发布范围：自 `v0.7.0` 以来合入 `main` 的 19 个提交（`b3b8fb0..d5d4b02`：清单 V5 / RPC v4、SDK v4 / plugin-host v4 / WIT 0.2.0、HTTP `Content-Type` 能力、每插件有界 lane 与超时、Optional 生命周期与恢复、suggest 来源提示、动态查询防抖与会话缓存、动态详情 / `RowClicked` / 动态动作、内置翻译插件、五包打包 / CI / 许可、文档收口）与本次发布准备，一并纳入 `v0.8.0`；决策记录为 ADR-0046～0050。
+- 文档：新增 `docs/release-notes/v0.8.0.md`（`**Pipit {{TAG}}**` 开头、2026-12-26，包含 `Release package` 所需且仅有的 10 个校验占位符，含 `{{TRANSLATE_SHA256}}`；文件校验表 9 个资产行：Windows ZIP、`pipit.exe`、`pipit-plugin-host.exe`、5 个 `.pipitpkg` 与 macOS ZIP，`SHA256SUMS.txt` 不含占位符）；已发布的 `v0.7.0.md` 及更早说明未改动。`README.md` 当前版本、下载资产、插件清单 V5 / SDK v4、Windows 五包（4 Required + 1 Optional 翻译）与 macOS 四包（不含翻译）、来源提示、翻译边界、升级顺序、ADR 指针（最新到 ADR-0050）与许可说明更新到 v0.8.0；`docs/decisions.md` 的 ADR-0046～0050 状态更新为「已实现、独立审查 PASS，纳入 v0.8.0 发布准备」。
+- 本机门禁（发布准备工作区，Windows）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**775 passed / 0 failed**）、`cargo check --workspace --locked`、`git diff --check` 均通过；`git diff Cargo.lock` 核对仅 15 个 workspace 包版本行变化。特性阶段验证（main 合并后，与上方特性章节一致）：9 个核心包 `aarch64-apple-darwin` 交叉 check 通过；翻译清单 `VALID com.pipit.translate v0.1.0 (native, 0 commands, 13 scopes, 0 pages, permissions: network: openapi.youdao.com · secrets)`；五包隔离 `VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`；`release.yml` Windows 两步本地提取实跑通过；UI 基准烟测（`visible_warm` 7,036,928 / 29,171,712 bytes、10 次查询 31–209 µs）；各实现任务 evaluator 独立审查 PASS。
+- 未验证边界：真实有道智云 API 未人工实测、真实 Windows GUI 人工验收未执行、macOS 运行时未验证（仅交叉 check；不随附翻译、保持 4 包）、真实 GitHub Actions 未运行（`release.yml`/`macos-package.yml` 仅本地提取核验）；双平台 clean runner 的完整门禁、打包与最终资产哈希以 tag 上 `Release package` 工作流结果为准。
+- 当前阶段：改动仅提交在本地 `release/v0.8.0` 分支，**未 push、未创建 `v0.8.0` tag、未创建 GitHub Release、未修改远程**；tag、push 与发布后收口由 coordinator 执行。
+
 ## 内置可卸载翻译插件 + suggest 来源提示 + 动态详情（2026-12-26，实现完成，待发布）
 
 ### 范围与已确认决策
