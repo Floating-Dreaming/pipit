@@ -31,6 +31,7 @@ pub struct InstalledPlugin {
     pub package: PluginPackage,
     pub enabled: bool,
     pub bundled: bool,
+    pub bundled_policy: Option<crate::bundled_plugins::BundledPolicy>,
 }
 
 pub(crate) struct MaterializedWorker {
@@ -493,40 +494,83 @@ pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, Vec<u8>), St
     Ok((bundle.package, bytes))
 }
 
-pub(crate) fn load_disabled_set_in(installed_dir: &Path) -> HashSet<String> {
-    let path = installed_dir.join(STATE_FILE_NAME);
-    let Ok(meta) = fs::metadata(&path) else {
-        return HashSet::new();
-    };
-    if meta.len() > MAX_STATE_BYTES as u64 {
-        return HashSet::new();
-    }
-    let Ok(text) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    let mut disabled = HashSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some((id, state)) = trimmed.split_once('=')
-            && state.trim() == "disabled"
-        {
-            disabled.insert(id.trim().to_owned());
-        }
-    }
-    disabled
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PluginState {
+    pub disabled: HashSet<String>,
+    pub uninstalled: HashSet<String>,
 }
 
-pub(crate) fn save_disabled_set_in(
+fn is_optional_tombstone_id(id: &str) -> bool {
+    crate::bundled_plugins::bundled_policy_for(id)
+        == Some(crate::bundled_plugins::BundledPolicy::Optional)
+}
+
+pub(crate) fn load_plugin_state_in(installed_dir: &Path) -> PluginState {
+    let path = installed_dir.join(STATE_FILE_NAME);
+    let Ok(meta) = fs::metadata(&path) else {
+        return PluginState::default();
+    };
+    if meta.len() > MAX_STATE_BYTES as u64 {
+        return PluginState::default();
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return PluginState::default();
+    };
+    let mut state = PluginState::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((id, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        match value.trim() {
+            "disabled" => {
+                state.uninstalled.remove(id);
+                state.disabled.insert(id.to_owned());
+            }
+            "uninstalled" if is_optional_tombstone_id(id) => {
+                state.disabled.remove(id);
+                state.uninstalled.insert(id.to_owned());
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+pub(crate) fn save_plugin_state_in(
     installed_dir: &Path,
-    disabled: &HashSet<String>,
+    state: &PluginState,
 ) -> Result<(), String> {
     fs::create_dir_all(installed_dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
-    let mut ids: Vec<&String> = disabled.iter().collect();
-    ids.sort();
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    for id in &state.uninstalled {
+        if is_optional_tombstone_id(id) {
+            entries.push((id.as_str(), "uninstalled"));
+        }
+    }
+    for id in &state.disabled {
+        if !state.uninstalled.contains(id) {
+            entries.push((id.as_str(), "disabled"));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(right.0));
     let mut out = String::new();
-    for id in ids {
+    for (id, value) in entries {
         out.push_str(id);
-        out.push_str("=disabled\n");
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+    }
+    if out.len() > MAX_STATE_BYTES {
+        return Err(format!(
+            "插件状态超过上限 ({} > {} 字节)",
+            out.len(),
+            MAX_STATE_BYTES
+        ));
     }
     let target = installed_dir.join(STATE_FILE_NAME);
     let tmp = installed_dir.join(format!("{STATE_FILE_NAME}.tmp"));
@@ -546,6 +590,24 @@ pub(crate) fn save_disabled_set_in(
     Ok(())
 }
 
+#[allow(dead_code)]
+pub(crate) fn load_disabled_set_in(installed_dir: &Path) -> HashSet<String> {
+    load_plugin_state_in(installed_dir).disabled
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_disabled_set_in(
+    installed_dir: &Path,
+    disabled: &HashSet<String>,
+) -> Result<(), String> {
+    let mut state = load_plugin_state_in(installed_dir);
+    state.disabled = disabled.clone();
+    for id in disabled {
+        state.uninstalled.remove(id);
+    }
+    save_plugin_state_in(installed_dir, &state)
+}
+
 pub(crate) fn load_installed_from(
     installed_dir: &Path,
     worker_dir: &Path,
@@ -554,7 +616,8 @@ pub(crate) fn load_installed_from(
     let Ok(entries) = fs::read_dir(installed_dir) else {
         return Vec::new();
     };
-    let disabled = load_disabled_set_in(installed_dir);
+    let mut state = load_plugin_state_in(installed_dir);
+    let mut state_dirty = false;
     let mut plugins = Vec::new();
 
     for entry in entries.flatten() {
@@ -568,21 +631,42 @@ pub(crate) fn load_installed_from(
         let Ok((pkg, _)) = validate_package_file(&path) else {
             continue;
         };
+        let bundled = bundled_ids.contains(&pkg.id);
+        let bundled_policy = if bundled {
+            crate::bundled_plugins::bundled_policy_for(&pkg.id)
+        } else {
+            None
+        };
+        if bundled_policy == Some(crate::bundled_plugins::BundledPolicy::Optional)
+            && state.uninstalled.contains(&pkg.id)
+        {
+            let _ = fs::remove_file(&path);
+            for worker in native_worker_paths_in(worker_dir, &pkg.id) {
+                let _ = fs::remove_file(worker);
+            }
+            if state.disabled.remove(&pkg.id) {
+                state_dirty = true;
+            }
+            continue;
+        }
         if pkg.runtime == PluginRuntime::Native {
             let Ok(worker) = materialize_native_worker_in(worker_dir, &pkg) else {
                 continue;
             };
             remove_stale_native_workers_in(worker_dir, &pkg.id, &worker.path);
         }
-        let enabled = !disabled.contains(&pkg.id);
-        let bundled = bundled_ids.contains(&pkg.id);
+        let enabled = !state.disabled.contains(&pkg.id);
         plugins.push(InstalledPlugin {
             package: pkg,
             enabled,
             bundled,
+            bundled_policy,
         });
     }
 
+    if state_dirty {
+        let _ = save_plugin_state_in(installed_dir, &state);
+    }
     plugins.sort_by(|a, b| a.package.name.cmp(&b.package.name));
     plugins
 }
@@ -683,6 +767,28 @@ pub(crate) fn install_package_file_in(
     Ok(pkg)
 }
 
+pub(crate) fn remove_installed_package_artifacts_in(
+    id: &str,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    let path =
+        package_file_path_in(installed_dir, id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("卸载插件失败: {e}"))?;
+    }
+    for worker in native_worker_paths_in(worker_dir, id) {
+        let _ = fs::remove_file(worker);
+    }
+    if let Some(dir) = data_dir {
+        let _ = fs::remove_file(dir.join(format!("{id}.conf")));
+        let _ = fs::remove_file(secrets_path(dir, id));
+        pipit_capability_broker::purge_plugin_storage(dir, id);
+    }
+    Ok(())
+}
+
 pub(crate) fn uninstall_package_in(
     id: &str,
     installed_dir: &Path,
@@ -694,18 +800,12 @@ pub(crate) fn uninstall_package_in(
     if !path.exists() {
         return Err(format!("未找到已安装的插件 `{id}`"));
     }
-    fs::remove_file(&path).map_err(|e| format!("卸载插件失败: {e}"))?;
-    for worker in native_worker_paths_in(worker_dir, id) {
-        let _ = fs::remove_file(worker);
-    }
-    let mut disabled = load_disabled_set_in(installed_dir);
-    if disabled.remove(id) {
-        let _ = save_disabled_set_in(installed_dir, &disabled);
-    }
-    if let Some(dir) = data_dir {
-        let _ = fs::remove_file(dir.join(format!("{id}.conf")));
-        let _ = fs::remove_file(secrets_path(dir, id));
-        pipit_capability_broker::purge_plugin_storage(dir, id);
+    remove_installed_package_artifacts_in(id, installed_dir, worker_dir, data_dir)?;
+    let mut state = load_plugin_state_in(installed_dir);
+    let mut changed = state.disabled.remove(id);
+    changed |= state.uninstalled.remove(id);
+    if changed {
+        let _ = save_plugin_state_in(installed_dir, &state);
     }
     Ok(())
 }
@@ -897,13 +997,13 @@ pub(crate) fn set_plugin_enabled_in(
     if !path.exists() {
         return Err(format!("未找到已安装的插件 `{id}`"));
     }
-    let mut disabled = load_disabled_set_in(installed_dir);
+    let mut state = load_plugin_state_in(installed_dir);
     if enabled {
-        disabled.remove(id);
-    } else {
-        disabled.insert(id.to_owned());
+        state.disabled.remove(id);
+    } else if !state.uninstalled.contains(id) {
+        state.disabled.insert(id.to_owned());
     }
-    save_disabled_set_in(installed_dir, &disabled)
+    save_plugin_state_in(installed_dir, &state)
 }
 
 pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
@@ -1346,5 +1446,119 @@ accent = #88C0D0
         let (kind, glyph, _) = plugin_visual(&command);
         assert_eq!(kind, "plugin");
         assert_eq!(glyph, "开");
+    }
+
+    fn state_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pipit-plugin-state-{label}-{}-{}",
+            std::process::id(),
+            NEXT_WORKER_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn state_file_parses_disabled_uninstalled_mutual_exclusion_and_required_tombstones() {
+        let dir = state_test_dir("parse");
+        fs::write(
+            dir.join(STATE_FILE_NAME),
+            "com.example.a=disabled\n\
+             com.pipit.translate=uninstalled\n\
+             com.pipit.agent-sessions=uninstalled\n\
+             com.pipit.translate=disabled\n\
+             com.example.b=uninstalled\n\
+             com.example.c=unknown\n",
+        )
+        .unwrap();
+        let state = load_plugin_state_in(&dir);
+        assert!(state.disabled.contains("com.example.a"));
+        assert!(
+            state.disabled.contains("com.pipit.translate"),
+            "later line wins and disabled/uninstalled are mutually exclusive"
+        );
+        assert!(!state.uninstalled.contains("com.pipit.translate"));
+        assert!(
+            !state.uninstalled.contains("com.pipit.agent-sessions"),
+            "required IDs never get an uninstalled tombstone"
+        );
+        assert!(!state.disabled.contains("com.pipit.agent-sessions"));
+        assert!(!state.uninstalled.contains("com.example.b"));
+        assert!(!state.disabled.contains("com.example.c"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_file_saves_sorted_entries_and_limits_optional_tombstones() {
+        let dir = state_test_dir("save");
+        let mut state = PluginState::default();
+        state.uninstalled.insert("com.pipit.translate".to_owned());
+        state
+            .uninstalled
+            .insert("com.pipit.agent-sessions".to_owned());
+        state.disabled.insert("com.example.z".to_owned());
+        state.disabled.insert("com.example.a".to_owned());
+        state.disabled.insert("com.pipit.translate".to_owned());
+        save_plugin_state_in(&dir, &state).unwrap();
+        let text = fs::read_to_string(dir.join(STATE_FILE_NAME)).unwrap();
+        assert_eq!(
+            text,
+            "com.example.a=disabled\n\
+             com.example.z=disabled\n\
+             com.pipit.translate=uninstalled\n"
+        );
+        assert!(!dir.join(format!("{STATE_FILE_NAME}.tmp")).exists());
+
+        let mut oversized = PluginState::default();
+        for index in 0..3000 {
+            oversized
+                .disabled
+                .insert(format!("com.example.plugin-{index:05}"));
+        }
+        assert!(save_plugin_state_in(&dir, &oversized).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_plugin_enabled_does_not_disturb_uninstalled_tombstone() {
+        let dir = state_test_dir("enabled");
+        let package = dir.join("com.pipit.translate.pipitpkg");
+        let manifest = "\
+PIPIT-PLUGIN-V3
+[plugin]
+id = com.pipit.translate
+name = Translate
+version = 0.1.0
+author = Pipit
+runtime = declarative
+[command.run]
+title = Run
+keywords = run
+action = copy_text
+value = ok
+";
+        fs::write(
+            &package,
+            create_stored_zip(&[("manifest.pipit", manifest.as_bytes())]),
+        )
+        .unwrap();
+        let mut state = PluginState::default();
+        state.uninstalled.insert("com.pipit.translate".to_owned());
+        save_plugin_state_in(&dir, &state).unwrap();
+
+        set_plugin_enabled_in(&dir, "com.pipit.translate", false).unwrap();
+        let after_disable = load_plugin_state_in(&dir);
+        assert!(after_disable.uninstalled.contains("com.pipit.translate"));
+        assert!(after_disable.disabled.is_empty());
+
+        set_plugin_enabled_in(&dir, "com.pipit.translate", true).unwrap();
+        let after_enable = load_plugin_state_in(&dir);
+        assert!(
+            after_enable.uninstalled.contains("com.pipit.translate"),
+            "enable must not clear an uninstalled tombstone"
+        );
+        assert!(after_enable.disabled.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

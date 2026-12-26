@@ -11,14 +11,31 @@ use crate::plugin_packages::{
 };
 use pipit_protocol::native::NativeTarget;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundledPolicy {
+    Required,
+    Optional,
+}
+
 pub const BUNDLED_PLUGIN_IDS: [&str; 4] = [
     "com.pipit.agent-sessions",
     "com.pipit.developer-tools",
     "com.pipit.ide-projects",
     "com.pipit.system-tools",
 ];
+pub const OPTIONAL_BUNDLED_PLUGIN_IDS: [&str; 1] = ["com.pipit.translate"];
 pub const MAX_BUNDLED_ENTRIES: usize = 8;
 const MAX_FAILURE_TEXT_CHARS: usize = 240;
+
+pub fn bundled_policy_for(id: &str) -> Option<BundledPolicy> {
+    if BUNDLED_PLUGIN_IDS.contains(&id) {
+        Some(BundledPolicy::Required)
+    } else if OPTIONAL_BUNDLED_PLUGIN_IDS.contains(&id) {
+        Some(BundledPolicy::Optional)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundledSyncFailure {
@@ -31,7 +48,15 @@ pub struct BundledSyncReport {
     pub installed: Vec<String>,
     pub upgraded: Vec<String>,
     pub kept: Vec<String>,
+    pub skipped_uninstalled: Vec<String>,
     pub failed: Vec<BundledSyncFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorableBundledPackage {
+    pub id: String,
+    pub name: String,
+    pub version: String,
 }
 
 impl BundledSyncReport {
@@ -190,7 +215,7 @@ fn discover_bundled_packages(bundled_dir: Option<&Path>) -> BundledDiscovery {
             ));
             continue;
         }
-        if !BUNDLED_PLUGIN_IDS.contains(&package.id.as_str()) {
+        if bundled_policy_for(&package.id).is_none() {
             failures.push(bounded_failure(
                 package.id,
                 "不是固定随附首方插件 ID，已跳过",
@@ -294,20 +319,73 @@ pub fn sync_bundled_plugins() -> BundledSyncReport {
         };
     };
     let bundled_dir = pipit_platform_windows::bundled_plugin_packages_dir();
-    sync_bundled_plugins_in(bundled_dir.as_deref(), &installed_dir, &worker_dir)
+    let data_dir = pipit_platform_windows::paths::current().map(|paths| paths.plugin_data_dir());
+    sync_bundled_plugins_in_with_data(
+        bundled_dir.as_deref(),
+        &installed_dir,
+        &worker_dir,
+        data_dir.as_deref(),
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn sync_bundled_plugins_in(
     bundled_dir: Option<&Path>,
     installed_dir: &Path,
     worker_dir: &Path,
+) -> BundledSyncReport {
+    sync_bundled_plugins_in_with_data(bundled_dir, installed_dir, worker_dir, None)
+}
+
+pub fn sync_bundled_plugins_in_with_data(
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
 ) -> BundledSyncReport {
     let discovery = discover_bundled_packages(bundled_dir);
     let mut report = BundledSyncReport {
         failed: discovery.failures,
         ..Default::default()
     };
+    let mut state = plugin_packages::load_plugin_state_in(installed_dir);
+    let mut state_dirty = false;
+    let discovered_ids: HashSet<&str> = discovery
+        .packages
+        .iter()
+        .map(|package| package.id.as_str())
+        .collect();
+    let mut tombstoned: Vec<String> = state
+        .uninstalled
+        .iter()
+        .filter(|id| {
+            bundled_policy_for(id) == Some(BundledPolicy::Optional)
+                && discovered_ids.contains(id.as_str())
+        })
+        .cloned()
+        .collect();
+    tombstoned.sort();
+    let mut skipped_ids = HashSet::new();
+    for id in tombstoned {
+        report.skipped_uninstalled.push(id.clone());
+        skipped_ids.insert(id.clone());
+        if state.disabled.remove(&id) {
+            state_dirty = true;
+        }
+        if let Err(error) =
+            reconcile_tombstoned_optional_in(&id, installed_dir, worker_dir, data_dir)
+        {
+            report.failed.push(bounded_failure(&id, error));
+        }
+    }
+    if state_dirty && let Err(error) = plugin_packages::save_plugin_state_in(installed_dir, &state)
+    {
+        report.failed.push(bounded_failure("state.conf", error));
+    }
     for bundled in discovery.packages {
+        if skipped_ids.contains(&bundled.id) {
+            continue;
+        }
         let target = installed_dir.join(format!("{}.{PACKAGE_EXTENSION}", bundled.id));
         let existing = match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -364,6 +442,66 @@ pub fn sync_bundled_plugins_in(
     report
 }
 
+fn reconcile_tombstoned_optional_in(
+    id: &str,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    plugin_packages::remove_installed_package_artifacts_in(id, installed_dir, worker_dir, data_dir)
+}
+
+fn installed_package_is_valid_in(installed_dir: &Path, id: &str) -> bool {
+    let Some(target) = plugin_packages::package_file_path_in(installed_dir, id) else {
+        return false;
+    };
+    matches!(
+        fs::symlink_metadata(&target),
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink()
+    ) && matches!(
+        plugin_packages::validate_package_file(&target),
+        Ok((package, _)) if package.id == id
+    )
+}
+
+pub fn restorable_optional_packages_in(
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    _worker_dir: &Path,
+) -> Vec<RestorableBundledPackage> {
+    let discovery = discover_bundled_packages(bundled_dir);
+    let mut restorable = Vec::new();
+    for bundled in discovery.packages {
+        if restorable.len() >= MAX_BUNDLED_ENTRIES {
+            break;
+        }
+        if bundled_policy_for(&bundled.id) != Some(BundledPolicy::Optional) {
+            continue;
+        }
+        if installed_package_is_valid_in(installed_dir, &bundled.id) {
+            continue;
+        }
+        restorable.push(RestorableBundledPackage {
+            id: bundled.id.clone(),
+            name: bundled.package.name.clone(),
+            version: bundled.package.version.clone(),
+        });
+    }
+    restorable.sort_by(|left, right| left.id.cmp(&right.id));
+    restorable
+}
+
+pub fn restorable_optional_packages() -> Vec<RestorableBundledPackage> {
+    let Some(installed_dir) = plugin_packages::installed_plugins_dir() else {
+        return Vec::new();
+    };
+    let Some(worker_dir) = plugin_packages::plugin_worker_dir() else {
+        return Vec::new();
+    };
+    let bundled_dir = pipit_platform_windows::bundled_plugin_packages_dir();
+    restorable_optional_packages_in(bundled_dir.as_deref(), &installed_dir, &worker_dir)
+}
+
 pub fn load_installed_with_bundled_dir(
     bundled_dir: Option<&Path>,
     installed_dir: &Path,
@@ -381,11 +519,110 @@ pub fn uninstall_plugin_with_bundled_policy(
     bundled_ids: &HashSet<String>,
 ) -> Result<(), String> {
     if bundled_ids.contains(id) {
-        return Err(format!(
-            "随附首方插件 `{id}` 随应用提供，不能卸载；可在插件中心停用"
-        ));
+        match bundled_policy_for(id) {
+            Some(BundledPolicy::Required) => {
+                return Err(format!(
+                    "随附首方插件 `{id}` 随应用提供，不能卸载；可在插件中心停用"
+                ));
+            }
+            Some(BundledPolicy::Optional) => {
+                return uninstall_optional_bundled_plugin_in(
+                    id,
+                    installed_dir,
+                    worker_dir,
+                    data_dir,
+                );
+            }
+            None => {}
+        }
     }
     plugin_packages::uninstall_package_in(id, installed_dir, worker_dir, data_dir)
+}
+
+fn uninstall_optional_bundled_plugin_in(
+    id: &str,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), String> {
+    let path = plugin_packages::package_file_path_in(installed_dir, id)
+        .ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
+    if !path.exists() {
+        return Err(format!("未找到已安装的插件 `{id}`"));
+    }
+    let previous = plugin_packages::load_plugin_state_in(installed_dir);
+    let mut next = previous.clone();
+    next.disabled.remove(id);
+    next.uninstalled.insert(id.to_owned());
+    plugin_packages::save_plugin_state_in(installed_dir, &next)?;
+    if let Err(error) = plugin_packages::remove_installed_package_artifacts_in(
+        id,
+        installed_dir,
+        worker_dir,
+        data_dir,
+    ) {
+        let _ = plugin_packages::save_plugin_state_in(installed_dir, &previous);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_required_bundled_install(
+    candidate: &PluginPackage,
+    installed_dir: &Path,
+) -> Result<(), String> {
+    let target = plugin_packages::package_file_path_in(installed_dir, &candidate.id)
+        .ok_or_else(|| format!("插件 ID `{}` 非法", candidate.id))?;
+    match plugin_packages::validate_package_file(&target) {
+        Ok((current, _)) => match compare_versions(&candidate.version, &current.version) {
+            Some(Ordering::Greater) => Ok(()),
+            Some(Ordering::Equal) | Some(Ordering::Less) => Err(format!(
+                "拒绝安装随附插件 {} v{}：当前已安装 v{}，仅接受严格更高的版本",
+                candidate.id, candidate.version, current.version
+            )),
+            None => Err(format!(
+                "拒绝安装随附插件 {} v{}：无法比较当前版本 v{}",
+                candidate.id, candidate.version, current.version
+            )),
+        },
+        Err(_) if !target.exists() => Ok(()),
+        Err(_) => Err(format!(
+            "拒绝安装随附插件 {} v{}：当前已安装文件无法解析",
+            candidate.id, candidate.version
+        )),
+    }
+}
+
+fn install_optional_bundled_package(
+    path: &Path,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    candidate: &PluginPackage,
+) -> Result<PluginPackage, String> {
+    let target = plugin_packages::package_file_path_in(installed_dir, &candidate.id)
+        .ok_or_else(|| format!("插件 ID `{}` 非法", candidate.id))?;
+    let was_installed = target.exists();
+    let state_before = plugin_packages::load_plugin_state_in(installed_dir);
+    let pkg = plugin_packages::install_package_file_in(path, installed_dir, worker_dir)?;
+    let mut next = state_before.clone();
+    let was_uninstalled = next.uninstalled.remove(&pkg.id);
+    if was_uninstalled || !was_installed {
+        next.disabled.remove(&pkg.id);
+    }
+    if next != state_before
+        && let Err(error) = plugin_packages::save_plugin_state_in(installed_dir, &next)
+    {
+        if !was_installed {
+            let _ = plugin_packages::remove_installed_package_artifacts_in(
+                &pkg.id,
+                installed_dir,
+                worker_dir,
+                None,
+            );
+        }
+        return Err(error);
+    }
+    Ok(pkg)
 }
 
 pub fn install_package_with_bundled_policy(
@@ -395,35 +632,42 @@ pub fn install_package_with_bundled_policy(
     bundled_ids: &HashSet<String>,
 ) -> Result<PluginPackage, String> {
     let (candidate, _) = plugin_packages::validate_package_file(path)?;
-    if bundled_ids.contains(&candidate.id) {
-        let target = plugin_packages::package_file_path_in(installed_dir, &candidate.id)
-            .ok_or_else(|| format!("插件 ID `{}` 非法", candidate.id))?;
-        match plugin_packages::validate_package_file(&target) {
-            Ok((current, _)) => match compare_versions(&candidate.version, &current.version) {
-                Some(Ordering::Greater) => {}
-                Some(Ordering::Equal) | Some(Ordering::Less) => {
-                    return Err(format!(
-                        "拒绝安装随附插件 {} v{}：当前已安装 v{}，仅接受严格更高的版本",
-                        candidate.id, candidate.version, current.version
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "拒绝安装随附插件 {} v{}：无法比较当前版本 v{}",
-                        candidate.id, candidate.version, current.version
-                    ));
-                }
-            },
-            Err(_) if !target.exists() => {}
-            Err(_) => {
-                return Err(format!(
-                    "拒绝安装随附插件 {} v{}：当前已安装文件无法解析",
-                    candidate.id, candidate.version
-                ));
-            }
+    let policy = if bundled_ids.contains(&candidate.id) {
+        bundled_policy_for(&candidate.id)
+    } else {
+        None
+    };
+    match policy {
+        Some(BundledPolicy::Required) => {
+            validate_required_bundled_install(&candidate, installed_dir)?;
+            plugin_packages::install_package_file_in(path, installed_dir, worker_dir)
         }
+        Some(BundledPolicy::Optional) => {
+            install_optional_bundled_package(path, installed_dir, worker_dir, &candidate)
+        }
+        None => plugin_packages::install_package_file_in(path, installed_dir, worker_dir),
     }
-    plugin_packages::install_package_file_in(path, installed_dir, worker_dir)
+}
+
+pub fn restore_optional_plugin_in(
+    id: &str,
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    worker_dir: &Path,
+) -> Result<PluginPackage, String> {
+    if bundled_policy_for(id) != Some(BundledPolicy::Optional) {
+        return Err(format!("内置插件 `{id}` 不是可恢复的可选内置插件"));
+    }
+    let Some(dir) = bundled_dir else {
+        return Err(format!("未找到随附的可选内置插件包 `{id}`"));
+    };
+    let discovery = discover_bundled_packages(Some(dir));
+    if !discovery.packages.iter().any(|package| package.id == id) {
+        return Err(format!("未找到随附的可选内置插件包 `{id}`"));
+    }
+    let path = dir.join(format!("{id}.{PACKAGE_EXTENSION}"));
+    let trusted_ids = trusted_bundled_ids_in(Some(dir));
+    install_package_with_bundled_policy(&path, installed_dir, worker_dir, &trusted_ids)
 }
 
 fn current_storage_paths() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
@@ -453,15 +697,25 @@ pub fn uninstall_plugin_for_current_profile(id: &str) -> Result<(), String> {
     )
 }
 
+pub fn restore_optional_plugin_for_current_profile(id: &str) -> Result<PluginPackage, String> {
+    let (installed_dir, worker_dir, _) = current_storage_paths()?;
+    let bundled_dir = pipit_platform_windows::bundled_plugin_packages_dir();
+    restore_optional_plugin_in(id, bundled_dir.as_deref(), &installed_dir, &worker_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BUNDLED_PLUGIN_IDS, compare_versions, load_installed_with_bundled_dir,
-        sync_bundled_plugins_in, trusted_bundled_ids_in,
+        BUNDLED_PLUGIN_IDS, BundledPolicy, OPTIONAL_BUNDLED_PLUGIN_IDS, bundled_policy_for,
+        compare_versions, install_package_with_bundled_policy, load_installed_with_bundled_dir,
+        restorable_optional_packages_in, restore_optional_plugin_in, sync_bundled_plugins_in,
+        sync_bundled_plugins_in_with_data, trusted_bundled_ids_in,
+        uninstall_plugin_with_bundled_policy,
     };
     use crate::plugin_packages::{self, create_stored_zip};
     use pipit_protocol::native::NativeTarget;
     use std::cmp::Ordering;
+    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -964,5 +1218,479 @@ mod tests {
         );
         let no_bundle = load_installed_with_bundled_dir(None, &installed, &workers);
         assert!(no_bundle.iter().all(|plugin| !plugin.bundled));
+    }
+
+    const OPTIONAL_ID: &str = "com.pipit.translate";
+    const REQUIRED_ID: &str = "com.pipit.agent-sessions";
+
+    fn write_state_entries(installed_dir: &Path, entries: &[(&str, &str)]) {
+        fs::create_dir_all(installed_dir).expect("create installed dir");
+        let text = entries
+            .iter()
+            .map(|(id, state)| format!("{id}={state}\n"))
+            .collect::<String>();
+        fs::write(installed_dir.join("state.conf"), text).expect("write state");
+    }
+
+    fn write_plugin_artifacts(data: &Path, id: &str) {
+        fs::create_dir_all(data).unwrap();
+        fs::write(data.join(format!("{id}.conf")), "key=value\n").unwrap();
+        fs::write(data.join(format!("{id}.secrets.dat")), b"secrets").unwrap();
+        fs::write(data.join(format!("{id}.kv.dat")), b"kv").unwrap();
+    }
+
+    fn assert_plugin_artifacts_removed(data: &Path, id: &str) {
+        assert!(!data.join(format!("{id}.conf")).exists());
+        assert!(!data.join(format!("{id}.secrets.dat")).exists());
+        assert!(!data.join(format!("{id}.kv.dat")).exists());
+    }
+
+    fn worker_files_for(workers: &Path, id: &str) -> Vec<PathBuf> {
+        fs::read_dir(workers)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with(&format!("{id}.")))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn bundled_policy_constants_and_lookup() {
+        assert_eq!(
+            bundled_policy_for("com.pipit.system-tools"),
+            Some(BundledPolicy::Required)
+        );
+        assert_eq!(
+            bundled_policy_for(OPTIONAL_ID),
+            Some(BundledPolicy::Optional)
+        );
+        assert_eq!(bundled_policy_for("com.example.user"), None);
+        assert_eq!(OPTIONAL_BUNDLED_PLUGIN_IDS, [OPTIONAL_ID]);
+        for id in BUNDLED_PLUGIN_IDS {
+            assert_eq!(bundled_policy_for(id), Some(BundledPolicy::Required));
+        }
+    }
+
+    #[test]
+    fn optional_sync_follows_required_version_rules_and_tombstone_skips_upgrades() {
+        let root = TempRoot::new("optional-sync");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.2.0", 2);
+
+        let first =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(first.failed.is_empty(), "{:?}", first.failed);
+        assert_eq!(first.installed, [REQUIRED_ID, OPTIONAL_ID]);
+        let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        let optional = plugins
+            .iter()
+            .find(|plugin| plugin.package.id == OPTIONAL_ID)
+            .expect("optional installed");
+        assert!(optional.bundled);
+        assert!(optional.enabled);
+        assert_eq!(optional.bundled_policy, Some(BundledPolicy::Optional));
+        let required = plugins
+            .iter()
+            .find(|plugin| plugin.package.id == REQUIRED_ID)
+            .expect("required installed");
+        assert_eq!(required.bundled_policy, Some(BundledPolicy::Required));
+
+        // Disabled is preserved across an Optional upgrade.
+        super::plugin_packages::set_plugin_enabled_in(&installed, OPTIONAL_ID, false).unwrap();
+        write_package(&bundled, OPTIONAL_ID, "0.3.0", 3);
+        let upgraded =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(upgraded.failed.is_empty(), "{:?}", upgraded.failed);
+        assert_eq!(upgraded.upgraded, [OPTIONAL_ID]);
+        let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        let optional = plugins
+            .iter()
+            .find(|plugin| plugin.package.id == OPTIONAL_ID)
+            .expect("optional upgraded");
+        assert_eq!(optional.package.version, "0.3.0");
+        assert!(!optional.enabled, "disabled must survive optional upgrade");
+
+        // Equal version is kept byte-for-byte.
+        let equal_before = fs::read(installed.join(format!("{OPTIONAL_ID}.pipitpkg"))).unwrap();
+        let equal =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(equal.kept.contains(&OPTIONAL_ID.to_owned()));
+        assert_eq!(
+            fs::read(installed.join(format!("{OPTIONAL_ID}.pipitpkg"))).unwrap(),
+            equal_before
+        );
+
+        // A higher installed version is kept.
+        let higher = write_package(&installed, OPTIONAL_ID, "0.6.0", 4);
+        let higher_before = fs::read(&higher).unwrap();
+        write_package(&bundled, OPTIONAL_ID, "0.5.0", 5);
+        let kept =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(kept.kept.contains(&OPTIONAL_ID.to_owned()));
+        assert_eq!(fs::read(&higher).unwrap(), higher_before);
+
+        // Tombstone skips even a higher bundled version and reconciles leftovers.
+        write_state_entries(&installed, &[(OPTIONAL_ID, "uninstalled")]);
+        write_plugin_artifacts(&data, OPTIONAL_ID);
+        assert!(!worker_files_for(&workers, OPTIONAL_ID).is_empty());
+        let skipped =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(skipped.failed.is_empty(), "{:?}", skipped.failed);
+        assert_eq!(skipped.skipped_uninstalled, [OPTIONAL_ID]);
+        assert!(!skipped.installed.contains(&OPTIONAL_ID.to_owned()));
+        assert!(!skipped.upgraded.contains(&OPTIONAL_ID.to_owned()));
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+        assert!(worker_files_for(&workers, OPTIONAL_ID).is_empty());
+        assert_plugin_artifacts_removed(&data, OPTIONAL_ID);
+        assert!(installed.join(format!("{REQUIRED_ID}.pipitpkg")).exists());
+        let state = fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert!(state.contains("com.pipit.translate=uninstalled"));
+        assert!(!state.contains("com.pipit.translate=disabled"));
+        assert!(!state.contains("com.pipit.agent-sessions=uninstalled"));
+
+        // Tombstone keeps skipping on later syncs without reinstalling.
+        let again =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert_eq!(again.skipped_uninstalled, [OPTIONAL_ID]);
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+    }
+
+    #[test]
+    fn optional_tombstone_cleanup_failure_is_reported_without_reinstall() {
+        let root = TempRoot::new("optional-tombstone-fail");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 1);
+        write_state_entries(&installed, &[(OPTIONAL_ID, "uninstalled")]);
+        let blocked = installed.join(format!("{OPTIONAL_ID}.pipitpkg"));
+        fs::create_dir_all(&blocked).unwrap();
+
+        let report =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert_eq!(report.skipped_uninstalled, [OPTIONAL_ID]);
+        assert!(!report.installed.contains(&OPTIONAL_ID.to_owned()));
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|failure| failure.id == OPTIONAL_ID && !failure.error.is_empty()),
+            "{:?}",
+            report.failed
+        );
+        assert!(
+            blocked.is_dir(),
+            "blocked path must not be replaced by reinstall"
+        );
+
+        fs::remove_dir_all(&blocked).unwrap();
+        let retried =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(retried.failed.is_empty(), "{:?}", retried.failed);
+        assert!(
+            retried
+                .skipped_uninstalled
+                .contains(&OPTIONAL_ID.to_owned())
+        );
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+    }
+
+    #[test]
+    fn optional_worker_failure_is_isolated_from_required_sync() {
+        let root = TempRoot::new("optional-isolation");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
+        let optional_package = parse_package_bytes(
+            &fs::read(bundled.join(format!("{OPTIONAL_ID}.pipitpkg"))).unwrap(),
+            root.path(),
+        );
+        let digest = plugin_packages::native_worker_digest(
+            optional_package.native_bytes.as_deref().unwrap(),
+        );
+        let blocked = workers.join(plugin_packages::native_worker_file_name(
+            OPTIONAL_ID,
+            &digest,
+            optional_package.native_target.unwrap(),
+        ));
+        fs::create_dir_all(&blocked).unwrap();
+
+        let report = sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert_eq!(report.installed, [REQUIRED_ID]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].id, OPTIONAL_ID);
+        assert!(installed.join(format!("{REQUIRED_ID}.pipitpkg")).exists());
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+    }
+
+    #[test]
+    fn optional_uninstall_writes_tombstone_cleans_artifacts_and_rolls_back_on_failure() {
+        let root = TempRoot::new("optional-uninstall");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        write_plugin_artifacts(&data, OPTIONAL_ID);
+        let trusted = trusted_bundled_ids_in(Some(&bundled));
+        assert!(!worker_files_for(&workers, OPTIONAL_ID).is_empty());
+
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap();
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+        assert!(worker_files_for(&workers, OPTIONAL_ID).is_empty());
+        assert_plugin_artifacts_removed(&data, OPTIONAL_ID);
+        let state = fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert_eq!(state.trim(), "com.pipit.translate=uninstalled");
+        assert!(installed.join(format!("{REQUIRED_ID}.pipitpkg")).exists());
+        assert!(!worker_files_for(&workers, REQUIRED_ID).is_empty());
+        assert!(
+            restorable_optional_packages_in(Some(&bundled), &installed, &workers)
+                .iter()
+                .any(|package| package.id == OPTIONAL_ID)
+        );
+
+        let resync =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(resync.skipped_uninstalled.contains(&OPTIONAL_ID.to_owned()));
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+
+        // Rollback when the package deletion fails keeps the previous state.
+        fs::write(
+            installed.join(format!("{OPTIONAL_ID}.pipitpkg")),
+            b"placeholder",
+        )
+        .unwrap();
+        write_state_entries(&installed, &[(OPTIONAL_ID, "disabled")]);
+        let package_path = installed.join(format!("{OPTIONAL_ID}.pipitpkg"));
+        fs::remove_file(&package_path).unwrap();
+        fs::create_dir_all(&package_path).unwrap();
+        let error = uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap_err();
+        assert!(error.contains("卸载插件失败"), "{error}");
+        let state = fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert!(state.contains("com.pipit.translate=disabled"));
+        assert!(!state.contains("=uninstalled"));
+        assert!(package_path.is_dir());
+    }
+
+    #[test]
+    fn bare_exe_translate_uninstall_stays_a_user_plugin_without_tombstone() {
+        let root = TempRoot::new("bare-translate");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 1);
+        let package_path = bundled.join(format!("{OPTIONAL_ID}.pipitpkg"));
+        let empty_trusted = HashSet::new();
+
+        install_package_with_bundled_policy(&package_path, &installed, &workers, &empty_trusted)
+            .unwrap();
+        let loaded = load_installed_with_bundled_dir(None, &installed, &workers);
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].bundled);
+        assert_eq!(loaded[0].bundled_policy, None);
+
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            None,
+            &empty_trusted,
+        )
+        .unwrap();
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+        let state_text = fs::read_to_string(installed.join("state.conf")).unwrap_or_default();
+        assert!(!state_text.contains("uninstalled"));
+    }
+
+    #[test]
+    fn optional_explicit_install_accepts_any_version_clears_tombstone_and_keeps_disabled() {
+        let root = TempRoot::new("optional-install");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, OPTIONAL_ID, "0.2.0", 1);
+        let bundled_path = bundled.join(format!("{OPTIONAL_ID}.pipitpkg"));
+        let trusted = trusted_bundled_ids_in(Some(&bundled));
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap();
+        install_package_with_bundled_policy(&bundled_path, &installed, &workers, &trusted).unwrap();
+        let state = super::plugin_packages::load_plugin_state_in(&installed);
+        assert!(!state.uninstalled.contains(OPTIONAL_ID));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert!(loaded[0].enabled, "restored install defaults to enabled");
+        assert_eq!(loaded[0].package.version, "0.2.0");
+
+        // Disabled state survives explicit Optional reinstall, including a lower version.
+        super::plugin_packages::set_plugin_enabled_in(&installed, OPTIONAL_ID, false).unwrap();
+        let lower = write_package(root.path(), OPTIONAL_ID, "0.1.0", 3);
+        install_package_with_bundled_policy(&lower, &installed, &workers, &trusted).unwrap();
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert_eq!(loaded[0].package.version, "0.1.0");
+        assert!(
+            !loaded[0].enabled,
+            "disabled is preserved on explicit install"
+        );
+
+        // Uninstalling while disabled writes only the tombstone; restoring re-enables.
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap();
+        let state = super::plugin_packages::load_plugin_state_in(&installed);
+        assert!(state.uninstalled.contains(OPTIONAL_ID));
+        assert!(!state.disabled.contains(OPTIONAL_ID));
+        install_package_with_bundled_policy(&lower, &installed, &workers, &trusted).unwrap();
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert!(loaded[0].enabled);
+
+        // Explicit restore entry point clears the tombstone and enables the plugin.
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap();
+        restore_optional_plugin_in(OPTIONAL_ID, Some(&bundled), &installed, &workers).unwrap();
+        let state = super::plugin_packages::load_plugin_state_in(&installed);
+        assert!(!state.uninstalled.contains(OPTIONAL_ID));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert!(loaded[0].enabled);
+        assert_eq!(loaded[0].package.version, "0.2.0");
+        assert_eq!(loaded[0].bundled_policy, Some(BundledPolicy::Optional));
+
+        assert!(
+            restore_optional_plugin_in(REQUIRED_ID, Some(&bundled), &installed, &workers).is_err()
+        );
+        assert!(restore_optional_plugin_in(OPTIONAL_ID, None, &installed, &workers).is_err());
+    }
+
+    #[test]
+    fn required_explicit_install_still_requires_strictly_higher_version() {
+        let root = TempRoot::new("required-install");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        let trusted = trusted_bundled_ids_in(Some(&bundled));
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        for version in ["0.9.0", "1.0.0"] {
+            let candidate = write_package(root.path(), REQUIRED_ID, version, 2);
+            let error =
+                install_package_with_bundled_policy(&candidate, &installed, &workers, &trusted)
+                    .unwrap_err();
+            assert!(error.contains("拒绝安装随附插件"), "{error}");
+        }
+        let higher = write_package(root.path(), REQUIRED_ID, "2.0.0", 3);
+        install_package_with_bundled_policy(&higher, &installed, &workers, &trusted).unwrap();
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert_eq!(loaded[0].package.version, "2.0.0");
+    }
+
+    #[test]
+    fn restorable_optional_packages_lists_only_valid_uninstalled_optional_packages() {
+        let root = TempRoot::new("restorable");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
+        assert!(restorable_optional_packages_in(None, &installed, &workers).is_empty());
+
+        let restorable = restorable_optional_packages_in(Some(&bundled), &installed, &workers);
+        assert_eq!(restorable.len(), 1);
+        assert_eq!(restorable[0].id, OPTIONAL_ID);
+        assert_eq!(restorable[0].version, "0.1.0");
+        assert_eq!(restorable[0].name, OPTIONAL_ID);
+
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert!(
+            restorable_optional_packages_in(Some(&bundled), &installed, &workers).is_empty(),
+            "installed optional package is not restorable"
+        );
+
+        // A corrupt installed file counts as not installed.
+        fs::write(installed.join(format!("{OPTIONAL_ID}.pipitpkg")), b"broken").unwrap();
+        assert_eq!(
+            restorable_optional_packages_in(Some(&bundled), &installed, &workers).len(),
+            1
+        );
+
+        // A bad bundled package disappears from the restorable list.
+        fs::write(bundled.join(format!("{OPTIONAL_ID}.pipitpkg")), b"broken").unwrap();
+        assert!(restorable_optional_packages_in(Some(&bundled), &installed, &workers).is_empty());
+    }
+
+    #[test]
+    fn load_installed_reconciles_tombstoned_optional_package_and_workers() {
+        let root = TempRoot::new("load-reconcile");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        // Simulate a crash after writing the tombstone and before deleting files.
+        write_state_entries(
+            &installed,
+            &[(OPTIONAL_ID, "disabled"), (OPTIONAL_ID, "uninstalled")],
+        );
+        let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].package.id, REQUIRED_ID);
+        assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+        assert!(worker_files_for(&workers, OPTIONAL_ID).is_empty());
+        let state = super::plugin_packages::load_plugin_state_in(&installed);
+        assert!(state.uninstalled.contains(OPTIONAL_ID));
+        assert!(!state.disabled.contains(OPTIONAL_ID));
+        assert!(
+            restorable_optional_packages_in(Some(&bundled), &installed, &workers)
+                .iter()
+                .any(|package| package.id == OPTIONAL_ID)
+        );
     }
 }

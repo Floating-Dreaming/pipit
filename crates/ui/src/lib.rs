@@ -101,6 +101,13 @@ impl PipitSettings {
         self.ui.set_settings_installed_plugins(value);
     }
 
+    pub fn set_restorable_bundled_plugins(
+        &self,
+        value: ModelRc<SettingsRestorableBundledPluginRow>,
+    ) {
+        self.ui.set_settings_restorable_bundled_plugins(value);
+    }
+
     pub fn set_plugin_settings(&self, value: ModelRc<SettingsPluginSettingRow>) {
         self.ui.set_settings_plugin_settings(value);
     }
@@ -292,6 +299,9 @@ pub enum UiEvent {
         enabled: bool,
     },
     SettingsUninstallThirdPartyPlugin(String),
+    SettingsRestoreBundledPlugin {
+        id: String,
+    },
     SettingsSavePluginSetting {
         plugin_id: String,
         key: String,
@@ -2938,6 +2948,9 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
     ui.on_settings_uninstall_third_party_plugin(emit_event!(state, |id| {
         UiEvent::SettingsUninstallThirdPartyPlugin(id.to_string())
     }));
+    ui.on_settings_restore_bundled_plugin(emit_event!(state, |id| {
+        UiEvent::SettingsRestoreBundledPlugin { id: id.to_string() }
+    }));
     ui.on_settings_save_plugin_setting(emit_event!(state, |plugin_id, key, value| {
         UiEvent::SettingsSavePluginSetting {
             plugin_id: plugin_id.to_string(),
@@ -3069,6 +3082,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
                 has_theme: plugin.has_theme,
                 enabled: plugin.enabled,
                 bundled: plugin.bundled,
+                bundled_optional: plugin.bundled_optional,
                 icon_kind: plugin.icon_kind.into(),
                 icon_text: plugin.icon_text.into(),
                 accent: i32::from(plugin.accent),
@@ -3078,6 +3092,17 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
         })
         .collect::<Vec<_>>();
     ui.set_settings_installed_plugins(ModelRc::new(VecModel::from(installed_rows)));
+
+    let restorable_rows = snapshot
+        .restorable_bundled_plugins
+        .into_iter()
+        .map(|plugin| SettingsRestorableBundledPluginRow {
+            id: plugin.id.into(),
+            name: plugin.name.into(),
+            version: plugin.version.into(),
+        })
+        .collect::<Vec<_>>();
+    ui.set_settings_restorable_bundled_plugins(ModelRc::new(VecModel::from(restorable_rows)));
 
     let plugin_setting_rows = snapshot
         .plugin_settings
@@ -3948,27 +3973,58 @@ mod tests {
                         icon_text: "应".into(),
                         accent: 0,
                     }],
-                    installed_plugins: vec![SettingsInstalledPluginItem {
-                        id: "com.example.demo".into(),
-                        name: "Demo Plugin".into(),
-                        version: "1.0.0".into(),
-                        author: "Tester".into(),
-                        description: "Example package".into(),
-                        kind: "command".into(),
-                        kind_label: "命令插件".into(),
-                        runtime: "declarative".into(),
-                        host_api: "^1".into(),
-                        permissions_summary: "无额外权限".into(),
-                        commands_summary: "Open Docs (rs)".into(),
-                        scopes_summary: String::new(),
-                        pages_summary: String::new(),
-                        has_theme: false,
-                        enabled: true,
-                        bundled: true,
-                        icon_kind: "plugin".into(),
-                        icon_text: "D".into(),
-                        accent: 4,
-                        icon: None,
+                    installed_plugins: vec![
+                        SettingsInstalledPluginItem {
+                            id: "com.example.demo".into(),
+                            name: "Demo Plugin".into(),
+                            version: "1.0.0".into(),
+                            author: "Tester".into(),
+                            description: "Example package".into(),
+                            kind: "command".into(),
+                            kind_label: "命令插件".into(),
+                            runtime: "declarative".into(),
+                            host_api: "^1".into(),
+                            permissions_summary: "无额外权限".into(),
+                            commands_summary: "Open Docs (rs)".into(),
+                            scopes_summary: String::new(),
+                            pages_summary: String::new(),
+                            has_theme: false,
+                            enabled: true,
+                            bundled: true,
+                            bundled_optional: false,
+                            icon_kind: "plugin".into(),
+                            icon_text: "D".into(),
+                            accent: 4,
+                            icon: None,
+                        },
+                        SettingsInstalledPluginItem {
+                            id: "com.pipit.translate".into(),
+                            name: "翻译".into(),
+                            version: "0.1.0".into(),
+                            author: "Pipit".into(),
+                            description: "Optional bundled plugin".into(),
+                            kind: "command".into(),
+                            kind_label: "命令插件".into(),
+                            runtime: "native".into(),
+                            host_api: "^3".into(),
+                            permissions_summary: "network".into(),
+                            commands_summary: String::new(),
+                            scopes_summary: "翻译".into(),
+                            pages_summary: String::new(),
+                            has_theme: false,
+                            enabled: true,
+                            bundled: true,
+                            bundled_optional: true,
+                            icon_kind: "plugin".into(),
+                            icon_text: "译".into(),
+                            accent: 4,
+                            icon: None,
+                        },
+                    ],
+                    restorable_bundled_plugins: vec![SettingsRestorableBundledPlugin {
+                        id: "com.pipit.translate".into(),
+                        name: "翻译".into(),
+                        version: "0.1.0".into(),
                     }],
                     plugin_settings: vec![],
                     clipboard_enabled: false,
@@ -4047,13 +4103,23 @@ mod tests {
             "Alt+Space"
         );
         assert_eq!(ui.get_settings_plugins().row_count(), 1);
-        assert_eq!(ui.get_settings_installed_plugins().row_count(), 1);
+        assert_eq!(ui.get_settings_installed_plugins().row_count(), 2);
+        let plugin_rows = ui.get_settings_installed_plugins();
+        let first = plugin_rows.row_data(0).unwrap();
+        assert!(first.bundled);
+        assert!(!first.bundled_optional);
+        let second = plugin_rows.row_data(1).unwrap();
+        assert!(second.bundled);
         assert!(
-            ui.get_settings_installed_plugins()
-                .row_data(0)
-                .unwrap()
-                .bundled
+            second.bundled_optional,
+            "optional bundled plugin row must be distinguishable"
         );
+        let restorable = ui.get_settings_restorable_bundled_plugins();
+        assert_eq!(restorable.row_count(), 1);
+        let restorable_row = restorable.row_data(0).unwrap();
+        assert_eq!(restorable_row.id.as_str(), "com.pipit.translate");
+        assert_eq!(restorable_row.name.as_str(), "翻译");
+        assert_eq!(restorable_row.version.as_str(), "0.1.0");
         assert_eq!(
             ui.get_settings_bundled_plugin_warning().as_str(),
             "随附插件同步警告：bad.pipitpkg（坏包）"
@@ -4080,6 +4146,31 @@ mod tests {
         });
         sync_route_to_ui(&ui, &state);
         (ui, state, events)
+    }
+
+    #[test]
+    fn settings_restore_bundled_plugin_callback_emits_event() {
+        let (ui, _state, events) = wire_test_ui();
+        ui.invoke_settings_restore_bundled_plugin("com.pipit.translate".into());
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[UiEvent::SettingsRestoreBundledPlugin {
+                id: "com.pipit.translate".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn settings_slint_distinguishes_required_and_optional_bundled_plugins() {
+        let settings = include_str!("../ui/settings.slint");
+        assert!(settings.contains("bundled-optional: bool"));
+        assert!(settings.contains("export struct SettingsRestorableBundledPluginRow"));
+        assert!(settings.contains("\"随附可选\""));
+        assert!(settings.contains("\"随附首方\""));
+        assert!(settings.contains("uninstallable: !plugin.bundled || plugin.bundled-optional;"));
+        assert!(settings.contains("if !plugin.bundled || plugin.bundled-optional : ActionButton"));
+        assert!(settings.contains("已卸载的内置插件"));
+        assert!(settings.contains("restore-bundled-plugin(restorable.id)"));
     }
 
     #[test]

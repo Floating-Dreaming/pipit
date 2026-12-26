@@ -4194,6 +4194,7 @@ mod tests {
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }]);
 
         let by_kw = catalog.search("rust");
@@ -4343,6 +4344,7 @@ mod tests {
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }]);
 
         let discovered = catalog.search("opencode");
@@ -4396,6 +4398,7 @@ value = https://example.com/?q={setting.tag}-{query}
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }]);
 
         let discovered = catalog.search("b64demo");
@@ -4512,6 +4515,7 @@ value = ok
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }]);
         let result = catalog
             .search("icontool")
@@ -4644,6 +4648,7 @@ title = Main Page
                 package: pkg,
                 enabled: true,
                 bundled: false,
+                bundled_policy: None,
             }],
             &cache,
         );

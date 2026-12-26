@@ -360,6 +360,7 @@ mod tests {
                 .expect("valid v4 manifest"),
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }
     }
 
@@ -615,6 +616,7 @@ mod tests {
                     .unwrap(),
                 enabled: true,
                 bundled: false,
+                bundled_policy: None,
             });
         }
         let capped = collect_context_actions(&target, &many, ContextActionPlatform::Windows);
@@ -634,6 +636,7 @@ mod tests {
             package: first.package,
             enabled: false,
             bundled: false,
+            bundled_policy: None,
         };
         assert!(
             collect_context_actions(&target, &[disabled], ContextActionPlatform::Windows)

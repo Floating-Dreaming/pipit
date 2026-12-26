@@ -12,6 +12,7 @@ import {
     SettingsPluginSettingRow,
     SettingsPriorityRow,
     SettingsQuickLinkRow,
+    SettingsRestorableBundledPluginRow,
     SettingsScopeRow,
     SettingsThemeRow,
     SettingsTrayRow,
@@ -25,6 +26,7 @@ export {
     SettingsPluginSettingRow,
     SettingsPriorityRow,
     SettingsQuickLinkRow,
+    SettingsRestorableBundledPluginRow,
     SettingsScopeRow,
     SettingsThemeRow,
     SettingsTrayRow,
@@ -497,6 +499,7 @@ export component LauncherUi inherits Window {
     in property <bool> settings-recording-hotkey: false;
     in property <[SettingsPluginRow]> settings-plugins;
     in property <[SettingsInstalledPluginRow]> settings-installed-plugins;
+    in property <[SettingsRestorableBundledPluginRow]> settings-restorable-bundled-plugins;
     in property <[SettingsPluginSettingRow]> settings-plugin-settings;
     in property <string> settings-keyword-conflicts-summary: "";
     in property <string> settings-bundled-plugin-warning: "";
@@ -612,6 +615,7 @@ export component LauncherUi inherits Window {
     callback settings-install-plugin-package(path: string);
     callback settings-toggle-third-party-plugin(id: string, enabled: bool);
     callback settings-uninstall-third-party-plugin(id: string);
+    callback settings-restore-bundled-plugin(id: string);
     callback settings-save-plugin-setting(plugin-id: string, key: string, value: string);
     callback settings-perf-refresh();
     callback settings-perf-reset();
@@ -3023,6 +3027,7 @@ export component LauncherUi inherits Window {
         recording-hotkey: root.settings-recording-hotkey;
         plugins: root.settings-plugins;
         installed-plugins: root.settings-installed-plugins;
+        restorable-bundled-plugins: root.settings-restorable-bundled-plugins;
         plugin-settings: root.settings-plugin-settings;
         keyword-conflicts-summary: root.settings-keyword-conflicts-summary;
         bundled-plugin-warning: root.settings-bundled-plugin-warning;
@@ -3108,6 +3113,7 @@ export component LauncherUi inherits Window {
         install-plugin-package(path) => { root.settings-install-plugin-package(path); }
         toggle-third-party-plugin(id, enabled) => { root.settings-toggle-third-party-plugin(id, enabled); }
         uninstall-third-party-plugin(id) => { root.settings-uninstall-third-party-plugin(id); }
+        restore-bundled-plugin(id) => { root.settings-restore-bundled-plugin(id); }
         save-plugin-setting(plugin-id, key, value) => { root.settings-save-plugin-setting(plugin-id, key, value); }
         perf-refresh => { root.settings-perf-refresh(); }
         perf-reset => { root.settings-perf-reset(); }

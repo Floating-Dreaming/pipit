@@ -68,8 +68,9 @@ use pipit_ui::{
     LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
     PageActionItem, PageDiffLineItem, PageRowItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
     SettingsInstalledPluginItem, SettingsPluginItem, SettingsPluginSettingItem,
-    SettingsPriorityItem, SettingsQuickLinkItem, SettingsScopeItem, SettingsSnapshot,
-    SettingsSuggestionsState, SettingsThemeItem, SettingsWebSearchState, UiAction, UiEvent,
+    SettingsPriorityItem, SettingsQuickLinkItem, SettingsRestorableBundledPlugin,
+    SettingsScopeItem, SettingsSnapshot, SettingsSuggestionsState, SettingsThemeItem,
+    SettingsWebSearchState, UiAction, UiEvent,
 };
 use plugins::{BuiltinPluginId, builtin_plugins};
 use quicklinks::QuickLink;
@@ -2532,6 +2533,25 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
         }
         UiEvent::SettingsUninstallThirdPartyPlugin(id) => {
             if let Some(view) = weak_view.upgrade() {
+                let optional_name = state
+                    .borrow()
+                    .installed_plugins
+                    .iter()
+                    .find(|plugin| {
+                        plugin.package.id == id
+                            && plugin.bundled_policy
+                                == Some(bundled_plugins::BundledPolicy::Optional)
+                    })
+                    .map(|plugin| plugin.package.name.clone());
+                if let Some(name) = optional_name.as_deref()
+                    && !pipit_platform_windows::confirm(
+                        "卸载内置插件",
+                        &optional_uninstall_confirmation_message(name),
+                    )
+                {
+                    view.set_settings_feedback("已取消卸载内置插件", false);
+                    return;
+                }
                 match bundled_plugins::uninstall_plugin_for_current_profile(&id) {
                     Ok(()) => {
                         {
@@ -2548,10 +2568,45 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         apply_current_theme(&view, state);
                         refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
+                        let base_feedback = match optional_name.as_deref() {
+                            Some(name) => {
+                                format!("已卸载内置插件「{name}」，可在插件中心底部恢复")
+                            }
+                            None => "插件已卸载".to_owned(),
+                        };
                         let (feedback, is_error) =
                             match scope_hotkey_warnings_suffix(&scope_warnings) {
-                                Some(warning) => (format!("插件已卸载；{warning}"), true),
-                                None => ("插件已卸载".to_owned(), false),
+                                Some(warning) => (format!("{base_feedback}；{warning}"), true),
+                                None => (base_feedback, false),
+                            };
+                        view.set_settings_feedback(&feedback, is_error);
+                    }
+                    Err(error) => view.set_settings_feedback(&error, true),
+                }
+            }
+        }
+        UiEvent::SettingsRestoreBundledPlugin { id } => {
+            if let Some(view) = weak_view.upgrade() {
+                match bundled_plugins::restore_optional_plugin_for_current_profile(&id) {
+                    Ok(pkg) => {
+                        reload_installed_plugins(&view, state);
+                        sync_tray_items(&view, state);
+                        let scope_warnings = rebuild_scopes_and_hotkeys(state, true);
+                        apply_current_theme(&view, state);
+                        refresh_current_view(&view, state);
+                        view.update_settings(build_settings_snapshot(&state.borrow()));
+                        let base_feedback = if pkg.settings.iter().any(|spec| spec.secret) {
+                            format!(
+                                "已恢复内置插件「{}」，请重新填写 AppKey 与 AppSecret",
+                                pkg.name
+                            )
+                        } else {
+                            format!("已恢复内置插件「{}」", pkg.name)
+                        };
+                        let (feedback, is_error) =
+                            match scope_hotkey_warnings_suffix(&scope_warnings) {
+                                Some(warning) => (format!("{base_feedback}；{warning}"), true),
+                                None => (base_feedback, false),
                             };
                         view.set_settings_feedback(&feedback, is_error);
                     }
@@ -7362,6 +7417,8 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
         .map(|installed| {
             let (icon_kind, icon_text, accent) = plugin_packages::plugin_visual(&installed.package);
             let bundled = installed.bundled;
+            let bundled_optional =
+                installed.bundled_policy == Some(bundled_plugins::BundledPolicy::Optional);
             let pkg = installed.package;
             let saved = state
                 .plugin_settings_cache
@@ -7447,6 +7504,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 has_theme: pkg.theme.is_some(),
                 enabled: installed.enabled,
                 bundled,
+                bundled_optional,
                 icon_kind,
                 icon_text,
                 accent,
@@ -7454,6 +7512,15 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             }
         })
         .collect();
+    let restorable_bundled_plugins: Vec<SettingsRestorableBundledPlugin> =
+        bundled_plugins::restorable_optional_packages()
+            .into_iter()
+            .map(|package| SettingsRestorableBundledPlugin {
+                id: package.id,
+                name: package.name,
+                version: package.version,
+            })
+            .collect();
     let functional_plugins_count = installed_plugins
         .iter()
         .filter(|p| p.kind != "theme")
@@ -7522,6 +7589,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
             current_hotkey: hotkey_label_for(platform, hotkey),
             plugins,
             installed_plugins,
+            restorable_bundled_plugins,
             plugin_settings,
             clipboard_enabled: state.clipboard_watcher.is_some(),
             clipboard_persist: state.clipboard_persist,
@@ -7582,14 +7650,20 @@ fn plugin_subcommand_triggers_sync(subcmd: &PluginSubcommand) -> bool {
 fn format_plugin_list_entry(item: &plugin_packages::InstalledPlugin) -> String {
     let status = if item.enabled { "enabled" } else { "disabled" };
     let source = if item.bundled { "bundled" } else { "user" };
+    let bundled_policy = match item.bundled_policy {
+        Some(bundled_plugins::BundledPolicy::Required) => "required",
+        Some(bundled_plugins::BundledPolicy::Optional) => "optional",
+        None => "none",
+    };
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{} commands\tsource={}",
+        "{}\t{}\t{}\t{}\t{}\t{} commands\tbundled={}\tsource={}",
         item.package.id,
         item.package.version,
         status,
         item.package.kind.label(),
         item.package.runtime.label(),
         item.package.commands.len(),
+        bundled_policy,
         source
     )
 }
@@ -7598,6 +7672,12 @@ fn warn_bundled_sync(report: &bundled_plugins::BundledSyncReport) {
     if let Some(warning) = report.warning_message() {
         eprintln!("pipit: {warning}");
     }
+}
+
+fn optional_uninstall_confirmation_message(name: &str) -> String {
+    format!(
+        "确定卸载内置插件「{name}」吗？\n\n卸载后，该插件的入口与搜索来源会立即消失，且不会再随应用启动自动安装；本机已保存的 AppKey/AppSecret、设置与缓存数据会一并清除。\n\n之后可在插件中心底部的「已卸载的内置插件」中恢复，恢复后需要重新配置。"
+    )
 }
 
 fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
@@ -7624,8 +7704,12 @@ fn run_plugin_cli_with_paths(
     data_dir: Option<&Path>,
 ) -> Result<(), String> {
     if plugin_subcommand_triggers_sync(&subcmd) {
-        let report =
-            bundled_plugins::sync_bundled_plugins_in(bundled_dir, installed_dir, worker_dir);
+        let report = bundled_plugins::sync_bundled_plugins_in_with_data(
+            bundled_dir,
+            installed_dir,
+            worker_dir,
+            data_dir,
+        );
         warn_bundled_sync(&report);
     }
     match subcmd {
@@ -8417,11 +8501,11 @@ mod tests {
         ScopeHotkeyEditError, accept_plugin_query_result, action_options_for,
         action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
         format_plugin_list_entry, host_action_options_for, hotkey_snapshot_for,
-        paginated_action_options, plugin_subcommand_triggers_sync, push_clipboard_entry,
-        register_startup_hotkey, release_hotkey_capture, run_plugin_cli_with_paths,
-        scope_hotkey_conflicts_with_main, scope_hotkey_edit_feedback,
-        scope_hotkey_failure_feedback, search_history_rows, select_result_key,
-        should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
+        optional_uninstall_confirmation_message, paginated_action_options,
+        plugin_subcommand_triggers_sync, push_clipboard_entry, register_startup_hotkey,
+        release_hotkey_capture, run_plugin_cli_with_paths, scope_hotkey_conflicts_with_main,
+        scope_hotkey_edit_feedback, scope_hotkey_failure_feedback, search_history_rows,
+        select_result_key, should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
         transactional_rebind_hotkey,
     };
     use crate::cli::PluginSubcommand;
@@ -10125,8 +10209,32 @@ mod tests {
             .find(|plugin| plugin.package.id == user_id)
             .expect("user plugin");
         assert!(!user.bundled);
+        assert!(user.bundled_policy.is_none());
         assert!(!user.enabled, "reinstall preserves disabled state");
-        assert!(format_plugin_list_entry(user).ends_with("\tsource=user"));
+        assert!(
+            format_plugin_list_entry(user).ends_with("\tbundled=none\tsource=user"),
+            "user plugin list columns"
+        );
+        assert_eq!(
+            format_plugin_list_entry(
+                &crate::bundled_plugins::load_installed_with_bundled_dir(
+                    Some(&bundled),
+                    &installed,
+                    &workers
+                )
+                .into_iter()
+                .find(|plugin| plugin.package.id == id)
+                .expect("required plugin")
+            ),
+            format!(
+                "{id}\t2.0.0\tdisabled\tcommand\tdeclarative\t1 commands\tbundled=required\tsource=bundled"
+            )
+        );
+        assert!(
+            std::fs::read_to_string(installed.join("state.conf"))
+                .unwrap()
+                .contains("com.pipit.agent-sessions=disabled")
+        );
         run_plugin_cli_with_paths(
             PluginSubcommand::Uninstall(user_id.to_owned()),
             Some(&bundled),
@@ -10137,5 +10245,158 @@ mod tests {
         .unwrap();
         assert!(!installed.join(format!("{user_id}.pipitpkg")).exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_cli_optional_bundled_lifecycle_list_columns_and_restore() {
+        let root = cli_temp_root("optional");
+        let bundled = root.join("bundled");
+        let installed = root.join("installed");
+        let workers = root.join("workers");
+        let data = root.join("data");
+        let required_id = "com.pipit.agent-sessions";
+        let optional_id = "com.pipit.translate";
+        cli_write_package(&bundled, required_id, required_id, "1.0.0");
+        let optional_bundled_path = cli_write_package(&bundled, optional_id, optional_id, "0.1.0");
+
+        let run = |subcmd: PluginSubcommand| {
+            run_plugin_cli_with_paths(subcmd, Some(&bundled), &installed, &workers, Some(&data))
+        };
+
+        run(PluginSubcommand::List).unwrap();
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        assert_eq!(loaded.len(), 2);
+        let required = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == required_id)
+            .unwrap();
+        let optional = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == optional_id)
+            .unwrap();
+        assert!(optional.enabled);
+        assert!(optional.bundled);
+        assert_eq!(
+            format_plugin_list_entry(required),
+            format!(
+                "{required_id}\t1.0.0\tenabled\tcommand\tdeclarative\t1 commands\tbundled=required\tsource=bundled"
+            )
+        );
+        assert_eq!(
+            format_plugin_list_entry(optional),
+            format!(
+                "{optional_id}\t0.1.0\tenabled\tcommand\tdeclarative\t1 commands\tbundled=optional\tsource=bundled"
+            )
+        );
+
+        run(PluginSubcommand::Disable(optional_id.to_owned())).unwrap();
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        let optional = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == optional_id)
+            .unwrap();
+        assert!(!optional.enabled);
+
+        run(PluginSubcommand::Uninstall(optional_id.to_owned())).unwrap();
+        assert!(!installed.join(format!("{optional_id}.pipitpkg")).exists());
+        let state = std::fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert!(state.contains("com.pipit.translate=uninstalled"));
+        assert!(!state.contains("com.pipit.translate=disabled"));
+
+        // A later list runs sync again and must not reinstall the tombstoned package.
+        run(PluginSubcommand::List).unwrap();
+        assert!(!installed.join(format!("{optional_id}.pipitpkg")).exists());
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].package.id, required_id);
+        assert!(
+            std::fs::read_to_string(installed.join("state.conf"))
+                .unwrap()
+                .contains("com.pipit.translate=uninstalled")
+        );
+
+        let error = run(PluginSubcommand::Smoke {
+            id: optional_id.to_owned(),
+            scope: "translate".to_owned(),
+            query: String::new(),
+            limit: 5,
+        })
+        .unwrap_err();
+        assert!(error.contains("enabled plugin"));
+        assert!(error.contains("is not installed"));
+
+        // Explicit install of the bundled optional package restores and enables it.
+        run(PluginSubcommand::Install(optional_bundled_path.clone())).unwrap();
+        assert!(installed.join(format!("{optional_id}.pipitpkg")).exists());
+        let state = std::fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert!(!state.contains("=uninstalled"));
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        let optional = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == optional_id)
+            .unwrap();
+        assert!(optional.enabled);
+        assert!(optional.bundled);
+        assert!(format_plugin_list_entry(optional).ends_with("\tbundled=optional\tsource=bundled"));
+
+        // Optional accepts same/lower versions; disabled is preserved unless tombstoned.
+        run(PluginSubcommand::Install(optional_bundled_path.clone())).unwrap();
+        run(PluginSubcommand::Disable(optional_id.to_owned())).unwrap();
+        let lower = cli_write_package(&root, "lower-optional", optional_id, "0.0.9");
+        run(PluginSubcommand::Install(lower)).unwrap();
+        let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+            Some(&bundled),
+            &installed,
+            &workers,
+        );
+        let optional = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == optional_id)
+            .unwrap();
+        assert_eq!(optional.package.version, "0.0.9");
+        assert!(
+            !optional.enabled,
+            "disabled optional plugin stays disabled across explicit install"
+        );
+
+        // Required uninstall remains rejected without touching files.
+        let error = run(PluginSubcommand::Uninstall(required_id.to_owned())).unwrap_err();
+        assert!(error.contains("不能卸载"));
+        assert!(installed.join(format!("{required_id}.pipitpkg")).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn optional_uninstall_confirmation_message_lists_consequences() {
+        let message = optional_uninstall_confirmation_message("翻译");
+        for needle in [
+            "翻译",
+            "入口",
+            "搜索来源",
+            "不会再随应用启动自动安装",
+            "AppKey/AppSecret",
+            "设置",
+            "缓存",
+            "已卸载的内置插件",
+            "恢复",
+        ] {
+            assert!(message.contains(needle), "missing {needle}: {message}");
+        }
     }
 }

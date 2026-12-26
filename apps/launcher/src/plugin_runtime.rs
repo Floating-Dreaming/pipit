@@ -1548,6 +1548,7 @@ mod tests {
             package: plugin_packages::parse_package(manifest).expect("test package"),
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }
     }
 

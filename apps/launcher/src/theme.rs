@@ -620,6 +620,7 @@ mod tests {
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }];
         let p = resolve_theme(
             ColorMode::Dark,
@@ -646,6 +647,7 @@ mod tests {
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }];
         let p = resolve_theme(
             ColorMode::Dark,

@@ -44,11 +44,18 @@ export struct SettingsInstalledPluginRow {
     has-theme: bool,
     enabled: bool,
     bundled: bool,
+    bundled-optional: bool,
     icon-kind: string,
     icon-text: string,
     accent: int,
     icon: image,
     has-icon: bool,
+}
+
+export struct SettingsRestorableBundledPluginRow {
+    id: string,
+    name: string,
+    version: string,
 }
 
 export struct SettingsTrayRow {
@@ -854,6 +861,7 @@ export component PipitSettings inherits Rectangle {
 
     // Third-party .pipitpkg plugins
     in property <[SettingsInstalledPluginRow]> installed-plugins;
+    in property <[SettingsRestorableBundledPluginRow]> restorable-bundled-plugins;
     in property <[SettingsPluginSettingRow]> plugin-settings;
     in property <string> keyword-conflicts-summary: "";
     in property <string> bundled-plugin-warning: "";
@@ -917,6 +925,7 @@ export component PipitSettings inherits Rectangle {
     callback install-plugin-package(path: string);
     callback toggle-third-party-plugin(id: string, enabled: bool);
     callback uninstall-third-party-plugin(id: string);
+    callback restore-bundled-plugin(id: string);
     callback save-plugin-setting(plugin-id: string, key: string, value: string);
     callback perf-refresh();
     callback perf-reset();
@@ -2770,7 +2779,7 @@ export component PipitSettings inherits Rectangle {
                                     PluginCard {
                                         title: plugin.name;
                                         subtitle: plugin.description.is-empty ? plugin.id : plugin.description;
-                                        tag-label: plugin.bundled ? "随附首方" : "第三方";
+                                        tag-label: plugin.bundled ? (plugin.bundled-optional ? "随附可选" : "随附首方") : "第三方";
                                         tag-accent: true;
                                         icon-kind: plugin.icon-kind;
                                         icon-text: plugin.icon-text;
@@ -2779,12 +2788,69 @@ export component PipitSettings inherits Rectangle {
                                         has-icon-image: plugin.has-icon;
                                         configurable: true;
                                         action-label: "详情 ›";
-                                        uninstallable: !plugin.bundled;
+                                        uninstallable: !plugin.bundled || plugin.bundled-optional;
                                         checked: plugin.enabled;
                                         configure => { root.open-plugin(plugin.id); }
                                         uninstall => { root.uninstall-third-party-plugin(plugin.id); }
                                         toggled(v) => { root.toggle-third-party-plugin(plugin.id, v); }
                                     }
+                                }
+                            }
+                        }
+
+                        if root.restorable-bundled-plugins.length > 0 : VerticalLayout {
+                            spacing: 6px;
+                            padding-top: 6px;
+                            Text {
+                                text: "已卸载的内置插件";
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "这些内置插件可随时恢复；恢复后会重新启用，已清除的设置与密钥需要重新填写。";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                            }
+                            for restorable in root.restorable-bundled-plugins : Rectangle {
+                                height: 46px;
+                                border-radius: 10px;
+                                background: Theme.card-bg;
+                                border-width: 1px;
+                                border-color: Theme.card-border;
+                                Text {
+                                    x: 14px;
+                                    y: 5px;
+                                    width: parent.width - 110px;
+                                    height: 18px;
+                                    text: restorable.name;
+                                    color: Theme.text-primary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: 14px;
+                                    y: 25px;
+                                    width: parent.width - 110px;
+                                    height: 15px;
+                                    text: restorable.id + " · v" + restorable.version;
+                                    color: Theme.text-muted;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                ActionButton {
+                                    x: parent.width - 88px;
+                                    y: 9px;
+                                    label: "恢复";
+                                    primary: true;
+                                    clicked => { root.restore-bundled-plugin(restorable.id); }
                                 }
                             }
                         }
@@ -2914,11 +2980,12 @@ export component PipitSettings inherits Rectangle {
                                             }
                                             if plugin.bundled : VerticalLayout {
                                                 alignment: center;
-                                                TagBadge { label: "随附首方"; accent: true; }
+                                                TagBadge { label: plugin.bundled-optional ? "随附可选" : "随附首方"; accent: true; }
                                             }
                                         }
 
-                                        if plugin.bundled : Text { text: "随应用提供，可停用，不随用户卸载。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
+                                        if plugin.bundled && !plugin.bundled-optional : Text { text: "随应用提供，可停用，不随用户卸载。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
+                                        if plugin.bundled && plugin.bundled-optional : Text { text: "随应用提供，可停用或卸载；卸载后不会自动重新安装，可在插件中心「已卸载的内置插件」恢复。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
                                         Text { text: "ID：" + plugin.id + "    作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    模式：" + plugin.runtime + (plugin.host-api.is-empty ? "" : "    API：" + plugin.host-api); color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
                                         Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; wrap: word-wrap; }
 
@@ -2940,7 +3007,7 @@ export component PipitSettings inherits Rectangle {
                                                 clicked => { root.select-theme(plugin.id); }
                                             }
                                             ActionButton { label: plugin.enabled ? "停用插件" : "启用插件"; clicked => { root.toggle-third-party-plugin(plugin.id, !plugin.enabled); } }
-                                            if !plugin.bundled : ActionButton {
+                                            if !plugin.bundled || plugin.bundled-optional : ActionButton {
                                                 label: "卸载插件";
                                                 danger: true;
                                                 clicked => {

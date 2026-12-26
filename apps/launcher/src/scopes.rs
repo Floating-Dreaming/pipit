@@ -901,6 +901,7 @@ value = codex:{query}
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }];
         let mut settings = AppSettings::default();
         if pin_opencode {
@@ -1027,6 +1028,7 @@ parent = host:tools
                 package: pkg,
                 enabled: true,
                 bundled: false,
+                bundled_policy: None,
             }],
             &AppSettings::default(),
         );
@@ -1073,6 +1075,7 @@ value = {setting.prefix} {query}
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }];
         let reg = ScopeRegistry::build(&installed, &AppSettings::default());
         let results = reg.build_plugin_scope_results("com.example.scope-defaults:convert", "");

@@ -329,10 +329,18 @@ pub struct SettingsInstalledPluginItem {
     pub has_theme: bool,
     pub enabled: bool,
     pub bundled: bool,
+    pub bundled_optional: bool,
     pub icon_kind: String,
     pub icon_text: String,
     pub accent: u8,
     pub icon: Option<IconImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsRestorableBundledPlugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -377,6 +385,7 @@ pub struct SettingsSnapshot {
     pub current_hotkey: String,
     pub plugins: Vec<SettingsPluginItem>,
     pub installed_plugins: Vec<SettingsInstalledPluginItem>,
+    pub restorable_bundled_plugins: Vec<SettingsRestorableBundledPlugin>,
     pub plugin_settings: Vec<SettingsPluginSettingItem>,
     pub clipboard_enabled: bool,
     pub clipboard_persist: bool,

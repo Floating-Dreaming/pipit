@@ -120,6 +120,7 @@ default_enabled = true
             package: pkg,
             enabled: true,
             bundled: false,
+            bundled_policy: None,
         }];
         let items = build_tray_quick_items(&settings, &installed);
         let json = items.iter().find(|i| i.id == "builtin.json").unwrap();
