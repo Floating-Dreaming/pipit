@@ -11,20 +11,23 @@
 
 use std::{
     collections::HashMap,
-    io::{BufReader, BufWriter},
+    io::{BufReader, BufWriter, Read},
     path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use pipit_capability_broker::{CapabilityBroker, HostActionSink, HttpTransport};
+use pipit_capability_broker::{
+    CapabilityBroker, HOST_CALL_TIMEOUT_MESSAGE, HostActionSink, HttpTransport,
+};
 use pipit_protocol::{
     plugin::PluginPermissions,
     rpc::{
-        DynamicActionOutcome, DynamicPluginItem, MAX_RPC_FRAME_BYTES, RPC_PROTOCOL_VERSION_V3,
-        RPC_PROTOCOL_VERSION_V4, WorkerRequest, WorkerResponse, read_frame, write_frame,
+        DynamicActionOutcome, DynamicPluginItem, HostCapabilityResult, MAX_RPC_FRAME_BYTES,
+        RPC_PROTOCOL_VERSION_V3, RPC_PROTOCOL_VERSION_V4, WorkerRequest, WorkerResponse,
+        read_frame, write_frame,
     },
 };
 
@@ -126,18 +129,25 @@ struct BreakerState {
 struct ActiveWorker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    reader: FrameReader,
     last_used: Instant,
     rpc_version: RpcVersion,
 }
 
 impl ActiveWorker {
+    /// Hard-kills the worker and reaps the reader thread. Reader thread owns
+    /// the pipe, so it unblocks as soon as the killed child's stdout closes.
+    fn terminate(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reader.close();
+    }
+
     fn shutdown(mut self) {
         if let Ok(frame) = self.rpc_version.encode_request(&WorkerRequest::Shutdown) {
             let _ = write_frame(&mut self.stdin, &frame);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
     }
 }
 
@@ -449,16 +459,17 @@ impl PluginSupervisor {
             let _ = child.wait();
             return Err(format!("初始化插件工作进程失败: {err}"));
         }
-        let ready = read_frame_until(stdout, Instant::now() + timeout, cancel);
+        let mut reader = FrameReader::spawn(stdout);
+        let ready = reader.recv_until(Instant::now() + timeout, cancel);
         match ready {
-            Ok((returned_stdout, Some(frame))) => match WorkerResponse::decode(&frame) {
+            Ok(Some(frame)) => match WorkerResponse::decode(&frame) {
                 Ok(WorkerResponse::Ready) => {
                     self.workers.insert(
                         plugin_id.to_owned(),
                         ActiveWorker {
                             child,
                             stdin,
-                            stdout: returned_stdout,
+                            reader,
                             last_used: Instant::now(),
                             rpc_version,
                         },
@@ -468,17 +479,20 @@ impl PluginSupervisor {
                 Ok(WorkerResponse::Error { message, .. }) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    reader.close();
                     Err(message)
                 }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    reader.close();
                     Err("插件工作进程初始化响应无效".to_owned())
                 }
             },
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                reader.close();
                 Err("插件工作进程初始化超时或意外退出".to_owned())
             }
         }
@@ -548,6 +562,7 @@ impl PluginSupervisor {
             None => return Err("插件工作进程不可用".to_owned()),
         };
 
+        let expected_generation = request_generation(&request);
         let request_frame = match worker.rpc_version.encode_request(&request) {
             Ok(frame) => frame,
             Err(err) => {
@@ -563,61 +578,64 @@ impl PluginSupervisor {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut stdout = worker.stdout;
         loop {
             if cancel() {
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
+                worker.terminate();
                 return Err("plugin call cancelled".to_owned());
             }
             if Instant::now() >= deadline {
-                // Hard kill hung worker without waiting for reader thread.
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
+                worker.terminate();
                 self.record_failure(plugin_id);
                 return Err("插件执行超时，已强制终止工作进程".to_owned());
             }
-            match read_frame_until(stdout, deadline, cancel) {
-                Ok((next_stdout, Some(frame))) => {
-                    stdout = next_stdout;
+            match worker.reader.recv_until(deadline, cancel) {
+                Ok(Some(frame)) => {
                     let resp = match WorkerResponse::decode(&frame) {
                         Ok(r) => r,
                         Err(err) => {
-                            let _ = worker.child.kill();
-                            let _ = worker.child.wait();
+                            worker.terminate();
                             self.record_failure(plugin_id);
                             return Err(format!("插件返回协议错误: {err}"));
                         }
                     };
+                    if let Some(got) = mismatched_generation(expected_generation, &resp) {
+                        let expected = expected_generation.unwrap_or_default();
+                        worker.last_used = Instant::now();
+                        self.workers.insert(plugin_id.to_owned(), worker);
+                        self.record_failure(plugin_id);
+                        return Err(format!(
+                            "插件返回协议错误: 响应 generation {got} 与在途请求 generation {expected} 不匹配"
+                        ));
+                    }
                     match resp {
                         WorkerResponse::HostCall { call_id, call } => {
-                            let result = broker.handle_call(call);
+                            let result = if Instant::now() >= deadline {
+                                HostCapabilityResult::Failed(HOST_CALL_TIMEOUT_MESSAGE.to_owned())
+                            } else {
+                                broker.handle_call_with_deadline(call, deadline)
+                            };
                             let reply = WorkerRequest::HostResult { call_id, result };
                             let reply_frame = match worker.rpc_version.encode_request(&reply) {
                                 Ok(frame) => frame,
                                 Err(err) => {
-                                    let _ = worker.child.kill();
-                                    let _ = worker.child.wait();
+                                    worker.terminate();
                                     self.record_failure(plugin_id);
                                     return Err(format!("回写宿主能力结果失败: {err}"));
                                 }
                             };
                             if let Err(err) = write_frame(&mut worker.stdin, &reply_frame) {
-                                let _ = worker.child.kill();
-                                let _ = worker.child.wait();
+                                worker.terminate();
                                 self.record_failure(plugin_id);
                                 return Err(format!("回写宿主能力结果失败: {err}"));
                             }
                         }
                         WorkerResponse::Error { .. } => {
-                            worker.stdout = stdout;
                             worker.last_used = Instant::now();
                             self.workers.insert(plugin_id.to_owned(), worker);
                             self.record_failure(plugin_id);
                             return Ok(resp);
                         }
                         other => {
-                            worker.stdout = stdout;
                             worker.last_used = Instant::now();
                             self.workers.insert(plugin_id.to_owned(), worker);
                             self.record_success(plugin_id);
@@ -625,15 +643,22 @@ impl PluginSupervisor {
                         }
                     }
                 }
-                Ok((_, None)) => {
-                    let _ = worker.child.kill();
-                    let _ = worker.child.wait();
+                Ok(None) => {
+                    worker.terminate();
                     self.record_failure(plugin_id);
                     return Err("插件工作进程意外退出".to_owned());
                 }
-                Err(_) => {
-                    let _ = worker.child.kill();
-                    let _ = worker.child.wait();
+                Err(FrameReadError::Cancelled) => {
+                    worker.terminate();
+                    return Err("plugin call cancelled".to_owned());
+                }
+                Err(FrameReadError::Timeout) => {
+                    worker.terminate();
+                    self.record_failure(plugin_id);
+                    return Err("插件执行超时，已强制终止工作进程".to_owned());
+                }
+                Err(FrameReadError::Io) => {
+                    worker.terminate();
                     if cancel() {
                         return Err("plugin call cancelled".to_owned());
                     }
@@ -660,32 +685,110 @@ impl PluginSupervisor {
     }
 }
 
-fn read_frame_until(
-    mut reader: BufReader<ChildStdout>,
-    deadline: Instant,
-    cancel: &dyn Fn() -> bool,
-) -> Result<(BufReader<ChildStdout>, Option<Vec<u8>>), ()> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let res = read_frame(&mut reader, MAX_RPC_FRAME_BYTES).ok();
-        let _ = tx.send((reader, res));
-    });
-    loop {
-        if cancel() {
-            return Err(());
+fn request_generation(request: &WorkerRequest) -> Option<u64> {
+    match request {
+        WorkerRequest::Query { generation, .. } | WorkerRequest::Execute { generation, .. } => {
+            Some(*generation)
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(());
+        _ => None,
+    }
+}
+
+/// Returns the response generation when it does not match the in-flight
+/// request generation. Only `QueryResult`, `ExecuteResult`, and `Error`
+/// responses carry a generation; `HostCall` frames are untagged callbacks.
+fn mismatched_generation(expected: Option<u64>, response: &WorkerResponse) -> Option<u64> {
+    let expected = expected?;
+    match response {
+        WorkerResponse::QueryResult { generation, .. }
+        | WorkerResponse::ExecuteResult { generation, .. }
+        | WorkerResponse::Error { generation, .. }
+            if *generation != expected =>
+        {
+            Some(*generation)
         }
-        let wait = deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(10));
-        match rx.recv_timeout(wait) {
-            Ok((reader, Some(frame))) => return Ok((reader, frame)),
-            Ok((reader, None)) => return Ok((reader, None)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+        _ => None,
+    }
+}
+
+enum ReadEvent {
+    Frame(Vec<u8>),
+    Eof,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameReadError {
+    Cancelled,
+    Timeout,
+    Io,
+}
+
+/// One long-lived reader thread per worker feeding a bounded channel. Frames
+/// are read sequentially off the worker's stdout while the supervisor waits
+/// with `recv_timeout`, so timeouts and cancellation never abandon a thread.
+struct FrameReader {
+    rx: Option<mpsc::Receiver<ReadEvent>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl FrameReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: BufReader<R>) -> Self {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let handle = thread::spawn(move || {
+            loop {
+                let (event, terminal) = match read_frame(&mut reader, MAX_RPC_FRAME_BYTES) {
+                    Ok(Some(frame)) => (ReadEvent::Frame(frame), false),
+                    Ok(None) => (ReadEvent::Eof, true),
+                    Err(_) => (ReadEvent::Error, true),
+                };
+                if tx.send(event).is_err() || terminal {
+                    break;
+                }
+            }
+        });
+        Self {
+            rx: Some(rx),
+            handle: Some(handle),
+        }
+    }
+
+    fn recv_until(
+        &self,
+        deadline: Instant,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<u8>>, FrameReadError> {
+        let Some(rx) = self.rx.as_ref() else {
+            return Err(FrameReadError::Io);
+        };
+        loop {
+            if cancel() {
+                return Err(FrameReadError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(FrameReadError::Timeout);
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            match rx.recv_timeout(wait) {
+                Ok(ReadEvent::Frame(frame)) => return Ok(Some(frame)),
+                Ok(ReadEvent::Eof) => return Ok(None),
+                Ok(ReadEvent::Error) => return Err(FrameReadError::Io),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(FrameReadError::Io),
+            }
+        }
+    }
+
+    /// Drops the receiver (so a reader blocked on channel capacity unblocks)
+    /// and joins the reader thread. Call only after the child has been killed
+    /// or after all frames have been drained.
+    fn close(&mut self) {
+        let _ = self.rx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -693,7 +796,6 @@ fn read_frame_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pipit_protocol::rpc::HostCapabilityResult;
 
     fn sample_requests() -> Vec<WorkerRequest> {
         vec![
@@ -777,6 +879,506 @@ mod tests {
                 );
                 assert_eq!(&frame[..2], &version.wire().to_le_bytes());
             }
+        }
+    }
+
+    #[test]
+    fn response_generation_must_match_the_in_flight_request() {
+        assert_eq!(
+            request_generation(&WorkerRequest::Query {
+                generation: 7,
+                scope_id: "s".into(),
+                query: "q".into(),
+                limit: 5,
+            }),
+            Some(7)
+        );
+        assert_eq!(
+            request_generation(&WorkerRequest::Execute {
+                generation: 8,
+                command_id: "c".into(),
+                argument: "a".into(),
+            }),
+            Some(8)
+        );
+        assert_eq!(request_generation(&WorkerRequest::Shutdown), None);
+
+        let query = WorkerResponse::QueryResult {
+            generation: 7,
+            items: Vec::new(),
+        };
+        assert_eq!(mismatched_generation(Some(7), &query), None);
+        assert_eq!(
+            mismatched_generation(
+                Some(7),
+                &WorkerResponse::QueryResult {
+                    generation: 6,
+                    items: Vec::new(),
+                }
+            ),
+            Some(6)
+        );
+        assert_eq!(
+            mismatched_generation(
+                Some(8),
+                &WorkerResponse::ExecuteResult {
+                    generation: 9,
+                    outcome: DynamicActionOutcome {
+                        status: String::new(),
+                        copy_text: None,
+                        open_url: None,
+                        notify_title: None,
+                        notify_body: None,
+                    },
+                }
+            ),
+            Some(9)
+        );
+        assert_eq!(
+            mismatched_generation(
+                Some(7),
+                &WorkerResponse::Error {
+                    generation: 6,
+                    code: "E".into(),
+                    message: "stale".into(),
+                }
+            ),
+            Some(6)
+        );
+        assert_eq!(
+            mismatched_generation(
+                Some(7),
+                &WorkerResponse::Error {
+                    generation: 7,
+                    code: "E".into(),
+                    message: "current".into(),
+                }
+            ),
+            None
+        );
+        assert_eq!(mismatched_generation(Some(7), &WorkerResponse::Ready), None);
+        assert_eq!(
+            mismatched_generation(
+                Some(7),
+                &WorkerResponse::HostCall {
+                    call_id: 1,
+                    call: pipit_protocol::rpc::HostCapabilityCall::GetSetting { key: "k".into() },
+                }
+            ),
+            None
+        );
+        assert_eq!(mismatched_generation(None, &query), None);
+    }
+
+    #[test]
+    fn frame_reader_streams_frames_from_one_long_lived_thread() {
+        use std::{
+            io::{Cursor, Read},
+            sync::{Arc, Mutex},
+        };
+
+        struct RecordingReader {
+            inner: Cursor<Vec<u8>>,
+            thread_ids: Arc<Mutex<Vec<thread::ThreadId>>>,
+        }
+
+        impl Read for RecordingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.thread_ids.lock().unwrap().push(thread::current().id());
+                self.inner.read(buf)
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for value in 0..8u8 {
+            write_frame(&mut bytes, &[value; 4]).expect("encode frame");
+        }
+        let thread_ids = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = FrameReader::spawn(BufReader::new(RecordingReader {
+            inner: Cursor::new(bytes),
+            thread_ids: Arc::clone(&thread_ids),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for value in 0..8u8 {
+            assert_eq!(
+                reader.recv_until(deadline, &|| false),
+                Ok(Some(vec![value; 4]))
+            );
+        }
+        assert_eq!(reader.recv_until(deadline, &|| false), Ok(None));
+        reader.close();
+
+        let ids = thread_ids.lock().unwrap();
+        assert!(!ids.is_empty());
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            1,
+            "all frames must be read by the worker's single reader thread"
+        );
+    }
+
+    struct GatedReader {
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for GatedReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let (lock, condvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = condvar.wait(open).unwrap();
+            }
+            Ok(0)
+        }
+    }
+
+    impl Drop for GatedReader {
+        fn drop(&mut self) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn frame_reader_timeout_and_cancel_leave_no_reader_thread_alive() {
+        use std::sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut reader = FrameReader::spawn(BufReader::new(GatedReader {
+            gate: Arc::clone(&gate),
+            dropped: Arc::clone(&dropped),
+        }));
+
+        let started = Instant::now();
+        assert_eq!(
+            reader.recv_until(started + Duration::from_millis(30), &|| false),
+            Err(FrameReadError::Timeout)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert_eq!(
+            reader.recv_until(Instant::now() + Duration::from_secs(1), &|| true),
+            Err(FrameReadError::Cancelled)
+        );
+
+        // Killing the worker closes its stdout pipe, which unblocks the reader;
+        // here releasing the gate simulates that EOF so close can join it.
+        let (lock, condvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+        reader.close();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "the reader thread must exit and drop its stream on close"
+        );
+    }
+
+    #[test]
+    fn closing_frame_reader_unblocks_a_full_channel_without_deadlock() {
+        let mut bytes = Vec::new();
+        for value in 0..16u8 {
+            write_frame(&mut bytes, &[value; 8]).expect("encode frame");
+        }
+        let mut reader = FrameReader::spawn(BufReader::new(std::io::Cursor::new(bytes)));
+        let started = Instant::now();
+        // Never receive: the reader is blocked either on the bounded channel or
+        // in read; dropping the receiver and joining must still finish.
+        reader.close();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "close must not deadlock on a worker that floods frames: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    mod native_worker_tests {
+        use super::*;
+        use pipit_capability_broker::{HttpTransport, NullActionSink, NullHttpTransport};
+        use std::{
+            path::Path,
+            sync::{Arc, Mutex},
+        };
+
+        const FAKE_WORKER_SCRIPT: &str = r##"param([string]$Mode)
+$ErrorActionPreference = 'Stop'
+$script:stdin = [Console]::OpenStandardInput()
+$script:stdout = [Console]::OpenStandardOutput()
+
+function Read-Exact([int]$count) {
+  $buf = New-Object byte[] $count
+  $offset = 0
+  while ($offset -lt $count) {
+    $n = $script:stdin.Read($buf, $offset, $count - $offset)
+    if ($n -le 0) { return $null }
+    $offset += $n
+  }
+  return ,$buf
+}
+
+function Read-Frame {
+  $lenBytes = Read-Exact 4
+  if ($null -eq $lenBytes) { return $null }
+  $len = [BitConverter]::ToUInt32($lenBytes, 0)
+  return ,(Read-Exact ([int]$len))
+}
+
+function Add-U16($list, [uint16]$value) {
+  $list.AddRange([BitConverter]::GetBytes($value))
+}
+
+function Add-U64($list, [uint64]$value) {
+  $list.AddRange([BitConverter]::GetBytes($value))
+}
+
+function Add-Str($list, [string]$value) {
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($value)
+  $list.AddRange([BitConverter]::GetBytes([uint32]$bytes.Length))
+  $list.AddRange($bytes)
+}
+
+function Write-Frame([byte[]]$payload) {
+  $header = [BitConverter]::GetBytes([uint32]$payload.Length)
+  $script:stdout.Write($header, 0, 4)
+  $script:stdout.Write($payload, 0, $payload.Length)
+  $script:stdout.Flush()
+}
+
+function Write-Query-Result([uint16]$version, [uint64]$generation, [string]$title) {
+  $reply = New-Object System.Collections.Generic.List[byte]
+  Add-U16 $reply $version
+  $reply.Add([byte]2)
+  Add-U64 $reply $generation
+  Add-U16 $reply ([uint16]1)
+  Add-Str $reply 'item'
+  Add-Str $reply $title
+  Add-Str $reply ''
+  Add-Str $reply 'code'
+  Add-Str $reply 'copy_text'
+  Add-Str $reply 'ok'
+  Add-Str $reply ''
+  Write-Frame $reply.ToArray()
+}
+
+$init = Read-Frame
+if ($null -eq $init) { exit 0 }
+$version = [BitConverter]::ToUInt16($init, 0)
+$ready = New-Object System.Collections.Generic.List[byte]
+Add-U16 $ready $version
+$ready.Add([byte]1)
+Write-Frame $ready.ToArray()
+
+$queryCount = 0
+while ($true) {
+  $frame = Read-Frame
+  if ($null -eq $frame) { break }
+  $frameVersion = [BitConverter]::ToUInt16($frame, 0)
+  $tag = $frame[2]
+  if ($tag -eq 5) { break }
+  if ($tag -eq 2) {
+    $generation = [BitConverter]::ToUInt64($frame, 3)
+    $queryCount++
+    if ($Mode -eq 'mismatch') {
+      if ($queryCount -eq 1) {
+        Write-Query-Result $frameVersion ($generation + 1) 'wrong-generation'
+      } else {
+        Write-Query-Result $frameVersion $generation 'kept-alive'
+      }
+    } elseif ($Mode -eq 'hostcall') {
+      Start-Sleep -Milliseconds 200
+      $call = New-Object System.Collections.Generic.List[byte]
+      Add-U16 $call $frameVersion
+      $call.Add([byte]4)
+      Add-U64 $call ([uint64]7)
+      $call.Add([byte]5)
+      Add-Str $call 'GET'
+      Add-Str $call 'https://example.com/'
+      for ($i = 0; $i -lt 4; $i++) { $call.Add([byte]0) }
+      Write-Frame $call.ToArray()
+      $hostResult = Read-Frame
+      if ($null -eq $hostResult) { break }
+      Write-Query-Result $frameVersion $generation 'after-hostcall'
+    } else {
+      Write-Query-Result $frameVersion $generation 'unexpected-mode'
+    }
+  }
+}
+"##;
+
+        fn fake_worker(dir: &Path, mode: &str) -> PathBuf {
+            let script_path = dir.join("fake_worker.ps1");
+            std::fs::write(&script_path, FAKE_WORKER_SCRIPT).expect("write fake worker script");
+            let cmd_path = dir.join("fake_worker.cmd");
+            let cmd = format!(
+                "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" -Mode {}\r\n",
+                script_path.display(),
+                mode
+            );
+            std::fs::write(&cmd_path, cmd).expect("write fake worker wrapper");
+            cmd_path
+        }
+
+        fn test_dir(name: &str) -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("pipit-sup-unit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test dir");
+            dir
+        }
+
+        fn supervisor_with_worker(worker: PathBuf, query_timeout: Duration) -> PluginSupervisor {
+            PluginSupervisor::new(SupervisorConfig {
+                worker_binary: worker,
+                idle_timeout: Duration::from_secs(30),
+                query_timeout,
+                execute_timeout: Duration::from_secs(5),
+                max_active_workers: 1,
+                breaker_threshold: 5,
+                breaker_cooldown: Duration::from_secs(30),
+            })
+        }
+
+        #[test]
+        fn generation_mismatch_is_protocol_error_and_keeps_worker_alive() {
+            let dir = test_dir("mismatch");
+            let worker = fake_worker(&dir, "mismatch");
+            let mut sup = supervisor_with_worker(worker.clone(), Duration::from_secs(10));
+            let mut broker = CapabilityBroker::new(
+                "com.test.mismatch".into(),
+                PluginPermissions::default(),
+                HashMap::new(),
+                dir.clone(),
+                NullHttpTransport,
+                NullActionSink,
+            );
+            let permissions = PluginPermissions::default();
+
+            let error = sup
+                .query(
+                    "com.test.mismatch",
+                    WorkerSource::Native(&worker),
+                    4,
+                    &permissions,
+                    &[],
+                    1,
+                    "s",
+                    "q",
+                    5,
+                    None,
+                    &mut broker,
+                )
+                .expect_err("mismatched response generation must be rejected");
+            assert!(
+                error.contains("generation") && error.contains("协议错误"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                sup.active_worker_count(),
+                1,
+                "a generation mismatch is a protocol error, not a worker crash"
+            );
+
+            // The script only returns a matching generation on its second query
+            // in the same process, proving the worker was kept alive.
+            let items = sup
+                .query(
+                    "com.test.mismatch",
+                    WorkerSource::Native(&worker),
+                    4,
+                    &permissions,
+                    &[],
+                    2,
+                    "s",
+                    "q",
+                    5,
+                    None,
+                    &mut broker,
+                )
+                .expect("same worker serves the next query");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "kept-alive");
+            sup.unload_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        struct RecordingSleepHttp {
+            timeouts_ms: Arc<Mutex<Vec<u32>>>,
+            delay: Duration,
+        }
+
+        impl HttpTransport for RecordingSleepHttp {
+            fn send(
+                &mut self,
+                _method: &str,
+                _url: &str,
+                _body: &[u8],
+                _content_type: Option<&str>,
+                timeout_ms: u32,
+                _max_bytes: usize,
+            ) -> Result<(u16, Vec<u8>), String> {
+                self.timeouts_ms.lock().unwrap().push(timeout_ms);
+                std::thread::sleep(self.delay);
+                Ok((200, b"ok".to_vec()))
+            }
+        }
+
+        #[test]
+        fn host_call_receives_remaining_query_budget() {
+            let dir = test_dir("host-budget");
+            let worker = fake_worker(&dir, "hostcall");
+            let timeouts_ms = Arc::new(Mutex::new(Vec::new()));
+            let query_timeout = Duration::from_millis(3_000);
+            let mut sup = supervisor_with_worker(worker.clone(), query_timeout);
+            let permissions = PluginPermissions {
+                network: vec!["example.com".into()],
+                ..Default::default()
+            };
+            let mut broker = CapabilityBroker::new(
+                "com.test.hostcall".into(),
+                permissions.clone(),
+                HashMap::new(),
+                dir.clone(),
+                RecordingSleepHttp {
+                    timeouts_ms: Arc::clone(&timeouts_ms),
+                    delay: Duration::from_millis(10),
+                },
+                NullActionSink,
+            );
+
+            let items = sup
+                .query(
+                    "com.test.hostcall",
+                    WorkerSource::Native(&worker),
+                    4,
+                    &permissions,
+                    &[],
+                    1,
+                    "s",
+                    "q",
+                    5,
+                    Some(query_timeout),
+                    &mut broker,
+                )
+                .expect("fast enough host call succeeds");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "after-hostcall");
+            assert_eq!(sup.active_worker_count(), 1);
+
+            let recorded = timeouts_ms.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                (1..=2_900).contains(&recorded[0]),
+                "HTTP timeout must use the remaining query budget, got {}ms",
+                recorded[0]
+            );
+            sup.unload_all();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
