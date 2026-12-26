@@ -18,6 +18,7 @@
 
 pub(crate) mod actions;
 pub(crate) mod clipboard;
+pub(crate) mod hotkeys;
 pub(crate) mod navigation;
 pub(crate) mod pages;
 pub(crate) mod plugins;
