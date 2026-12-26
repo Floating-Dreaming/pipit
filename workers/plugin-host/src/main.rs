@@ -641,6 +641,12 @@ fn decode_guest_host_call(bytes: &[u8]) -> Result<HostCapabilityCall, String> {
         }
         16 => Ok(HostCapabilityCall::ResolveReadPath { path: r.str(1024)? }),
         17 => Ok(HostCapabilityCall::ResolveHome),
+        18 => Ok(HostCapabilityCall::HttpRequestWithContentType {
+            method: r.str(16)?,
+            url: r.str(2048)?,
+            body: r.bytes(64 * 1024)?,
+            content_type: r.str(64)?,
+        }),
         other => Err(format!("unknown host_call tag: {other}")),
     }
 }
@@ -692,6 +698,18 @@ fn decode_query_result_payload(
     }
 }
 
+fn ensure_v4_guest_frame_fits(raw_len: usize) -> Result<(), String> {
+    // RPC v4 envelope around the guest item section: 2-byte version, 1-byte
+    // message tag, 8-byte generation, then the raw guest payload.
+    let frame_len = raw_len.saturating_add(11);
+    if frame_len > MAX_RPC_FRAME_BYTES {
+        return Err(format!(
+            "guest QueryResult payload is {frame_len} bytes, exceeding maximum {MAX_RPC_FRAME_BYTES} bytes (512 KiB)"
+        ));
+    }
+    Ok(())
+}
+
 fn decode_v4_guest_query_items(
     raw: &[u8],
     generation: u64,
@@ -699,7 +717,11 @@ fn decode_v4_guest_query_items(
     // The ABI v4 guest payload is the item section of an RPC v4 QueryResult:
     // `u16 count` followed by the v4 item bytes. Wrapping it in an RPC v4
     // envelope lets the protocol decoder enforce every field bound, count
-    // limit, tag, semantic rule, and the trailing-byte check.
+    // limit, tag, semantic rule, and the trailing-byte check. Reject payloads
+    // whose re-encoded response frame would exceed the RPC limit before the
+    // loop tries to send it, so an oversized guest result becomes a decode
+    // error instead of terminating the worker.
+    ensure_v4_guest_frame_fits(raw.len())?;
     let mut frame = Vec::with_capacity(raw.len() + 11);
     frame.extend_from_slice(&RPC_PROTOCOL_VERSION_V4.to_le_bytes());
     frame.push(2);
@@ -876,6 +898,122 @@ mod tests {
                     message.contains(needle),
                     "expected {needle:?} in error message {message:?}"
                 );
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
+    }
+
+    /// Shared fixed tag 18 guest request fixture. The same byte sequence is
+    /// asserted in the SDK unit tests.
+    const HTTP_FORM_REQUEST_FIXTURE: &[u8] = &[
+        0x12, 0x04, 0x00, 0x00, 0x00, 0x50, 0x4f, 0x53, 0x54, 0x1e, 0x00, 0x00, 0x00, 0x68, 0x74,
+        0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x6f, 0x70, 0x65, 0x6e, 0x61, 0x70, 0x69, 0x2e, 0x79,
+        0x6f, 0x75, 0x64, 0x61, 0x6f, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x70, 0x69, 0x04, 0x00,
+        0x00, 0x00, 0x71, 0x3d, 0x68, 0x69, 0x21, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69,
+        0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x78, 0x2d, 0x77, 0x77, 0x77, 0x2d, 0x66, 0x6f,
+        0x72, 0x6d, 0x2d, 0x75, 0x72, 0x6c, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x65, 0x64,
+    ];
+
+    fn push_bytes(raw: &mut Vec<u8>, bytes: &[u8]) {
+        raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(bytes);
+    }
+
+    #[test]
+    fn guest_http_request_with_content_type_decodes_tag_18_fixture() {
+        assert_eq!(
+            decode_guest_host_call(HTTP_FORM_REQUEST_FIXTURE).expect("decode tag 18"),
+            HostCapabilityCall::HttpRequestWithContentType {
+                method: "POST".into(),
+                url: "https://openapi.youdao.com/api".into(),
+                body: b"q=hi".to_vec(),
+                content_type: "application/x-www-form-urlencoded".into(),
+            }
+        );
+
+        let mut truncated = HTTP_FORM_REQUEST_FIXTURE.to_vec();
+        truncated.pop();
+        assert!(decode_guest_host_call(&truncated).is_err());
+
+        let mut oversized_method = vec![18];
+        push_str(&mut oversized_method, &"P".repeat(17));
+        push_str(&mut oversized_method, "https://openapi.youdao.com/api");
+        push_bytes(&mut oversized_method, b"q=hi");
+        push_str(&mut oversized_method, "application/json");
+        assert!(decode_guest_host_call(&oversized_method).is_err());
+
+        let mut oversized_body = vec![18];
+        push_str(&mut oversized_body, "POST");
+        push_str(&mut oversized_body, "https://openapi.youdao.com/api");
+        push_bytes(&mut oversized_body, &vec![b'x'; 64 * 1024 + 1]);
+        push_str(&mut oversized_body, "application/json");
+        assert!(decode_guest_host_call(&oversized_body).is_err());
+
+        let mut oversized_content_type = vec![18];
+        push_str(&mut oversized_content_type, "POST");
+        push_str(
+            &mut oversized_content_type,
+            "https://openapi.youdao.com/api",
+        );
+        push_bytes(&mut oversized_content_type, b"q=hi");
+        push_str(&mut oversized_content_type, &"a".repeat(65));
+        assert!(decode_guest_host_call(&oversized_content_type).is_err());
+    }
+
+    fn oversized_valid_v4_guest_payload() -> Vec<u8> {
+        let count = 8u16;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&count.to_le_bytes());
+        for index in 0..count {
+            for value in [
+                format!("item-{index}"),
+                "T".to_owned(),
+                "S".to_owned(),
+                "code".to_owned(),
+                "copy_text".to_owned(),
+                "a".repeat(64 * 1024),
+                String::new(),
+            ] {
+                push_str(&mut raw, &value);
+            }
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.push(0);
+        }
+        raw
+    }
+
+    #[test]
+    fn v4_guest_payload_over_frame_limit_returns_decode_error() {
+        assert!(ensure_v4_guest_frame_fits(MAX_RPC_FRAME_BYTES - 11).is_ok());
+        let error = ensure_v4_guest_frame_fits(MAX_RPC_FRAME_BYTES - 10)
+            .expect_err("raw + 11 above frame limit");
+        assert!(error.contains("512 KiB"), "{error}");
+
+        let raw = oversized_valid_v4_guest_payload();
+        assert!(raw.len() + 11 > MAX_RPC_FRAME_BYTES);
+
+        // The payload is otherwise a valid v4 QueryResult whose response frame
+        // cannot be encoded under the 512 KiB limit.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+        frame.push(2);
+        frame.extend_from_slice(&7u64.to_le_bytes());
+        frame.extend_from_slice(&raw);
+        let decoded = WorkerResponse::decode(&frame).expect("payload decodes as valid QueryResult");
+        assert!(
+            matches!(decoded, WorkerResponse::QueryResult { generation: 7, ref items } if items.len() == 8)
+        );
+        assert!(decoded.encode_for(RPC_PROTOCOL_VERSION_V4).is_err());
+
+        match decode_query_result_payload(&raw, 7, RPC_PROTOCOL_VERSION_V4) {
+            WorkerResponse::Error {
+                generation,
+                code,
+                message,
+            } => {
+                assert_eq!(generation, 7);
+                assert_eq!(code, "decode");
+                assert!(message.contains("512 KiB"), "{message}");
             }
             other => panic!("expected decode error, got {other:?}"),
         }

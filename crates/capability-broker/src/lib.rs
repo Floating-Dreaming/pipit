@@ -28,6 +28,9 @@ pub const MAX_KV_STORE_BYTES: usize = 256 * 1024;
 pub const MAX_HTTP_REQ_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_RESP_BYTES: usize = 256 * 1024;
 pub const HTTP_TIMEOUT_MS: u32 = 5_000;
+pub const MAX_HTTP_CONTENT_TYPE_BYTES: usize = 64;
+pub const HTTP_CONTENT_TYPE_FORM: &str = "application/x-www-form-urlencoded";
+pub const HTTP_CONTENT_TYPE_JSON: &str = "application/json";
 pub const MAX_NOTIFY_TITLE_CHARS: usize = 64;
 pub const MAX_NOTIFY_BODY_CHARS: usize = 256;
 pub const MAX_NOTIFICATIONS_PER_WINDOW: usize = 5;
@@ -47,6 +50,7 @@ pub trait HttpTransport {
         method: &str,
         url: &str,
         body: &[u8],
+        content_type: Option<&str>,
         timeout_ms: u32,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String>;
@@ -98,6 +102,7 @@ impl HttpTransport for NullHttpTransport {
         _method: &str,
         _url: &str,
         _body: &[u8],
+        _content_type: Option<&str>,
         _timeout_ms: u32,
         _max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String> {
@@ -220,10 +225,51 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                     Err(reason) => return HostCapabilityResult::Denied(reason),
                 };
                 let _ = host;
-                match self
-                    .http
-                    .send(&method, &url, &body, HTTP_TIMEOUT_MS, MAX_HTTP_RESP_BYTES)
-                {
+                match self.http.send(
+                    &method,
+                    &url,
+                    &body,
+                    None,
+                    HTTP_TIMEOUT_MS,
+                    MAX_HTTP_RESP_BYTES,
+                ) {
+                    Ok((status, resp_body)) => HostCapabilityResult::HttpResponse {
+                        status,
+                        body: resp_body,
+                    },
+                    Err(err) => HostCapabilityResult::Failed(err),
+                }
+            }
+            HostCapabilityCall::HttpRequestWithContentType {
+                method,
+                url,
+                body,
+                content_type,
+            } => {
+                if self.permissions.network.is_empty() {
+                    return HostCapabilityResult::Denied("插件未声明 `network` 权限".to_owned());
+                }
+                if body.len() > MAX_HTTP_REQ_BYTES {
+                    return HostCapabilityResult::Failed(format!(
+                        "请求体超过上限 ({MAX_HTTP_REQ_BYTES} 字节)"
+                    ));
+                }
+                let host = match validate_http_target(&url, &self.permissions.network) {
+                    Ok(h) => h,
+                    Err(reason) => return HostCapabilityResult::Denied(reason),
+                };
+                let _ = host;
+                if let Err(reason) = validate_content_type(&content_type) {
+                    return HostCapabilityResult::Failed(reason);
+                }
+                match self.http.send(
+                    &method,
+                    &url,
+                    &body,
+                    Some(&content_type),
+                    HTTP_TIMEOUT_MS,
+                    MAX_HTTP_RESP_BYTES,
+                ) {
                     Ok((status, resp_body)) => HostCapabilityResult::HttpResponse {
                         status,
                         body: resp_body,
@@ -841,6 +887,29 @@ fn decode_kv_store(bytes: &[u8]) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
+/// Validates the `Content-Type` header value for a capability HTTP request.
+/// Only the two controlled values are accepted; header injection via CR/LF or
+/// other control characters, empty values, and overlong values are rejected.
+pub fn validate_content_type(content_type: &str) -> Result<(), String> {
+    if content_type.is_empty() {
+        return Err("Content-Type 不能为空".to_owned());
+    }
+    if content_type.len() > MAX_HTTP_CONTENT_TYPE_BYTES {
+        return Err(format!(
+            "Content-Type 超过上限 ({MAX_HTTP_CONTENT_TYPE_BYTES} 字节)"
+        ));
+    }
+    if content_type.chars().any(char::is_control) {
+        return Err("Content-Type 禁止包含控制字符或 CR/LF".to_owned());
+    }
+    if content_type != HTTP_CONTENT_TYPE_FORM && content_type != HTTP_CONTENT_TYPE_JSON {
+        return Err(format!(
+            "不支持的 Content-Type `{content_type}`（仅允许 {HTTP_CONTENT_TYPE_FORM} 或 {HTTP_CONTENT_TYPE_JSON}）"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_http_target(url: &str, allowlist: &[String]) -> Result<String, String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -918,16 +987,66 @@ fn is_blocked_ssrf_host(host: &str) -> bool {
 mod tests {
     use super::*;
 
-    struct MockHttp;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct HttpCall {
+        method: String,
+        url: String,
+        body: Vec<u8>,
+        content_type: Option<String>,
+        timeout_ms: u32,
+        max_bytes: usize,
+    }
+
+    #[derive(Default)]
+    struct MockHttp {
+        calls: Rc<RefCell<Vec<HttpCall>>>,
+        fail: Option<String>,
+    }
+
+    impl MockHttp {
+        fn new() -> (Self, Rc<RefCell<Vec<HttpCall>>>) {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    calls: Rc::clone(&calls),
+                    fail: None,
+                },
+                calls,
+            )
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                calls: Rc::new(RefCell::new(Vec::new())),
+                fail: Some(message.to_owned()),
+            }
+        }
+    }
+
     impl HttpTransport for MockHttp {
         fn send(
             &mut self,
-            _method: &str,
+            method: &str,
             url: &str,
-            _body: &[u8],
-            _timeout_ms: u32,
-            _max_bytes: usize,
+            body: &[u8],
+            content_type: Option<&str>,
+            timeout_ms: u32,
+            max_bytes: usize,
         ) -> Result<(u16, Vec<u8>), String> {
+            self.calls.borrow_mut().push(HttpCall {
+                method: method.to_owned(),
+                url: url.to_owned(),
+                body: body.to_vec(),
+                content_type: content_type.map(str::to_owned),
+                timeout_ms,
+                max_bytes,
+            });
+            if let Some(message) = &self.fail {
+                return Err(message.clone());
+            }
             Ok((200, url.as_bytes().to_vec()))
         }
     }
@@ -1015,7 +1134,7 @@ mod tests {
             },
             HashMap::from([("env".into(), "prod".into())]),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1093,7 +1212,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1161,7 +1280,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1241,7 +1360,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1302,7 +1421,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1359,7 +1478,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1398,7 +1517,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1456,7 +1575,7 @@ mod tests {
             },
             HashMap::new(),
             dir.clone(),
-            MockHttp,
+            MockHttp::default(),
             MockActions {
                 notified: 0,
                 copied: Vec::new(),
@@ -1516,5 +1635,198 @@ mod tests {
             HostCapabilityResult::Denied(_)
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn http_broker(
+        name: &str,
+        network: Vec<String>,
+        http: MockHttp,
+    ) -> CapabilityBroker<MockHttp, MockActions> {
+        CapabilityBroker::new(
+            "com.test.http".into(),
+            PluginPermissions {
+                network,
+                ..Default::default()
+            },
+            HashMap::new(),
+            temp_dir(name),
+            http,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn http_requests_forward_optional_content_type_to_transport() {
+        let (http, calls) = MockHttp::new();
+        let mut broker = http_broker("http-form-forward", vec!["api.example.com".into()], http);
+
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::HttpRequest {
+                method: "GET".into(),
+                url: "https://api.example.com/legacy".into(),
+                body: b"abc".to_vec(),
+            }),
+            HostCapabilityResult::HttpResponse {
+                status: 200,
+                body: b"https://api.example.com/legacy".to_vec(),
+            }
+        );
+        for content_type in [HTTP_CONTENT_TYPE_FORM, HTTP_CONTENT_TYPE_JSON] {
+            assert_eq!(
+                broker.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+                    method: "POST".into(),
+                    url: "https://api.example.com/form".into(),
+                    body: b"q=1".to_vec(),
+                    content_type: content_type.into(),
+                }),
+                HostCapabilityResult::HttpResponse {
+                    status: 200,
+                    body: b"https://api.example.com/form".to_vec(),
+                }
+            );
+        }
+
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].method, "GET");
+        assert_eq!(calls[0].url, "https://api.example.com/legacy");
+        assert_eq!(calls[0].body, b"abc");
+        assert_eq!(calls[0].content_type, None);
+        assert_eq!(calls[0].timeout_ms, HTTP_TIMEOUT_MS);
+        assert_eq!(calls[0].max_bytes, MAX_HTTP_RESP_BYTES);
+        assert_eq!(calls[1].method, "POST");
+        assert_eq!(calls[1].url, "https://api.example.com/form");
+        assert_eq!(calls[1].body, b"q=1");
+        assert_eq!(
+            calls[1].content_type.as_deref(),
+            Some(HTTP_CONTENT_TYPE_FORM)
+        );
+        assert_eq!(
+            calls[2].content_type.as_deref(),
+            Some(HTTP_CONTENT_TYPE_JSON)
+        );
+    }
+
+    #[test]
+    fn http_request_with_content_type_enforces_permissions_limits_and_whitelist() {
+        assert_eq!(validate_content_type(HTTP_CONTENT_TYPE_FORM), Ok(()));
+        assert_eq!(validate_content_type(HTTP_CONTENT_TYPE_JSON), Ok(()));
+        assert!(validate_content_type("").unwrap_err().contains("不能为空"));
+        assert!(
+            validate_content_type(&"a".repeat(65))
+                .unwrap_err()
+                .contains("64")
+        );
+        for rejected in [
+            "application/json\r\nX-Injected: 1",
+            "application/json\r\n",
+            "application/json\n",
+            "application/json\0",
+            "text/plain",
+            "text/html; charset=utf-8",
+            "APPLICATION/JSON",
+            "application/json ",
+            "application/x-www-form-urlencoded; charset=utf-8",
+        ] {
+            assert!(validate_content_type(rejected).is_err(), "{rejected:?}");
+        }
+
+        let (no_network_http, no_network_calls) = MockHttp::new();
+        let mut no_network = http_broker("http-form-no-network", Vec::new(), no_network_http);
+        assert_eq!(
+            no_network.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+                method: "POST".into(),
+                url: "https://api.example.com/api".into(),
+                body: Vec::new(),
+                content_type: HTTP_CONTENT_TYPE_FORM.into(),
+            }),
+            HostCapabilityResult::Denied("插件未声明 `network` 权限".into())
+        );
+        assert!(no_network_calls.borrow().is_empty());
+
+        let (http, calls) = MockHttp::new();
+        let mut broker = http_broker("http-form-limits", vec!["api.example.com".into()], http);
+
+        let oversized = broker.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+            method: "POST".into(),
+            url: "https://api.example.com/api".into(),
+            body: vec![b'x'; MAX_HTTP_REQ_BYTES + 1],
+            content_type: HTTP_CONTENT_TYPE_FORM.into(),
+        });
+        assert_eq!(
+            oversized,
+            HostCapabilityResult::Failed("请求体超过上限 (65536 字节)".into())
+        );
+
+        for denied_url in [
+            "http://127.0.0.1:8080/secret",
+            "https://evil.example.com/api",
+        ] {
+            assert!(matches!(
+                broker.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+                    method: "POST".into(),
+                    url: denied_url.into(),
+                    body: Vec::new(),
+                    content_type: HTTP_CONTENT_TYPE_FORM.into(),
+                }),
+                HostCapabilityResult::Denied(_)
+            ));
+        }
+
+        for rejected in [
+            String::new(),
+            "a".repeat(65),
+            "application/json\r\nX-Injected: 1".into(),
+            "application/json\r\n".into(),
+            "application/json\n".into(),
+            "application/json\0".into(),
+            "text/plain".into(),
+            "APPLICATION/JSON".into(),
+        ] {
+            let result = broker.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+                method: "POST".into(),
+                url: "https://api.example.com/api".into(),
+                body: b"q=1".to_vec(),
+                content_type: rejected.clone(),
+            });
+            assert!(
+                matches!(result, HostCapabilityResult::Failed(_)),
+                "content type {rejected:?} must be rejected before transport: {result:?}"
+            );
+        }
+        assert!(
+            calls.borrow().is_empty(),
+            "rejected calls must not reach the HTTP transport"
+        );
+    }
+
+    #[test]
+    fn http_request_with_content_type_maps_transport_failures() {
+        let mut broker = http_broker(
+            "http-form-failure",
+            vec!["api.example.com".into()],
+            MockHttp::failing("连接失败"),
+        );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::HttpRequestWithContentType {
+                method: "POST".into(),
+                url: "https://api.example.com/api".into(),
+                body: b"q=1".to_vec(),
+                content_type: HTTP_CONTENT_TYPE_FORM.into(),
+            }),
+            HostCapabilityResult::Failed("连接失败".into())
+        );
+        assert_eq!(
+            broker.handle_call(HostCapabilityCall::HttpRequest {
+                method: "GET".into(),
+                url: "https://api.example.com/legacy".into(),
+                body: Vec::new(),
+            }),
+            HostCapabilityResult::Failed("连接失败".into())
+        );
     }
 }

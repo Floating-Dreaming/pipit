@@ -182,6 +182,12 @@ pub enum HostCapabilityCall {
         url: String,
         body: Vec<u8>,
     },
+    HttpRequestWithContentType {
+        method: String,
+        url: String,
+        body: Vec<u8>,
+        content_type: String,
+    },
     Notify {
         title: String,
         body: String,
@@ -941,6 +947,18 @@ impl WorkerResponse {
                         e.str(url);
                         e.bytes(body);
                     }
+                    HostCapabilityCall::HttpRequestWithContentType {
+                        method,
+                        url,
+                        body,
+                        content_type,
+                    } => {
+                        e.u8(18);
+                        e.str(method);
+                        e.str(url);
+                        e.bytes(body);
+                        e.str(content_type);
+                    }
                     HostCapabilityCall::Notify { title, body } => {
                         e.u8(6);
                         e.str(title);
@@ -1117,6 +1135,12 @@ impl WorkerResponse {
                         method: d.str(16)?,
                         url: d.str(2048)?,
                         body: d.bytes(64 * 1024)?,
+                    },
+                    18 => HostCapabilityCall::HttpRequestWithContentType {
+                        method: d.str(16)?,
+                        url: d.str(2048)?,
+                        body: d.bytes(64 * 1024)?,
+                        content_type: d.str(64)?,
                     },
                     6 => HostCapabilityCall::Notify {
                         title: d.str(256)?,
@@ -1597,6 +1621,84 @@ mod tests {
             let decoded = WorkerResponse::decode(&encoded).expect("decode response");
             assert_eq!(decoded, resp);
         }
+    }
+
+    #[test]
+    fn http_request_with_content_type_round_trips_tag_18_in_v3_and_v4() {
+        let response = WorkerResponse::HostCall {
+            call_id: 21,
+            call: HostCapabilityCall::HttpRequestWithContentType {
+                method: "POST".into(),
+                url: "https://openapi.youdao.com/api".into(),
+                body: b"q=hello&from=auto&to=en".to_vec(),
+                content_type: "application/x-www-form-urlencoded".into(),
+            },
+        };
+        for version in [RPC_PROTOCOL_VERSION_V3, RPC_PROTOCOL_VERSION_V4] {
+            let encoded = response.encode_for(version).expect("encode tag 18");
+            assert_eq!(&encoded[..2], &version.to_le_bytes());
+            assert_eq!(encoded[11], 18);
+            assert_eq!(WorkerResponse::decode(&encoded).unwrap(), response);
+        }
+
+        let legacy = WorkerResponse::HostCall {
+            call_id: 5,
+            call: HostCapabilityCall::HttpRequest {
+                method: "POST".into(),
+                url: "https://api.example.com/x".into(),
+                body: b"a=1".to_vec(),
+            },
+        };
+        let encoded = legacy.encode_for(RPC_PROTOCOL_VERSION_V4).unwrap();
+        let mut e = Encoder::new(RPC_PROTOCOL_VERSION_V4);
+        e.u8(4);
+        e.u64(5);
+        e.u8(5);
+        e.str("POST");
+        e.str("https://api.example.com/x");
+        e.bytes(b"a=1");
+        assert_eq!(encoded, e.buf);
+        assert_eq!(WorkerResponse::decode(&encoded).unwrap(), legacy);
+    }
+
+    fn raw_http_content_type_call(content_type: &str, body: &[u8]) -> Vec<u8> {
+        let mut e = Encoder::new(RPC_PROTOCOL_VERSION_V4);
+        e.u8(4);
+        e.u64(1);
+        e.u8(18);
+        e.str("POST");
+        e.str("https://openapi.youdao.com/api");
+        e.bytes(body);
+        e.str(content_type);
+        e.buf
+    }
+
+    #[test]
+    fn http_request_with_content_type_rejects_oversized_fields_and_unknown_tags() {
+        let valid = raw_http_content_type_call("application/json", b"{}");
+        assert!(WorkerResponse::decode(&valid).is_ok());
+
+        let long_content_type = raw_http_content_type_call(&"a".repeat(65), b"{}");
+        assert!(
+            WorkerResponse::decode(&long_content_type)
+                .unwrap_err()
+                .contains("exceeds 64")
+        );
+
+        let long_body = raw_http_content_type_call("application/json", &vec![b'x'; 64 * 1024 + 1]);
+        assert!(
+            WorkerResponse::decode(&long_body)
+                .unwrap_err()
+                .contains("exceeds 65536")
+        );
+
+        let mut unknown = valid.clone();
+        unknown[11] = 99;
+        assert!(
+            WorkerResponse::decode(&unknown)
+                .unwrap_err()
+                .contains("unknown HostCapabilityCall tag")
+        );
     }
 
     #[test]

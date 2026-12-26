@@ -4,6 +4,7 @@ pub fn send_http_request(
     _method: &str,
     _url: &str,
     _body: &[u8],
+    _content_type: Option<&str>,
     _timeout_ms: u32,
     _max_bytes: usize,
 ) -> Result<(u16, Vec<u8>), String> {

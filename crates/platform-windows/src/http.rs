@@ -2,16 +2,36 @@
 //!
 //! Only called on worker/broker threads — never on the UI thread.
 
+const MAX_CONTENT_TYPE_BYTES: usize = 64;
+
+/// Builds the extra `Content-Type` request header as NUL-free UTF-16. Rejects
+/// empty, overlong, or control-character values so a header value can never
+/// inject additional headers or request lines.
+fn build_content_type_header(content_type: &str) -> Result<Vec<u16>, String> {
+    if content_type.is_empty()
+        || content_type.len() > MAX_CONTENT_TYPE_BYTES
+        || content_type.chars().any(char::is_control)
+    {
+        return Err("非法的 Content-Type 请求头".to_owned());
+    }
+    Ok(format!("Content-Type: {content_type}\r\n")
+        .encode_utf16()
+        .collect())
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Networking::WinHttp::{
         URL_COMPONENTS, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
         WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
+
+    use super::build_content_type_header;
 
     const INTERNET_SCHEME_HTTPS: i32 = 2;
 
@@ -36,6 +56,7 @@ mod platform {
         method: &str,
         url: &str,
         body: &[u8],
+        content_type: Option<&str>,
         timeout_ms: u32,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String> {
@@ -46,6 +67,10 @@ mod platform {
         ) {
             return Err(format!("不支持的 HTTP 方法: {method}"));
         }
+        let content_type_header = match content_type {
+            Some(value) => Some(build_content_type_header(value)?),
+            None => None,
+        };
 
         let wide_url = wide_null(url);
         let mut host_buf = vec![0u16; 256];
@@ -126,15 +151,45 @@ mod platform {
             return Err("无法创建 HTTP 请求".to_owned());
         }
 
+        // Never follow redirects: a redirected POST could replay the body or
+        // signed form data to a host outside the plugin's network allowlist.
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: `request.0` is valid and `redirect_policy` is a 4-byte u32 option buffer.
+        let redirect_disabled = unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&redirect_policy as *const u32).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if redirect_disabled == 0 {
+            return Err("无法禁用 HTTP 重定向".to_owned());
+        }
+
         let body_ptr = if body.is_empty() {
             null()
         } else {
             body.as_ptr().cast::<core::ffi::c_void>()
         };
         let body_len = body.len() as u32;
-        // SAFETY: `request.0` is valid and `body_ptr` points to `body_len` bytes when non-null.
-        let sent =
-            unsafe { WinHttpSendRequest(request.0, null(), 0, body_ptr, body_len, body_len, 0) };
+        let (headers_ptr, headers_len) = match &content_type_header {
+            Some(header) => (header.as_ptr(), header.len() as u32),
+            None => (null(), 0),
+        };
+        // SAFETY: `request.0` is valid; `headers_ptr` points to `headers_len`
+        // UTF-16 units when non-null; `body_ptr` points to `body_len` bytes when non-null.
+        let sent = unsafe {
+            WinHttpSendRequest(
+                request.0,
+                headers_ptr,
+                headers_len,
+                body_ptr,
+                body_len,
+                body_len,
+                0,
+            )
+        };
         if sent == 0 {
             return Err("发送 HTTP 请求失败".to_owned());
         }
@@ -192,6 +247,7 @@ mod platform {
         _method: &str,
         _url: &str,
         _body: &[u8],
+        _content_type: Option<&str>,
         _timeout_ms: u32,
         _max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String> {
@@ -200,3 +256,38 @@ mod platform {
 }
 
 pub use platform::send_http_request;
+
+#[cfg(test)]
+mod tests {
+    use super::build_content_type_header;
+
+    #[test]
+    fn content_type_header_is_formatted_and_rejects_unsafe_values() {
+        let header = build_content_type_header("application/x-www-form-urlencoded").unwrap();
+        assert_eq!(
+            String::from_utf16(&header).unwrap(),
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+        );
+        let header = build_content_type_header("application/json").unwrap();
+        assert_eq!(
+            String::from_utf16(&header).unwrap(),
+            "Content-Type: application/json\r\n"
+        );
+
+        for rejected in [
+            String::new(),
+            "a".repeat(65),
+            "application/json\r\nX-Injected: 1".into(),
+            "application/json\r\n".into(),
+            "application/json\n".into(),
+            "application/json\r".into(),
+            "application/json\0".into(),
+            "application/json\t".into(),
+        ] {
+            assert!(
+                build_content_type_header(&rejected).is_err(),
+                "{rejected:?} must be rejected"
+            );
+        }
+    }
+}

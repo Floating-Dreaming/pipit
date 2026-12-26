@@ -37,10 +37,11 @@ impl HttpTransport for WinHttpTransport {
         method: &str,
         url: &str,
         body: &[u8],
+        content_type: Option<&str>,
         timeout_ms: u32,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String> {
-        send_http_request(method, url, body, timeout_ms, max_bytes)
+        send_http_request(method, url, body, content_type, timeout_ms, max_bytes)
     }
 }
 

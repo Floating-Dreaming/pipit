@@ -396,12 +396,17 @@ pub mod host {
         parse_unit(call_raw(&req))
     }
 
-    pub fn http_request(method: &str, url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        let mut req = vec![5];
-        push_str(&mut req, method);
-        push_str(&mut req, url);
-        push_bytes(&mut req, body);
-        let data = call_raw(&req).ok_or_else(|| "host call unavailable".to_owned())?;
+    /// Maximum accepted `Content-Type` header value length in bytes.
+    pub const MAX_HTTP_CONTENT_TYPE_BYTES: usize = 64;
+    /// The only two controlled `Content-Type` values the host accepts.
+    pub const HTTP_CONTENT_TYPE_FORM: &str = "application/x-www-form-urlencoded";
+    pub const HTTP_CONTENT_TYPE_JSON: &str = "application/json";
+
+    fn parse_http_response(
+        resp: Option<Vec<u8>>,
+        error_fallback: &str,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let data = resp.ok_or_else(|| "host call unavailable".to_owned())?;
         let mut r = Reader::new(&data);
         match r.u8().ok_or_else(|| "truncated response".to_owned())? {
             2 => {
@@ -409,9 +414,73 @@ pub mod host {
                 let resp_body = r.bytes().ok_or_else(|| "missing body".to_owned())?;
                 Ok((status, resp_body))
             }
-            4 | 5 => Err(r.str().unwrap_or_else(|| "http error".to_owned())),
+            4 | 5 => Err(r.str().unwrap_or_else(|| error_fallback.to_owned())),
             _ => Err("unexpected host response".to_owned()),
         }
+    }
+
+    pub fn http_request(method: &str, url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let mut req = vec![5];
+        push_str(&mut req, method);
+        push_str(&mut req, url);
+        push_bytes(&mut req, body);
+        parse_http_response(call_raw(&req), "http error")
+    }
+
+    fn validate_http_method(method: &str) -> Result<(), String> {
+        if method.is_empty() || method.len() > 16 || method.chars().any(char::is_control) {
+            return Err("invalid HTTP method".to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate_content_type(content_type: &str) -> Result<(), String> {
+        if content_type.is_empty() {
+            return Err("Content-Type must not be empty".to_owned());
+        }
+        if content_type.len() > MAX_HTTP_CONTENT_TYPE_BYTES {
+            return Err(format!(
+                "Content-Type exceeds {MAX_HTTP_CONTENT_TYPE_BYTES} bytes"
+            ));
+        }
+        if content_type.chars().any(char::is_control) {
+            return Err("Content-Type must not contain control characters or CR/LF".to_owned());
+        }
+        if content_type != HTTP_CONTENT_TYPE_FORM && content_type != HTTP_CONTENT_TYPE_JSON {
+            return Err(format!(
+                "unsupported Content-Type: only {HTTP_CONTENT_TYPE_FORM} and {HTTP_CONTENT_TYPE_JSON} are allowed"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_http_request_with_content_type(
+        method: &str,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Vec<u8> {
+        let mut req = vec![18];
+        push_str(&mut req, method);
+        push_str(&mut req, url);
+        push_bytes(&mut req, body);
+        push_str(&mut req, content_type);
+        req
+    }
+
+    /// Sends an HTTP request with a controlled `Content-Type` header. The
+    /// content type must be exactly [`HTTP_CONTENT_TYPE_FORM`] or
+    /// [`HTTP_CONTENT_TYPE_JSON`]; invalid values fail before any host call.
+    pub fn http_request_with_content_type(
+        method: &str,
+        url: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<(u16, Vec<u8>), String> {
+        validate_http_method(method)?;
+        validate_content_type(content_type)?;
+        let req = encode_http_request_with_content_type(method, url, body, content_type);
+        parse_http_response(call_raw(&req), "http error")
     }
 
     pub fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
@@ -420,6 +489,11 @@ pub mod host {
 
     pub fn http_post(url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
         http_request("POST", url, body)
+    }
+
+    /// Sends a POST with `Content-Type: application/x-www-form-urlencoded`.
+    pub fn http_post_form(url: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
+        http_request_with_content_type("POST", url, body.as_bytes(), HTTP_CONTENT_TYPE_FORM)
     }
 
     pub fn notify(title: &str, body: &str) -> Result<(), String> {
@@ -915,6 +989,65 @@ mod tests {
         payload.extend_from_slice(&0u16.to_le_bytes());
         payload.push(0);
         assert_eq!(wire::encode_query_items(&[item]), payload);
+    }
+
+    /// Shared fixed tag 18 guest request fixture. The same byte sequence is
+    /// asserted in the `plugin-host` decoder tests.
+    const HTTP_FORM_REQUEST_FIXTURE: &[u8] = &[
+        0x12, 0x04, 0x00, 0x00, 0x00, 0x50, 0x4f, 0x53, 0x54, 0x1e, 0x00, 0x00, 0x00, 0x68, 0x74,
+        0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x6f, 0x70, 0x65, 0x6e, 0x61, 0x70, 0x69, 0x2e, 0x79,
+        0x6f, 0x75, 0x64, 0x61, 0x6f, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x70, 0x69, 0x04, 0x00,
+        0x00, 0x00, 0x71, 0x3d, 0x68, 0x69, 0x21, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69,
+        0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x78, 0x2d, 0x77, 0x77, 0x77, 0x2d, 0x66, 0x6f,
+        0x72, 0x6d, 0x2d, 0x75, 0x72, 0x6c, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x65, 0x64,
+    ];
+
+    #[test]
+    fn http_request_with_content_type_encodes_tag_18_layout() {
+        let encoded = host::encode_http_request_with_content_type(
+            "POST",
+            "https://openapi.youdao.com/api",
+            b"q=hi",
+            host::HTTP_CONTENT_TYPE_FORM,
+        );
+        assert_eq!(encoded, HTTP_FORM_REQUEST_FIXTURE);
+    }
+
+    #[test]
+    fn http_request_with_content_type_rejects_invalid_input_before_host_call() {
+        let bad_content_types = vec![
+            String::new(),
+            "text/plain".into(),
+            "APPLICATION/JSON".into(),
+            "application/json\r\nX-Injected: 1".into(),
+            "application/json\r\n".into(),
+            "application/json\n".into(),
+            "application/json\r".into(),
+            "application/json\0".into(),
+            "application/json ".into(),
+            "application/x-www-form-urlencoded; charset=utf-8".into(),
+            "a".repeat(host::MAX_HTTP_CONTENT_TYPE_BYTES + 1),
+        ];
+        for content_type in &bad_content_types {
+            let error = host::http_request_with_content_type(
+                "POST",
+                "https://openapi.youdao.com/api",
+                b"q=1",
+                content_type,
+            )
+            .expect_err("invalid content type must be rejected");
+            assert!(!error.is_empty());
+        }
+        for method in [String::new(), "POST\n".into(), "P".repeat(17)] {
+            let error = host::http_request_with_content_type(
+                &method,
+                "https://openapi.youdao.com/api",
+                b"q=1",
+                host::HTTP_CONTENT_TYPE_FORM,
+            )
+            .expect_err("invalid method must be rejected");
+            assert!(!error.is_empty());
+        }
     }
 
     #[test]
