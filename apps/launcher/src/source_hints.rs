@@ -76,9 +76,6 @@ pub fn generate_source_hints(
 
     let mut best_by_plugin: HashMap<&str, &SuggestScopeCandidate> = HashMap::new();
     for candidate in candidates {
-        if candidate.scope_id == resolved_scope_id {
-            continue;
-        }
         match best_by_plugin.get(candidate.plugin_id.as_str()) {
             Some(current) if !candidate_beats(candidate, current) => {}
             _ => {
@@ -96,6 +93,8 @@ pub fn generate_source_hints(
             .then_with(|| left.scope_id.cmp(&right.scope_id))
     });
 
+    // Defensive: registry scope ids are unique, but keep target dedupe if a
+    // caller supplies overlapping candidates.
     let mut seen_targets = HashSet::new();
     let mut hints = Vec::new();
     for candidate in selected {
@@ -246,6 +245,21 @@ mod tests {
                 .count(),
             1
         );
+
+        let overlapping = vec![
+            candidate("com.example.a", "one", "A", 90, None),
+            SuggestScopeCandidate {
+                plugin_id: "com.example.b".to_owned(),
+                plugin_name: "com.example.b".to_owned(),
+                scope_id: "com.example.a:one".to_owned(),
+                scope_label: "Dup".to_owned(),
+                suggest_label: None,
+                priority: 80,
+            },
+        ];
+        let hints = generate_source_hints(true, "all", false, false, "hi", &overlapping);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].target_scope_id, "com.example.a:one");
     }
 
     #[test]

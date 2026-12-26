@@ -1538,15 +1538,6 @@ export component PipitSettings inherits Rectangle {
                             checked: root.hide-empty-tabs;
                             toggled(value) => { root.toggle-hide-empty-tabs(value); }
                         }
-
-                        SettingToggleRow {
-                            title: "「在其他来源」提示";
-                            subtitle: "输入文字时在结果下方显示插件来源入口（如翻译）；关闭后不显示";
-                            icon-kind: "plugin";
-                            icon-accent: 4;
-                            checked: root.source-hints;
-                            toggled(value) => { root.toggle-source-hints(value); }
-                        }
                         }
 
                         Rectangle { height: 4px; background: transparent; }
@@ -2329,6 +2320,15 @@ export component PipitSettings inherits Rectangle {
                         if root.search-section == 0 : VerticalLayout {
                             spacing: 10px;
                             alignment: start;
+
+                        SettingToggleRow {
+                            title: "「在其他来源」提示";
+                            subtitle: "输入文字时在结果下方显示插件来源入口（如翻译）；关闭后不显示";
+                            icon-kind: "plugin";
+                            icon-accent: 4;
+                            checked: root.source-hints;
+                            toggled(value) => { root.toggle-source-hints(value); }
+                        }
 
                         Text { text: "分类范围"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
 

@@ -4170,11 +4170,27 @@ mod tests {
     }
 
     #[test]
-    fn settings_slint_exposes_source_hints_toggle() {
+    fn settings_slint_exposes_source_hints_toggle_on_search_page() {
         let settings = include_str!("../ui/settings.slint");
         assert!(settings.contains("source-hints"));
         assert!(settings.contains("toggle-source-hints"));
         assert!(settings.contains("「在其他来源」提示"));
+        let search_tab = settings
+            .find("if root.active-tab == 2")
+            .expect("search tab block");
+        let search_section = settings
+            .find("if root.search-section == 0")
+            .expect("search section 0 block");
+        let toggle = settings
+            .find("\"「在其他来源」提示\"")
+            .expect("source hints toggle title");
+        let next_section = settings
+            .find("if root.search-section == 1")
+            .expect("search section 1 block");
+        assert!(
+            search_tab < search_section && search_section < toggle && toggle < next_section,
+            "source hints toggle must stay inside the search page section 0 block"
+        );
         let launcher = include_str!("../ui/launcher.slint");
         assert!(launcher.contains("settings-source-hints"));
         assert!(launcher.contains("settings-toggle-source-hints"));

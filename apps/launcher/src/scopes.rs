@@ -1573,4 +1573,96 @@ label = Find
         assert!(!reg.contains("com.example.translate:translate"));
         assert!(reg.suggest_candidates().is_empty());
     }
+
+    #[test]
+    fn v5_parent_and_child_suggest_scopes_all_enter_candidates() {
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.example.multi
+name = 多入口
+version = 1.0.0
+runtime = native
+[scope.parent]
+label = 父入口
+surfaces = suggest
+suggest_label = 父 “{query}”
+suggest_priority = 70
+[scope.child_a]
+label = 子入口 A
+parent = parent
+surfaces = suggest
+suggest_priority = 90
+[scope.child_b]
+label = 子入口 B
+parent = parent
+surfaces = suggest
+suggest_label = 子B {query}
+",
+        )
+        .unwrap();
+        let reg = ScopeRegistry::build(
+            &[InstalledPlugin {
+                package: pkg,
+                enabled: true,
+                bundled: false,
+                bundled_policy: None,
+            }],
+            &AppSettings::default(),
+        );
+        let mut candidates = reg.suggest_candidates();
+        candidates.sort_by(|left, right| left.scope_id.cmp(&right.scope_id));
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.plugin_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "com.example.multi",
+                "com.example.multi",
+                "com.example.multi"
+            ]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.plugin_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["多入口", "多入口", "多入口"]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.scope_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "com.example.multi:child_a",
+                "com.example.multi:child_b",
+                "com.example.multi:parent",
+            ]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.scope_label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["子入口 A", "子入口 B", "父入口"]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.priority)
+                .collect::<Vec<_>>(),
+            vec![90, 50, 70]
+        );
+        assert_eq!(candidates[0].suggest_label, None);
+        assert_eq!(candidates[1].suggest_label.as_deref(), Some("子B {query}"));
+        assert_eq!(candidates[2].suggest_label.as_deref(), Some("父 “{query}”"));
+        let child = reg
+            .get("com.example.multi:child_a")
+            .expect("child scope registered");
+        assert_eq!(child.parent_id.as_deref(), Some("com.example.multi:parent"));
+    }
 }
