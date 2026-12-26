@@ -1,5 +1,37 @@
 # 项目状态
 
+## v0.9.0 正式发布收口（2026-12-26）
+
+### 发布与工作流
+
+- 最终 tag `v0.9.0`（annotated tag object `f923ec37c162fccf900f114ab350e59a43e02107`）指向 commit `2573853a182258632f4aa8b00664e63caf95649a`；`main` 与 `origin/main` 已推送至 `2573853`（发布收口文档 commit 随后位于 `v0.9.0` tag 之后，不改变已发布 tag、Release 或资产）。
+- `Release package` run `51954629764`（https://github.com/Floating-Dreaming/pipit/actions/runs/51954629764）：attempt 1 一次成功，`windows-x64` 成功（13:30:18–13:47:52Z，约 17m34s）、`macos-arm64` 成功（13:30:19–13:42:46Z，约 12m27s）、`publish-release` 成功（13:47:58–13:48:20Z）；最终 `status=completed`、`conclusion=success`、`event=push`、`head_sha=2573853`，无需重跑。
+- GitHub Release：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.9.0（id `RE_kwDOWZxltc4dte00`），`name` 为 `Pipit v0.9.0`，`publishedAt` 为 `2026-12-26T13:48:18Z`；正式版本、非草稿、非 prerelease，11 个资产齐全，发布正文无 `{{...}}` 占位符（`{{TAG}}` 已替换为 `v0.9.0`，9 个 SHA-256 占位符已替换为实际哈希）。
+
+### 正式发布资产（GitHub API 清单与下载复核 SHA-256）
+
+- Windows x64：
+  - `Pipit-v0.9.0-windows-x64.zip`：12,841,170 bytes，SHA-256 `e217a37f1ca3d66760c0af6e440609ff8443b9afc054a99fe440e5af56fa7be2`
+  - `pipit.exe`：17,826,816 bytes，SHA-256 `94027929992ccb6a237e1cacd4ce00390f62f0311adb02946ea2eefc17169197`
+  - `pipit-plugin-host.exe`：1,489,408 bytes，SHA-256 `90500b277ea6252f74feffa202403b547d331400384fadb6b0bc77179553f85e`
+  - `com.pipit.agent-sessions.pipitpkg`：2,517,044 bytes，SHA-256 `b82229d75fb73096100f5dabcbd560c992094af6045898699c99582f3474d949`
+  - `com.pipit.developer-tools.pipitpkg`：449,628 bytes，SHA-256 `da485a7703be3503f1a878bc66cc8530c88bbec0fb8e942d9ecc0a8eec870507`
+  - `com.pipit.ide-projects.pipitpkg`：2,702,714 bytes，SHA-256 `a4db04ec43737207a336484fb0bd5add2274eae8e964e21bb6e29f62eb8ce93a`
+  - `com.pipit.system-tools.pipitpkg`：484,548 bytes，SHA-256 `79073f2cb33cad23841a3c6f4c98914ef98c5a6aa4aa93dbf08a8f068ea92e9e`
+  - `com.pipit.translate.pipitpkg`：419,124 bytes，SHA-256 `c4bffed900fd94eb096b7c511e46ff50eb49af4f4df489946c83aada004ae25c`
+  - `SHA256SUMS.txt`：759 bytes，SHA-256 `79e36516f037ce2ea08b21f4d5ed48780b240fc143132cc7be0ab9f6f1423c25`
+- macOS Apple Silicon（实验性，ad hoc 临时签名、未公证）：
+  - `Pipit-v0.9.0-macOS-arm64.zip`：16,586,682 bytes，SHA-256 `1028ff6131de2054acae88ceef8319fe65dfd4c510a2cc89c5ecc3ddd0b86d54`
+  - `SHA256SUMS-macOS-arm64.txt`：95 bytes，SHA-256 `c937a5e2565176a9bdb9096e7c6f789cdb229fef57509a77e740788f61359497`
+
+### 下载复核与验收边界
+
+- 11 个资产已下载并逐个计算 SHA-256：与 GitHub API `digest`、`SHA256SUMS.txt`（8 行，含 `CRLF` 行尾，Git Bash 下 `sha256sum -c` 需先 `tr -d '\r'`；PowerShell `Get-FileHash` 按文档直接可用）/`SHA256SUMS-macOS-arm64.txt`（1 行）及发布正文哈希表全部一致；发布正文已替换为实际哈希且无 `{{` 残留。
+- 正式 `pipit.exe --version` 输出 `pipit 0.9.0 (Slint 1.19.1)`；Windows ZIP 含 27 个文件：`pipit.exe`、`pipit-plugin-host.exe`、5 个 `plugin-packages/*.pipitpkg`、README、第三方声明、LICENSES 与插件文档；macOS ZIP 外层目录 `Pipit-v0.9.0-macOS-arm64/` 下 `Pipit.app` 的 `Info.plist` 版本 `0.9.0`，`Contents/Resources/plugin-packages/` 与顶层 `plugin-packages/` 均为 4 个包且不含翻译。
+- clean runner 的完整门禁/打包验证均在该 run 各 job 内成功执行（Windows job 含格式/Clippy、测试、release 构建、五包隔离验证、首启与卸载恢复验证；macOS job 含测试与 `tools/build-macos.sh` 四包布局验证）；未下载 Actions 日志提取 clean runner 的具体测试计数，本机发布准备计数为 796 passed / 0 failed。
+- 未验证边界：真实有道智云 API（真实 AppKey/AppSecret、错误码/限流）、真实 Windows GUI 人工验收（本版未改布局；设置 schema、插件运行时行为与 `Frecency` 写盘防抖需真机验收）、真实 Mac 运行时 GUI/IDE；macOS 不随附翻译插件、macOS 原生 HTTP 未实现；Windows 未代码签名、macOS ad hoc/未公证；未运行性能基准（未改动热路径搜索算法）。已知非阻塞备注：`Frecency` 5 秒防抖在进程被强杀/崩溃时最多丢失 5 秒记录（正常退出由 `Drop` 刷新）；设置文件 `schema_version` 高于当前版本时回退默认值而不猜测语义。
+- 本次收口 commit 仅更新 `docs/status.md`，位于 `v0.9.0` tag 之后，不改变已发布 tag、Release 或资产。
+
 ## v0.9.0 发布准备（2026-12-26，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.8.0 → 0.9.0`；`Cargo.lock` 仅同步 15 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-devtools-core`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-system-settings`、`pipit-ui`）的版本行 `0.8.0 → 0.9.0`，无第三方依赖版本或校验和变化；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.1.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.1.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.8.0 → Pipit v0.9.0`。
@@ -7,7 +39,7 @@
 - 文档：新增 `docs/release-notes/v0.9.0.md`（`**Pipit {{TAG}}**` 开头、2026-12-26，包含 `Release package` 所需且仅有的 10 个校验占位符，文件校验表 9 个资产行：Windows ZIP、`pipit.exe`、`pipit-plugin-host.exe`、5 个 `.pipitpkg` 与 macOS ZIP，`SHA256SUMS.txt` 不含占位符）；已发布的 `v0.8.0.md` 及更早说明未改动。`README.md` 当前版本、下载资产、升级顺序与 WASM 插件行为说明、常用度写盘与 kernel 边界说明更新到 v0.9.0。
 - 本机门禁（发布准备工作区，Windows）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（**796 passed / 0 failed**，21 个测试二进制与 13 个 doc-test 套件）、`cargo build --release --locked -p pipit -p pipit-plugin-host`、`target/release/pipit.exe --version`（`pipit 0.9.0 (Slint 1.19.1)`）、`scripts/validate-first-party-plugins.ps1`（`VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`）与 `git diff --check` 均通过；`git diff Cargo.lock` 核对仅 15 个 workspace 包版本行变化。
 - 未验证边界：未运行 macOS 构建/测试（无 macOS 环境）；未运行性能基准（本轮未改动热路径搜索算法）；真实 Windows GUI 人工验收与真实有道智云 API 人工验收沿用 v0.8.0 边界未执行；双平台 clean runner 的完整门禁、打包与最终资产哈希以 tag 上 `Release package` 工作流结果为准。
-- 当前阶段：改动提交在本地 `main`，随后 push `main`、创建并推送 `v0.9.0` tag 以触发 `Release package`；发布结果与正式资产清单见后续收口记录。
+- 当前阶段：改动提交在本地 `main`，随后 push `main`、创建并推送 `v0.9.0` tag 以触发 `Release package`；发布结果与正式资产清单见后续收口记录。（已由上方「v0.9.0 正式发布收口」取代：已合入 `main`、push、创建并推送 `v0.9.0` tag，`Release package` 成功并发布 Release。）
 
 ## v0.8.0 正式发布收口（2026-12-26）
 
