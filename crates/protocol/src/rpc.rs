@@ -19,15 +19,16 @@ use crate::detail::{
 };
 use crate::plugin::{MAX_FILESYSTEM_READ_ROOTS, PluginPermissions};
 
-/// Default RPC protocol version encoded by [`WorkerRequest::encode`] and
-/// [`WorkerResponse::encode`]. Retained for compatibility; new callers that
-/// need dynamic detail or dynamic secondary actions can use `encode_for(4)`.
+/// Legacy default RPC protocol version (v3). Encoding always requires an
+/// explicit version through `encode_for`; there is no silent v3 default.
 pub const RPC_PROTOCOL_VERSION: u16 = 3;
 pub const RPC_PROTOCOL_VERSION_V3: u16 = 3;
 pub const RPC_PROTOCOL_VERSION_V4: u16 = 4;
 pub const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 pub const MAX_INIT_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_LIST_ITEMS: usize = 256;
+/// Maximum number of items in a `QueryResult` on encode and decode (v3 and
+/// v4). Larger results are rejected rather than truncated.
+pub const MAX_LIST_ITEMS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicPluginItem {
@@ -571,11 +572,6 @@ impl<'a> Decoder<'a> {
 }
 
 impl WorkerRequest {
-    /// Encodes this request as an RPC v3 frame (the legacy default).
-    pub fn encode(&self) -> Vec<u8> {
-        self.encode_with_version(RPC_PROTOCOL_VERSION_V3)
-    }
-
     /// Encodes this request with the given protocol version header. Requests
     /// share the same layout in v3 and v4; other versions are rejected.
     pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, String> {
@@ -833,19 +829,12 @@ impl WorkerRequest {
 }
 
 impl WorkerResponse {
-    /// Encodes this response as an RPC v3 frame. v3 `QueryResult` items carry
-    /// only the seven legacy fields; dynamic secondary actions and detail are
-    /// not representable in v3 and are omitted from the wire format.
-    pub fn encode(&self) -> Vec<u8> {
-        self.encode_with_version(RPC_PROTOCOL_VERSION_V3)
-            .expect("v3 encoding is infallible")
-    }
-
     /// Encodes this response with the given protocol version header. Version 4
     /// adds `secondary_actions` and `detail` to every `QueryResult` item and
-    /// validates all v4 bounds instead of truncating. The encoded frame must fit
-    /// `MAX_RPC_FRAME_BYTES`; oversized responses are rejected rather than
-    /// truncated.
+    /// validates all v4 bounds instead of truncating; v3 omits dynamic fields
+    /// because they are not representable in its legacy layout. The encoded
+    /// frame must fit `MAX_RPC_FRAME_BYTES`; oversized responses are rejected
+    /// rather than truncated.
     pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, String> {
         let encoded = match version {
             RPC_PROTOCOL_VERSION_V3 | RPC_PROTOCOL_VERSION_V4 => {
@@ -901,9 +890,14 @@ impl WorkerResponse {
                         }
                     }
                 } else {
-                    let count = items.len().min(MAX_LIST_ITEMS);
-                    e.u16(count as u16);
-                    for item in &items[..count] {
+                    if items.len() > MAX_LIST_ITEMS {
+                        return Err(format!(
+                            "QueryResult items {} exceeds {MAX_LIST_ITEMS}",
+                            items.len()
+                        ));
+                    }
+                    e.u16(items.len() as u16);
+                    for item in items {
                         encode_item_base(&mut e, item);
                     }
                 }
@@ -1504,7 +1498,9 @@ mod tests {
             },
         ];
         for req in reqs {
-            let encoded = req.encode();
+            let encoded = req
+                .encode_for(RPC_PROTOCOL_VERSION_V4)
+                .expect("encode request");
             let decoded = WorkerRequest::decode(&encoded).expect("decode request");
             assert_eq!(decoded, req);
         }
@@ -1617,7 +1613,9 @@ mod tests {
             },
         ];
         for resp in resps {
-            let encoded = resp.encode();
+            let encoded = resp
+                .encode_for(RPC_PROTOCOL_VERSION_V4)
+                .expect("encode response");
             let decoded = WorkerResponse::decode(&encoded).expect("decode response");
             assert_eq!(decoded, resp);
         }
@@ -1711,7 +1709,10 @@ mod tests {
         assert!(WorkerRequest::decode(&bad_ver).is_err());
 
         let mut buf = Vec::new();
-        write_frame(&mut buf, &WorkerResponse::Ready.encode()).expect("write");
+        let ready = WorkerResponse::Ready
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            .expect("encode ready");
+        write_frame(&mut buf, &ready).expect("write");
         let frame = read_frame(&mut buf.as_slice(), MAX_RPC_FRAME_BYTES)
             .expect("read")
             .expect("some frame");
@@ -1741,7 +1742,8 @@ mod tests {
             permissions: permissions.clone(),
             settings: Vec::new(),
         }
-        .encode();
+        .encode_for(RPC_PROTOCOL_VERSION_V4)
+        .expect("encode permissions");
         let decoded = WorkerRequest::decode(&encoded).expect("decode permissions");
         assert_eq!(
             decoded,
@@ -1765,7 +1767,8 @@ mod tests {
                 permissions: expected.clone(),
                 settings: Vec::new(),
             }
-            .encode();
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            .expect("encode bounded permissions");
             let decoded = WorkerRequest::decode(&encoded).expect("decode bounded permissions");
             assert_eq!(
                 decoded,
@@ -1781,7 +1784,8 @@ mod tests {
             permissions: permissions_with_roots(25),
             settings: Vec::new(),
         }
-        .encode();
+        .encode_for(RPC_PROTOCOL_VERSION_V4)
+        .expect("encode unbounded permissions");
         assert!(
             WorkerRequest::decode(&encoded)
                 .unwrap_err()
@@ -1854,6 +1858,86 @@ mod tests {
         }
     }
 
+    /// Shared golden ABI v4 / RPC v4 `QueryResult` item-section fixture.
+    const V4_QUERY_ITEMS_FIXTURE: &[u8] = include_bytes!("../test-data/v4_query_items.bin");
+
+    fn fixture_item() -> DynamicPluginItem {
+        DynamicPluginItem {
+            id: "i1".into(),
+            title: "T".into(),
+            subtitle: "S".into(),
+            icon_kind: "code".into(),
+            action_kind: "copy_text".into(),
+            action_value: "v".into(),
+            action_argument: String::new(),
+            secondary_actions: vec![DynamicActionSpec {
+                label: "A".into(),
+                action_kind: "notify".into(),
+                action_value: "n".into(),
+                action_argument: String::new(),
+            }],
+            detail: Some(DynamicDetail {
+                title: "D".into(),
+                subtitle: String::new(),
+                blocks: vec![
+                    DetailBlock::Heading { text: "H".into() },
+                    DetailBlock::Paragraph { text: "P".into() },
+                    DetailBlock::KeyValue {
+                        key: "k".into(),
+                        value: "v".into(),
+                        copyable: true,
+                    },
+                    DetailBlock::List {
+                        title: Some("L".into()),
+                        items: vec!["a".into(), "b".into()],
+                    },
+                    DetailBlock::Copyable {
+                        label: "C".into(),
+                        text: "T".into(),
+                    },
+                    DetailBlock::Notice {
+                        tone: NoticeTone::Warning,
+                        text: "W".into(),
+                    },
+                ],
+                actions: vec![DynamicDetailAction {
+                    spec: DynamicActionSpec {
+                        label: "Go".into(),
+                        action_kind: "copy_text".into(),
+                        action_value: "x".into(),
+                        action_argument: String::new(),
+                    },
+                    primary: true,
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn v4_query_result_matches_the_shared_golden_fixture() {
+        let items = vec![fixture_item()];
+        let response = WorkerResponse::QueryResult {
+            generation: 7,
+            items: items.clone(),
+        };
+        let encoded = response
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            .expect("encode fixture");
+        assert_eq!(&encoded[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+        assert_eq!(encoded[2], 2);
+        assert_eq!(&encoded[3..11], &7u64.to_le_bytes());
+        assert_eq!(&encoded[11..], V4_QUERY_ITEMS_FIXTURE);
+
+        let decoded = WorkerResponse::decode(&encoded).expect("decode fixture");
+        assert_eq!(
+            decoded,
+            WorkerResponse::QueryResult {
+                generation: 7,
+                items,
+            }
+        );
+    }
+
     fn raw_v4_query_result(items: &[DynamicPluginItem]) -> Vec<u8> {
         let mut e = Encoder::new(RPC_PROTOCOL_VERSION_V4);
         e.u8(2);
@@ -1898,9 +1982,10 @@ mod tests {
             items: vec![item],
         };
 
-        let encoded = response.encode();
+        let encoded = response
+            .encode_for(RPC_PROTOCOL_VERSION_V3)
+            .expect("v3 encode_for");
         assert_eq!(&encoded[..2], &RPC_PROTOCOL_VERSION_V3.to_le_bytes());
-        assert_eq!(encoded, response.encode_for(3).expect("v3 encode_for"));
         let decoded = WorkerResponse::decode(&encoded).expect("decode v3");
         let WorkerResponse::QueryResult { items, .. } = decoded else {
             panic!("expected QueryResult");
@@ -1918,9 +2003,13 @@ mod tests {
             },
             WorkerRequest::Shutdown,
         ] {
-            let v3 = request.encode();
+            let v3 = request
+                .encode_for(RPC_PROTOCOL_VERSION_V3)
+                .expect("request v3");
             assert_eq!(&v3[..2], &RPC_PROTOCOL_VERSION_V3.to_le_bytes());
-            let v4 = request.encode_for(4).expect("request v4");
+            let v4 = request
+                .encode_for(RPC_PROTOCOL_VERSION_V4)
+                .expect("request v4");
             assert_eq!(&v4[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
             assert_eq!(WorkerRequest::decode(&v4).unwrap(), request);
             assert!(request.encode_for(2).is_err());
@@ -2272,7 +2361,26 @@ mod tests {
         );
         assert!(err.contains(&MAX_RPC_FRAME_BYTES.to_string()), "{err}");
 
-        // `encode()` (the legacy v3 entry point) keeps its previous behavior.
-        assert!(!oversized.encode().is_empty());
+        // Every explicit version enforces the frame limit; there is no silent
+        // default encoder that can emit an oversized frame.
+        assert!(
+            oversized
+                .encode_for(RPC_PROTOCOL_VERSION_V3)
+                .expect_err("oversized v3 frame must be rejected")
+                .contains("512 KiB")
+        );
+    }
+
+    #[test]
+    fn v3_encode_rejects_results_above_the_item_limit_instead_of_truncating() {
+        let items = vec![base_item(); MAX_LIST_ITEMS + 1];
+        let response = WorkerResponse::QueryResult {
+            generation: 1,
+            items,
+        };
+        let err = response
+            .encode_for(RPC_PROTOCOL_VERSION_V3)
+            .expect_err("v3 encode must reject oversized item lists");
+        assert!(err.contains("exceeds 256"), "{err}");
     }
 }

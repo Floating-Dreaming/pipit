@@ -16,6 +16,7 @@ wasmi.workspace = true
 
 [dev-dependencies]
 pipit-capability-broker = { path = "../../crates/capability-broker" }
+pipit-plugin-sdk = { path = "../../sdk/rust" }
 pipit-plugin-supervisor = { path = "../../crates/plugin-supervisor" }
 
 [lints]

@@ -9,6 +9,17 @@ pub mod detail;
 
 pub use detail::*;
 
+/// Maximum RPC frame size in bytes accepted by the host and the native worker.
+/// The SDK has no host crate dependencies, so this value is duplicated from
+/// `pipit_protocol::rpc::MAX_RPC_FRAME_BYTES`; the `plugin-host` tests assert
+/// that both constants stay equal.
+pub const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
+
+/// Maximum number of items in one query result, matching the host RPC limit.
+/// The host rejects larger guest results with a decode error instead of
+/// truncating them.
+pub const MAX_QUERY_ITEMS: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
     pub scope_id: String,
@@ -335,7 +346,9 @@ pub mod host {
 
     #[cfg(target_arch = "wasm32")]
     fn call_raw(req: &[u8]) -> Option<Vec<u8>> {
+        crate::__begin_host_call();
         let packed = unsafe { host_call(req.as_ptr() as i32, req.len() as i32) };
+        crate::__end_host_call();
         if packed == 0 {
             return None;
         }
@@ -781,20 +794,206 @@ pub mod host {
     }
 }
 
+/// Upper bound for one guest-side call buffer (the main input/output buffer
+/// or the per-host-call scratch buffer). Exceeding it fails the allocation
+/// with `-1` instead of growing without bound.
+const MAX_CALL_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+::std::thread_local! {
+    /// Reused guest buffer for host-to-guest inputs and guest-to-host outputs.
+    /// Reset at the start of every `pipit_query`/`pipit_execute` call so memory
+    /// is reused across calls instead of leaking.
+    static CALL_BUFFER: ::std::cell::RefCell<::std::vec::Vec<u8>> =
+        const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+::std::thread_local! {
+    /// True while a plugin is waiting inside `pipit.host_call`, during which
+    /// the host allocates the capability result through `pipit_alloc`.
+    static HOST_CALL_ACTIVE: ::core::cell::Cell<bool> =
+        const { ::core::cell::Cell::new(false) };
+    /// Reused scratch buffer for host-call results; cleared before each call so
+    /// large results do not accumulate within one invocation.
+    static HOST_CALL_BUFFER: ::std::cell::RefCell<::std::vec::Vec<u8>> =
+        const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+}
+
+fn buffer_append(
+    buffer: &'static ::std::thread::LocalKey<::std::cell::RefCell<::std::vec::Vec<u8>>>,
+    len: usize,
+) -> Option<usize> {
+    if len == 0 || len > MAX_CALL_BUFFER_BYTES {
+        return None;
+    }
+    buffer.with(|cell| {
+        let mut buf = cell.try_borrow_mut().ok()?;
+        let start = buf.len();
+        let end = start.checked_add(len)?;
+        if end > MAX_CALL_BUFFER_BYTES {
+            return None;
+        }
+        buf.try_reserve(len).ok()?;
+        buf.resize(end, 0);
+        Some(start)
+    })
+}
+
+fn buffer_pointer(
+    buffer: &'static ::std::thread::LocalKey<::std::cell::RefCell<::std::vec::Vec<u8>>>,
+    start: usize,
+) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        buffer.with(|cell| match cell.try_borrow() {
+            Ok(buf) if start <= buf.len() => buf.as_ptr().wrapping_add(start) as i32,
+            _ => -1,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Native unit tests address the thread-local buffer by offset because
+        // the host ABI pointer is 32-bit only on the WASM target.
+        let _ = buffer;
+        start as i32
+    }
+}
+
+fn pack_ptr_len(ptr: i32, len: usize) -> i64 {
+    ((((ptr as u32) as u64) << 32) | (len as u32) as u64) as i64
+}
+
 #[doc(hidden)]
-pub fn __leak_bytes(mut bytes: Vec<u8>) -> i64 {
+pub fn __reset_call_buffer() {
+    CALL_BUFFER.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+        }
+    });
+}
+
+#[doc(hidden)]
+pub fn __alloc_bytes(len: usize) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    if HOST_CALL_ACTIVE.with(|active| active.get()) {
+        return match buffer_append(&HOST_CALL_BUFFER, len) {
+            Some(start) => buffer_pointer(&HOST_CALL_BUFFER, start),
+            None => -1,
+        };
+    }
+    match buffer_append(&CALL_BUFFER, len) {
+        Some(start) => buffer_pointer(&CALL_BUFFER, start),
+        None => -1,
+    }
+}
+
+#[doc(hidden)]
+pub fn __store_output_bytes(bytes: &[u8]) -> i64 {
     if bytes.is_empty() {
         return 0;
     }
-    let ptr = bytes.as_mut_ptr() as u32;
-    let len = bytes.len() as u32;
-    core::mem::forget(bytes);
-    (((ptr as u64) << 32) | (len as u64)) as i64
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ptr = __alloc_bytes(bytes.len());
+        if ptr < 0 {
+            return -1;
+        }
+        // SAFETY: `ptr` is a fresh linear-memory allocation of `bytes.len()`
+        // bytes that is not aliased until the host reads the result.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        }
+        pack_ptr_len(ptr, bytes.len())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(start) = buffer_append(&CALL_BUFFER, bytes.len()) else {
+            return -1;
+        };
+        CALL_BUFFER.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return -1;
+            };
+            buf[start..start + bytes.len()].copy_from_slice(bytes);
+            pack_ptr_len(start as i32, bytes.len())
+        })
+    }
+}
+
+fn with_input_bytes<R>(ptr: i32, len: i32, f: impl FnOnce(&[u8]) -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    let valid = ptr > 0 && len > 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let valid = ptr >= 0 && len > 0;
+    if !valid {
+        return f(&[]);
+    }
+    let len = len as usize;
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the host wrote `len` bytes at the linear-memory address
+        // returned by `pipit_alloc` before invoking the export.
+        let slice = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        f(slice)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let start = ptr as usize;
+        CALL_BUFFER.with(|cell| match cell.try_borrow() {
+            Ok(buf) => match buf.get(start..start.saturating_add(len)) {
+                Some(slice) => f(slice),
+                None => f(&[]),
+            },
+            Err(_) => f(&[]),
+        })
+    }
+}
+
+#[doc(hidden)]
+pub fn __decode_query_input(ptr: i32, len: i32) -> Option<QueryRequest> {
+    with_input_bytes(ptr, len, wire::decode_query_request)
+}
+
+#[doc(hidden)]
+pub fn __decode_execute_input(ptr: i32, len: i32) -> Option<ActionRequest> {
+    with_input_bytes(ptr, len, wire::decode_action_request)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn __begin_host_call() {
+    HOST_CALL_BUFFER.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+        }
+    });
+    HOST_CALL_ACTIVE.with(|active| active.set(true));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn __end_host_call() {
+    HOST_CALL_ACTIVE.with(|active| active.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn test_call_buffer_capacity() -> usize {
+    CALL_BUFFER.with(|cell| cell.try_borrow().map(|buf| buf.capacity()).unwrap_or(0))
 }
 
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin_ty:ty) => {
+        #[doc(hidden)]
+        mod __pipit_plugin_state {
+            #[allow(unused_imports)]
+            use super::*;
+
+            ::std::thread_local! {
+                pub(super) static PLUGIN_INSTANCE:
+                    ::core::cell::RefCell<::core::option::Option<$plugin_ty>> =
+                    const { ::core::cell::RefCell::new(::core::option::Option::None) };
+            }
+        }
+
         #[unsafe(no_mangle)]
         pub extern "C" fn pipit_abi_version() -> i32 {
             4
@@ -805,42 +1004,41 @@ macro_rules! export_plugin {
             if len <= 0 {
                 return 0;
             }
-            let mut buf = Vec::<u8>::with_capacity(len as usize);
-            let ptr = buf.as_mut_ptr();
-            core::mem::forget(buf);
-            ptr as i32
+            $crate::__alloc_bytes(len as usize)
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn pipit_query(ptr: i32, len: i32) -> i64 {
-            let bytes = if ptr > 0 && len > 0 {
-                unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
-            } else {
-                &[]
-            };
-            let Some(req) = $crate::wire::decode_query_request(bytes) else {
+            let req = $crate::__decode_query_input(ptr, len);
+            $crate::__reset_call_buffer();
+            let Some(req) = req else {
                 return 0;
             };
-            let mut plugin: $plugin_ty = Default::default();
-            let items = $crate::PipitPlugin::query(&mut plugin, req);
-            let out = $crate::wire::encode_query_items(&items);
-            $crate::__leak_bytes(out)
+            let out = __pipit_plugin_state::PLUGIN_INSTANCE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let plugin =
+                    slot.get_or_insert_with(|| <$plugin_ty as ::core::default::Default>::default());
+                let items = $crate::PipitPlugin::query(plugin, req);
+                $crate::wire::encode_query_items(&items)
+            });
+            $crate::__store_output_bytes(&out)
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn pipit_execute(ptr: i32, len: i32) -> i64 {
-            let bytes = if ptr > 0 && len > 0 {
-                unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
-            } else {
-                &[]
-            };
-            let Some(req) = $crate::wire::decode_action_request(bytes) else {
+            let req = $crate::__decode_execute_input(ptr, len);
+            $crate::__reset_call_buffer();
+            let Some(req) = req else {
                 return 0;
             };
-            let mut plugin: $plugin_ty = Default::default();
-            let resp = $crate::PipitPlugin::execute(&mut plugin, req);
-            let out = $crate::wire::encode_action_response(&resp);
-            $crate::__leak_bytes(out)
+            let out = __pipit_plugin_state::PLUGIN_INSTANCE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let plugin =
+                    slot.get_or_insert_with(|| <$plugin_ty as ::core::default::Default>::default());
+                let resp = $crate::PipitPlugin::execute(plugin, req);
+                $crate::wire::encode_action_response(&resp)
+            });
+            $crate::__store_output_bytes(&out)
         }
     };
 }
@@ -850,22 +1048,11 @@ pub(crate) mod test_support {
     use super::*;
 
     /// Shared fixed fixture: the raw ABI v4 / RPC v4 `QueryResult` item section
-    /// (starting at the `u16` item count) for [`sample_v4_item`]. The same
-    /// byte sequence is asserted in the protocol/plugin-host tests.
-    pub(crate) const V4_SAMPLE_PAYLOAD: &[u8] = &[
-        0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x69, 0x31, 0x01, 0x00, 0x00, 0x00, 0x54, 0x01, 0x00,
-        0x00, 0x00, 0x53, 0x04, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x64, 0x65, 0x09, 0x00, 0x00, 0x00,
-        0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74, 0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x76, 0x00,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x06, 0x00, 0x00, 0x00, 0x6e,
-        0x6f, 0x74, 0x69, 0x66, 0x79, 0x01, 0x00, 0x00, 0x00, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x01,
-        0x01, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00,
-        0x00, 0x48, 0x02, 0x01, 0x00, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x00, 0x00, 0x6b, 0x01,
-        0x00, 0x00, 0x00, 0x76, 0x01, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x02, 0x00, 0x01,
-        0x00, 0x00, 0x00, 0x61, 0x01, 0x00, 0x00, 0x00, 0x62, 0x05, 0x01, 0x00, 0x00, 0x00, 0x43,
-        0x01, 0x00, 0x00, 0x00, 0x54, 0x06, 0x02, 0x01, 0x00, 0x00, 0x00, 0x57, 0x01, 0x00, 0x02,
-        0x00, 0x00, 0x00, 0x47, 0x6f, 0x09, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74,
-        0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x01,
-    ];
+    /// (starting at the `u16` item count) for [`sample_v4_item`]. The single
+    /// source of truth lives in the protocol crate and is asserted in the
+    /// protocol, SDK, and plugin-host tests.
+    pub(crate) const V4_SAMPLE_PAYLOAD: &[u8] =
+        include_bytes!("../../../crates/protocol/test-data/v4_query_items.bin");
 
     pub(crate) fn sample_v4_item() -> QueryItem {
         QueryItem {
@@ -992,15 +1179,10 @@ mod tests {
     }
 
     /// Shared fixed tag 18 guest request fixture. The same byte sequence is
-    /// asserted in the `plugin-host` decoder tests.
-    const HTTP_FORM_REQUEST_FIXTURE: &[u8] = &[
-        0x12, 0x04, 0x00, 0x00, 0x00, 0x50, 0x4f, 0x53, 0x54, 0x1e, 0x00, 0x00, 0x00, 0x68, 0x74,
-        0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x6f, 0x70, 0x65, 0x6e, 0x61, 0x70, 0x69, 0x2e, 0x79,
-        0x6f, 0x75, 0x64, 0x61, 0x6f, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x70, 0x69, 0x04, 0x00,
-        0x00, 0x00, 0x71, 0x3d, 0x68, 0x69, 0x21, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69,
-        0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x78, 0x2d, 0x77, 0x77, 0x77, 0x2d, 0x66, 0x6f,
-        0x72, 0x6d, 0x2d, 0x75, 0x72, 0x6c, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x65, 0x64,
-    ];
+    /// asserted in the `plugin-host` decoder tests; both include the protocol
+    /// test-data file.
+    const HTTP_FORM_REQUEST_FIXTURE: &[u8] =
+        include_bytes!("../../../crates/protocol/test-data/http_form_request.bin");
 
     #[test]
     fn http_request_with_content_type_encodes_tag_18_layout() {
@@ -1063,16 +1245,188 @@ mod tests {
         assert!(host::resolve_read_path(&"a".repeat(1025)).is_err());
     }
 
+    mod test_probe {
+        #[derive(Default)]
+        pub struct TestPlugin {
+            calls: u32,
+        }
+
+        impl crate::PipitPlugin for TestPlugin {
+            fn query(&mut self, req: crate::QueryRequest) -> Vec<crate::QueryItem> {
+                self.calls += 1;
+                if req.query == "memory" {
+                    return vec![crate::QueryItem {
+                        id: "big".into(),
+                        title: "T".into(),
+                        subtitle: String::new(),
+                        icon_kind: "code".into(),
+                        action_kind: "copy_text".into(),
+                        action_value: "x".repeat(16 * 1024),
+                        action_argument: String::new(),
+                        secondary_actions: Vec::new(),
+                        detail: None,
+                    }];
+                }
+                vec![crate::QueryItem {
+                    id: format!("call-{}", self.calls),
+                    title: format!("{}|{}", req.scope_id, req.query),
+                    subtitle: String::new(),
+                    icon_kind: "code".into(),
+                    action_kind: "copy_text".into(),
+                    action_value: req.query.clone(),
+                    action_argument: self.calls.to_string(),
+                    secondary_actions: Vec::new(),
+                    detail: None,
+                }]
+            }
+
+            fn execute(&mut self, req: crate::ActionRequest) -> crate::ActionResponse {
+                self.calls += 1;
+                crate::ActionResponse {
+                    status: format!("{}:{}", req.command_id, self.calls),
+                    copy_text: Some(req.argument),
+                    ..crate::ActionResponse::default()
+                }
+            }
+        }
+
+        crate::export_plugin!(TestPlugin);
+    }
+
     #[test]
     fn export_plugin_macro_exports_abi_version_4() {
-        mod export_probe {
-            #[derive(Default)]
-            pub struct AbiProbe;
+        assert_eq!(test_probe::pipit_abi_version(), 4);
+    }
 
-            impl crate::PipitPlugin for AbiProbe {}
+    fn query_request_bytes(scope: &str, query: &str, limit: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        wire::push_str(&mut bytes, scope);
+        wire::push_str(&mut bytes, query);
+        bytes.extend_from_slice(&limit.to_le_bytes());
+        bytes
+    }
 
-            crate::export_plugin!(AbiProbe);
+    fn execute_request_bytes(command_id: &str, argument: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        wire::push_str(&mut bytes, command_id);
+        wire::push_str(&mut bytes, argument);
+        bytes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn call_export(
+        alloc: extern "C" fn(i32) -> i32,
+        export: extern "C" fn(i32, i32) -> i64,
+        input: &[u8],
+    ) -> Vec<u8> {
+        let ptr = alloc(input.len() as i32);
+        assert!(ptr >= 0, "pipit_alloc failed");
+        super::CALL_BUFFER.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let offset = ptr as usize;
+            buf[offset..offset + input.len()].copy_from_slice(input);
+        });
+        let packed = export(ptr, input.len() as i32);
+        assert_ne!(packed, 0, "export must return a non-empty packed result");
+        let bits = packed as u64;
+        let offset = (bits >> 32) as u32 as usize;
+        let len = bits as u32 as usize;
+        super::CALL_BUFFER.with(|cell| {
+            let buf = cell.borrow();
+            buf[offset..offset + len].to_vec()
+        })
+    }
+
+    fn parse_first_query_item(bytes: &[u8]) -> [String; 7] {
+        let mut reader = wire::Reader::new(bytes);
+        assert_eq!(reader.u16(), Some(1));
+        [
+            reader.str().expect("id"),
+            reader.str().expect("title"),
+            reader.str().expect("subtitle"),
+            reader.str().expect("icon_kind"),
+            reader.str().expect("action_kind"),
+            reader.str().expect("action_value"),
+            reader.str().expect("action_argument"),
+        ]
+    }
+
+    fn parse_action_response(bytes: &[u8]) -> ActionResponse {
+        let mut reader = wire::Reader::new(bytes);
+        ActionResponse {
+            status: reader.str().expect("status"),
+            copy_text: reader.opt_str().expect("copy_text"),
+            open_url: reader.opt_str().expect("open_url"),
+            notify_title: reader.opt_str().expect("notify_title"),
+            notify_body: reader.opt_str().expect("notify_body"),
         }
-        assert_eq!(export_probe::pipit_abi_version(), 4);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_plugin_keeps_plugin_state_across_query_and_execute() {
+        let first = call_export(
+            test_probe::pipit_alloc,
+            test_probe::pipit_query,
+            &query_request_bytes("scope", "alpha", 5),
+        );
+        let item = parse_first_query_item(&first);
+        assert_eq!(item[0], "call-1");
+        assert_eq!(item[1], "scope|alpha");
+        assert_eq!(item[5], "alpha");
+        assert_eq!(item[6], "1");
+
+        let second = call_export(
+            test_probe::pipit_alloc,
+            test_probe::pipit_query,
+            &query_request_bytes("scope", "beta", 5),
+        );
+        let item = parse_first_query_item(&second);
+        assert_eq!(item[0], "call-2");
+        assert_eq!(item[1], "scope|beta");
+        assert_eq!(item[6], "2");
+
+        let executed = call_export(
+            test_probe::pipit_alloc,
+            test_probe::pipit_execute,
+            &execute_request_bytes("cmd", "arg"),
+        );
+        let response = parse_action_response(&executed);
+        assert_eq!(response.status, "cmd:3");
+        assert_eq!(response.copy_text.as_deref(), Some("arg"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_plugin_reuses_call_buffer_memory_across_many_calls() {
+        let input = query_request_bytes("scope", "memory", 5);
+        let mut expected = Vec::new();
+        for _ in 0..8 {
+            expected = call_export(test_probe::pipit_alloc, test_probe::pipit_query, &input);
+        }
+        let item = parse_first_query_item(&expected);
+        assert_eq!(item[0], "big");
+        assert_eq!(item[5].len(), 16 * 1024);
+
+        let baseline = crate::test_call_buffer_capacity();
+        assert!(
+            baseline >= expected.len(),
+            "buffer capacity {baseline} must cover the {}-byte output",
+            expected.len()
+        );
+        assert!(
+            baseline <= 128 * 1024,
+            "buffer capacity {baseline} must stay bounded"
+        );
+
+        for _ in 0..500 {
+            let out = call_export(test_probe::pipit_alloc, test_probe::pipit_query, &input);
+            assert_eq!(out.len(), expected.len());
+        }
+        let after = crate::test_call_buffer_capacity();
+        assert_eq!(
+            after, baseline,
+            "call buffer capacity must not grow across repeated calls"
+        );
     }
 }

@@ -3274,6 +3274,7 @@ name = "pipit-plugin-host"
 version = "0.8.0"
 dependencies = [
  "pipit-capability-broker",
+ "pipit-plugin-sdk",
  "pipit-plugin-supervisor",
  "pipit-protocol",
  "wasmi",
