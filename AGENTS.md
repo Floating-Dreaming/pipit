@@ -9,14 +9,14 @@ These instructions apply to the entire repository. Code comments, docs, and UI c
 ## Current State
 
 - Pipit is a local-first desktop keyboard launcher written in Rust with a Slint UI. Windows 11 x64 is the first-class target; macOS Apple Silicon is experimental (ad hoc signed, not notarized). No Node, Chromium, WebView, or JavaScript runtime.
-- `apps/launcher` builds the main `pipit` executable: search backend, settings, CLI (`pipit plugin init/pack/validate/install/list/smoke/uninstall`), plugin wiring, and UI integration. `crates/ui` holds the Slint views.
+- `apps/launcher` builds the main `pipit` executable: bootstrap/wiring (`main.rs`), shell adapters (`shell/`: Slint/platform handles, `ShellHost`, `ShellActionEffects`), benchmark, IME log, QR preview, and session/process metrics helpers. `crates/kernel` (`pipit-kernel`) holds host-owned domain logic: search backend, settings, scopes, actions, pages, CLI (`pipit plugin init/pack/validate/install/list/smoke/uninstall`), plugin package/runtime domain logic. `crates/ui` holds the Slint views.
 - Plugins always run out of process and are never loaded into the main process:
   - `wasm`: `wasm32-unknown-unknown` modules run by `workers/plugin-host` (`pipit-plugin-host`, wasmi 2.0.6). The guest ABI is a raw binary ABI (v3/v4, ABI version probed via optional `pipit_abi_version()` export), not the Component Model. `wit/pipit-plugin.wit` is contract documentation only and is not consumed by the build. The host enforces the capability sandbox and fuel/memory/time limits.
   - `native`: trusted Rust workers built with `sdk/rust` (`serve_native`), supervised as separate executables over versioned binary RPC (v3/v4). Permissions are host-mediated, not a security sandbox.
   - `declarative` / theme plugins: manifest-only, no code.
 - Manifests use `PIPIT-PLUGIN-V5` (with V1–V4 still accepted). Manifest V5 pairs with RPC v4, SDK v4, and WASM ABI v4; keep documented backward compatibility for older packages and workers.
 - First-party plugins under `plugins/first-party/*` are bundled `.pipitpkg` packages built with the same manifest/SDK contracts as external plugins. Windows bundles five (four Required: `agent-sessions`, `developer-tools`, `ide-projects`, `system-tools`; one Optional: `translate`); macOS bundles four (no `translate`). `scripts/validate-first-party-plugins.ps1` / `.sh` verify pack/validate/install/query/uninstall in isolation.
-- Only part of the originally planned crate split exists: `catalog`, `protocol`, `capability-broker`, `plugin-supervisor`, `platform*`, `processes`, `system-settings`, `devtools-core`, and `ui` are separate crates; there are no `kernel`, `storage`, `plugins/builtin/*`, or `workers/builtin-*` crates, and their responsibilities currently live mainly in `apps/launcher`.
+- Only part of the originally planned crate split exists: `kernel`, `catalog`, `protocol`, `capability-broker`, `plugin-supervisor`, `platform*`, `processes`, `system-settings`, `devtools-core`, and `ui` are separate crates; there are no `storage`, `plugins/builtin/*`, or `workers/builtin-*` crates. `pipit-kernel` must never depend on `slint`, `pipit-ui`, `pipit-platform*`, or `apps/launcher`; OS access goes through `pipit_kernel::host::KernelHost` (launcher installs `ShellHost` at startup) and action OS effects through `kernel::effects::ActionEffects` (launcher implements `ShellActionEffects`).
 - `docs/m0-work-plan.md` is historical; M0 is complete. Current state and verification records are in `docs/status.md` and `docs/decisions.md` (ADRs).
 
 ## Read First
@@ -36,6 +36,7 @@ The design documents are the source of truth. If implementation reveals a confli
 ## Workspace Layout
 
 - `apps/launcher` (`pipit`): launcher executable, search orchestration, settings (`settings.rs`), CLI, benchmark harness (`benchmark.rs`).
+- `crates/kernel` (`pipit-kernel`): host-owned domain logic (search backend, scopes, actions, pages, settings, plugin packages/runtime, hotkey domain) plus the `host::KernelHost` and `kernel::effects::ActionEffects` ports; depends only on platform-independent crates (`protocol`, `catalog`, `capability-broker`, `plugin-supervisor`, `processes`, `system-settings`, `devtools-core`).
 - `crates/ui` (`pipit-ui`): Slint views and rendering adapters; depends on `pipit-protocol` and `pipit-platform` view types.
 - `crates/protocol` (`pipit-protocol`): UI-agnostic, platform-independent contracts: plugin manifests, descriptors, binary RPC frames, dynamic detail/action types, hotkeys, view types.
 - `crates/catalog` (`pipit-catalog`): pinyin/search text normalization and frecency ranking.
@@ -63,7 +64,7 @@ The design documents are the source of truth. If implementation reveals a confli
 - The hot path is synchronous only inside the main process and trusted native code. Every external provider is asynchronous, cancellable, and bounded.
 - Use generation/request-ID cancellation for queries. Never allow stale plugin results to overwrite a newer query.
 - No unbounded queue, cache, result list, worker count, catalog contribution, log, or plugin storage.
-- Core crates (`catalog`, `protocol`, `platform-api`, `capability-broker`, `plugin-supervisor`) stay UI-framework agnostic; Slint types do not appear outside `crates/ui` and `apps/launcher`.
+- Core crates (`kernel`, `catalog`, `protocol`, `platform-api`, `capability-broker`, `plugin-supervisor`) stay UI-framework agnostic; `pipit-kernel` and `pipit-protocol` must not depend on Slint, `pipit-ui`, or `pipit-platform*`; Slint types do not appear outside `crates/ui` and `apps/launcher`.
 - Prefer explicit versioned data structures over generic dynamic maps for cross-process contracts; when adding fields, follow the manifest/RPC/SDK/ABI compatibility rules in `docs/plugin-package-spec.md`.
 - Do not add a dependency for convenience without checking binary size, memory behavior, license, and whether it pulls in a runtime or event loop. Update `THIRD_PARTY_NOTICES.md` and `LICENSES/` when adding a third-party dependency.
 - Do not add an async runtime to the main hot path unless profiling demonstrates a need; small fixed threads, channels, and bounded queues are preferred.

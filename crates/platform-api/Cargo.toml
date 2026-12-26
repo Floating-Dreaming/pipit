@@ -10,5 +10,8 @@ description = "Operating-system-neutral contracts for Pipit host services"
 name = "pipit_platform_api"
 path = "src/lib.rs"
 
+[dependencies]
+pipit-protocol = { path = "../protocol" }
+
 [lints]
 workspace = true

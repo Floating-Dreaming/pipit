@@ -8,8 +8,9 @@ pub mod paths;
 
 pub use capabilities::{Capability, CapabilityStatus};
 pub use hotkey::{
-    HotkeyModifier, HotkeyPlatform, HotkeyPresetDef, HotkeyRegistrationError,
+    HotkeyModifier, HotkeyPlatform, HotkeyPreset, HotkeyPresetDef, HotkeyRegistrationError,
     MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
-    classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
+    classify_windows_error, conflict_message, format_hotkey, hotkey_label, hotkey_label_for,
+    hotkey_modifier_hint, hotkey_presets, hotkey_presets_for, modifier_labels, presets,
 };
 pub use paths::{AppPaths, HostOs, bundled_plugin_packages_dir, home_dir};
