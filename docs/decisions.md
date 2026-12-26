@@ -1,8 +1,28 @@
 # 架构决策记录
 
+## ADR-0045：IDE 插件按需加载 Zed 与 Sublime Text 本地项目
+
+**状态：** 已实现、独立审查 PASS（2026-12-26），纳入 `v0.7.0` 发布准备；真实 Zed/ST4 应用数据与 macOS clean runner 验证待真机或 tag 工作流补充。
+
+**背景：** ADR-0044 后 `com.pipit.ide-projects` 已精确覆盖 VS Code 系、JetBrains 和 24 条读取上限。用户要求继续支持常见本地 IDE，并只在选中相关 scope/provider 时读取来源、只返回本地仍存在的项目。Zed 的官方数据库与 Sublime 的私有 session 的风险和格式不同，不能以递归扫描或读整个 session 换取覆盖。
+
+**决策：**
+
+- 本轮新增 `zed`（稳定版）和 `sublime` 两个 provider，保留既有 provider/id/scope/设置。Zed 采用官方 `0-stable/db.sqlite`；Sublime 按官方优先级选择 `Sublime Text` 或旧 `Sublime Text 3` 数据目录的 `Local/Session.sublime_session`。Zed Preview、其他 VS Code fork 和未证实 Dev 目录不在本轮。
+- `filesystem_read` 仅增 6 个精确文件，共 23 条，协议上限保持 24：Zed 稳定版 Windows/macOS 各一条；Sublime ST4/ST3 数据目录的 Windows/macOS session 共四条。不得授权父目录、通配、`-wal/-shm` 或应用总目录，不新增权限类别、RPC 或依赖。`process_spawn` 白名单仅追加 `zed`、`subl`（共 25 项）。
+- 插件按 scope 建立固定来源选择集并逐来源缓存 5 秒：`vscode` 3 个、`idea` 1 个、`jetbrains` 10 个、`zed` 1 个、`sublime` 1 个、根 scope 全部 15 个 provider。窄 scope 不读取无关 IDE，根 scope 才读全部；查询文本不选源，空闲不轮询，单个来源失败不污染其他来源。
+- Zed 只经现有 canonical read-path 校验后打开 bundled SQLite，以只读连接、`query_only`、50ms busy/查询预算查询固定 `workspaces` 表；单值 ≤64 KiB、最多 200 行，不执行任意 SQL、不读其他表、不写/checkpoint。只取未绑定远程连接的本地路径；多根行按已存在目录拆项，不声称恢复多根分组。
+- Sublime 只读 session 头 64 KiB 与尾 1 MiB 的固定窗口并用有界扫描提取 `folder_history` 与 `workspaces.recent_workspaces`；不解析中段/未保存正文，不读取 `.sublime-project` 或 `.sublime-workspace` 内容。只把已有 `.sublime-project` 或同名派生且存在的 project 作为项目入口，其他项跳过。session 为上游未承诺的私有格式，布局变化时无结果降级。
+- 所有 provider 在入库和动作执行前用 native `metadata` 检查候选是普通本地绝对路径且类型匹配，最多检查 500 个候选、保留 400 个结果；不递归、不盘扫。此检查属于受信 native worker 的既有边界，不是新沙箱能力。
+- 启动继续使用受控 `process_spawn` 结构化 argv，新增官方 CLI 名 `zed`、`subl`；先按进程和标题做唯一窗口聚焦，无法唯一识别就启动，不覆盖用户的新窗口偏好。动作仅新增 folder-target 的 `Open in Zed`、`Open in Sublime Text`，低优先级（60）排在既有 IDE 动作（90/70）之后；动作总数 15，低于协议上限 16，由宿主既有分页 UI 呈现。
+
+**验证：** 独立审查（报告 `review-issue7-report.md`）PASS、无阻塞：manifest 23 条唯一精确路径与 25 项 `process_spawn`、6 个 scope、15 条动作；按 scope 选源与每来源 5 秒 TTL；Zed 只读固定 SQL 与 WAL 字节不变；Sublime 头尾窗口不读中段；本地存在性与动作重检；`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**613 passed / 0 failed / 0 ignored**）、`cargo test -p pipit-plugin-ide-projects --locked`（**110 passed**）与 `scripts/validate-first-party-plugins.ps1` 均通过。`scripts/validate-first-party-plugins.sh` 的 macOS 隔离 fixture 同步为存在的临时目录路径。真实 Zed/ST4 数据、CLI 启动/窗口聚焦、真实 macOS clean build 与运行未验证。
+
+**后果：** 插件增加两个本地来源但协议、安装包格式、宿主和 UI 契约不变，旧插件照常工作。Sublime session 只能 best-effort；Zed 数据库是受信 native worker 中的精确固定查询。映射网络盘、隐藏标题、同名多窗口、多根分组和扫描后路径消失均不能保证，必须写入发布说明。若以后加入 Zed Preview，共需 25 条，须先取得扩限批准并同步协议/SDK。
+
 ## ADR-0044：VS Code 最近项目采用精确 SQLite 只读适配
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** 较新 VS Code 将 `history.recentlyOpenedPathsList` 从 profile/global storage 迁移到 application-shared storage；只读 `storage.json` 会漏掉真实最近项目。数据库同时包含 secrets 与其他扩展状态，不能授权目录、泛读 key 或复制整库。
 
@@ -16,11 +36,11 @@
 
 **验证：** Windows 本机 `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过，**584 passed / 0 failed**（`pipit-plugin-ide-projects` 81、`pipit-protocol` 42、`pipit-plugin-sdk` 20）；真实临时 SQLite/WAL 的只读、query_only、WAL 字节不变、锁/50ms/150ms 预算、shared/global/legacy 状态机、source priority 与 17 条 manifest 成功初始化测试通过。四首方插件隔离 pack/validate/install/smoke/uninstall 通过；真实临时 profile WAL fixture E2E 验证项目命中、`fileUri`/remote 排除且主 DB/WAL 字节不变。集成后 `main` 重新打包实测：IDE worker 2,569,728 bytes、包 2,575,245 bytes（≤6/8 MiB），SHA-256 `c4d18c8ee40dabfa35c4e7e05f077ae422f2ccaebf995d3df18ab05aa19f852f` / `d7eeaac7ddadff979cb62e6cf286827ebc75f7e909161786086a61baf9c78cf0`。非 SQLite 部分的 `aarch64-apple-darwin` 检查通过；IDE bundled SQLite 的 Apple target 在 Windows 仅因缺 Apple `cc` 失败，真实 macOS clean build/链接、真实 Insiders/VSCodium 数据库样本、活动写者并发与 GUI 搜索仍待 CI/真机验证。
 
-**影响：** 仅 IDE 首方 native worker 新增 bundled SQLite 依赖边与精确数据库读取；`THIRD_PARTY_NOTICES.md` 注明 `agent-sessions` 与 `ide-projects` 各自链接、仍不进主进程。插件版本升为 `0.3.0`，应用版本不变。
+**影响：** 仅 IDE 首方 native worker 新增 bundled SQLite 依赖边与精确数据库读取；`THIRD_PARTY_NOTICES.md` 注明 `agent-sessions` 与 `ide-projects` 各自链接、仍不进主进程。该提交将插件版本升为 `0.3.0`，应用版本不变；后续 ADR-0045 在 `v0.7.0` 中把插件升至 `0.4.0`，应用版本随 `v0.7.0` 发布。
 
 ## ADR-0043：搜索框采用单一表面与克制的状态层级
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** 用户反馈主搜索框边框与状态表现廉价；旧实现用半透明填充切换、accent 边框和图标染色制造焦点感，状态层级显眼但不够克制，也更容易受主题混色影响。
 
@@ -35,7 +55,7 @@
 
 ## ADR-0042：IDE 最近项目搜索采用 POSIX 大小写身份与宿主 HOME 一致性
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** IDE 最近项目搜索在 macOS 可能漏掉真实记录：POSIX 路径被错误地整体小写去重，插件自行展开的 HOME 可能与宿主 `filesystem_read` 权限根不一致，JetBrains 较新的 `recentProjectDirectories.xml` 与更多 VS Code JSON 结构未被完整识别。
 
@@ -53,7 +73,7 @@
 
 ## ADR-0041：本地 OpenCode 会话经宿主授权路径做 SQLite 只读读取
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** 当前 OpenCode 把会话放在 `~/.local/share/opencode/opencode.db`（`session` / `session_v2`，WAL）而不再只写旧 `storage/session/**/*.json`；主进程不能直接理解插件数据，插件也不能绕过宿主权限根自行放宽读取范围。
 
@@ -69,7 +89,7 @@
 
 ## ADR-0040：Settings/About 内嵌为单顶层窗口并统一路由生命周期
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** Settings/About 使用独立窗口并常驻 `always-on-top` 导致焦点、层级和托盘/快捷键唤出行为割裂；同时需要保留逐级 `Esc`、自动隐藏、性能页按需计时与现有设置功能。
 
@@ -85,7 +105,7 @@
 
 ## ADR-0039：Windows 与 macOS 使用独立物理修饰键和瞬时本地录制
 
-**状态：** 已实现并合入本地 `main`（2026-12-25），未 push、未发布。
+**状态：** 已实现并纳入 `v0.7.0` 发布准备（2026-12-26），待 tag 与发布工作流确认。
 
 **背景：** 旧模型用中性修饰位和字符串别名表达热键，UI 又依赖 Slint/winit 的 `event.modifiers/text` 合成；在 Apple 平台上 Control/Meta 被错误映射，导致 Command 被当作 Control、Ctrl 无法录制，且别名无法保证用户按下的物理键真实生效。
 

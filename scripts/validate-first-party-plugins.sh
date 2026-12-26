@@ -57,12 +57,16 @@ claude_directory="$HOME/.claude/projects/demo"
 opencode_directory="$HOME/.local/share/opencode/storage/session/demo"
 vscode_directory="$HOME/Library/Application Support/Code/User/globalStorage"
 idea_directory="$HOME/Library/Application Support/JetBrains/IntelliJIdea2025.3/options"
+vscode_project="$HOME/projects/vscode-project"
+idea_project="$HOME/IdeaProjects/fixture-idea"
 mkdir -p \
     "$codex_directory" \
     "$claude_directory" \
     "$opencode_directory" \
     "$vscode_directory" \
-    "$idea_directory"
+    "$idea_directory" \
+    "$vscode_project" \
+    "$idea_project"
 
 cat >"$codex_directory/fixture.jsonl" <<'EOF'
 {"type":"session_meta","payload":{"id":"fixture-codex","cwd":"/Users/fixture/codex"}}
@@ -78,8 +82,8 @@ EOF
 cat >"$opencode_directory/fixture.json" <<'EOF'
 {"id":"fixture-opencode","title":"Large session remains searchable","directory":"/Users/fixture/opencode","time":{"updated":1797780000000}}
 EOF
-cat >"$vscode_directory/storage.json" <<'EOF'
-{"windowsState":{"lastActiveWindow":{"folder":"file:///Users/fixture/vscode-project"},"openedWindows":[]},"profileAssociations":{"workspaces":{"file:///Users/fixture/vscode-project":{}}}}
+cat >"$vscode_directory/storage.json" <<EOF
+{"windowsState":{"lastActiveWindow":{"folder":"file://$vscode_project"},"openedWindows":[]},"profileAssociations":{"workspaces":{"file://$vscode_project":{}}}}
 EOF
 cat >"$idea_directory/recentProjects.xml" <<'EOF'
 <application><component name="RecentProjectsManager"><option name="recentPaths"><list><option value="$USER_HOME$/IdeaProjects/fixture-idea" /></list></option></component></application>

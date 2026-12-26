@@ -1,6 +1,16 @@
 # 项目状态
 
-## 平台原生输入、单窗路由与本地记录修复（2026-12-25，本地 `main`，未发布）
+## v0.7.0 发布准备（2026-12-26，tag 前阶段）
+
+- 版本收口：`Cargo.toml` `[workspace.package] version` `0.6.2 → 0.7.0`，`Cargo.lock` 仅同步继承 workspace 版本的 15 个项目包条目（第三方依赖版本与校验和零变化）；`plugins/first-party/ide-projects/manifest.pipit` 版本 `0.3.0 → 0.4.0`（`host_api = ^2` 不变），`src/main.rs` 的 manifest 版本断言同步为 `0.4.0`。本机 `target/debug/pipit.exe --version` 输出 `pipit 0.7.0 (Slint 1.19.1)`。
+- 发布范围：自 `v0.6.2` 以来合入 `main` 的 8 个实现提交（`5e70c97`、`645f47c`、`ac31b10`、`65d6641`、`0890040`、`a132807`、`1f34d75`、`de1e2c9`）与 `1b9ac37`（Zed/Sublime 按需 provider），以及文档/许可提交 `847f99a`、`68ff31c`，一并纳入 `v0.7.0`；决策记录为 ADR-0039 至 ADR-0045。
+- 文档：新增 `docs/release-notes/v0.7.0.md`（`**Pipit {{TAG}}**` 开头、2026-12-26，包含 `Release package` 所需的全部 9 个且仅这 9 个校验占位符）；README 当前版本、下载资产名、IDE 插件 0.4.0 / 15 IDE / 6 scope / 15 动作与 ADR 指针更新到 v0.7.0；插件 README 更新到 0.4.0（Zed/Sublime 行为与限制、23 条权限、15 条动作、升级要求）；`docs/decisions.md` 新增 ADR-0045，ADR-0039–0044 状态更新为纳入 `v0.7.0` 发布准备；`THIRD_PARTY_NOTICES.md` 当前版本文字更新为 v0.7.0。
+- 发布阻塞修复：`scripts/validate-first-party-plugins.sh`（macOS `tools/build-macos.sh` 调用的隔离验证）原先引用不存在的 `/Users/fixture/vscode-project` 等路径，在存在性过滤下会 smoke 得 0 结果；已在隔离 `$HOME` 下创建 `projects/vscode-project` 与 `IdeaProjects/fixture-idea`，用实际 `$HOME` 路径生成 VS Code `storage.json` 的 `file://` URI（与 `.ps1` 的修复一致）。
+- `1b9ac37` 独立审查 PASS（无阻塞；报告 `review-issue7-report.md`）：23 条唯一精确 `filesystem_read`（≤24）、25 项 `process_spawn`、6 个 scope、15 条动作（≤16）、按 scope 选源与每来源 5 秒 TTL、500 探测/400 保留、Zed 固定只读 SQL 与 WAL 字节不变、Sublime 头 64 KiB + 尾 1 MiB 不读中段。
+- 本机（Windows）`main` 发布准备工作区实测：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**613 passed / 0 failed / 0 ignored**，33 组 test result；`pipit-plugin-ide-projects` 110）、`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\validate-first-party-plugins.ps1`（`VALIDATED: 4 first-party packages packed, installed, queried, and uninstalled in isolation.`；IDE v0.4.0，6 scopes / 23 权限）与 `git diff --check` 均通过。本机重打包 IDE worker 2,700,288 bytes、包 2,706,810 bytes（≤6/8 MiB）；最终资产以 tag 工作流为准。
+- 未验证边界：真实 Zed/ST4 数据与 CLI 启动/窗口聚焦、真实 macOS clean build/测试（含 bundled SQLite 链接）与 GUI 人工验收仍待 tag 上的 `Release package` 或真机确认；本阶段未 push、未创建 `v0.7.0` tag、未创建 GitHub Release。
+
+## 平台原生输入、单窗路由与本地记录修复（2026-12-25，已纳入 `v0.7.0`）
 
 - 本轮从 `8451392` 起共 8 个实现提交（`5e70c97`、`645f47c`、`ac31b10`、`65d6641`、`0890040`、`a132807`、`1f34d75`、`de1e2c9`）；前 7 个与文档/许可提交 `847f99a` 已 push 至 `origin/main`，后续 `de1e2c9` 与本次文档收口仍仅本地；未 tag 或发布，版本号仍为 `0.6.2`。
 - **平台原生物理热键：** Windows `Ctrl/Alt/Shift/Win` 与 macOS `Control/Option/Shift/Command` 独立建模，不互为别名或派生；显示、预设、canonical 值、Carbon/Win32 注册逐位一致。旧无标签值仅在当前平台迁移；冲突/注册/保存失败保留旧设置与旧 guard，不静默回退。录制改为平台原生瞬时捕获：Windows 线程作用域 `WH_KEYBOARD` hook，macOS 应用本地 `NSEvent` monitor；`Esc` 只取消，失焦/遮挡/关闭/离开 Settings/点击预设先释放捕获再继续（ADR-0039）。
@@ -62,13 +72,13 @@
 - `.github/workflows/macos-package.yml` 在 `macos-latest` 的 arm64 runner 上执行格式、Clippy、全量测试和上述打包验证，并上传 zip、`.app`、独立二进制、插件包、`SHA256SUMS.txt` 与 `SHA256SUMS-macOS-arm64.txt` 作为 Actions artifact；它仍支持手动触发，同时可被 `release.yml` 作为复用工作流调用。`Release package` 在 `v*` tag 上同时构建 Windows x64 与 macOS arm64，由单一 `publish-release` job 在双平台资产齐全后按 draft → 上传/校验 → 发布的顺序创建或更新同一 GitHub Release；macOS 发布资产为 ZIP 与不重名的校验清单，Windows 既有资产名与 `SHA256SUMS.txt` 保持兼容。
 - IDE 项目插件同时支持 Windows 与 macOS 的 VS Code/VSCodium/JetBrains 最近项目路径、POSIX 项目路径和 macOS 应用名称；旧 Windows 包与行为保持兼容。
 
-更新时间：2026-12-24（v0.6.2 正式发布收口）
+更新时间：2026-12-26（v0.7.0 发布准备）
 
 ## 当前阶段
 
-**当前版本 0.6.2（发布日期：2026-12-24；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；已发布 tag `v0.6.2`）。**
+**当前版本 0.7.0（发布日期：2026-12-26；Windows 11 x64 一等支持 + macOS Apple Silicon 实验性支持；`v0.7.0` 发布准备中）。**
 
-`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.6.2`；版本说明见 `docs/release-notes/v0.6.2.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038；`v0.6.2` 之后合入本地 `main`、尚未发布的平台原生输入、单窗生命周期、本地记录与搜索框决策见 ADR-0039 至 ADR-0043。
+`Cargo.toml` 与 `Cargo.lock` 的 workspace 包版本均为 `0.7.0`，`com.pipit.ide-projects` 为 `0.4.0`；版本说明见 `docs/release-notes/v0.7.0.md`，插件与升级契约见 ADR-0035，macOS Skia 渲染器隔离见 ADR-0036，热键平台语义与事务注册见 ADR-0037，首方插件随附发现/同步见 ADR-0038；`v0.6.2` 之后合入 `main` 的平台原生输入、单窗生命周期、本地记录、搜索框与 Zed/Sublime 按需 IDE 扩展见 ADR-0039 至 ADR-0045。
 
 ```text
 %LOCALAPPDATA%\Programs\Pipit\pipit.exe

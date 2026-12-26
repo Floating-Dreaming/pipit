@@ -1074,7 +1074,7 @@ mod tests {
         );
         assert_eq!(
             manifest.plugin.get("version").map(String::as_str),
-            Some("0.3.0")
+            Some("0.4.0")
         );
         assert_eq!(
             manifest.plugin.get("host_api").map(String::as_str),

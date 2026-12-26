@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V4
 [plugin]
 id = com.pipit.ide-projects
 name = IDE 项目
-version = 0.3.0
+version = 0.4.0
 author = Pipit
 description = 搜索 VS Code、VS Code Insiders、VSCodium、IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine、Zed 与 Sublime Text 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
 icon = code
