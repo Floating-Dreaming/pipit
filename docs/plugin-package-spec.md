@@ -284,7 +284,7 @@ SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](
 
 ### `[setting.<key>] required`（V5）
 
-- 可选布尔值，`true` / `false`，缺省 `false`；仅允许用于 `type = string` 或 `type = secret`（含 `secret = true` 等价写法），其他类型声明 `required` 直接拒绝。
+- 可选布尔值，`true` / `false`，缺省 `false`；`required = true` 仅允许用于 `type = string` 或 `type = secret`（含 `secret = true` 等价写法），其他类型声明 `required = true` 直接拒绝（`required = false` 可接受）。
 - `required = true` 表示生效值为空时宿主在进入该插件任意 scope 前显示配置引导行，并提供 `open_plugin_settings` 动作打开该插件设置页；此时宿主不提交查询、不启动 worker。
 - 来源提示仍可显示该插件的静态入口；设置保存后重新加载插件设置缓存，返回搜索即可使用。
 - 配置引导不新增权限；密钥仍按现有 `secret` 设置经 Windows DPAPI / macOS Keychain 保存，不写入 `.conf`、不回显到设置 UI 与日志。
@@ -319,18 +319,21 @@ V5 的 `QueryItem` / `DynamicPluginItem` 在原有字段之后增加：
 | --- | --- |
 | `DynamicActionSpec.label` | 非空，≤64 字符/256 字节，不得含控制字符。 |
 | `DynamicActionSpec.action_kind` | 白名单：`copy_text`、`open_url`、`notify`、`enter_scope`、`retry_query`、`open_plugin_settings`、`plugin_command`。未知 kind 在 V5 中拒绝。 |
-| `DynamicActionSpec.action_value` | 按 kind 解释；`copy_text`/`open_url`/`notify` 沿用 RPC 字符串上限；`enter_scope` 为同插件 raw scope ID（≤48 字节）；`retry_query` 可为空；`open_plugin_settings` 可为空；`plugin_command` 为命令 ID。 |
-| `DynamicActionSpec.action_argument` | ≤8192 字节；`plugin_command` 沿用现有 `ActionRequest.argument` 契约。 |
-| `DynamicDetail.title` / `subtitle` | title ≤256 字节；subtitle ≤512 字节。 |
-| `DynamicDetail.blocks` | 最多 24 个块；全部块编码后 `detail` 总大小 ≤16 KiB；仅允许下列纯文本块，禁止 HTML/Markdown 链接/图片。 |
-| `heading` | `text` ≤256 字节。 |
-| `paragraph` | `text` ≤4096 字节。 |
-| `key_value` | `key` ≤128 字节，`value` ≤4096 字节，`copyable` 布尔。 |
-| `list` | 可选 `title` ≤128 字节；最多 16 项，单项 ≤512 字节，总文本 ≤4096 字节。 |
-| `copyable` | `label` ≤64 字符，`text` ≤4096 字节；宿主提供复制按钮。 |
-| `notice` | `tone` 为 `info`/`warning`/`error`，`text` ≤1024 字节。 |
-| `DynamicDetail.actions` | 最多 6 项，每项为 `DynamicActionSpec` + `primary: bool`；详情页工具栏由宿主渲染。 |
-| 单次查询总约束 | 最多 16 个结果可携带 detail；所有 detail 总字节 ≤64 KiB；RPC 帧上限仍为 512 KiB，Init 帧 2 MiB。 |
+| `DynamicActionSpec.action_value` | 按 kind 解释；`copy_text`/`open_url`/`notify` 沿用 RPC 字符串上限；文本载荷允许 `\n`/`\t`，拒绝其它控制字符与 NUL；`enter_scope` 为同插件 raw scope ID（≤48 字节且单行）；`retry_query` 可为空；`open_plugin_settings` 可为空；`plugin_command` 为命令 ID。 |
+| `DynamicActionSpec.action_argument` | ≤8192 字节；文本载荷允许 `\n`/`\t`，拒绝其它控制字符与 NUL；`plugin_command` 沿用现有 `ActionRequest.argument` 契约。 |
+| `DynamicDetail.title` / `subtitle` | title ≤256 字节；subtitle ≤512 字节；允许为空；允许 `\n`/`\t`，拒绝其它控制字符与 NUL。 |
+| `DynamicDetail.blocks` | 最多 24 个块；`detail` 总大小按 `encoded_bytes()` 计算，即所有文本字段（title、subtitle、各块字符串、各动作 spec 的四个字符串）UTF-8 字节合计，不含结构/长度前缀开销，须 ≤16 KiB；SDK 与宿主必须复用同一口径；仅允许下列纯文本块，禁止 HTML/Markdown 链接/图片。 |
+| `heading` | `text` trim 后非空，≤256 字节；允许 `\n`/`\t`，拒绝其它控制字符与 NUL。 |
+| `paragraph` | `text` trim 后非空，≤4096 字节；允许 `\n`/`\t`，拒绝其它控制字符与 NUL。 |
+| `key_value` | `key` trim 后非空且单行，≤128 字节；`value` trim 后非空，≤4096 字节；文本字段允许 `\n`/`\t`，拒绝其它控制字符与 NUL；`copyable` 布尔。 |
+| `list` | 可选 `title`（存在时 trim 后非空，≤128 字节，允许 `\n`/`\t`）；最多 16 项，每项 trim 后非空且 ≤512 字节，总文本 ≤4096 字节；允许 `\n`/`\t`，拒绝其它控制字符与 NUL。 |
+| `copyable` | `label` trim 后非空且单行，≤64 字符；`text` trim 后非空，≤4096 字节；文本字段允许 `\n`/`\t`，拒绝其它控制字符与 NUL；宿主提供复制按钮。 |
+| `notice` | `tone` 为 `info`/`warning`/`error`，`text` trim 后非空，≤1024 字节；允许 `\n`/`\t`，拒绝其它控制字符与 NUL。 |
+| `DynamicDetail.actions` | 最多 6 项，每项为 `DynamicActionSpec` + `primary: bool`（至多 1 个 `primary = true`）；详情页工具栏由宿主渲染。 |
+| 单次查询总约束 | 最多 16 个结果可携带 detail；所有 detail 的 `encoded_bytes()` 合计 ≤64 KiB；RPC 帧上限仍为 512 KiB，Init 帧 2 MiB。 |
+
+- 动作字段通用规则：`label` 单行（无控制字符）；`action_value`/`action_argument` 为文本载荷，允许 `\n`/`\t`、拒绝其它控制字符与 NUL；逐 kind 语义（scope 存在性、URL 安全、命令存在性、插件自身设置等）由宿主执行前校验。
+- `encoded_bytes()` 口径：所有文本字段的 UTF-8 字节长度之和，不计块 tag、长度前缀、option/bool 等线上结构开销；宿主与 SDK 必须复用同一计算公式（`pipit_protocol::detail::DynamicDetail::encoded_bytes`）。
 
 动作语义（宿主执行前逐项校验）：
 
