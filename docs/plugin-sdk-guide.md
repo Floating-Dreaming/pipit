@@ -416,7 +416,7 @@ pub struct QueryItem {
 
 - 所有文本块均为纯文本，禁止 HTML、Markdown 链接、图片或任意 UI 树；`DetailBlock` 允许 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`，宿主统一渲染负责滚动、复制与键盘导航。
 - 上限：`blocks` ≤24；`detail` 大小按 `encoded_bytes()` 口径（所有文本字段 UTF-8 字节合计，不含线上结构开销）≤16 KiB；`actions` ≤6 且至多 1 个 `primary`；`list` ≤16 项且总文本 ≤4096 字节；`title` ≤256 字节、`subtitle` ≤512 字节；单条查询最多 16 个结果带 detail，所有 detail 的 `encoded_bytes()` 合计 ≤64 KiB。SDK 必须复用协议同款 `encoded_bytes()` 口径，不要自写线上 wire-size 计算。宿主解码器拒绝未知块/动作、超限数量、超长字段、控制字符与尾随字节。
-- 块文本字段（heading/paragraph/key_value/list item/copyable text/notice）trim 后必须非空，允许 `\n`/`\t`、拒绝其它控制字符与 NUL；`key_value.key`、`copyable.label`、`list.title` 为单行/非空约束；`detail.title`/`subtitle` 允许为空。
+- 块文本字段（heading/paragraph/key_value/list item/copyable text/notice）trim 后必须非空，允许 `\n`/`\t`、拒绝其它控制字符与 NUL；`key_value.key`、`copyable.label` 为单行非空约束；`list.title` 存在时非空（允许 `\n`/`\t`）；`detail.title`/`subtitle` 允许为空。
 - 动态动作白名单：`copy_text`、`open_url`（仅安全 http/https）、`notify`、`enter_scope`（`action_value` 必须是同插件清单中的 raw scope id）、`retry_query`、`open_plugin_settings`、`plugin_command`。`label` 单行；`action_value`/`action_argument` 为文本载荷，允许 `\n`/`\t`、拒绝其它控制字符与 NUL；`enter_scope` 的 scope id 单行。未知 kind 在 V5 中拒绝，不要依赖旧的“未知降级为复制”行为。
 - 结果行为：带 `detail` 的项，单击（`single_click_open=false` 时双击）打开应用内详情，Enter 执行默认动作；`secondary_actions` 进入 `Ctrl+K`/右键动作面板。无 `detail` 的结果保持既有行为。
 
