@@ -166,7 +166,7 @@ impl HostActionSink for HostSink {
             }
             SystemActionKind::Settings => {
                 let uri = parameter.ok_or_else(|| "打开系统设置缺少目标 URI".to_owned())?;
-                if !pipit_system_settings::is_settings_uri(uri) {
+                if !crate::system_settings::is_settings_uri(uri) {
                     return Err("拒绝打开无效的系统设置 URI".to_owned());
                 }
                 host.open_settings_uri(uri)

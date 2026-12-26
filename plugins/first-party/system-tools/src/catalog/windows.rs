@@ -5,7 +5,7 @@
 //! on hardware (for example WLAN without a wireless adapter) fall back to the
 //! Settings home page when Windows cannot resolve them.
 
-use crate::{SystemSetting, SystemSettingsPluginSpec, WINDOWS_PLUGIN_ID};
+use super::{SystemSetting, SystemSettingsPluginSpec, WINDOWS_PLUGIN_ID};
 
 pub static PLUGIN: SystemSettingsPluginSpec = SystemSettingsPluginSpec {
     id: WINDOWS_PLUGIN_ID,

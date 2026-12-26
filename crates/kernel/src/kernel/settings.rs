@@ -2,8 +2,8 @@
 //!
 //! Builds the plain `SettingsSnapshot` view-model from kernel state. Host
 //! facts that require shell/platform queries (clipboard watcher presence,
-//! auto-start registration, hotkey guard/recording status, active system
-//! settings plugin) are passed in by the shell as [`SettingsHostFacts`].
+//! auto-start registration, hotkey guard/recording status) are passed in by
+//! the shell as [`SettingsHostFacts`].
 //! Hotkey label/preset helpers are pure presentation functions.
 
 use pipit_protocol::hotkey::HotkeySpec;
@@ -21,6 +21,7 @@ use crate::file_index;
 use crate::plugin_packages;
 use crate::plugins::builtin_plugins;
 use crate::settings::{DisplayMode, LaunchBehavior};
+use crate::system_settings;
 use crate::theme;
 use crate::tray_menu;
 
@@ -32,7 +33,6 @@ pub struct SettingsHostFacts {
     pub auto_start_enabled: bool,
     pub hotkey_registered: bool,
     pub hotkey_recording: bool,
-    pub system_settings_plugin_id: String,
 }
 
 pub fn hotkey_snapshot_for(
@@ -332,7 +332,8 @@ pub fn build_settings_snapshot_for(
             processes_enabled: state.settings.plugins.processes,
             system_enabled: state.settings.plugins.system,
             system_settings_enabled: state.settings.plugins.system_settings,
-            system_settings_plugin_id: host.system_settings_plugin_id.clone(),
+            system_settings_plugin_id: system_settings::active()
+                .map_or_else(String::new, |spec| spec.id.to_owned()),
             folders: file_index::list_custom_folders(),
             hide_empty_tabs: state.settings.hide_empty_tabs,
             source_hints: state.settings.source_hints,

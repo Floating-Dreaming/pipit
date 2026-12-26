@@ -434,3 +434,76 @@ fn empty_query_scope_browsing_lists_complete_software_settings_scope() {
             .any(|row| row.is_header && row.title == "软件设置")
     );
 }
+
+#[test]
+fn first_party_plugin_manifests_parse_and_only_answer_scoped_queries() {
+    use crate::plugin_packages::{InstalledPlugin, parse_package};
+
+    let devtools = parse_package(include_str!(
+        "../../../../../plugins/first-party/developer-tools/manifest.pipit"
+    ))
+    .expect("developer-tools manifest must parse as a plugin package");
+    let system = parse_package(include_str!(
+        "../../../../../plugins/first-party/system-tools/manifest.pipit"
+    ))
+    .expect("system-tools manifest must parse as a plugin package");
+    assert_eq!(devtools.id, "com.pipit.developer-tools");
+    assert_eq!(system.id, "com.pipit.system-tools");
+
+    let installed = vec![
+        InstalledPlugin {
+            package: devtools,
+            enabled: true,
+            bundled: true,
+            bundled_policy: None,
+        },
+        InstalledPlugin {
+            package: system,
+            enabled: true,
+            bundled: true,
+            bundled_policy: None,
+        },
+    ];
+    let registry = crate::scopes::ScopeRegistry::build(&installed, &AppSettings::default());
+
+    for scope in ["encode", "generate", "calculate", "convert", "json", "diff"] {
+        let id = format!("com.pipit.developer-tools:{scope}");
+        assert!(registry.get(&id).is_some(), "missing plugin scope {id}");
+    }
+    for scope in ["windows", "layouts", "processes", "settings", "power"] {
+        let id = format!("com.pipit.system-tools:{scope}");
+        assert!(registry.get(&id).is_some(), "missing plugin scope {id}");
+    }
+
+    // Multi-token keyword routing does reach plugin scopes.
+    let routed = registry.parse_scoped_query("base64 hello", "all");
+    assert_eq!(routed.scope_id, "com.pipit.developer-tools:encode");
+    assert_eq!(routed.effective_query, "hello");
+    assert!(routed.inline_triggered);
+
+    // Global single-token queries stay in `all`; the plugins do not answer
+    // inline calculator, conversion, generation or settings searches there.
+    for query in ["1+2*3", "10 km to mi", "uuid", "ts 0", "显示设置"] {
+        let resolved = registry.parse_scoped_query(query, "all");
+        assert_eq!(
+            resolved.scope_id, "all",
+            "global query `{query}` must not route to a plugin scope"
+        );
+        assert_eq!(resolved.effective_query, query);
+        assert!(!resolved.inline_triggered);
+    }
+
+    // The host `system` scope claims `settings` before the plugin scope, and
+    // empty settings browsing is a host scope concern.
+    let keyword = registry.parse_scoped_query("settings display", "all");
+    assert_eq!(keyword.scope_id, "system");
+    assert_eq!(keyword.effective_query, "display");
+
+    // Locked plugin scopes do receive their effective queries.
+    let scoped = registry.parse_scoped_query("1+2*3", "com.pipit.developer-tools:calculate");
+    assert_eq!(scoped.scope_id, "com.pipit.developer-tools:calculate");
+    assert_eq!(scoped.effective_query, "1+2*3");
+    let settings = registry.parse_scoped_query("显示", "com.pipit.system-tools:settings");
+    assert_eq!(settings.scope_id, "com.pipit.system-tools:settings");
+    assert_eq!(settings.effective_query, "显示");
+}

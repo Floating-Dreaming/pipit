@@ -303,7 +303,7 @@ pub fn execute_effect_action(
         Action::OpenUri(uri) => {
             history::record_successful_action(state, key);
             effects.hide();
-            if pipit_system_settings::is_settings_uri(&uri) {
+            if crate::system_settings::is_settings_uri(&uri) {
                 effects.open_settings_uri(&uri);
             } else {
                 effects.open_uri(&uri);

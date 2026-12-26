@@ -962,7 +962,7 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
             settings.plugins.is_enabled(BuiltinPluginId::System)
         ),
     ]);
-    if let Some(spec) = pipit_system_settings::active() {
+    if let Some(spec) = crate::system_settings::active() {
         lines.push(format!(
             "plugin.{}={}",
             spec.id, settings.plugins.system_settings
@@ -1237,7 +1237,7 @@ mod tests {
 
     #[test]
     fn persists_the_injected_system_settings_plugin_switch() {
-        let Some(spec) = pipit_system_settings::active() else {
+        let Some(spec) = crate::system_settings::active() else {
             return;
         };
         let mut settings = AppSettings::default();

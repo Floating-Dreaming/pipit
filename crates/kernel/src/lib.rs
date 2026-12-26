@@ -15,7 +15,17 @@
 //!   arguments, and the shell adapter performs the OS/view call.
 
 pub use pipit_catalog::{frecency, search_text};
-pub use pipit_devtools_core::{calculator, transform_tools, units};
+
+// Pure developer-tool and system-settings code lives with the first-party
+// plugins that own it. The host includes the same source files through
+// `#[path]` instead of a Cargo dependency so the kernel and the out-of-process
+// plugin workers cannot drift apart.
+#[path = "../../../plugins/first-party/developer-tools/src/engine/mod.rs"]
+mod devtools_engine;
+#[path = "../../../plugins/first-party/system-tools/src/catalog/mod.rs"]
+pub mod system_settings;
+
+pub use devtools_engine::{calculator, devtools, transform_tools, units};
 
 pub mod bundled_plugins;
 pub mod cli;

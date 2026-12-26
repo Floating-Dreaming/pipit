@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 pipit-plugin-sdk = { path = "../../../sdk/rust" }
-pipit-system-settings = { path = "../../../crates/system-settings" }
 serde.workspace = true
 serde_json.workspace = true
 

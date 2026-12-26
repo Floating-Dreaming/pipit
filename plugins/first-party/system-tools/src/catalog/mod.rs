@@ -1,9 +1,13 @@
-//! Platform-injected system settings plugins for Pipit.
+//! Platform-injected system settings plugins and their settings page catalogs.
 //!
 //! Windows and macOS each get their own built-in plugin: a plugin descriptor
 //! plus the catalog of settings pages for that operating system. `active()`
 //! is the single place that decides which plugin is injected; the launcher,
 //! search ranking and settings UI stay platform-neutral.
+//!
+//! This module is owned by the first-party `system-tools` plugin and is also
+//! included by the host kernel through `#[path]`, so it must stay
+//! dependency-free (standard library only).
 
 /// One searchable operating-system settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

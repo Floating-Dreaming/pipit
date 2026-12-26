@@ -3184,12 +3184,10 @@ version = "0.9.0"
 dependencies = [
  "arboard",
  "pinyin",
- "pipit-devtools-core",
  "pipit-kernel",
  "pipit-platform",
  "pipit-processes",
  "pipit-protocol",
- "pipit-system-settings",
  "pipit-ui",
  "qrcode",
  "slint",
@@ -3212,20 +3210,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "pipit-devtools-core"
-version = "0.9.0"
-
-[[package]]
 name = "pipit-kernel"
 version = "0.9.0"
 dependencies = [
  "pipit-capability-broker",
  "pipit-catalog",
- "pipit-devtools-core",
  "pipit-plugin-supervisor",
  "pipit-processes",
  "pipit-protocol",
- "pipit-system-settings",
 ]
 
 [[package]]
@@ -3279,7 +3271,6 @@ dependencies = [
 name = "pipit-plugin-developer-tools"
 version = "0.1.0"
 dependencies = [
- "pipit-devtools-core",
  "pipit-plugin-sdk",
 ]
 
@@ -3321,7 +3312,6 @@ name = "pipit-plugin-system-tools"
 version = "0.1.0"
 dependencies = [
  "pipit-plugin-sdk",
- "pipit-system-settings",
  "serde",
  "serde_json",
 ]
@@ -3349,10 +3339,6 @@ version = "0.9.0"
 dependencies = [
  "miniz_oxide 0.8.9",
 ]
-
-[[package]]
-name = "pipit-system-settings"
-version = "0.9.0"
 
 [[package]]
 name = "pipit-ui"

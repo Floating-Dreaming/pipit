@@ -3180,9 +3180,9 @@ fn percent_encode(input: &str) -> String {
 const SYSTEM_SETTINGS_ID_BASE: u64 = u64::MAX - 30_000;
 
 /// Injects the searchable settings catalog of the plugin for this operating
-/// system. All platform selection happens in `pipit_system_settings::active()`.
+/// system. All platform selection happens in `crate::system_settings::active()`.
 fn add_system_settings_pages(commands: &mut Vec<Command>) {
-    let Some(plugin) = pipit_system_settings::active() else {
+    let Some(plugin) = crate::system_settings::active() else {
         return;
     };
     for (index, page) in plugin.settings.iter().enumerate() {
@@ -3896,7 +3896,7 @@ mod tests {
     #[test]
     fn platform_system_settings_plugin_is_searchable_and_gated() {
         let catalog = Catalog::new();
-        let plugin = pipit_system_settings::active().expect("system settings plugin");
+        let plugin = crate::system_settings::active().expect("system settings plugin");
         let first = &plugin.settings[0];
         let results = catalog.search(first.title);
         assert!(
@@ -3928,7 +3928,7 @@ mod tests {
     #[test]
     fn every_injected_system_setting_is_searchable_by_title() {
         let catalog = Catalog::new();
-        let plugin = pipit_system_settings::active().expect("system settings plugin");
+        let plugin = crate::system_settings::active().expect("system settings plugin");
         for page in plugin.settings {
             let results = catalog.search(page.title);
             assert!(

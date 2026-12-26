@@ -7,7 +7,7 @@
 //! refreshed for future macOS versions; unknown targets fall back to opening
 //! the System Settings app itself.
 
-use crate::{MACOS_PLUGIN_ID, SystemSetting, SystemSettingsPluginSpec};
+use super::{MACOS_PLUGIN_ID, SystemSetting, SystemSettingsPluginSpec};
 
 pub static PLUGIN: SystemSettingsPluginSpec = SystemSettingsPluginSpec {
     id: MACOS_PLUGIN_ID,
