@@ -309,6 +309,7 @@ pub struct AppSettings {
     pub preserve_session: bool,
     pub search_history_enabled: bool,
     pub hide_empty_tabs: bool,
+    pub source_hints: bool,
     pub default_launch_behavior: LaunchBehavior,
     pub wechat_launch_behavior: LaunchBehavior,
     pub qq_launch_behavior: LaunchBehavior,
@@ -347,6 +348,7 @@ impl Default for AppSettings {
             preserve_session: true,
             search_history_enabled: true,
             hide_empty_tabs: true,
+            source_hints: true,
             default_launch_behavior: LaunchBehavior::FocusExisting,
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::FocusExisting,
@@ -582,6 +584,11 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
                     settings.hide_empty_tabs = flag;
                 }
             }
+            "search.source_hints" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.source_hints = flag;
+                }
+            }
             "search.priority" => {
                 let mut priority = Vec::new();
                 for rule in value.split(',').filter_map(MatchPriorityRule::parse) {
@@ -813,6 +820,7 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
             settings.search_history_enabled
         ),
         format!("search.hide_empty_tabs={}", settings.hide_empty_tabs),
+        format!("search.source_hints={}", settings.source_hints),
         format!(
             "search.priority={}",
             settings
@@ -1209,6 +1217,30 @@ mod tests {
         );
         let decoded = parse(&encoded);
         assert!(!decoded.plugins.system_settings);
+    }
+
+    #[test]
+    fn source_hints_setting_parses_serializes_and_defaults_on() {
+        assert!(AppSettings::default().source_hints);
+
+        let disabled = parse("search.source_hints=false\n");
+        assert!(!disabled.source_hints);
+        let enabled = parse("search.source_hints=true\n");
+        assert!(enabled.source_hints);
+        let malformed = parse("search.source_hints=maybe\n");
+        assert!(malformed.source_hints);
+        let missing = parse("search.hide_empty_tabs=false\n");
+        assert!(missing.source_hints);
+
+        let encoded = serialize(&disabled);
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == "search.source_hints=false"),
+            "serialized settings must persist search.source_hints: {encoded}"
+        );
+        assert!(!parse(&encoded).source_hints);
+        assert!(serialize(&enabled).contains("search.source_hints=true\n"));
     }
 
     #[test]

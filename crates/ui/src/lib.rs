@@ -124,6 +124,10 @@ impl PipitSettings {
         self.ui.set_settings_hide_empty_tabs(value);
     }
 
+    pub fn set_source_hints(&self, value: bool) {
+        self.ui.set_settings_source_hints(value);
+    }
+
     pub fn set_scopes(&self, value: ModelRc<SettingsScopeRow>) {
         self.ui.set_settings_scopes(value);
     }
@@ -319,6 +323,7 @@ pub enum UiEvent {
         pinned: bool,
     },
     SettingsToggleHideEmptyTabs(bool),
+    SettingsToggleSourceHints(bool),
     SettingsMoveScope {
         id: String,
         delta: i32,
@@ -2905,6 +2910,9 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
     ui.on_settings_toggle_hide_empty_tabs(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleHideEmptyTabs(enabled)
     }));
+    ui.on_settings_toggle_source_hints(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleSourceHints(enabled)
+    }));
     ui.on_settings_move_scope(emit_event!(state, |id, delta| {
         UiEvent::SettingsMoveScope {
             id: id.to_string(),
@@ -3150,6 +3158,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
     ui.set_settings_folders(ModelRc::new(VecModel::from(folder_rows)));
 
     ui.set_settings_hide_empty_tabs(snapshot.hide_empty_tabs);
+    ui.set_settings_source_hints(snapshot.source_hints);
     let scope_rows = snapshot
         .scopes
         .into_iter()
@@ -4040,6 +4049,7 @@ mod tests {
                     system_settings_plugin_id: "builtin.system_settings.windows".into(),
                     folders: vec!["D:\\code".into()],
                     hide_empty_tabs: true,
+                    source_hints: false,
                     scopes: vec![SettingsScopeItem {
                         id: "files".into(),
                         label: "文件".into(),
@@ -4126,6 +4136,7 @@ mod tests {
         );
         assert_eq!(ui.get_settings_folders().row_count(), 1);
         assert!(ui.get_settings_hide_empty_tabs());
+        assert!(!ui.get_settings_source_hints());
         assert_eq!(ui.get_settings_scopes().row_count(), 1);
         assert_eq!(ui.get_settings_quicklinks().row_count(), 1);
     }
@@ -4146,6 +4157,27 @@ mod tests {
         });
         sync_route_to_ui(&ui, &state);
         (ui, state, events)
+    }
+
+    #[test]
+    fn settings_toggle_source_hints_callback_emits_event() {
+        let (ui, _state, events) = wire_test_ui();
+        ui.invoke_settings_toggle_source_hints(false);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[UiEvent::SettingsToggleSourceHints(false)]
+        );
+    }
+
+    #[test]
+    fn settings_slint_exposes_source_hints_toggle() {
+        let settings = include_str!("../ui/settings.slint");
+        assert!(settings.contains("source-hints"));
+        assert!(settings.contains("toggle-source-hints"));
+        assert!(settings.contains("「在其他来源」提示"));
+        let launcher = include_str!("../ui/launcher.slint");
+        assert!(launcher.contains("settings-source-hints"));
+        assert!(launcher.contains("settings-toggle-source-hints"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use pipit_protocol::{LauncherItem, SearchScopeChipItem};
 
 use crate::commands::{Action, SearchResult};
 use crate::plugin_packages::{
-    InstalledPlugin, KeywordConflict, PluginActionSpec, PluginSettingsCache,
+    InstalledPlugin, KeywordConflict, PluginActionSpec, PluginSettingsCache, PluginSurface,
     detect_keyword_conflicts, expand_plugin_template, plugin_setting_defaults, plugin_visual,
 };
 use crate::settings::AppSettings;
@@ -40,6 +40,12 @@ pub enum ScopeProvider {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSuggest {
+    pub label: Option<String>,
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeDescriptor {
     pub id: String,
     pub label: String,
@@ -51,6 +57,7 @@ pub struct ScopeDescriptor {
     pub pinned: bool,
     pub source: ScopeSource,
     pub provider: ScopeProvider,
+    pub suggest: Option<ScopeSuggest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +72,7 @@ pub struct ScopeRegistry {
     scopes: Vec<ScopeDescriptor>,
     index_by_id: HashMap<String, usize>,
     plugin_settings_cache: PluginSettingsCache,
+    plugin_names: HashMap<String, String>,
 }
 
 impl Default for ScopeRegistry {
@@ -94,6 +102,7 @@ impl ScopeRegistry {
                 icon_accent: 0,
                 pinned: true,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::All,
             },
             ScopeDescriptor {
@@ -106,6 +115,7 @@ impl ScopeRegistry {
                 icon_accent: 0,
                 pinned: true,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["应用"]),
             },
             ScopeDescriptor {
@@ -128,6 +138,7 @@ impl ScopeRegistry {
                 icon_accent: 2,
                 pinned: true,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["文件", "文件夹", "路径", "文件内容"]),
             },
             ScopeDescriptor {
@@ -140,6 +151,7 @@ impl ScopeRegistry {
                 icon_accent: 5,
                 pinned: true,
                 source: ScopeSource::BuiltinExtension,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["工具", "计算", "换算", "转换", "插件"]),
             },
             ScopeDescriptor {
@@ -152,6 +164,7 @@ impl ScopeRegistry {
                 icon_accent: 4,
                 pinned: true,
                 source: ScopeSource::BuiltinExtension,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["剪贴板"]),
             },
             ScopeDescriptor {
@@ -181,6 +194,7 @@ impl ScopeRegistry {
                 icon_accent: 1,
                 pinned: true,
                 source: ScopeSource::BuiltinExtension,
+                suggest: None,
                 provider: ScopeProvider::Groups(&[
                     "系统",
                     "系统设置",
@@ -201,6 +215,7 @@ impl ScopeRegistry {
                 icon_accent: 5,
                 pinned: true,
                 source: ScopeSource::BuiltinExtension,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["网页", "快捷链接"]),
             },
         ];
@@ -215,6 +230,7 @@ impl ScopeRegistry {
                 icon_accent: 2,
                 pinned: false,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["文件夹"]),
             },
             ScopeDescriptor {
@@ -227,6 +243,7 @@ impl ScopeRegistry {
                 icon_accent: 2,
                 pinned: false,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["文件", "路径"]),
             },
             ScopeDescriptor {
@@ -239,11 +256,13 @@ impl ScopeRegistry {
                 icon_accent: 2,
                 pinned: false,
                 source: ScopeSource::Core,
+                suggest: None,
                 provider: ScopeProvider::Groups(&["文件内容"]),
             },
         ]);
 
         let mut resolved_cache = HashMap::new();
+        let mut plugin_names = HashMap::new();
         for installed in installed_plugins {
             if !installed.enabled {
                 continue;
@@ -255,6 +274,7 @@ impl ScopeRegistry {
                 .cloned()
                 .unwrap_or_else(|| plugin_setting_defaults(pkg));
             resolved_cache.insert(pkg.id.clone(), merged);
+            plugin_names.insert(pkg.id.clone(), pkg.name.clone());
             for scope in &pkg.scopes {
                 if scopes.len() >= MAX_REGISTERED_SCOPES {
                     break;
@@ -282,6 +302,12 @@ impl ScopeRegistry {
                     icon_accent: pkg_icon_accent,
                     pinned: scope.pinned,
                     source: ScopeSource::Plugin(pkg.id.clone()),
+                    suggest: scope.surfaces.contains(&PluginSurface::Suggest).then(|| {
+                        ScopeSuggest {
+                            label: scope.suggest_label.clone(),
+                            priority: scope.suggest_priority,
+                        }
+                    }),
                     provider: ScopeProvider::PluginScoped {
                         plugin_id: pkg.id.clone(),
                         scope_id: scope.id.clone(),
@@ -340,7 +366,32 @@ impl ScopeRegistry {
             scopes,
             index_by_id,
             plugin_settings_cache: resolved_cache,
+            plugin_names,
         }
+    }
+
+    pub fn suggest_candidates(&self) -> Vec<crate::source_hints::SuggestScopeCandidate> {
+        self.scopes
+            .iter()
+            .filter_map(|scope| {
+                let suggest = scope.suggest.as_ref()?;
+                let ScopeProvider::PluginScoped { plugin_id, .. } = &scope.provider else {
+                    return None;
+                };
+                Some(crate::source_hints::SuggestScopeCandidate {
+                    plugin_id: plugin_id.clone(),
+                    plugin_name: self
+                        .plugin_names
+                        .get(plugin_id)
+                        .cloned()
+                        .unwrap_or_else(|| plugin_id.clone()),
+                    scope_id: scope.id.clone(),
+                    scope_label: scope.label.clone(),
+                    suggest_label: suggest.label.clone(),
+                    priority: suggest.priority,
+                })
+            })
+            .collect()
     }
 
     pub fn keyword_conflicts(&self) -> Vec<KeywordConflict> {
@@ -1416,5 +1467,110 @@ value = {setting.prefix} {query}
         assert_eq!(reg.scope_for_group("文件"), Some("files:names"));
         assert_eq!(reg.scope_for_group("路径"), Some("files:names"));
         assert_eq!(reg.scope_for_group("文件内容"), Some("files:content"));
+    }
+
+    fn v5_translate_installed() -> InstalledPlugin {
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.example.translate
+name = 翻译
+version = 1.0.0
+runtime = native
+[setting.api_key]
+label = AppKey
+type = secret
+secret = true
+required = true
+[scope.translate]
+label = 翻译
+keywords = fy, translate
+surfaces = suggest
+suggest_label = 翻译 “{query}”
+suggest_priority = 80
+",
+        )
+        .unwrap();
+        InstalledPlugin {
+            package: pkg,
+            enabled: true,
+            bundled: false,
+            bundled_policy: None,
+        }
+    }
+
+    #[test]
+    fn v5_scope_suggest_metadata_enters_descriptor_and_candidates() {
+        let installed = v5_translate_installed();
+        let reg = ScopeRegistry::build(&[installed], &AppSettings::default());
+        let scope = reg
+            .get("com.example.translate:translate")
+            .expect("v5 plugin scope registered");
+        assert_eq!(
+            scope.suggest,
+            Some(ScopeSuggest {
+                label: Some("翻译 “{query}”".to_owned()),
+                priority: 80,
+            })
+        );
+        let candidates = reg.suggest_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].plugin_id, "com.example.translate");
+        assert_eq!(candidates[0].plugin_name, "翻译");
+        assert_eq!(candidates[0].scope_id, "com.example.translate:translate");
+        assert_eq!(candidates[0].scope_label, "翻译");
+        assert_eq!(
+            candidates[0].suggest_label.as_deref(),
+            Some("翻译 “{query}”")
+        );
+        assert_eq!(candidates[0].priority, 80);
+    }
+
+    #[test]
+    fn v4_command_surfaces_do_not_produce_suggest_candidates() {
+        let pkg = parse_package(
+            "\
+PIPIT-PLUGIN-V4
+[plugin]
+id = com.example.legacy
+name = Legacy
+version = 1.0.0
+runtime = native
+[command.send]
+title = Send
+surfaces = suggest
+action = copy_text
+value = hi
+[scope.find]
+label = Find
+",
+        )
+        .unwrap();
+        let reg = ScopeRegistry::build(
+            &[InstalledPlugin {
+                package: pkg,
+                enabled: true,
+                bundled: false,
+                bundled_policy: None,
+            }],
+            &AppSettings::default(),
+        );
+        assert!(
+            reg.get("com.example.legacy:find")
+                .unwrap()
+                .suggest
+                .is_none()
+        );
+        assert!(reg.suggest_candidates().is_empty());
+    }
+
+    #[test]
+    fn disabled_v5_plugin_is_excluded_from_suggest_candidates() {
+        let mut installed = v5_translate_installed();
+        installed.enabled = false;
+        let reg = ScopeRegistry::build(&[installed], &AppSettings::default());
+        assert!(!reg.contains("com.example.translate:translate"));
+        assert!(reg.suggest_candidates().is_empty());
     }
 }

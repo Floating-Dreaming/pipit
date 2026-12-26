@@ -400,6 +400,7 @@ pub struct SettingsSnapshot {
     pub system_settings_plugin_id: String,
     pub folders: Vec<String>,
     pub hide_empty_tabs: bool,
+    pub source_hints: bool,
     pub scopes: Vec<SettingsScopeItem>,
     pub quicklinks: Vec<SettingsQuickLinkItem>,
     pub keyword_conflicts_summary: String,

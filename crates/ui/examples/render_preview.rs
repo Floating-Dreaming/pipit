@@ -652,6 +652,7 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
         path: "D:\\code\\pipit".into(),
     }])));
     ui.set_hide_empty_tabs(true);
+    ui.set_source_hints(true);
     ui.set_scopes(ModelRc::new(VecModel::from(vec![
         SettingsScopeRow {
             id: "apps".into(),

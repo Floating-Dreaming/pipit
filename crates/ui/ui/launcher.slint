@@ -516,6 +516,7 @@ export component LauncherUi inherits Window {
     in property <string> settings-system-settings-plugin-id: "builtin.system_settings.windows";
     in property <[SettingsFolderRow]> settings-folders;
     in property <bool> settings-hide-empty-tabs: true;
+    in property <bool> settings-source-hints: true;
     in property <[SettingsScopeRow]> settings-scopes;
     in property <[SettingsPriorityRow]> settings-match-priority;
     in property <[SettingsQuickLinkRow]> settings-quicklinks;
@@ -606,6 +607,7 @@ export component LauncherUi inherits Window {
     callback settings-refresh-file-index();
     callback settings-toggle-scope-pinned(id: string, pinned: bool);
     callback settings-toggle-hide-empty-tabs(enabled: bool);
+    callback settings-toggle-source-hints(enabled: bool);
     callback settings-move-scope(id: string, delta: int);
     callback settings-move-match-priority(id: string, delta: int);
     callback settings-set-scope-hotkey(id: string, spec: string);
@@ -3044,6 +3046,7 @@ export component LauncherUi inherits Window {
         system-settings-plugin-id: root.settings-system-settings-plugin-id;
         folders: root.settings-folders;
         hide-empty-tabs: root.settings-hide-empty-tabs;
+        source-hints: root.settings-source-hints;
         scopes: root.settings-scopes;
         match-priority: root.settings-match-priority;
         quicklinks: root.settings-quicklinks;
@@ -3104,6 +3107,7 @@ export component LauncherUi inherits Window {
         refresh-file-index => { root.settings-refresh-file-index(); }
         toggle-scope-pinned(id, pinned) => { root.settings-toggle-scope-pinned(id, pinned); }
         toggle-hide-empty-tabs(enabled) => { root.settings-toggle-hide-empty-tabs(enabled); }
+        toggle-source-hints(enabled) => { root.settings-toggle-source-hints(enabled); }
         move-scope(id, delta) => { root.settings-move-scope(id, delta); }
         move-match-priority(id, delta) => { root.settings-move-match-priority(id, delta); }
         set-scope-hotkey(id, spec) => { root.settings-set-scope-hotkey(id, spec); }

@@ -21,6 +21,7 @@ mod qrcode_view;
 mod quicklinks;
 mod scopes;
 mod search_history;
+mod source_hints;
 pub use pipit_catalog::search_text;
 mod session;
 mod settings;
@@ -100,6 +101,7 @@ struct AppState {
     visible_primary_scope_ids: Vec<String>,
     visible_sub_scope_ids: Vec<String>,
     more_scopes: HashMap<u64, String>,
+    source_hints: HashMap<u64, String>,
     action_options: Vec<ActionOption>,
     action_panel: Option<ActionPanelState>,
     query: String,
@@ -500,6 +502,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         visible_primary_scope_ids: Vec::new(),
         visible_sub_scope_ids: Vec::new(),
         more_scopes: HashMap::new(),
+        source_hints: HashMap::new(),
         action_options: Vec::new(),
         action_panel: None,
         query: initial_query,
@@ -1101,6 +1104,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state.selected_key = selected_key;
                 state.current_results = vec![placeholder];
                 state.more_scopes.clear();
+                state.source_hints.clear();
                 let count_overrides = scope_count_overrides(&state, &needle, None);
                 let primary_chips = state.scope_registry.primary_chips_with_overrides(
                     &state.full_results,
@@ -1143,8 +1147,8 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let (rows, current_results, primary_chips, sub_chips, active_label, scope_placeholder) =
                 compute_scoped_view(&mut state, &text, &resolved, show_home, false);
             let matched_rows = rows.iter().filter(|row| !row.is_header).count();
-            // Always default selection to the first item when query changes so Enter opens it directly.
-            let selected_key = first_selectable_key(&rows);
+            // Always default selection to the first selectable item when query changes so Enter opens it directly.
+            let selected_key = default_selection_for_rows(&rows, &state.source_hints);
             state.selected_key = selected_key;
             state.current_results = current_results;
             if scope_needs_content_scan(&resolved.scope_id)
@@ -1217,26 +1221,44 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let (browse_target, had_panel) = {
+            let activation = {
+                let state_ref = state.borrow();
+                row_activation_target(key, &state_ref.source_hints, &state_ref.more_scopes)
+            };
+            match activation {
+                RowActivationTarget::SourceHint(scope_key) => {
+                    if view.is_actions_open() {
+                        view.close_actions();
+                    }
+                    select_scope(&view, state, &scope_key);
+                    return;
+                }
+                RowActivationTarget::BrowseScope(scope_key) => {
+                    let had_panel = {
+                        let mut state = state.borrow_mut();
+                        select_result_in_state(&mut state, key)
+                    };
+                    if should_close_action_overlay(had_panel, view.is_actions_open()) {
+                        view.close_actions();
+                    }
+                    select_scope(&view, state, &scope_key);
+                    return;
+                }
+                RowActivationTarget::Result => {}
+            }
+            let (action, had_panel) = {
                 let mut state = state.borrow_mut();
                 let had_panel = select_result_in_state(&mut state, key);
-                (state.more_scopes.get(&key).cloned(), had_panel)
+                let action = state
+                    .current_results
+                    .iter()
+                    .find(|result| result.item.id == key)
+                    .map(|result| result.action.clone());
+                (action, had_panel)
             };
             if should_close_action_overlay(had_panel, view.is_actions_open()) {
                 view.close_actions();
             }
-            if let Some(scope_key) = browse_target {
-                select_scope(&view, state, &scope_key);
-                return;
-            }
-            let action = {
-                let state = state.borrow();
-                state
-                    .current_results
-                    .iter()
-                    .find(|result| result.item.id == key)
-                    .map(|result| result.action.clone())
-            };
 
             if let Some(action) = action {
                 execute_action(action, &view, state, key);
@@ -1343,24 +1365,27 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let (action, had_panel) = {
+            let (target, had_panel) = {
                 let mut state = state.borrow_mut();
+                if state.source_hints.contains_key(&key) {
+                    return;
+                }
+                let target =
+                    secondary_activation_target(&state.current_results, &state.source_hints, key);
                 let had_panel = select_result_in_state(&mut state, key);
-                let action = state
-                    .current_results
-                    .iter()
-                    .find(|result| result.item.id == key)
-                    .map(|result| result.action.clone());
-                (action, had_panel)
+                (target, had_panel)
             };
             if should_close_action_overlay(had_panel, view.is_actions_open()) {
                 view.close_actions();
             }
-            if let Some(action) = action {
-                execute_secondary_action(action, &view, state, key);
-            } else {
-                view.set_status("此结果没有辅助动作");
-                view.request_redraw();
+            match target {
+                SecondaryActivationTarget::Result(Some(action)) => {
+                    execute_secondary_action(action, &view, state, key);
+                }
+                SecondaryActivationTarget::Result(None) | SecondaryActivationTarget::SourceHint => {
+                    view.set_status("此结果没有辅助动作");
+                    view.request_redraw();
+                }
             }
         }
         UiEvent::ActionsRequested => {
@@ -1531,6 +1556,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 let selected = demo_data::selected_key(&rows, state_ref.selected_key);
                 state_ref.selected_key = selected;
                 state_ref.current_results = results;
+                state_ref.source_hints.clear();
                 invalidate_action_panel(Some(&view), &mut state_ref);
                 if let Some(ActivePage::Clipboard {
                     status: page_status,
@@ -1805,6 +1831,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     };
                     state_ref.current_results = vec![placeholder];
                     state_ref.more_scopes.clear();
+                    state_ref.source_hints.clear();
                     state_ref.selected_key = Some(item.id);
                     (
                         vec![item],
@@ -1837,6 +1864,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     let merged_len = merged.len();
                     state_ref.current_results = merged;
                     state_ref.more_scopes = more_scopes;
+                    state_ref.source_hints.clear();
                     state_ref.selected_key = selected;
                     let status = if explicit_content.is_some() {
                         format!("文件内容搜索 · 找到 {hit_count} 个文件")
@@ -1939,6 +1967,8 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 state_ref.full_results_query.clear();
                 state_ref.current_results.clear();
                 state_ref.current_results.shrink_to_fit();
+                state_ref.more_scopes.clear();
+                state_ref.source_hints.clear();
                 state_ref.content_hit_count = 0;
                 state_ref.content_hits.clear();
             }
@@ -2733,6 +2763,25 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 view.update_settings(build_settings_snapshot(&state.borrow()));
             }
         }
+        UiEvent::SettingsToggleSourceHints(enabled) => {
+            if let Some(view) = weak_view.upgrade() {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    state_ref.settings.source_hints = enabled;
+                    save_settings_with_feedback(
+                        &view,
+                        &state_ref.settings,
+                        if enabled {
+                            "已开启「在其他来源」提示"
+                        } else {
+                            "已关闭「在其他来源」提示"
+                        },
+                    );
+                }
+                refresh_current_view(&view, state);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+            }
+        }
         UiEvent::SettingsMoveScope { id, delta } => {
             if let Some(view) = weak_view.upgrade() {
                 let moved = {
@@ -3252,6 +3301,82 @@ fn rows_for_search_results(
     (rows, more_scopes)
 }
 
+const SOURCE_HINTS_HEADER_ID: u64 = u64::MAX - 200_100;
+
+fn append_source_hints(
+    rows: &mut Vec<LauncherItem>,
+    settings: &AppSettings,
+    registry: &scopes::ScopeRegistry,
+    resolved: &scopes::ResolvedQuery,
+    active_tool: bool,
+    raw_query: &str,
+) -> HashMap<u64, String> {
+    if !settings.source_hints
+        || active_tool
+        || resolved.inline_triggered
+        || resolved.scope_id != "all"
+        || raw_query.trim().is_empty()
+    {
+        return HashMap::new();
+    }
+    let candidates = registry.suggest_candidates();
+    let hints = source_hints::generate_source_hints(
+        settings.source_hints,
+        &resolved.scope_id,
+        resolved.inline_triggered,
+        active_tool,
+        raw_query,
+        &candidates,
+    );
+    if hints.is_empty() {
+        return HashMap::new();
+    }
+    rows.push(LauncherItem {
+        id: SOURCE_HINTS_HEADER_ID,
+        title: source_hints::SOURCE_HINTS_GROUP_TITLE.to_owned(),
+        subtitle: String::new(),
+        description: String::new(),
+        group: String::new(),
+        icon_text: String::new(),
+        icon_kind: String::new(),
+        accent: 0,
+        shortcut: String::new(),
+        icon: None,
+        is_header: true,
+    });
+    let mut map = HashMap::with_capacity(hints.len());
+    for hint in hints {
+        rows.push(hint.to_launcher_item());
+        map.insert(hint.row_id, hint.target_scope_id.clone());
+    }
+    map
+}
+
+fn assemble_scoped_rows(
+    filtered: &[SearchResult],
+    settings: &AppSettings,
+    registry: &scopes::ScopeRegistry,
+    resolved: &scopes::ResolvedQuery,
+    active_tool: bool,
+    raw_query: &str,
+) -> (
+    Vec<LauncherItem>,
+    HashMap<u64, String>,
+    HashMap<u64, String>,
+) {
+    let (mut rows, more_scopes) =
+        rows_for_search_results(filtered, settings, registry, &resolved.scope_id);
+    let source_hints = append_source_hints(
+        &mut rows,
+        settings,
+        registry,
+        resolved,
+        active_tool,
+        raw_query,
+    );
+    (rows, more_scopes, source_hints)
+}
+
 fn section_index_for_group(group: &str) -> usize {
     match group {
         "计算" | "换算" | "转换" => 0,
@@ -3583,6 +3708,64 @@ fn rebuild_scopes_and_hotkeys(
 
 fn first_selectable_key(rows: &[LauncherItem]) -> Option<u64> {
     rows.iter().find(|row| !row.is_header).map(|row| row.id)
+}
+
+fn default_selection_for_rows(
+    rows: &[LauncherItem],
+    source_hints: &HashMap<u64, String>,
+) -> Option<u64> {
+    rows.iter()
+        .find(|row| !row.is_header && !source_hints.contains_key(&row.id))
+        .map(|row| row.id)
+        .or_else(|| {
+            rows.iter()
+                .find(|row| !row.is_header && source_hints.contains_key(&row.id))
+                .map(|row| row.id)
+        })
+        .or_else(|| first_selectable_key(rows))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowActivationTarget {
+    SourceHint(String),
+    BrowseScope(String),
+    Result,
+}
+
+fn row_activation_target(
+    key: u64,
+    source_hints: &HashMap<u64, String>,
+    more_scopes: &HashMap<u64, String>,
+) -> RowActivationTarget {
+    if let Some(target) = source_hints.get(&key) {
+        return RowActivationTarget::SourceHint(target.clone());
+    }
+    if let Some(target) = more_scopes.get(&key) {
+        return RowActivationTarget::BrowseScope(target.clone());
+    }
+    RowActivationTarget::Result
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SecondaryActivationTarget {
+    SourceHint,
+    Result(Option<Action>),
+}
+
+fn secondary_activation_target(
+    current_results: &[SearchResult],
+    source_hints: &HashMap<u64, String>,
+    key: u64,
+) -> SecondaryActivationTarget {
+    if source_hints.contains_key(&key) {
+        return SecondaryActivationTarget::SourceHint;
+    }
+    SecondaryActivationTarget::Result(
+        current_results
+            .iter()
+            .find(|result| result.item.id == key)
+            .map(|result| result.action.clone()),
+    )
 }
 
 fn content_search_placeholder(needle: &str) -> SearchResult {
@@ -6499,6 +6682,7 @@ fn compute_scoped_view(
         state.full_results = all_results.clone();
         state.full_results_query.clear();
         state.more_scopes.clear();
+        state.source_hints.clear();
         state.content_hit_count = 0;
         state.content_hits.clear();
         state.visible_primary_scope_ids.clear();
@@ -6730,13 +6914,17 @@ fn compute_scoped_view(
         .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
         .to_owned();
     filtered.truncate(state.settings.results.limit);
-    let (rows, more_scopes) = rows_for_search_results(
+    let active_tool = state.active_tool.is_some();
+    let (rows, more_scopes, source_hints) = assemble_scoped_rows(
         &filtered,
         &state.settings,
         &state.scope_registry,
-        &resolved.scope_id,
+        resolved,
+        active_tool,
+        raw_query,
     );
     state.more_scopes = more_scopes;
+    state.source_hints = source_hints;
     (
         rows,
         filtered,
@@ -7113,32 +7301,65 @@ fn cycle_visible_scope(
     ensure_content_scan_for_scope(view, state, &next_scope);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopeSelectionPlan {
+    target_scope_id: String,
+    replaced_query: bool,
+    updated_query: String,
+    needle: String,
+}
+
+fn plan_scope_selection(
+    registry: &scopes::ScopeRegistry,
+    active_scope_id: &str,
+    query: &str,
+    scope_key: &str,
+) -> ScopeSelectionPlan {
+    let target_scope_id = registry.normalize_scope_id(scope_key);
+    let resolved = registry.parse_scoped_query(query, active_scope_id);
+    let replaced_query = resolved.inline_triggered;
+    let updated_query = if replaced_query {
+        resolved.effective_query
+    } else {
+        query.to_owned()
+    };
+    let needle = updated_query.trim().to_owned();
+    ScopeSelectionPlan {
+        target_scope_id,
+        replaced_query,
+        updated_query,
+        needle,
+    }
+}
+
 fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, scope_key: &str) {
     dismiss_active_tool(view, state);
-    let (normalized, replaced_query, needle) = {
+    let plan = {
+        let state_ref = state.borrow();
+        plan_scope_selection(
+            &state_ref.scope_registry,
+            &state_ref.active_scope_id,
+            &state_ref.query,
+            scope_key,
+        )
+    };
+    {
         let mut state_ref = state.borrow_mut();
-        let target = state_ref.scope_registry.normalize_scope_id(scope_key);
-        let resolved = state_ref
-            .scope_registry
-            .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
-        let replaced_query = resolved.inline_triggered;
-        if replaced_query {
-            state_ref.query = resolved.effective_query;
+        if plan.replaced_query {
+            state_ref.query = plan.updated_query.clone();
             state_ref.content_cancel.store(true, Ordering::Relaxed);
             state_ref.content_hit_count = 0;
             state_ref.content_hits.clear();
         }
-        state_ref.active_scope_id = target.clone();
-        let needle = state_ref.query.trim().to_owned();
-        (target, replaced_query, needle)
-    };
-    if replaced_query {
-        view.set_query(&needle);
+        state_ref.active_scope_id = plan.target_scope_id.clone();
+    }
+    if plan.replaced_query {
+        view.set_query(&plan.needle);
     } else {
         view.focus_search();
     }
     refresh_current_view_cached(view, state, true);
-    ensure_content_scan_for_scope(view, state, &normalized);
+    ensure_content_scan_for_scope(view, state, &plan.target_scope_id);
 }
 
 fn ensure_content_scan_for_scope(
@@ -7201,12 +7422,12 @@ fn refresh_current_view_cached(
         let (rows, results, primary_chips, sub_chips, active_label, scope_placeholder) =
             compute_scoped_view(&mut state, &query, &resolved, show_home, reuse_cached_base);
         let selected = if query.trim().is_empty() {
-            first_selectable_key(&rows)
+            default_selection_for_rows(&rows, &state.source_hints)
         } else {
             state
                 .selected_key
                 .filter(|id| rows.iter().any(|row| !row.is_header && row.id == *id))
-                .or_else(|| first_selectable_key(&rows))
+                .or_else(|| default_selection_for_rows(&rows, &state.source_hints))
         };
         state.selected_key = selected;
         state.current_results = results;
@@ -7605,6 +7826,7 @@ fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSnapshot {
                 .map_or_else(String::new, |spec| spec.id.to_owned()),
             folders: file_index::list_custom_folders(),
             hide_empty_tabs: state.settings.hide_empty_tabs,
+            source_hints: state.settings.source_hints,
             scopes: state
                 .scope_registry
                 .configurable_primary_scopes()
@@ -8936,6 +9158,304 @@ mod tests {
         assert!(more.is_empty());
         assert_eq!(rows.iter().filter(|row| !row.is_header).count(), 7);
         assert!(rows.iter().all(|row| !row.is_header));
+    }
+
+    fn v5_translate_registry(enabled: bool) -> crate::scopes::ScopeRegistry {
+        let pkg = crate::plugin_packages::parse_package(
+            "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.pipit.translate
+name = 翻译
+version = 0.1.0
+runtime = native
+[scope.translate]
+label = 翻译
+keywords = fy, translate
+surfaces = suggest
+suggest_label = 翻译 “{query}”
+suggest_priority = 80
+",
+        )
+        .expect("valid v5 translate package");
+        crate::scopes::ScopeRegistry::build(
+            &[crate::plugin_packages::InstalledPlugin {
+                package: pkg,
+                enabled,
+                bundled: false,
+                bundled_policy: None,
+            }],
+            &AppSettings::default(),
+        )
+    }
+
+    fn local_results(count: u64) -> Vec<SearchResult> {
+        (0..count)
+            .map(|index| {
+                let mut item = result(Action::CopyText("x".into()), &format!("本地结果 {index}"));
+                item.item.id = 100 + index;
+                item.item.group = "应用".into();
+                item
+            })
+            .collect()
+    }
+
+    fn all_resolved(query: &str) -> crate::scopes::ResolvedQuery {
+        crate::scopes::ResolvedQuery {
+            scope_id: "all".into(),
+            effective_query: query.trim().to_owned(),
+            inline_triggered: false,
+        }
+    }
+
+    #[test]
+    fn source_hints_append_after_local_results_without_using_result_limit() {
+        let registry = v5_translate_registry(true);
+        let mut settings = AppSettings::default();
+        settings.results.limit = 2;
+        settings.hide_empty_tabs = false;
+        let mut filtered = local_results(4);
+        filtered.truncate(settings.results.limit);
+        let resolved = all_resolved("你好");
+
+        let (rows, more_scopes, hints) =
+            super::assemble_scoped_rows(&filtered, &settings, &registry, &resolved, false, "你好");
+
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(hints.len(), 1);
+        assert!(more_scopes.is_empty());
+        let header_index = rows
+            .iter()
+            .position(|row| row.is_header && row.title == "在其他来源")
+            .expect("source hints header");
+        let hint_index = rows
+            .iter()
+            .position(|row| hints.contains_key(&row.id))
+            .expect("source hint row");
+        assert!(hint_index > header_index);
+        assert!(
+            rows[..header_index]
+                .iter()
+                .any(|row| row.id == filtered[0].item.id)
+        );
+        assert!(
+            rows[..header_index]
+                .iter()
+                .all(|row| !hints.contains_key(&row.id)),
+            "hint rows must be appended after local results"
+        );
+        let hint_row = &rows[hint_index];
+        assert_eq!(hint_row.title, "翻译 “你好”");
+        assert_eq!(hint_row.subtitle, "Enter 进入「翻译」");
+        assert_eq!(hint_row.group, "翻译");
+        assert!(!hint_row.is_header);
+        assert!(
+            filtered
+                .iter()
+                .all(|result| !hints.contains_key(&result.item.id)),
+            "hint rows must not be written into current_results"
+        );
+        assert_eq!(
+            hints.values().next().map(String::as_str),
+            Some("com.pipit.translate:translate")
+        );
+    }
+
+    #[test]
+    fn default_selection_prefers_local_results_then_hint_rows() {
+        let registry = v5_translate_registry(true);
+        let settings = AppSettings::default();
+        let resolved = all_resolved("你好");
+
+        let local = local_results(2);
+        let (rows, _more, hints) =
+            super::assemble_scoped_rows(&local, &settings, &registry, &resolved, false, "你好");
+        assert_eq!(local.len(), 2);
+        assert_eq!(
+            super::default_selection_for_rows(&rows, &hints),
+            Some(local[0].item.id)
+        );
+
+        let (rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &resolved, false, "你好");
+        assert_eq!(hints.len(), 1);
+        let hint_key = *hints.keys().next().unwrap();
+        assert_eq!(
+            rows.first().map(|row| (row.title.as_str(), row.is_header)),
+            Some(("在其他来源", true))
+        );
+        assert_eq!(
+            super::default_selection_for_rows(&rows, &hints),
+            Some(hint_key)
+        );
+
+        let mut disabled = settings.clone();
+        disabled.source_hints = false;
+        let local = local_results(1);
+        let (rows, _more, hints) =
+            super::assemble_scoped_rows(&local, &disabled, &registry, &resolved, false, "你好");
+        assert!(hints.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| !(row.is_header && row.title == "在其他来源"))
+        );
+        assert_eq!(
+            super::default_selection_for_rows(&rows, &hints),
+            Some(local[0].item.id)
+        );
+    }
+
+    #[test]
+    fn source_hint_activation_targets_plugin_scope_and_preserves_query() {
+        let registry = v5_translate_registry(true);
+        let settings = AppSettings::default();
+        let resolved = all_resolved("你好");
+        let local = local_results(1);
+        let (rows, more_scopes, hints) =
+            super::assemble_scoped_rows(&local, &settings, &registry, &resolved, false, "你好");
+        let hint_key = *hints.keys().next().expect("hint row key");
+        let target_scope = hints.get(&hint_key).cloned().unwrap();
+        assert!(
+            !local.iter().any(|result| result.item.id == hint_key),
+            "hint key is not a local result"
+        );
+        assert!(rows.iter().any(|row| row.id == hint_key));
+
+        let activation = super::row_activation_target(hint_key, &hints, &more_scopes);
+        assert_eq!(
+            activation,
+            super::RowActivationTarget::SourceHint(target_scope.clone())
+        );
+        let mut colliding_more = more_scopes.clone();
+        colliding_more.insert(hint_key, "files".into());
+        assert_eq!(
+            super::row_activation_target(hint_key, &hints, &colliding_more),
+            super::RowActivationTarget::SourceHint(target_scope.clone())
+        );
+
+        let plan = super::plan_scope_selection(&registry, "all", "你好", &target_scope);
+        assert_eq!(plan.target_scope_id, "com.pipit.translate:translate");
+        assert!(!plan.replaced_query);
+        assert_eq!(plan.updated_query, "你好");
+        assert_eq!(plan.needle, "你好");
+
+        let long_query = format!("{} 完整的查询", "长".repeat(60));
+        let plan = super::plan_scope_selection(&registry, "all", &long_query, &target_scope);
+        assert_eq!(plan.updated_query, long_query);
+        assert_eq!(plan.needle, long_query);
+
+        let spaced = format!("  {}  ", "长".repeat(60));
+        let plan = super::plan_scope_selection(&registry, "all", &spaced, &target_scope);
+        assert_eq!(plan.updated_query, spaced);
+        assert_eq!(plan.needle, "长".repeat(60));
+
+        assert_eq!(
+            super::row_activation_target(local[0].item.id, &hints, &more_scopes),
+            super::RowActivationTarget::Result
+        );
+    }
+
+    #[test]
+    fn source_hint_rows_ignore_secondary_activation() {
+        let registry = v5_translate_registry(true);
+        let settings = AppSettings::default();
+        let resolved = all_resolved("你好");
+        let local = local_results(1);
+        let (_rows, _more_scopes, hints) =
+            super::assemble_scoped_rows(&local, &settings, &registry, &resolved, false, "你好");
+        let hint_key = *hints.keys().next().unwrap();
+        assert_eq!(
+            super::secondary_activation_target(&local, &hints, hint_key),
+            super::SecondaryActivationTarget::SourceHint
+        );
+        assert!(matches!(
+            super::secondary_activation_target(&local, &hints, local[0].item.id),
+            super::SecondaryActivationTarget::Result(Some(_))
+        ));
+    }
+
+    #[test]
+    fn source_hints_suppressed_by_disabled_setting_inline_scope_and_tool() {
+        let registry = v5_translate_registry(true);
+        let mut settings = AppSettings::default();
+        settings.source_hints = false;
+        let resolved = all_resolved("你好");
+        let (_rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &resolved, false, "你好");
+        assert!(hints.is_empty());
+
+        let settings = AppSettings::default();
+        let inline = registry.parse_scoped_query("fy 你好", "all");
+        assert_eq!(inline.scope_id, "com.pipit.translate:translate");
+        assert!(inline.inline_triggered);
+        let (rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &inline, false, "fy 你好");
+        assert!(hints.is_empty());
+        assert!(rows.iter().all(|row| !row.is_header));
+
+        let locked = registry.parse_scoped_query("你好", "com.pipit.translate:translate");
+        let (_rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &locked, false, "你好");
+        assert!(hints.is_empty());
+
+        let all = all_resolved("你好");
+        let (_rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &all, true, "你好");
+        assert!(hints.is_empty());
+        let (_rows, _more, hints) = super::assemble_scoped_rows(
+            &[],
+            &settings,
+            &registry,
+            &all_resolved("   "),
+            false,
+            "   ",
+        );
+        assert!(hints.is_empty());
+
+        let no_plugin = crate::scopes::ScopeRegistry::default();
+        let (_rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &no_plugin, &all, false, "你好");
+        assert!(hints.is_empty());
+    }
+
+    #[test]
+    fn escape_from_plugin_scope_back_to_all_regenerates_source_hints() {
+        let registry = v5_translate_registry(true);
+        let settings = AppSettings::default();
+        let target_scope = "com.pipit.translate:translate";
+
+        let inline = registry.parse_scoped_query("fy 你好", "all");
+        let (_rows, _more, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &inline, false, "fy 你好");
+        assert!(hints.is_empty(), "inline keyword entry shows no hints");
+
+        let plugin_resolved = registry.parse_scoped_query("你好", target_scope);
+        assert_eq!(plugin_resolved.scope_id, target_scope);
+        assert!(!plugin_resolved.inline_triggered);
+        let (_rows, _more, plugin_hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &plugin_resolved, false, "你好");
+        assert!(plugin_hints.is_empty());
+
+        let all_resolved = registry.parse_scoped_query("你好", "all");
+        assert_eq!(all_resolved.scope_id, "all");
+        assert!(!all_resolved.inline_triggered);
+        let (rows, more_scopes, hints) =
+            super::assemble_scoped_rows(&[], &settings, &registry, &all_resolved, false, "你好");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            more_scopes.get(&super::SOURCE_HINTS_HEADER_ID),
+            None,
+            "hint header is not a navigation row"
+        );
+        let hint_key = *hints.keys().next().unwrap();
+        assert_eq!(
+            super::default_selection_for_rows(&rows, &hints),
+            Some(hint_key)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.is_header && row.title == "在其他来源")
+        );
     }
 
     #[test]
