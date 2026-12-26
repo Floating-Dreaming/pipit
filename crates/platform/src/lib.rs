@@ -17,9 +17,10 @@ pub fn bundled_plugin_packages_dir() -> Option<std::path::PathBuf> {
     bundled_plugin_packages_dir_for(HostOs::current(), &executable)
 }
 pub use pipit_platform_api::{
-    HotkeyModifier, HotkeyPlatform, HotkeyPresetDef, HotkeyRegistrationError,
+    HotkeyModifier, HotkeyPlatform, HotkeyPreset, HotkeyPresetDef, HotkeyRegistrationError,
     MACOS_EVENT_HOTKEY_EXISTS, WINDOWS_HOTKEY_ALREADY_REGISTERED, classify_macos_error,
-    classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
+    classify_windows_error, conflict_message, format_hotkey, hotkey_label, hotkey_label_for,
+    hotkey_modifier_hint, hotkey_presets, hotkey_presets_for, modifier_labels, presets,
 };
 pub use pipit_protocol::hotkey::{
     HotkeyCaptureEvent, HotkeyKey, HotkeyModifiers, HotkeyPlatform as HotkeySpecPlatform,
@@ -143,62 +144,6 @@ pub fn atomic_replace_file(
     std::fs::rename(replacement, target).map_err(|error| format!("atomic replace failed: {error}"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HotkeyPreset {
-    pub spec: pipit_protocol::HotkeySpec,
-    pub label: String,
-}
-
-/// Formats a parsed hotkey for display using the current host platform.
-pub fn hotkey_label(spec: pipit_protocol::HotkeySpec) -> String {
-    hotkey_label_for(HotkeyPlatform::current(), spec)
-}
-
-/// Formats a parsed hotkey with the native labels of the spec's platform.
-pub fn hotkey_label_for(_platform: HotkeyPlatform, spec: pipit_protocol::HotkeySpec) -> String {
-    match spec.modifiers {
-        HotkeyModifiers::Windows(modifiers) => pipit_platform_api::hotkey::format_windows_hotkey(
-            modifiers.ctrl,
-            modifiers.alt,
-            modifiers.shift,
-            modifiers.win,
-            &spec.key.label(),
-        ),
-        HotkeyModifiers::MacOs(modifiers) => pipit_platform_api::hotkey::format_macos_hotkey(
-            modifiers.control,
-            modifiers.option,
-            modifiers.shift,
-            modifiers.command,
-            &spec.key.label(),
-        ),
-    }
-}
-
-/// Returns the host platform's preset chords with canonical specs and labels.
-pub fn hotkey_presets() -> Vec<HotkeyPreset> {
-    hotkey_presets_for(HotkeyPlatform::current())
-}
-
-/// Returns an explicit platform's preset chords with canonical specs and labels.
-pub fn hotkey_presets_for(platform: HotkeyPlatform) -> Vec<HotkeyPreset> {
-    let spec_platform = match platform {
-        HotkeyPlatform::Windows => HotkeySpecPlatform::Windows,
-        HotkeyPlatform::MacOs => HotkeySpecPlatform::MacOs,
-        HotkeyPlatform::Linux => return Vec::new(),
-    };
-    presets(platform)
-        .iter()
-        .map(|preset| {
-            let spec = pipit_protocol::HotkeySpec::parse(spec_platform, preset.canonical)
-                .expect("static hotkey preset must parse");
-            HotkeyPreset {
-                label: hotkey_label_for(platform, spec),
-                spec,
-            }
-        })
-        .collect()
-}
-
 /// Short-lived local keyboard capture guard installed only while recording.
 pub struct HotkeyCapture {
     stop: Option<Box<dyn FnOnce()>>,
@@ -240,11 +185,6 @@ pub fn start_hotkey_capture(
         let _ = callback;
         Err("当前平台不支持快捷键录制".to_owned())
     }
-}
-
-/// Human-readable modifier names for parse feedback on the host platform.
-pub fn hotkey_modifier_hint() -> String {
-    modifier_labels(HotkeyPlatform::current()).join(" / ")
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

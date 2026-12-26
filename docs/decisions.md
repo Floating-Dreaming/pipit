@@ -1,5 +1,34 @@
 # 架构决策记录
 
+## ADR-0051：kernel 独立 crate 与宿主 / 动作 effect 端口
+
+**状态：** 已实现（2026-12-26，分支 `refactor/kernel-crate`，基于 `main` `6698442`，尚未合入 `main`）。完成 `v0.9.0` 后首次将 `kernel` 边界变为编译器强制约束。
+
+**背景：** v0.9.0 已将启动器拆为 `apps/launcher/src/kernel/` 与 `shell/`，但 kernel 仍是二进制内的模块，边界仅靠文档约束：它可以导入 `pipit_ui` 的纯数据类型与 `pipit_platform*` 调用，`execute_action` 因包含 OS/视图效果仍留在 `shell/adapters.rs`，其余 19 个宿主域模块也留在 `apps/launcher/src/`。结果是“哪些属于 kernel、哪些属于 shell”依赖人工审查，动作决策与 OS 调用混在一起。
+
+**决策：**
+
+- 新增 workspace crate `crates/kernel`（包名 `pipit-kernel`，库名 `pipit_kernel`），加入根 `Cargo.toml` members；`apps/launcher` 依赖 `pipit-kernel`，移除 `apps/launcher/src/kernel/`，并将原启动器根下的 19 个宿主域模块（`bundled_plugins`、`cli`、`commands`、`content_search`、`context_actions`、`demo_data`、`dynamic_query`、`file_index`、`perf_monitor`、`plugin_packages`、`plugin_runtime`、`plugins`、`quicklinks`、`scopes`、`search_history`、`settings`、`source_hints`、`theme`、`tray_menu`）迁入 `crates/kernel/src/`，保持 `kernel::*` 与各域模块路径。启动器在 crate 根 `pub use pipit_kernel::{...}` 重导出以保留现有 `crate::...` 调用路径；`main.rs` 仍仅负责启动/接线/事件循环（815 行）。
+- 依赖方向：`pipit-kernel` 只依赖平台无关 crate：`pipit-protocol`、`pipit-catalog`、`pipit-capability-broker`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-system-settings`、`pipit-devtools-core`。不得依赖 `slint`、`pipit-ui`、`pipit-platform*`、`pipit-platform-windows` / `pipit-platform-macos` 或 `apps/launcher`；以 `cargo tree -p pipit-kernel` 验证。
+- 纯数据类型上移协议层：`SettingsUiSnapshot`（含 `SettingsHotkeyPreset` / `SettingsHotkeySnapshot`）从 `crates/ui` 移入 `pipit-protocol::view`，`pipit-ui` 以 `pub use ... as SettingsSnapshot` 保持调用点不变；纯展示型 hotkey 逻辑（`HotkeyPlatform`、`HotkeyModifier`、标签/预设/冲突/错误分类）从 `platform-api` / `platform` 移入 `pipit-protocol::hotkey_presentation`，`platform-api` 与 `platform` 重导出。`crates/ui` 仅做类型移除与别名重导出。
+- 宿主端口 `pipit_kernel::host::KernelHost`：kernel 访问路径、DPAPI/Keychain 密钥保护、图标提取/解码、进程采样、HTTP、通知、剪贴板、进程启动、窗口/进程枚举与控制、确认框、系统动作与系统设置 URI 的唯一出口。启动器在 `run()` 起始安装 `ShellHost`（基于目标平台 crate、`arboard` 与 `windows_metrics`）；未安装时使用纯 std 且对 OS 能力 fail-closed 的 `DefaultHost`，供单元测试与嵌入调用方使用。进程启动的 argv/脚本规则（PATHEXT、PowerShell、`cmd` 引号与元字符拒绝、`.app` 通过 `open -a`）留在 kernel，实际 `spawn` 与平台查询由 host 执行。
+- 动作 effect 端口 `pipit_kernel::kernel::effects::ActionEffects` + `execute_effect_action` / `execute_secondary_effect_action`：kernel 决定动作对应的 effect、参数、确认文案、启动策略（`launch_policy_for_path` / `launch_policy_for_program`）、成功/失败记录与错误前缀（如“无法打开快捷链接文件：”“无法定位文件：”“无法复制链接：”）；shell 实现 `ShellActionEffects` 负责 Slint 视图反馈、平台 OS 调用与异步效果线程。视图/页面/导航/查询填充/剪贴板条目状态变更等 arm 仍留在 `shell/adapters.rs`。
+
+**原因：** 把边界从文档约定变成 Cargo 依赖图与 trait 签名，避免 kernel 日后悄悄重新依赖 UI 或平台；把动作决策与 OS 调用分离后，可在不触达操作系统的情况下对确认、错误文案、启动策略和取消路径做单元测试。
+
+**后果：**
+
+- `pipit-kernel` 可独立编译与测试；`cargo tree` 可直接证明无 UI/Slint/平台依赖。`apps/launcher` 仍依赖 `pipit-kernel`、`pipit-ui`、平台 crate 与 `slint`，并保留 `shell/`。
+- 主机端口与 effect 端口增加了 kernel 的 trait 表面；`ShellHost` / `ShellActionEffects` 是唯一平台接线点。`DefaultHost` 下 OS 能力返回错误/空结果，kernel 单元测试不触碰真实系统。
+- 为跨 crate 调用，迁移模块中的 `pub(crate)` 项改为 `pub`，`pipit-kernel` 当前公开面较宽，后续可在不破坏启动器调用的情况下逐步收窄。
+- DPAPI 密钥文件测试随 `ShellHost` 移至启动器 `shell::tests`（其余 260 个 kernel 测试随代码迁入 `pipit-kernel`）；新增 9 个 effect 端口测试。
+
+**验收与边界：**
+
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked` 通过；全工作区 805 passed / 0 failed（22 个测试二进制 + 14 个 doc-test 套件）。
+- `cargo tree -p pipit-kernel` 仅含上述平台无关 crate 及其纯计算传递依赖（`pinyin`、`windows-sys`、`adler2`、`miniz_oxide`），无 Slint、`pipit-ui`、`pipit-platform*`。
+- 可观察行为不变；未改热路径搜索算法，因此本轮未重跑性能基准。macOS 依赖迁移按 cfg 保留但未在 macOS 上编译/运行；未 push、未创建 PR、未改版本号。
+
 ## ADR-0050：内置可卸载翻译插件与在线翻译边界
 
 **状态：** 已实现、独立审查 PASS，并随 `v0.8.0` 正式发布（2026-12-26，Release https://github.com/Floating-Dreaming/pipit/releases/tag/v0.8.0；真实有道智云 API 与真实 GUI 人工验收仍待完成）。

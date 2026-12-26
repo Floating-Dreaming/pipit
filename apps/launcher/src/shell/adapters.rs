@@ -7,7 +7,6 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
     sync::{
         Arc,
@@ -23,7 +22,6 @@ use crate::context_actions::{CONTEXT_ACTION_STALE_MESSAGE, ContextActionSnapshot
 use crate::dynamic_query::{DYNAMIC_QUERY_DEBOUNCE, DynamicQueryMode};
 use crate::kernel::actions::*;
 use crate::kernel::hotkeys::*;
-use crate::kernel::launch::*;
 use crate::kernel::navigation::*;
 use crate::kernel::pages::*;
 use crate::kernel::plugin_cli::*;
@@ -32,7 +30,7 @@ use crate::kernel::query::*;
 use crate::kernel::state::{ActivePage, SearchBackend, ToolQueryContext};
 use crate::plugins::BuiltinPluginId;
 use crate::quicklinks::QuickLink;
-use crate::settings::{AppSettings, LaunchBehavior};
+use crate::settings::AppSettings;
 use crate::{
     content_search, context_actions, file_index, kernel, plugin_packages, plugin_pages,
     qrcode_view, scopes, session, theme, tray_menu,
@@ -1806,6 +1804,18 @@ pub(crate) fn execute_action(
     state: &Rc<RefCell<AppState>>,
     key: u64,
 ) {
+    {
+        let mut state_ref = state.borrow_mut();
+        let mut effects = crate::shell::host::ShellActionEffects { view };
+        if kernel::effects::execute_effect_action(
+            action.clone(),
+            &mut state_ref.core,
+            key,
+            &mut effects,
+        ) {
+            return;
+        }
+    }
     match action {
         Action::EnableClipboard => enable_clipboard(view, state, false, true),
         Action::EnableClipboardPersistent => enable_clipboard(view, state, true, true),
@@ -1832,10 +1842,6 @@ pub(crate) fn execute_action(
         Action::OpenPluginSettings { plugin_id } => {
             open_plugin_settings_page(view, state, &plugin_id)
         }
-        Action::Notify { title, body } => {
-            let _ = pipit_platform_windows::show_notification(&title, &body);
-            view.set_status("已发送通知");
-        }
         Action::PluginCommand {
             plugin_id,
             command_id,
@@ -1857,299 +1863,6 @@ pub(crate) fn execute_action(
             },
         ),
         Action::QuickLinkRemove(keyword) => remove_quicklink(view, state, &keyword),
-        Action::OpenQuickLinksFile => {
-            let path = {
-                let mut state = state.borrow_mut();
-                if let SearchBackend::Commands(catalog) = &mut state.backend {
-                    catalog.quicklinks().path().map(PathBuf::from)
-                } else {
-                    None
-                }
-            };
-            if let Some(path) = path {
-                match pipit_platform_windows::open_path(&path) {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法打开快捷链接文件：{error}")),
-                }
-            }
-        }
-        Action::OpenSearchFoldersFile => match file_index::ensure_folders_file() {
-            Ok(path) => match pipit_platform_windows::open_path(&path) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => {
-                    show_action_error(view, format!("无法打开搜索文件夹配置：{error}"));
-                }
-            },
-            Err(error) => show_action_error(view, format!("无法创建搜索文件夹配置：{error}")),
-        },
-        Action::OpenDataFolder => match file_index::ensure_data_dir() {
-            Ok(directory) => match pipit_platform_windows::open_path(&directory) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => {
-                    show_action_error(view, format!("无法打开数据目录：{error}"));
-                }
-            },
-            Err(error) => show_action_error(view, format!("无法创建数据目录：{error}")),
-        },
-        Action::RefreshFileIndex => {
-            if start_file_index_refresh(view) {
-                view.set_status("正在刷新文件索引…");
-                view.request_redraw();
-            } else {
-                show_action_error(view, "无法开始刷新文件索引".to_owned());
-            }
-        }
-        Action::Layout(hwnd, layout) => execute_window_layout(view, hwnd, layout),
-        Action::FocusWindow(hwnd) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let _ = std::thread::Builder::new()
-                .name("pipit-focus-window".to_owned())
-                .spawn(move || {
-                    let _ = pipit_platform_windows::focus_window(hwnd);
-                });
-        }
-        Action::TerminateProcess { pid, name } => {
-            if let Some(reason) =
-                pipit_processes::termination_refusal(pid, pipit_processes::current_pid(), &name)
-            {
-                show_action_error(view, format!("无法结束进程：{reason}"));
-                return;
-            }
-            let confirmed = pipit_platform_windows::confirm(
-                "Pipit",
-                &format!("结束进程 {name} ({pid})？未保存的数据可能丢失。"),
-            );
-            if confirmed {
-                match pipit_processes::terminate(pid, pipit_processes::TerminateSignal::Force) {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法结束进程：{error}")),
-                }
-            }
-        }
-        Action::LockWorkstation => {
-            let _ = view.hide();
-            if let Err(error) = pipit_platform_windows::lock_workstation() {
-                show_action_error(view, format!("无法锁定工作站：{error}"));
-            } else {
-                record_success(state, key);
-            }
-        }
-        Action::OpenRecycleBin => match pipit_platform_windows::open_recycle_bin() {
-            Ok(()) => {
-                record_success(state, key);
-                let _ = view.hide();
-            }
-            Err(error) => show_action_error(view, format!("无法打开回收站：{error}")),
-        },
-        Action::EmptyRecycleBin => {
-            if pipit_platform_windows::confirm(
-                "Pipit",
-                "确定要清空回收站吗？此操作不可撤销，所有已删除文件将被永久移除。",
-            ) {
-                match pipit_platform_windows::empty_recycle_bin() {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => {
-                        show_action_error(view, format!("无法清空回收站：{error}"));
-                    }
-                }
-            }
-        }
-        Action::SleepSystem => {
-            if pipit_platform_windows::confirm("Pipit", "确定让电脑进入睡眠吗？") {
-                let _ = view.hide();
-                if let Err(error) = pipit_platform_windows::sleep_system() {
-                    show_action_error(view, format!("无法进入睡眠：{error}"));
-                } else {
-                    record_success(state, key);
-                }
-            }
-        }
-        Action::RestartSystem => {
-            if pipit_platform_windows::confirm(
-                "Pipit",
-                "确定重新启动电脑吗？请先保存正在编辑的文件。",
-            ) {
-                match pipit_platform_windows::restart_system() {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法重启电脑：{error}")),
-                }
-            }
-        }
-        Action::PowerOffSystem => {
-            if pipit_platform_windows::confirm("Pipit", "确定关闭电脑吗？请先保存正在编辑的文件。")
-            {
-                match pipit_platform_windows::power_off_system() {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法关机：{error}")),
-                }
-            }
-        }
-        Action::LogOffUser => {
-            if pipit_platform_windows::confirm(
-                "Pipit",
-                "确定注销当前用户吗？未保存的工作可能丢失。",
-            ) {
-                match pipit_platform_windows::log_off_user() {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法注销：{error}")),
-                }
-            }
-        }
-        Action::ConfirmQuit => {
-            if pipit_platform_windows::confirm("Pipit", "确定退出 Pipit？注销热键后需要重新启动。")
-            {
-                let _ = slint::quit_event_loop();
-            }
-        }
-        Action::Launch(program) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let (behavior, process_names) =
-                launch_policy_for_program(program, &state.borrow().settings);
-            let _ = std::thread::Builder::new()
-                .name("pipit-launch-program".to_owned())
-                .spawn(move || {
-                    if behavior == LaunchBehavior::FocusExisting
-                        && let Some(hwnd) = pipit_platform_windows::find_window_by_process_names(
-                            &process_names.iter().map(String::as_str).collect::<Vec<_>>(),
-                        )
-                        && pipit_platform_windows::focus_window(hwnd).is_ok()
-                    {
-                        return;
-                    }
-                    let _ = Command::new(program).spawn();
-                });
-        }
-        Action::OpenPath(path) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let files_handle = view.files_handle();
-            let (behavior, process_names) = {
-                let state_ref = state.borrow();
-                launch_policy_for_path(&path, &state_ref.current_results, key, &state_ref.settings)
-            };
-            let _ = std::thread::Builder::new()
-                .name("pipit-open-path".to_owned())
-                .spawn(move || {
-                    if behavior == LaunchBehavior::FocusExisting
-                        && !process_names.is_empty()
-                        && let Some(hwnd) = pipit_platform_windows::find_window_by_process_names(
-                            &process_names.iter().map(String::as_str).collect::<Vec<_>>(),
-                        )
-                        && pipit_platform_windows::focus_window(hwnd).is_ok()
-                    {
-                        return;
-                    }
-                    if let Err(error) = pipit_platform_windows::open_path(&path) {
-                        files_handle
-                            .report_open_failure(path.to_string_lossy().into_owned(), error);
-                    }
-                });
-        }
-        Action::OpenPathNewInstance(path) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let files_handle = view.files_handle();
-            let _ = std::thread::Builder::new()
-                .name("pipit-open-path-new".to_owned())
-                .spawn(move || {
-                    if let Err(error) = pipit_platform_windows::open_path(&path) {
-                        files_handle
-                            .report_open_failure(path.to_string_lossy().into_owned(), error);
-                    }
-                });
-        }
-        Action::OpenPathAsAdmin(path) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let files_handle = view.files_handle();
-            let _ = std::thread::Builder::new()
-                .name("pipit-open-admin".to_owned())
-                .spawn(move || {
-                    if let Err(error) = pipit_platform_windows::open_path_as_admin(&path) {
-                        files_handle
-                            .report_open_failure(path.to_string_lossy().into_owned(), error);
-                    }
-                });
-        }
-        Action::RevealPath(path) => match pipit_platform_windows::reveal_path(&path) {
-            Ok(()) => {
-                record_success(state, key);
-                let _ = view.hide();
-            }
-            Err(error) => show_action_error(view, format!("无法定位文件：{error}")),
-        },
-        Action::OpenPathInTerminal(path) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let _ = std::thread::Builder::new()
-                .name("pipit-open-terminal".to_owned())
-                .spawn(move || {
-                    let _ = pipit_platform_windows::open_in_terminal(&path);
-                });
-        }
-        #[cfg(not(target_os = "macos"))]
-        Action::MoveToRecycleBin(path) => {
-            if pipit_platform_windows::confirm(
-                "Pipit",
-                &format!("确定把“{}”移到回收站吗？", path.display()),
-            ) {
-                match pipit_platform_windows::move_to_recycle_bin(&path) {
-                    Ok(()) => {
-                        record_success(state, key);
-                        let _ = view.hide();
-                    }
-                    Err(error) => show_action_error(view, format!("无法移到回收站：{error}")),
-                }
-            }
-        }
-        Action::OpenUri(uri) => {
-            record_success(state, key);
-            let _ = view.hide();
-            let _ = std::thread::Builder::new()
-                .name("pipit-open-uri".to_owned())
-                .spawn(move || {
-                    if pipit_system_settings::is_settings_uri(&uri) {
-                        let _ = pipit_platform_windows::open_settings_uri(&uri);
-                    } else {
-                        let _ = pipit_platform_windows::open_url(&uri);
-                    }
-                });
-        }
-        Action::CopyText(text) => {
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => show_action_error(view, format!("无法复制结果：{error}")),
-            }
-        }
         Action::FillQuery(prefix) => {
             let is_active_hint = state
                 .borrow()
@@ -2187,27 +1900,6 @@ pub(crate) fn execute_action(
                 "该搜索记录已不存在"
             });
             view.request_redraw();
-        }
-        Action::CopyClipboardEntry(sequence) => {
-            let text = {
-                let state = state.borrow();
-                state
-                    .clipboard_entries
-                    .iter()
-                    .find(|entry| entry.sequence == sequence)
-                    .map(|entry| entry.text.clone())
-            };
-            let Some(text) = text else {
-                show_action_error(view, "该剪贴板条目已不存在".to_owned());
-                return;
-            };
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => show_action_error(view, format!("无法复制到剪贴板：{error}")),
-            }
         }
         Action::PinClipboardEntry(sequence) => {
             {
@@ -2285,6 +1977,7 @@ pub(crate) fn execute_action(
                 show_action_error(view, format!("无法打开关于窗口：{error}"));
             }
         }
+        _ => {}
     }
 }
 
@@ -2294,32 +1987,19 @@ pub(crate) fn execute_secondary_action(
     state: &Rc<RefCell<AppState>>,
     key: u64,
 ) {
+    {
+        let mut state_ref = state.borrow_mut();
+        let mut effects = crate::shell::host::ShellActionEffects { view };
+        if kernel::effects::execute_secondary_effect_action(
+            action.clone(),
+            &mut state_ref.core,
+            key,
+            &mut effects,
+        ) {
+            return;
+        }
+    }
     match action {
-        Action::OpenPath(path) => match pipit_platform_windows::reveal_path(&path) {
-            Ok(()) => {
-                record_success(state, key);
-                let _ = view.hide();
-            }
-            Err(error) => show_action_error(view, format!("无法定位文件：{error}")),
-        },
-        Action::OpenUri(uri) => {
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(uri)) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => show_action_error(view, format!("无法复制链接：{error}")),
-            }
-        }
-        Action::CopyText(text) => {
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-                Ok(()) => {
-                    record_success(state, key);
-                    let _ = view.hide();
-                }
-                Err(error) => show_action_error(view, format!("无法复制内容：{error}")),
-            }
-        }
         Action::DeleteSearchHistory(query) => {
             let removed = state.borrow_mut().search_history.remove(&query);
             refresh_current_view(view, state);
@@ -3641,15 +3321,6 @@ pub(crate) fn remove_quicklink(
         }
         Ok(false) => show_action_error(view, "未找到要删除的快捷链接".to_owned()),
         Err(error) => show_action_error(view, error),
-    }
-}
-
-pub(crate) fn execute_window_layout(view: &LauncherWindow, hwnd: isize, layout: WindowLayout) {
-    match apply_window_layout_result(hwnd, layout) {
-        Ok(()) => {
-            let _ = view.hide();
-        }
-        Err(error) => show_action_error(view, format!("无法调整窗口：{error}")),
     }
 }
 

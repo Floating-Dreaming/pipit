@@ -155,9 +155,9 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 翻译插件仅 Windows 随附（macOS 不随附、不注册翻译 scope 与来源提示），使用有道智云官方文本翻译 API（需用户自备 AppKey/AppSecret，未显式进入翻译 scope 不联网、不落盘译文）；有道 `basic`/`web` 词典字段已于 2024-04-22 下线，详情不含音标、释义或例句。其他翻译/词典服务、TTS、OCR 文档翻译、剪贴板自动翻译与翻译历史不在本版范围；真实有道 API 与真实 Windows GUI 人工验收仍待完成。
 - IDE 静态文件夹上下文动作不按本机是否安装对应 IDE 动态隐藏；窗口标题匹配与聚焦是 best-effort，Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配，JetBrains Toolbox 可能需要启用 Shell scripts。Zed 仅支持稳定版（不纳入 Preview），Sublime Text 按官方优先级读取 ST4 或 ST3 数据目录；Sublime session 为私有格式，布局变化时可能无结果；不恢复 Zed 多根分组，映射网络盘无法保证 50ms 返回。宿主上下文目标路径上限为 2048 字节，协议字段上限为 4096 字节。
 - macOS Apple Silicon 仍为实验性支持：ad hoc 临时签名且未公证，不随附翻译插件（macOS 原生 HTTP 未实现），真实 GUI/IDE 窗口聚焦与启动仍需人工验收。
-- `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆为独立 crate；`apps/launcher/src/kernel/` 与 `shell/` 已按边界拆分（`main.rs` 13,075 → 832 行），`kernel` / `storage` 尚未拆为独立 crate。
+- `kernel` / `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆为独立 crate；`crates/kernel`（`pipit-kernel`）通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，`apps/launcher/src/shell/` 实现端口，`main.rs` 仅保留启动与接线（815 行）；`storage` 尚未拆为独立 crate。
 
-设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0050），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
+设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0051），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
 
 ## 许可证
 

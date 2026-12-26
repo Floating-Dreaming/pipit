@@ -1,0 +1,23 @@
+[package]
+name = "pipit-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Host-owned domain logic for Pipit: search, scopes, actions, plugins, settings and pages"
+
+[lib]
+name = "pipit_kernel"
+path = "src/lib.rs"
+
+[dependencies]
+pipit-capability-broker = { path = "../capability-broker" }
+pipit-catalog = { path = "../catalog" }
+pipit-devtools-core = { path = "../devtools-core" }
+pipit-plugin-supervisor = { path = "../plugin-supervisor" }
+pipit-processes = { path = "../processes" }
+pipit-protocol = { path = "../protocol" }
+pipit-system-settings = { path = "../system-settings" }
+
+[lints]
+workspace = true

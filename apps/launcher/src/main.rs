@@ -3,36 +3,18 @@
 extern crate pipit_platform as pipit_platform_windows;
 
 mod benchmark;
-mod bundled_plugins;
-mod cli;
-mod commands;
-mod content_search;
-mod context_actions;
-mod demo_data;
-mod dynamic_query;
-mod file_index;
-pub use pipit_catalog::frecency;
+pub use pipit_kernel::{
+    bundled_plugins, cli, commands, content_search, context_actions, demo_data, dynamic_query,
+    file_index, kernel, perf_monitor, plugin_packages, plugin_runtime, plugins, quicklinks, scopes,
+    search_history, settings, source_hints, theme, tray_menu,
+};
+pub use pipit_kernel::{frecency, search_text};
 mod ime_log;
-mod kernel;
-mod perf_monitor;
-mod plugin_packages;
 mod plugin_pages;
-mod plugin_runtime;
-mod plugins;
 mod qrcode_view;
-mod quicklinks;
-mod scopes;
-mod search_history;
-mod shell;
-mod source_hints;
-pub use pipit_catalog::search_text;
 mod session;
-mod settings;
-mod theme;
-mod tray_menu;
+mod shell;
 mod windows_metrics;
-
-use pipit_devtools_core::{calculator, transform_tools, units};
 
 use std::{
     cell::RefCell,
@@ -125,6 +107,7 @@ fn main() -> ExitCode {
 }
 
 fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
+    shell::host::install();
     let cli = match cli::parse(env::args().skip(1)).map_err(invalid_input)? {
         ParseOutcome::Help => {
             print!("{}", cli::HELP);

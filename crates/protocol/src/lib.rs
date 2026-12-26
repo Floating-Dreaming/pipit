@@ -8,6 +8,7 @@ pub mod archive;
 pub mod context_action;
 pub mod detail;
 pub mod hotkey;
+pub mod hotkey_presentation;
 pub mod native;
 pub mod plugin;
 pub mod rpc;

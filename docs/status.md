@@ -1,5 +1,13 @@
 # 项目状态
 
+## v0.9.0 后：kernel 独立 crate 与 effect 端口（2026-12-26，分支 `refactor/kernel-crate`）
+
+- 变更：新增 workspace crate `crates/kernel`（`pipit-kernel`），将 `apps/launcher/src/kernel/` 与原启动器根下 19 个宿主域模块迁入；`apps/launcher/src/kernel/` 已删除，`apps/launcher/src/main.rs` 通过 `pub use pipit_kernel::{...}` 保留现有路径并保持启动/接线职责（832 → 815 行）。启动器删除不再直接使用的 `pipit-catalog` / `pipit-capability-broker` / `pipit-plugin-supervisor` 直接依赖。
+- 边界：`pipit-kernel` 新增 `host::KernelHost`（路径/密钥/图标/进程指标/能力与插件运行时的唯一宿主出口，启动器 `ShellHost` 实现，测试用纯 std `DefaultHost`）与 `kernel::effects::ActionEffects`（kernel 规划 OS 效果及参数/文案/启动策略，shell `ShellActionEffects` 执行 Slint 与平台调用）；视图/页面/导航/状态变更 arm 仍在 shell。纯数据类型 `SettingsUiSnapshot` 与 hotkey 展示函数移到 `pipit-protocol`，`pipit-ui` / `platform-api` / `platform` 仅重导出。
+- 本机门禁（Windows，`CARGO_TARGET_DIR=C:/pipit-k2-target`，因 D: 盘已满）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 通过；`cargo test --workspace --locked --offline` **805 passed / 0 failed / 0 ignored**（22 个测试二进制 + 14 个 doc-test 套件；其中 `pipit-kernel` 260、`pipit` 11，原启动器 262 个测试 = kernel 260 + launcher 11 + 新增 9 个 effect 端口测试 = 271，DPAPI 测试移至 `shell::tests`）。
+- 依赖证明：`cargo tree -p pipit-kernel --locked` 直接依赖仅 `pipit-capability-broker`、`pipit-catalog`、`pipit-devtools-core`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-system-settings`；传递依赖仅 `pinyin`、`windows-sys`、`windows-link`、`adler2`、`miniz_oxide`，无 Slint / `pipit-ui` / `pipit-platform*`。
+- 未验证：未重跑性能基准（未改热路径搜索算法）；未在 macOS 构建/运行；未执行 release 构建与首方插件隔离验证（未改插件/发布资产）；未 push / 未创建 PR / 未改版本号。ADR 见 `docs/decisions.md` ADR-0051。
+
 ## v0.9.0 正式发布收口（2026-12-26）
 
 ### 发布与工作流

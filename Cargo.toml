@@ -5,6 +5,7 @@ members = [
     "crates/capability-broker",
     "crates/catalog",
     "crates/devtools-core",
+    "crates/kernel",
     "crates/platform",
     "crates/platform-api",
     "crates/platform-macos",

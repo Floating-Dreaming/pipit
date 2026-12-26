@@ -1,12 +1,4 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProcessSample {
-    pub private_working_set_bytes: u64,
-    pub private_commit_bytes: u64,
-    pub working_set_bytes: u64,
-    pub shared_commit_bytes: u64,
-    pub user_cpu_100ns: u64,
-    pub kernel_cpu_100ns: u64,
-}
+pub use pipit_kernel::host::ProcessSample;
 
 #[cfg(windows)]
 pub fn sample_current_process() -> Result<ProcessSample, String> {

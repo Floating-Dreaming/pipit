@@ -424,3 +424,29 @@ pub struct SettingsSnapshot {
     pub quicklinks: Vec<SettingsQuickLinkItem>,
     pub keyword_conflicts_summary: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsHotkeyPreset {
+    /// Physical platform-native token sent back when the preset is clicked.
+    pub spec: String,
+    /// Platform-specific display label for the preset button.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsHotkeySnapshot {
+    pub canonical: String,
+    pub registered: bool,
+    pub status_text: String,
+    pub warning: String,
+    pub presets: Vec<SettingsHotkeyPreset>,
+    pub recording: bool,
+}
+
+/// UI-facing settings snapshot with hotkey registration state and presets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsUiSnapshot {
+    pub base: SettingsSnapshot,
+    pub hotkey: SettingsHotkeySnapshot,
+    pub bundled_warning: String,
+}

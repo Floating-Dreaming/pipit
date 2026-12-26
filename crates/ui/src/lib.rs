@@ -15,6 +15,7 @@ use slint::{
 
 slint::include_modules!();
 
+pub use pipit_protocol::view::SettingsUiSnapshot as SettingsSnapshot;
 pub use pipit_protocol::view::*;
 
 /// Compatibility facade for the off-screen settings preview example. The
@@ -177,32 +178,6 @@ impl PipitSettings {
     pub fn set_perf_inventory(&self, value: SharedString) {
         self.ui.set_settings_perf_inventory(value);
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsHotkeyPreset {
-    /// Physical platform-native token sent back when the preset is clicked.
-    pub spec: String,
-    /// Platform-specific display label for the preset button.
-    pub label: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsHotkeySnapshot {
-    pub canonical: String,
-    pub registered: bool,
-    pub status_text: String,
-    pub warning: String,
-    pub presets: Vec<SettingsHotkeyPreset>,
-    pub recording: bool,
-}
-
-/// UI-facing settings snapshot with hotkey registration state and presets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsSnapshot {
-    pub base: pipit_protocol::view::SettingsSnapshot,
-    pub hotkey: SettingsHotkeySnapshot,
-    pub bundled_warning: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
