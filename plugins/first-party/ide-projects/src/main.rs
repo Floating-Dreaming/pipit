@@ -1349,7 +1349,13 @@ mod tests {
                 calls.spawned[0].0,
                 provider.programs_for_platform(cfg!(windows))[0]
             );
-            assert_eq!(calls.spawned[0].1, vec![path.to_owned()]);
+            let expected_args = launch::launch_arguments(
+                provider,
+                scan::ProjectEntryKind::Directory,
+                path,
+                cfg!(windows),
+            );
+            assert_eq!(calls.spawned[0].1, expected_args, "{action_id}");
             assert!(calls.focused.is_empty());
         }
     }
