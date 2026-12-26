@@ -488,6 +488,7 @@ pub fn http_request_with_content_type(
 ```
 
 - 仍受既有 `[permissions] network` 域名白名单、SSRF 阻断、请求 ≤64 KiB、响应 ≤256 KiB、超时 5 秒与禁止私网地址约束；HTTP 传输不跟随重定向。
+- Content-Type 精确白名单（大小写敏感、≤64 字节、无控制字符/CR/LF）：`application/x-www-form-urlencoded`、`application/json`；SDK 与宿主都会在任何网络传输前校验并拒绝非法值。
 - 现有 `host::http_get` / `host::http_post` / `host::http_request` 保持原语义与无 Content-Type 行为不变。
 - 插件调用有道时应在签名**之后**再对表单字段做 URL 编码，发送到 `https://openapi.youdao.com/api`；不要把签名原文、AppSecret 或请求体写入日志/错误提示。
 
