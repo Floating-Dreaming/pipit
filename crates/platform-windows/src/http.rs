@@ -2,11 +2,13 @@
 //!
 //! Only called on worker/broker threads — never on the UI thread.
 
+#[cfg(any(windows, test))]
 const MAX_CONTENT_TYPE_BYTES: usize = 64;
 
 /// Builds the extra `Content-Type` request header as NUL-free UTF-16. Rejects
 /// empty, overlong, or control-character values so a header value can never
 /// inject additional headers or request lines.
+#[cfg(any(windows, test))]
 fn build_content_type_header(content_type: &str) -> Result<Vec<u16>, String> {
     if content_type.is_empty()
         || content_type.len() > MAX_CONTENT_TYPE_BYTES

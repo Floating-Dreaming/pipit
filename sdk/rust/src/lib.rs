@@ -1036,7 +1036,10 @@ mod tests {
                 content_type,
             )
             .expect_err("invalid content type must be rejected");
-            assert!(!error.is_empty());
+            assert!(
+                error.contains("Content-Type"),
+                "content type {content_type:?} must fail SDK prevalidation: {error}"
+            );
         }
         for method in [String::new(), "POST\n".into(), "P".repeat(17)] {
             let error = host::http_request_with_content_type(
@@ -1046,7 +1049,10 @@ mod tests {
                 host::HTTP_CONTENT_TYPE_FORM,
             )
             .expect_err("invalid method must be rejected");
-            assert!(!error.is_empty());
+            assert!(
+                error.contains("HTTP method"),
+                "method {method:?} must fail SDK prevalidation: {error}"
+            );
         }
     }
 

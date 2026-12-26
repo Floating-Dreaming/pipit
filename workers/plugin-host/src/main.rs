@@ -689,7 +689,20 @@ fn decode_query_result_payload(
         decode_v3_guest_query_items(raw)
     };
     match result {
-        Ok(items) => WorkerResponse::QueryResult { generation, items },
+        Ok(items) => {
+            // Responses are always sent as RPC v4. Confirm the actual frame
+            // fits before returning so `send_response` cannot fail and end the
+            // worker loop; oversized results become a decode error instead.
+            let response = WorkerResponse::QueryResult { generation, items };
+            match encode_response_frame(&response) {
+                Ok(_) => response,
+                Err(message) => WorkerResponse::Error {
+                    generation,
+                    code: "decode".to_owned(),
+                    message,
+                },
+            }
+        }
         Err(message) => WorkerResponse::Error {
             generation,
             code: "decode".to_owned(),
@@ -1150,6 +1163,56 @@ mod tests {
             raw.extend_from_slice(&0u16.to_le_bytes());
         });
         assert_decode_error(&empty_paragraph, "paragraph.text must not be empty");
+    }
+
+    fn oversized_valid_v3_guest_payload() -> Vec<u8> {
+        // Fits the 512 KiB guest payload limit exactly, but re-encoding the 8
+        // decoded items as an RPC v4 QueryResult adds 11 envelope bytes and 3
+        // per-item bytes (secondary count + detail tag), pushing it over.
+        let count = 8u16;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&count.to_le_bytes());
+        for index in 0..count {
+            let action_value_len = if index == 0 {
+                64 * 1024 - 346
+            } else {
+                64 * 1024
+            };
+            let action_value = "a".repeat(action_value_len);
+            for value in ["x", "t", "", "code", "copy_text", action_value.as_str(), ""] {
+                push_str(&mut raw, value);
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn v3_guest_payload_that_encodes_over_frame_limit_returns_decode_error() {
+        let raw = oversized_valid_v3_guest_payload();
+        assert_eq!(raw.len(), MAX_RPC_FRAME_BYTES);
+        let items = decode_v3_guest_query_items(&raw).expect("v3 payload decodes");
+        assert_eq!(items.len(), 8);
+        assert!(
+            WorkerResponse::QueryResult {
+                generation: 9,
+                items
+            }
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            .is_err()
+        );
+
+        match decode_query_result_payload(&raw, 9, RPC_PROTOCOL_VERSION_V3) {
+            WorkerResponse::Error {
+                generation,
+                code,
+                message,
+            } => {
+                assert_eq!(generation, 9);
+                assert_eq!(code, "decode");
+                assert!(message.contains("512 KiB"), "{message}");
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
     }
 
     #[test]
