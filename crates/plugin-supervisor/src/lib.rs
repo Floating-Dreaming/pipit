@@ -23,15 +23,56 @@ use pipit_capability_broker::{CapabilityBroker, HostActionSink, HttpTransport};
 use pipit_protocol::{
     plugin::PluginPermissions,
     rpc::{
-        DynamicActionOutcome, DynamicPluginItem, MAX_RPC_FRAME_BYTES, WorkerRequest,
-        WorkerResponse, read_frame, write_frame,
+        DynamicActionOutcome, DynamicPluginItem, MAX_RPC_FRAME_BYTES, RPC_PROTOCOL_VERSION_V3,
+        RPC_PROTOCOL_VERSION_V4, WorkerRequest, WorkerResponse, read_frame, write_frame,
     },
 };
+
+/// First manifest version that negotiates RPC v4 with a native worker.
+const V5_MANIFEST_VERSION: u16 = 5;
 
 #[derive(Clone, Copy)]
 pub enum WorkerSource<'a> {
     Wasm(&'a [u8]),
     Native(&'a std::path::Path),
+}
+
+/// RPC protocol version negotiated with a worker (ADR-0047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcVersion {
+    V3,
+    V4,
+}
+
+impl RpcVersion {
+    /// Native workers follow the plugin manifest: `manifest_version < 5`
+    /// speaks RPC v3 (legacy SDK workers) and `>= 5` speaks RPC v4. The bundled
+    /// `pipit-plugin-host` WASM worker always speaks RPC v4 and probes the
+    /// guest ABI version itself.
+    pub fn select(source: WorkerSource<'_>, manifest_version: u16) -> Self {
+        match source {
+            WorkerSource::Wasm(_) => Self::V4,
+            WorkerSource::Native(_) => {
+                if manifest_version >= V5_MANIFEST_VERSION {
+                    Self::V4
+                } else {
+                    Self::V3
+                }
+            }
+        }
+    }
+
+    pub fn wire(self) -> u16 {
+        match self {
+            Self::V3 => RPC_PROTOCOL_VERSION_V3,
+            Self::V4 => RPC_PROTOCOL_VERSION_V4,
+        }
+    }
+
+    /// Encodes a host-to-worker request with the negotiated version header.
+    pub fn encode_request(self, request: &WorkerRequest) -> Result<Vec<u8>, String> {
+        request.encode_for(self.wire())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,11 +128,14 @@ struct ActiveWorker {
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     last_used: Instant,
+    rpc_version: RpcVersion,
 }
 
 impl ActiveWorker {
     fn shutdown(mut self) {
-        let _ = write_frame(&mut self.stdin, &WorkerRequest::Shutdown.encode());
+        if let Ok(frame) = self.rpc_version.encode_request(&WorkerRequest::Shutdown) {
+            let _ = write_frame(&mut self.stdin, &frame);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -177,17 +221,20 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
         scope_id: &str,
         query: &str,
         limit: u16,
+        timeout: Option<Duration>,
         broker: &mut CapabilityBroker<H, A>,
     ) -> Result<Vec<DynamicPluginItem>, String> {
         let resp = self.invoke(
             plugin_id,
             source,
+            manifest_version,
             permissions,
             settings,
             WorkerRequest::Query {
@@ -196,7 +243,7 @@ impl PluginSupervisor {
                 query: query.to_owned(),
                 limit,
             },
-            self.config.query_timeout,
+            timeout.unwrap_or(self.config.query_timeout),
             broker,
         )?;
         match resp {
@@ -211,6 +258,7 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
@@ -221,6 +269,7 @@ impl PluginSupervisor {
         let resp = self.invoke(
             plugin_id,
             source,
+            manifest_version,
             permissions,
             settings,
             WorkerRequest::Execute {
@@ -243,18 +292,21 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
         scope_id: &str,
         query: &str,
         limit: u16,
+        timeout: Option<Duration>,
         broker: &mut CapabilityBroker<H, A>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<DynamicPluginItem>, String> {
         let resp = self.invoke_with_cancel(
             plugin_id,
             source,
+            manifest_version,
             permissions,
             settings,
             WorkerRequest::Query {
@@ -263,7 +315,7 @@ impl PluginSupervisor {
                 query: query.to_owned(),
                 limit,
             },
-            self.config.query_timeout,
+            timeout.unwrap_or(self.config.query_timeout),
             broker,
             cancel,
         )?;
@@ -279,6 +331,7 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         generation: u64,
@@ -290,6 +343,7 @@ impl PluginSupervisor {
         let resp = self.invoke_with_cancel(
             plugin_id,
             source,
+            manifest_version,
             permissions,
             settings,
             WorkerRequest::Execute {
@@ -308,17 +362,21 @@ impl PluginSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_worker(
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
+        timeout: Duration,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         if self.workers.contains_key(plugin_id) {
             return Ok(());
         }
+        let rpc_version = RpcVersion::select(source, manifest_version);
         let program = match source {
             WorkerSource::Wasm(_) => self.config.worker_binary.clone(),
             WorkerSource::Native(path) => path.to_path_buf(),
@@ -378,12 +436,20 @@ impl PluginSupervisor {
                 settings: settings.to_vec(),
             },
         };
-        if let Err(err) = write_frame(&mut stdin, &init.encode()) {
+        let init_frame = match rpc_version.encode_request(&init) {
+            Ok(frame) => frame,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("初始化插件工作进程失败: {err}"));
+            }
+        };
+        if let Err(err) = write_frame(&mut stdin, &init_frame) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("初始化插件工作进程失败: {err}"));
         }
-        let ready = read_frame_until(stdout, Instant::now() + self.config.query_timeout, cancel);
+        let ready = read_frame_until(stdout, Instant::now() + timeout, cancel);
         match ready {
             Ok((returned_stdout, Some(frame))) => match WorkerResponse::decode(&frame) {
                 Ok(WorkerResponse::Ready) => {
@@ -394,6 +460,7 @@ impl PluginSupervisor {
                             stdin,
                             stdout: returned_stdout,
                             last_used: Instant::now(),
+                            rpc_version,
                         },
                     );
                     Ok(())
@@ -422,6 +489,7 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         request: WorkerRequest,
@@ -431,6 +499,7 @@ impl PluginSupervisor {
         self.invoke_with_cancel(
             plugin_id,
             source,
+            manifest_version,
             permissions,
             settings,
             request,
@@ -445,6 +514,7 @@ impl PluginSupervisor {
         &mut self,
         plugin_id: &str,
         source: WorkerSource<'_>,
+        manifest_version: u16,
         permissions: &PluginPermissions,
         settings: &[(String, String)],
         request: WorkerRequest,
@@ -458,7 +528,15 @@ impl PluginSupervisor {
         if cancel() {
             return Err("plugin call cancelled".to_owned());
         }
-        if let Err(err) = self.ensure_worker(plugin_id, source, permissions, settings, cancel) {
+        if let Err(err) = self.ensure_worker(
+            plugin_id,
+            source,
+            manifest_version,
+            permissions,
+            settings,
+            timeout,
+            cancel,
+        ) {
             if cancel() {
                 return Err("plugin call cancelled".to_owned());
             }
@@ -470,7 +548,15 @@ impl PluginSupervisor {
             None => return Err("插件工作进程不可用".to_owned()),
         };
 
-        if let Err(err) = write_frame(&mut worker.stdin, &request.encode()) {
+        let request_frame = match worker.rpc_version.encode_request(&request) {
+            Ok(frame) => frame,
+            Err(err) => {
+                worker.shutdown();
+                self.record_failure(plugin_id);
+                return Err(format!("发送插件请求失败: {err}"));
+            }
+        };
+        if let Err(err) = write_frame(&mut worker.stdin, &request_frame) {
             worker.shutdown();
             self.record_failure(plugin_id);
             return Err(format!("发送插件请求失败: {err}"));
@@ -507,7 +593,16 @@ impl PluginSupervisor {
                         WorkerResponse::HostCall { call_id, call } => {
                             let result = broker.handle_call(call);
                             let reply = WorkerRequest::HostResult { call_id, result };
-                            if let Err(err) = write_frame(&mut worker.stdin, &reply.encode()) {
+                            let reply_frame = match worker.rpc_version.encode_request(&reply) {
+                                Ok(frame) => frame,
+                                Err(err) => {
+                                    let _ = worker.child.kill();
+                                    let _ = worker.child.wait();
+                                    self.record_failure(plugin_id);
+                                    return Err(format!("回写宿主能力结果失败: {err}"));
+                                }
+                            };
+                            if let Err(err) = write_frame(&mut worker.stdin, &reply_frame) {
                                 let _ = worker.child.kill();
                                 let _ = worker.child.wait();
                                 self.record_failure(plugin_id);
@@ -591,6 +686,97 @@ fn read_frame_until(
             Ok((reader, None)) => return Ok((reader, None)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pipit_protocol::rpc::HostCapabilityResult;
+
+    fn sample_requests() -> Vec<WorkerRequest> {
+        vec![
+            WorkerRequest::InitNative {
+                plugin_id: "com.example.native".to_owned(),
+                permissions: PluginPermissions::default(),
+                settings: vec![("key".to_owned(), "value".to_owned())],
+            },
+            WorkerRequest::Init {
+                plugin_id: "com.example.wasm".to_owned(),
+                wasm_bytes: vec![0, 97, 115, 109],
+                permissions: PluginPermissions::default(),
+                settings: Vec::new(),
+            },
+            WorkerRequest::Query {
+                generation: 9,
+                scope_id: "find".to_owned(),
+                query: "hello".to_owned(),
+                limit: 12,
+            },
+            WorkerRequest::Execute {
+                generation: 10,
+                command_id: "open".to_owned(),
+                argument: "arg".to_owned(),
+            },
+            WorkerRequest::HostResult {
+                call_id: 3,
+                result: HostCapabilityResult::OkUnit,
+            },
+            WorkerRequest::Shutdown,
+        ]
+    }
+
+    #[test]
+    fn rpc_version_follows_worker_kind_and_manifest_version() {
+        let native = std::path::Path::new("worker.exe");
+        for manifest_version in [1u16, 2, 3, 4] {
+            assert_eq!(
+                RpcVersion::select(WorkerSource::Native(native), manifest_version),
+                RpcVersion::V3,
+                "native manifest v{manifest_version}"
+            );
+        }
+        for manifest_version in [5u16, 6] {
+            assert_eq!(
+                RpcVersion::select(WorkerSource::Native(native), manifest_version),
+                RpcVersion::V4,
+                "native manifest v{manifest_version}"
+            );
+        }
+        let wasm = [0u8; 4];
+        for manifest_version in [1u16, 4, 5] {
+            assert_eq!(
+                RpcVersion::select(WorkerSource::Wasm(&wasm), manifest_version),
+                RpcVersion::V4,
+                "wasm manifest v{manifest_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_request_frame_carries_the_negotiated_version() {
+        let native = std::path::Path::new("worker.exe");
+        let wasm = [0u8; 4];
+        let v3_native = RpcVersion::select(WorkerSource::Native(native), 4);
+        let v4_native = RpcVersion::select(WorkerSource::Native(native), 5);
+        let v4_wasm = RpcVersion::select(WorkerSource::Wasm(&wasm), 4);
+        for (version, expected_wire) in [
+            (v3_native, RPC_PROTOCOL_VERSION_V3),
+            (v4_native, RPC_PROTOCOL_VERSION_V4),
+            (v4_wasm, RPC_PROTOCOL_VERSION_V4),
+        ] {
+            for request in sample_requests() {
+                let frame = version
+                    .encode_request(&request)
+                    .expect("negotiated request encodes");
+                assert_eq!(u16::from_le_bytes([frame[0], frame[1]]), expected_wire);
+                assert_eq!(
+                    WorkerRequest::decode(&frame).expect("frame decodes"),
+                    request
+                );
+                assert_eq!(&frame[..2], &version.wire().to_le_bytes());
+            }
         }
     }
 }

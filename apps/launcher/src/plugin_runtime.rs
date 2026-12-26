@@ -14,12 +14,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use pipit_capability_broker::{CapabilityBroker, HostActionSink, HttpTransport};
 use pipit_platform_windows::{icons, send_http_request, show_notification};
 use pipit_plugin_supervisor::{PluginSupervisor, SupervisorConfig, WorkerSource};
 use pipit_protocol::{
+    plugin::PluginPackage,
     rpc::{
         DynamicActionOutcome, DynamicPluginItem, ProcessControlInfo, ProcessLaunchRequest,
         SystemActionKind, WindowControlAction, WindowControlInfo,
@@ -518,31 +520,6 @@ impl PluginRuntimeManager {
     }
 }
 
-pub enum PluginServiceCommand {
-    Query {
-        request_id: u64,
-        plugin: Arc<InstalledPlugin>,
-        settings_cache: PluginSettingsCache,
-        scope_id: String,
-        query: String,
-        limit: u16,
-    },
-    Execute {
-        request_id: u64,
-        plugin: Arc<InstalledPlugin>,
-        settings_cache: PluginSettingsCache,
-        command_id: String,
-        argument: String,
-    },
-    UnloadPlugin {
-        plugin_id: String,
-        purge_storage: bool,
-    },
-    UnloadAll,
-    ReapIdle,
-    Shutdown,
-}
-
 pub enum PluginServiceEvent {
     QueryFinished {
         request_id: u64,
@@ -558,7 +535,20 @@ pub enum PluginServiceEvent {
     },
 }
 
-const MAX_PENDING_UNLOADS: usize = 256;
+/// Maximum number of concurrently active per-plugin lanes (each lane owns one
+/// plugin's worker/supervisor), matching the previous active-worker cap.
+const MAX_PLUGIN_LANES: usize = 4;
+/// Idle time after which an idle lane's thread exits and shuts down its worker,
+/// releasing its slot for queued plugins.
+const PLUGIN_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum number of distinct plugins waiting for a lane slot in the global
+/// dispatch queue. When a command for a new plugin arrives while the queue is
+/// full, the oldest queued plugin entry is evicted and its pending work is
+/// dropped (never enumerated error events), so the newest user intent wins and
+/// the queue stays bounded.
+const MAX_QUEUED_PLUGINS: usize = 64;
+/// Maximum number of lane-less storage purges queued for the scheduler thread.
+const MAX_PENDING_PURGES: usize = 256;
 
 struct PendingQueryData {
     request_id: u64,
@@ -577,155 +567,281 @@ struct PendingActionData {
     argument: String,
 }
 
-struct ServiceMailboxState {
-    accepting: bool,
-    pending_query: Option<PendingQueryData>,
-    pending_action: Option<PendingActionData>,
-    pending_unloads: VecDeque<(String, bool)>,
-    unload_all: bool,
-    reap_idle: bool,
-    shutdown: bool,
+/// Per-plugin cancellation/suppression tokens. Bumping `latest_query` or
+/// `latest_action` cancels an in-flight call for that plugin and suppresses
+/// its stale completion event without affecting any other plugin.
+struct PluginTokens {
+    latest_query: AtomicU64,
+    latest_action: AtomicU64,
 }
 
-struct ServiceMailbox {
-    state: Mutex<ServiceMailboxState>,
+impl PluginTokens {
+    fn new() -> Self {
+        Self {
+            latest_query: AtomicU64::new(0),
+            latest_action: AtomicU64::new(0),
+        }
+    }
+}
+
+struct LaneMailboxState {
+    pending_query: Option<PendingQueryData>,
+    pending_action: Option<PendingActionData>,
+    pending_unload: Option<bool>,
+    unload_all: bool,
+    shutdown: bool,
+    reap_check: bool,
+}
+
+struct LaneMailbox {
+    state: Mutex<LaneMailboxState>,
     wake: Condvar,
 }
 
-impl ServiceMailbox {
-    fn new() -> Self {
+impl LaneMailbox {
+    fn new(
+        pending_query: Option<PendingQueryData>,
+        pending_action: Option<PendingActionData>,
+    ) -> Self {
         Self {
-            state: Mutex::new(ServiceMailboxState {
-                accepting: true,
-                pending_query: None,
-                pending_action: None,
-                pending_unloads: VecDeque::new(),
+            state: Mutex::new(LaneMailboxState {
+                pending_query,
+                pending_action,
+                pending_unload: None,
                 unload_all: false,
-                reap_idle: false,
                 shutdown: false,
+                reap_check: false,
             }),
             wake: Condvar::new(),
         }
     }
 
-    fn enqueue_query(&self, query: PendingQueryData) {
+    fn set_query(&self, query: PendingQueryData) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.accepting {
-            state.pending_query = Some(query);
-            self.wake.notify_one();
-        }
+        state.pending_query = Some(query);
+        self.wake.notify_all();
     }
 
-    fn enqueue_action(&self, action: PendingActionData) {
+    fn set_action(&self, action: PendingActionData) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.accepting {
-            state.pending_action = Some(action);
-            self.wake.notify_one();
-        }
+        state.pending_action = Some(action);
+        self.wake.notify_all();
     }
 
-    fn enqueue_unload(&self, plugin_id: String, purge_storage: bool) {
+    fn request_unload(&self, purge_storage: bool) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if !state.accepting {
-            return;
-        }
         state.pending_query = None;
         state.pending_action = None;
-        if let Some(existing) = state
-            .pending_unloads
-            .iter_mut()
-            .find(|(pending_id, _)| pending_id == &plugin_id)
-        {
-            existing.1 |= purge_storage;
-        } else if state.pending_unloads.len() < MAX_PENDING_UNLOADS {
-            state.pending_unloads.push_back((plugin_id, purge_storage));
-        }
-        self.wake.notify_one();
+        state.pending_unload = Some(state.pending_unload.unwrap_or(false) || purge_storage);
+        self.wake.notify_all();
     }
 
-    fn enqueue_unload_all(&self) {
+    fn request_unload_all(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.accepting {
-            state.pending_query = None;
-            state.pending_action = None;
-            state.unload_all = true;
-            self.wake.notify_one();
-        }
-    }
-
-    fn enqueue_reap_idle(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.accepting {
-            state.reap_idle = true;
-            self.wake.notify_one();
-        }
+        state.pending_query = None;
+        state.pending_action = None;
+        state.unload_all = true;
+        self.wake.notify_all();
     }
 
     fn request_shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.accepting = false;
         state.pending_query = None;
         state.pending_action = None;
-        state.pending_unloads.clear();
+        state.pending_unload = None;
         state.unload_all = false;
-        state.reap_idle = false;
+        state.reap_check = false;
         state.shutdown = true;
-        self.wake.notify_one();
+        self.wake.notify_all();
     }
 
-    fn next_command(&self) -> Option<PluginServiceCommand> {
+    fn request_reap_check(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        loop {
-            if state.shutdown {
-                state.shutdown = false;
-                return Some(PluginServiceCommand::Shutdown);
-            }
-            if let Some((plugin_id, purge_storage)) = state.pending_unloads.pop_front() {
-                return Some(PluginServiceCommand::UnloadPlugin {
-                    plugin_id,
-                    purge_storage,
-                });
-            }
-            if state.unload_all {
-                state.unload_all = false;
-                return Some(PluginServiceCommand::UnloadAll);
-            }
-            if let Some(action) = state.pending_action.take() {
-                return Some(PluginServiceCommand::Execute {
-                    request_id: action.request_id,
-                    plugin: action.plugin,
-                    settings_cache: action.settings_cache,
-                    command_id: action.command_id,
-                    argument: action.argument,
-                });
-            }
-            if let Some(query) = state.pending_query.take() {
-                return Some(PluginServiceCommand::Query {
-                    request_id: query.request_id,
-                    plugin: query.plugin,
-                    settings_cache: query.settings_cache,
-                    scope_id: query.scope_id,
-                    query: query.query,
-                    limit: query.limit,
-                });
-            }
-            if state.reap_idle {
-                state.reap_idle = false;
-                return Some(PluginServiceCommand::ReapIdle);
-            }
-            if !state.accepting {
-                return None;
-            }
-            state = self.wake.wait(state).unwrap_or_else(|err| err.into_inner());
+        state.reap_check = true;
+        self.wake.notify_all();
+    }
+}
+
+enum LaneWork {
+    Query(PendingQueryData),
+    Execute(PendingActionData),
+    Unload { purge_storage: bool },
+    UnloadAll,
+    Shutdown,
+    ReapCheck,
+}
+
+enum LaneLoopStep {
+    Run(LaneWork),
+    Exit,
+}
+
+/// Backend owned by one lane. Production lanes own a `PluginSupervisor`;
+/// tests inject a deterministic fake through `PluginServiceConfig`.
+trait PluginLaneBackend: Send {
+    fn query(
+        &mut self,
+        plugin: &InstalledPlugin,
+        settings_cache: &PluginSettingsCache,
+        scope_id: &str,
+        query: &str,
+        limit: u16,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<DynamicPluginItem>, String>;
+
+    fn execute(
+        &mut self,
+        plugin: &InstalledPlugin,
+        settings_cache: &PluginSettingsCache,
+        command_id: &str,
+        argument: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<DynamicActionOutcome, String>;
+
+    fn unload_plugin(&mut self, plugin_id: &str);
+    fn unload_all(&mut self);
+    fn reap_idle(&mut self);
+}
+
+struct SupervisorLaneBackend {
+    supervisor: PluginSupervisor,
+    storage_dir: PathBuf,
+}
+
+impl PluginLaneBackend for SupervisorLaneBackend {
+    fn query(
+        &mut self,
+        plugin: &InstalledPlugin,
+        settings_cache: &PluginSettingsCache,
+        scope_id: &str,
+        query: &str,
+        limit: u16,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<DynamicPluginItem>, String> {
+        execute_plugin_query(
+            &mut self.supervisor,
+            &self.storage_dir,
+            plugin,
+            settings_cache,
+            scope_id,
+            query,
+            limit,
+            cancel,
+        )
+    }
+
+    fn execute(
+        &mut self,
+        plugin: &InstalledPlugin,
+        settings_cache: &PluginSettingsCache,
+        command_id: &str,
+        argument: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<DynamicActionOutcome, String> {
+        execute_plugin_action(
+            &mut self.supervisor,
+            &self.storage_dir,
+            plugin,
+            settings_cache,
+            command_id,
+            argument,
+            cancel,
+        )
+    }
+
+    fn unload_plugin(&mut self, plugin_id: &str) {
+        self.supervisor.unload_plugin(plugin_id);
+    }
+
+    fn unload_all(&mut self) {
+        self.supervisor.unload_all();
+    }
+
+    fn reap_idle(&mut self) {
+        let _ = self.supervisor.reap_idle();
+    }
+}
+
+struct LaneControl {
+    mailbox: Arc<LaneMailbox>,
+    tokens: Arc<PluginTokens>,
+    join: JoinHandle<()>,
+}
+
+struct QueuedEntry {
+    plugin_id: String,
+    tokens: Arc<PluginTokens>,
+    pending_query: Option<PendingQueryData>,
+    pending_action: Option<PendingActionData>,
+}
+
+struct SchedulerState {
+    accepting: bool,
+    shutdown: bool,
+    lanes: HashMap<String, LaneControl>,
+    queue: VecDeque<QueuedEntry>,
+    retired: Vec<LaneControl>,
+    pending_purges: Vec<String>,
+}
+
+impl SchedulerState {
+    fn new() -> Self {
+        Self {
+            accepting: true,
+            shutdown: false,
+            lanes: HashMap::new(),
+            queue: VecDeque::new(),
+            retired: Vec::new(),
+            pending_purges: Vec::new(),
         }
     }
 }
 
+type LaneBackendFactory = Arc<dyn Fn(&str) -> Box<dyn PluginLaneBackend> + Send + Sync>;
+
+#[derive(Clone)]
+struct PluginServiceConfig {
+    max_lanes: usize,
+    idle_timeout: Duration,
+    max_queued_plugins: usize,
+    supervisor: SupervisorConfig,
+    storage_dir: PathBuf,
+    backend_factory: Option<LaneBackendFactory>,
+}
+
+impl PluginServiceConfig {
+    fn production(storage_dir: PathBuf) -> Self {
+        Self {
+            max_lanes: MAX_PLUGIN_LANES,
+            idle_timeout: PLUGIN_LANE_IDLE_TIMEOUT,
+            max_queued_plugins: MAX_QUEUED_PLUGINS,
+            supervisor: SupervisorConfig {
+                idle_timeout: PLUGIN_LANE_IDLE_TIMEOUT,
+                max_active_workers: 1,
+                ..SupervisorConfig::default()
+            },
+            storage_dir,
+            backend_factory: None,
+        }
+    }
+}
+
+struct SchedulerShared {
+    config: PluginServiceConfig,
+    state: Mutex<SchedulerState>,
+    wake: Condvar,
+    callback: Arc<dyn Fn(PluginServiceEvent) + Send + Sync>,
+    next_query_id: AtomicU64,
+    next_action_id: AtomicU64,
+}
+
+fn lock_scheduler(state: &Mutex<SchedulerState>) -> std::sync::MutexGuard<'_, SchedulerState> {
+    state.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[derive(Clone)]
 pub struct PluginServiceHandle {
-    mailbox: Arc<ServiceMailbox>,
-    latest_query: Arc<AtomicU64>,
-    latest_action: Arc<AtomicU64>,
+    shared: Arc<SchedulerShared>,
     join: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -762,22 +878,31 @@ impl PluginServiceHandle {
     where
         F: Fn(PluginServiceEvent) + Send + Sync + 'static,
     {
-        let mailbox = Arc::new(ServiceMailbox::new());
-        let service_mailbox = Arc::clone(&mailbox);
-        let latest_query = Arc::new(AtomicU64::new(0));
-        let latest_action = Arc::new(AtomicU64::new(0));
-        let query_token = Arc::clone(&latest_query);
-        let action_token = Arc::clone(&latest_action);
+        let storage_dir = pipit_platform_windows::paths::current()
+            .map(|paths| paths.plugin_data_dir())
+            .unwrap_or_else(|| std::env::temp_dir().join("pipit-plugin-data"));
+        Self::start_with_config(callback, PluginServiceConfig::production(storage_dir))
+    }
+
+    fn start_with_config<F>(callback: F, config: PluginServiceConfig) -> Self
+    where
+        F: Fn(PluginServiceEvent) + Send + Sync + 'static,
+    {
+        let shared = Arc::new(SchedulerShared {
+            config,
+            state: Mutex::new(SchedulerState::new()),
+            wake: Condvar::new(),
+            callback: Arc::new(callback),
+            next_query_id: AtomicU64::new(0),
+            next_action_id: AtomicU64::new(0),
+        });
+        let scheduler_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
-            .name("pipit-plugin-service".to_owned())
-            .spawn(move || {
-                run_plugin_service(service_mailbox, callback, query_token, action_token);
-            })
+            .name("pipit-plugin-scheduler".to_owned())
+            .spawn(move || run_plugin_scheduler(scheduler_shared))
             .ok();
         Self {
-            mailbox,
-            latest_query,
-            latest_action,
+            shared,
             join: Arc::new(Mutex::new(join)),
         }
     }
@@ -790,15 +915,55 @@ impl PluginServiceHandle {
         query: String,
         limit: u16,
     ) -> u64 {
-        let request_id = self.latest_query.fetch_add(1, Ordering::SeqCst) + 1;
-        self.mailbox.enqueue_query(PendingQueryData {
+        let request_id = self.shared.next_query_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let data = PendingQueryData {
             request_id,
             plugin,
             settings_cache,
             scope_id,
             query,
             limit,
-        });
+        };
+        let plugin_id = data.plugin.package.id.clone();
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return request_id;
+        }
+        if let Some(lane) = state.lanes.get(&plugin_id) {
+            lane.tokens.latest_query.store(request_id, Ordering::SeqCst);
+            lane.mailbox.set_query(data);
+            return request_id;
+        }
+        let mut needs_scheduler = false;
+        if let Some(index) = state
+            .queue
+            .iter()
+            .position(|entry| entry.plugin_id == plugin_id)
+        {
+            let entry = &mut state.queue[index];
+            entry
+                .tokens
+                .latest_query
+                .store(request_id, Ordering::SeqCst);
+            entry.pending_query = Some(data);
+        } else {
+            if state.queue.len() >= self.shared.config.max_queued_plugins.max(1) {
+                state.queue.pop_front();
+            }
+            let tokens = Arc::new(PluginTokens::new());
+            tokens.latest_query.store(request_id, Ordering::SeqCst);
+            state.queue.push_back(QueuedEntry {
+                plugin_id,
+                tokens,
+                pending_query: Some(data),
+                pending_action: None,
+            });
+            needs_scheduler = true;
+        }
+        drop(state);
+        if needs_scheduler {
+            self.shared.wake.notify_all();
+        }
         request_id
     }
 
@@ -809,37 +974,140 @@ impl PluginServiceHandle {
         command_id: String,
         argument: String,
     ) -> u64 {
-        let request_id = self.latest_action.fetch_add(1, Ordering::SeqCst) + 1;
-        self.mailbox.enqueue_action(PendingActionData {
+        let request_id = self.shared.next_action_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let data = PendingActionData {
             request_id,
             plugin,
             settings_cache,
             command_id,
             argument,
-        });
+        };
+        let plugin_id = data.plugin.package.id.clone();
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return request_id;
+        }
+        if let Some(lane) = state.lanes.get(&plugin_id) {
+            lane.tokens
+                .latest_action
+                .store(request_id, Ordering::SeqCst);
+            lane.mailbox.set_action(data);
+            return request_id;
+        }
+        let mut needs_scheduler = false;
+        if let Some(index) = state
+            .queue
+            .iter()
+            .position(|entry| entry.plugin_id == plugin_id)
+        {
+            let entry = &mut state.queue[index];
+            entry
+                .tokens
+                .latest_action
+                .store(request_id, Ordering::SeqCst);
+            entry.pending_action = Some(data);
+        } else {
+            if state.queue.len() >= self.shared.config.max_queued_plugins.max(1) {
+                state.queue.pop_front();
+            }
+            let tokens = Arc::new(PluginTokens::new());
+            tokens.latest_action.store(request_id, Ordering::SeqCst);
+            state.queue.push_back(QueuedEntry {
+                plugin_id,
+                tokens,
+                pending_query: None,
+                pending_action: Some(data),
+            });
+            needs_scheduler = true;
+        }
+        drop(state);
+        if needs_scheduler {
+            self.shared.wake.notify_all();
+        }
         request_id
     }
 
     pub fn unload_plugin(&self, plugin_id: String, purge_storage: bool) {
-        self.latest_query.fetch_add(1, Ordering::SeqCst);
-        self.latest_action.fetch_add(1, Ordering::SeqCst);
-        self.mailbox.enqueue_unload(plugin_id, purge_storage);
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return;
+        }
+        if let Some(lane) = state.lanes.get(&plugin_id) {
+            lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
+            lane.mailbox.request_unload(purge_storage);
+            return;
+        }
+        if let Some(index) = state
+            .queue
+            .iter()
+            .position(|entry| entry.plugin_id == plugin_id)
+        {
+            let entry = state.queue.remove(index).expect("queue index is valid");
+            entry.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            entry.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut needs_scheduler = false;
+        if purge_storage
+            && !state
+                .pending_purges
+                .iter()
+                .any(|pending| pending == &plugin_id)
+            && state.pending_purges.len() < MAX_PENDING_PURGES
+        {
+            state.pending_purges.push(plugin_id);
+            needs_scheduler = true;
+        }
+        drop(state);
+        if needs_scheduler {
+            self.shared.wake.notify_all();
+        }
     }
 
     pub fn unload_all(&self) {
-        self.latest_query.fetch_add(1, Ordering::SeqCst);
-        self.latest_action.fetch_add(1, Ordering::SeqCst);
-        self.mailbox.enqueue_unload_all();
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return;
+        }
+        for lane in state.lanes.values() {
+            lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
+            lane.mailbox.request_unload_all();
+        }
+        while let Some(entry) = state.queue.pop_front() {
+            entry.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            entry.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(state);
+        self.shared.wake.notify_all();
     }
 
     pub fn reap_idle(&self) {
-        self.mailbox.enqueue_reap_idle();
+        let state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return;
+        }
+        for lane in state.lanes.values() {
+            lane.mailbox.request_reap_check();
+        }
     }
 
     pub fn shutdown(&self) {
-        self.latest_query.fetch_add(1, Ordering::SeqCst);
-        self.latest_action.fetch_add(1, Ordering::SeqCst);
-        self.mailbox.request_shutdown();
+        {
+            let mut state = lock_scheduler(&self.shared.state);
+            if state.accepting {
+                state.accepting = false;
+                state.shutdown = true;
+                state.queue.clear();
+                state.pending_purges.clear();
+                for lane in state.lanes.values() {
+                    lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+                    lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
+                    lane.mailbox.request_shutdown();
+                }
+            }
+        }
+        self.shared.wake.notify_all();
         if let Ok(mut join) = self.join.lock()
             && let Some(handle) = join.take()
         {
@@ -848,95 +1116,289 @@ impl PluginServiceHandle {
     }
 }
 
-fn run_plugin_service<F>(
-    mailbox: Arc<ServiceMailbox>,
-    callback: F,
-    latest_query: Arc<AtomicU64>,
-    latest_action: Arc<AtomicU64>,
-) where
-    F: Fn(PluginServiceEvent),
-{
-    let storage_dir = pipit_platform_windows::paths::current()
-        .map(|paths| paths.plugin_data_dir())
-        .unwrap_or_else(|| std::env::temp_dir().join("pipit-plugin-data"));
-    let mut supervisor = PluginSupervisor::new(SupervisorConfig::default());
+fn run_plugin_scheduler(shared: Arc<SchedulerShared>) {
+    loop {
+        let (retired, purges) = {
+            let mut state = lock_scheduler(&shared.state);
+            (
+                std::mem::take(&mut state.retired),
+                std::mem::take(&mut state.pending_purges),
+            )
+        };
+        for lane in retired {
+            let _ = lane.join.join();
+        }
+        for plugin_id in purges {
+            pipit_capability_broker::purge_plugin_storage(&shared.config.storage_dir, &plugin_id);
+        }
+        let mut state = lock_scheduler(&shared.state);
+        let done = state.shutdown
+            && state.lanes.is_empty()
+            && state.retired.is_empty()
+            && state.pending_purges.is_empty();
+        if done {
+            break;
+        }
+        while state.lanes.len() < shared.config.max_lanes.max(1) {
+            let Some(entry) = state.queue.pop_front() else {
+                break;
+            };
+            spawn_lane_locked(&mut state, &shared, entry);
+        }
+        if !state.retired.is_empty() || !state.pending_purges.is_empty() {
+            continue;
+        }
+        state = shared
+            .wake
+            .wait(state)
+            .unwrap_or_else(|err| err.into_inner());
+    }
+}
 
-    while let Some(command) = mailbox.next_command() {
-        match command {
-            PluginServiceCommand::Query {
-                request_id,
-                plugin,
-                settings_cache,
-                scope_id,
-                query,
-                limit,
-            } => {
-                if latest_query.load(Ordering::SeqCst) != request_id {
-                    continue;
+fn spawn_lane_locked(
+    state: &mut SchedulerState,
+    shared: &Arc<SchedulerShared>,
+    entry: QueuedEntry,
+) {
+    let plugin_id = entry.plugin_id;
+    let tokens = entry.tokens;
+    let mailbox = Arc::new(LaneMailbox::new(entry.pending_query, entry.pending_action));
+    let lane_shared = Arc::clone(shared);
+    let lane_plugin_id = plugin_id.clone();
+    let lane_tokens = Arc::clone(&tokens);
+    let lane_mailbox = Arc::clone(&mailbox);
+    let join = match thread::Builder::new()
+        .name(format!("pipit-plugin-lane-{plugin_id}"))
+        .spawn(move || run_plugin_lane(lane_shared, lane_plugin_id, lane_tokens, lane_mailbox))
+    {
+        Ok(join) => join,
+        Err(_) => return,
+    };
+    state.lanes.insert(
+        plugin_id,
+        LaneControl {
+            mailbox,
+            tokens,
+            join,
+        },
+    );
+}
+
+fn detach_current_lane(
+    state: &mut SchedulerState,
+    plugin_id: &str,
+    mailbox: &Arc<LaneMailbox>,
+    wake: &Condvar,
+) {
+    let is_current = state
+        .lanes
+        .get(plugin_id)
+        .is_some_and(|lane| Arc::ptr_eq(&lane.mailbox, mailbox));
+    if is_current && let Some(lane) = state.lanes.remove(plugin_id) {
+        state.retired.push(lane);
+        wake.notify_all();
+    }
+}
+
+fn run_plugin_lane(
+    shared: Arc<SchedulerShared>,
+    plugin_id: String,
+    tokens: Arc<PluginTokens>,
+    mailbox: Arc<LaneMailbox>,
+) {
+    let mut backend: Box<dyn PluginLaneBackend> = match &shared.config.backend_factory {
+        Some(factory) => factory(&plugin_id),
+        None => Box::new(SupervisorLaneBackend {
+            supervisor: PluginSupervisor::new(shared.config.supervisor.clone()),
+            storage_dir: shared.config.storage_dir.clone(),
+        }),
+    };
+    let idle_timeout = shared.config.idle_timeout;
+    let mut idle_since = Instant::now();
+    loop {
+        let step = lane_take_work(&shared, &plugin_id, &mailbox, idle_timeout, idle_since);
+        match step {
+            LaneLoopStep::Exit => break,
+            LaneLoopStep::Run(LaneWork::Query(query)) => {
+                if tokens.latest_query.load(Ordering::SeqCst) == query.request_id {
+                    let result = backend.query(
+                        &query.plugin,
+                        &query.settings_cache,
+                        &query.scope_id,
+                        &query.query,
+                        query.limit,
+                        &|| tokens.latest_query.load(Ordering::SeqCst) != query.request_id,
+                    );
+                    if tokens.latest_query.load(Ordering::SeqCst) == query.request_id {
+                        (shared.callback)(PluginServiceEvent::QueryFinished {
+                            request_id: query.request_id,
+                            plugin_id: query.plugin.package.id.clone(),
+                            scope_id: query.scope_id,
+                            query: query.query,
+                            result,
+                        });
+                    }
                 }
-                let plugin_id = plugin.package.id.clone();
-                let result = execute_plugin_query(
-                    &mut supervisor,
-                    &storage_dir,
-                    &plugin,
-                    &settings_cache,
-                    &scope_id,
-                    &query,
-                    limit,
-                    &|| latest_query.load(Ordering::SeqCst) != request_id,
-                );
-                if latest_query.load(Ordering::SeqCst) == request_id {
-                    callback(PluginServiceEvent::QueryFinished {
-                        request_id,
-                        plugin_id,
-                        scope_id,
-                        query,
-                        result,
-                    });
-                }
+                idle_since = Instant::now();
             }
-            PluginServiceCommand::Execute {
-                request_id,
-                plugin,
-                settings_cache,
-                command_id,
-                argument,
-            } => {
-                let plugin_id = plugin.package.id.clone();
-                let result = execute_plugin_action(
-                    &mut supervisor,
-                    &storage_dir,
-                    &plugin,
-                    &settings_cache,
-                    &command_id,
-                    &argument,
-                    &|| latest_action.load(Ordering::SeqCst) != request_id,
-                );
-                if latest_action.load(Ordering::SeqCst) == request_id {
-                    callback(PluginServiceEvent::ActionFinished {
-                        request_id,
-                        plugin_id,
-                        result,
-                    });
+            LaneLoopStep::Run(LaneWork::Execute(action)) => {
+                if tokens.latest_action.load(Ordering::SeqCst) == action.request_id {
+                    let result = backend.execute(
+                        &action.plugin,
+                        &action.settings_cache,
+                        &action.command_id,
+                        &action.argument,
+                        &|| tokens.latest_action.load(Ordering::SeqCst) != action.request_id,
+                    );
+                    if tokens.latest_action.load(Ordering::SeqCst) == action.request_id {
+                        (shared.callback)(PluginServiceEvent::ActionFinished {
+                            request_id: action.request_id,
+                            plugin_id: action.plugin.package.id.clone(),
+                            result,
+                        });
+                    }
                 }
+                idle_since = Instant::now();
             }
-            PluginServiceCommand::UnloadPlugin {
-                plugin_id,
-                purge_storage,
-            } => {
-                supervisor.unload_plugin(&plugin_id);
+            LaneLoopStep::Run(LaneWork::Unload { purge_storage }) => {
+                backend.unload_plugin(&plugin_id);
                 if purge_storage {
-                    pipit_capability_broker::purge_plugin_storage(&storage_dir, &plugin_id);
+                    pipit_capability_broker::purge_plugin_storage(
+                        &shared.config.storage_dir,
+                        &plugin_id,
+                    );
                 }
-            }
-            PluginServiceCommand::UnloadAll => supervisor.unload_all(),
-            PluginServiceCommand::ReapIdle => {
-                let _ = supervisor.reap_idle();
-            }
-            PluginServiceCommand::Shutdown => {
-                supervisor.unload_all();
+                finish_lane_after_unload(&shared, &plugin_id, &tokens, &mailbox, &mut *backend);
                 break;
             }
+            LaneLoopStep::Run(LaneWork::UnloadAll) => {
+                backend.unload_all();
+                finish_lane_after_unload(&shared, &plugin_id, &tokens, &mailbox, &mut *backend);
+                break;
+            }
+            LaneLoopStep::Run(LaneWork::Shutdown) => {
+                backend.unload_all();
+                break;
+            }
+            LaneLoopStep::Run(LaneWork::ReapCheck) => {
+                backend.reap_idle();
+            }
+        }
+    }
+}
+
+fn lane_take_work(
+    shared: &Arc<SchedulerShared>,
+    plugin_id: &str,
+    mailbox: &Arc<LaneMailbox>,
+    idle_timeout: Duration,
+    idle_since: Instant,
+) -> LaneLoopStep {
+    let idle_deadline = idle_since + idle_timeout;
+    loop {
+        let mut state = lock_scheduler(&shared.state);
+        let mut mb = mailbox.state.lock().unwrap_or_else(|err| err.into_inner());
+        if mb.shutdown {
+            mb.shutdown = false;
+            mb.pending_query = None;
+            mb.pending_action = None;
+            mb.pending_unload = None;
+            mb.unload_all = false;
+            mb.reap_check = false;
+            detach_current_lane(&mut state, plugin_id, mailbox, &shared.wake);
+            return LaneLoopStep::Run(LaneWork::Shutdown);
+        }
+        if let Some(purge_storage) = mb.pending_unload.take() {
+            mb.unload_all = false;
+            return LaneLoopStep::Run(LaneWork::Unload { purge_storage });
+        }
+        if mb.unload_all {
+            mb.unload_all = false;
+            return LaneLoopStep::Run(LaneWork::UnloadAll);
+        }
+        if let Some(action) = mb.pending_action.take() {
+            return LaneLoopStep::Run(LaneWork::Execute(action));
+        }
+        if let Some(query) = mb.pending_query.take() {
+            return LaneLoopStep::Run(LaneWork::Query(query));
+        }
+        if mb.reap_check {
+            mb.reap_check = false;
+            return LaneLoopStep::Run(LaneWork::ReapCheck);
+        }
+        let now = Instant::now();
+        if now >= idle_deadline {
+            detach_current_lane(&mut state, plugin_id, mailbox, &shared.wake);
+            return LaneLoopStep::Exit;
+        }
+        let remaining = idle_deadline.saturating_duration_since(now);
+        drop(state);
+        let (guard, _) = mailbox
+            .wake
+            .wait_timeout(mb, remaining)
+            .unwrap_or_else(|err| err.into_inner());
+        drop(guard);
+    }
+}
+
+fn finish_lane_after_unload(
+    shared: &Arc<SchedulerShared>,
+    plugin_id: &str,
+    tokens: &Arc<PluginTokens>,
+    mailbox: &Arc<LaneMailbox>,
+    backend: &mut dyn PluginLaneBackend,
+) {
+    loop {
+        let repeat_purge = {
+            let mut state = lock_scheduler(&shared.state);
+            let mut mb = mailbox.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut repeat = None;
+            if let Some(purge) = mb.pending_unload.take() {
+                repeat = Some(purge || mb.unload_all);
+                mb.unload_all = false;
+            } else if mb.unload_all {
+                mb.unload_all = false;
+                repeat = Some(false);
+            }
+            if repeat.is_none() {
+                let shutdown = mb.shutdown || !state.accepting;
+                mb.shutdown = false;
+                mb.reap_check = false;
+                let leftovers = if shutdown {
+                    mb.pending_query = None;
+                    mb.pending_action = None;
+                    None
+                } else {
+                    let pending_query = mb.pending_query.take();
+                    let pending_action = mb.pending_action.take();
+                    if pending_query.is_none() && pending_action.is_none() {
+                        None
+                    } else {
+                        Some((pending_query, pending_action))
+                    }
+                };
+                detach_current_lane(&mut state, plugin_id, mailbox, &shared.wake);
+                if let Some((pending_query, pending_action)) = leftovers {
+                    if state.queue.len() >= shared.config.max_queued_plugins.max(1) {
+                        state.queue.pop_front();
+                    }
+                    state.queue.push_back(QueuedEntry {
+                        plugin_id: plugin_id.to_owned(),
+                        tokens: Arc::clone(tokens),
+                        pending_query,
+                        pending_action,
+                    });
+                    shared.wake.notify_all();
+                }
+            }
+            repeat
+        };
+        let Some(purge_storage) = repeat_purge else {
+            return;
+        };
+        backend.unload_plugin(plugin_id);
+        if purge_storage {
+            pipit_capability_broker::purge_plugin_storage(&shared.config.storage_dir, plugin_id);
         }
     }
 }
@@ -953,6 +1415,12 @@ impl PluginWorkerSource {
             Self::Native(path) => WorkerSource::Native(path),
         }
     }
+}
+
+/// Query timeout for a plugin from its manifest (`[plugin] query_timeout_ms`;
+/// V1-V4 manifests default to 2000 ms and V5 validates 1000..=8000).
+fn plugin_query_timeout(package: &PluginPackage) -> Duration {
+    Duration::from_millis(u64::from(package.query_timeout_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,12 +1466,14 @@ fn execute_plugin_query(
     supervisor.query_cancellable(
         &plugin.package.id,
         source.as_supervisor_source(),
+        plugin.package.manifest_version,
         &plugin.package.permissions,
         &settings_vec,
         generation,
         scope_id,
         query,
         limit,
+        Some(plugin_query_timeout(&plugin.package)),
         &mut broker,
         cancel,
     )
@@ -1040,6 +1510,7 @@ fn execute_plugin_action(
     supervisor.execute_cancellable(
         &plugin.package.id,
         source.as_supervisor_source(),
+        plugin.package.manifest_version,
         &plugin.package.permissions,
         &settings_vec,
         generation,
@@ -1072,85 +1543,1144 @@ fn materialized_worker_source(plugin: &InstalledPlugin) -> Result<PluginWorkerSo
 mod tests {
     use super::*;
 
-    fn queued_plugin() -> InstalledPlugin {
-        let package = plugin_packages::parse_package(
-            "PIPIT-PLUGIN-V3\n[plugin]\nid = com.example.queued\nname = Queued\nversion = 1.0.0\n\
-             [scope.test]\nlabel = Test\n",
-        )
-        .expect("test package");
+    fn installed_from_manifest(manifest: &str) -> InstalledPlugin {
         InstalledPlugin {
-            package,
+            package: plugin_packages::parse_package(manifest).expect("test package"),
             enabled: true,
             bundled: false,
         }
     }
 
-    fn pending_query(request_id: u64) -> PendingQueryData {
+    fn plugin_with_id(id: &str) -> InstalledPlugin {
+        installed_from_manifest(&format!(
+            "PIPIT-PLUGIN-V3\n[plugin]\nid = {id}\nname = {id}\nversion = 1.0.0\n\
+             [scope.test]\nlabel = Test\n"
+        ))
+    }
+
+    fn pending_query_for(
+        plugin: &Arc<InstalledPlugin>,
+        request_id: u64,
+        query: &str,
+    ) -> PendingQueryData {
         PendingQueryData {
             request_id,
-            plugin: Arc::new(queued_plugin()),
+            plugin: Arc::clone(plugin),
             settings_cache: HashMap::new(),
             scope_id: "test".to_owned(),
-            query: "latest".to_owned(),
+            query: query.to_owned(),
             limit: 10,
         }
     }
 
-    #[test]
-    fn service_mailbox_keeps_only_the_latest_pending_query() {
-        let mailbox = ServiceMailbox::new();
-        mailbox.enqueue_query(pending_query(1));
-        mailbox.enqueue_query(pending_query(2));
-        mailbox.enqueue_reap_idle();
-        mailbox.enqueue_reap_idle();
+    fn pending_action_for(
+        plugin: &Arc<InstalledPlugin>,
+        request_id: u64,
+        command_id: &str,
+    ) -> PendingActionData {
+        PendingActionData {
+            request_id,
+            plugin: Arc::clone(plugin),
+            settings_cache: HashMap::new(),
+            command_id: command_id.to_owned(),
+            argument: "{}".to_owned(),
+        }
+    }
 
-        let Some(PluginServiceCommand::Query { request_id, .. }) = mailbox.next_command() else {
-            panic!("expected the latest pending query");
+    #[derive(Clone, Debug)]
+    enum RecordedEvent {
+        Query {
+            request_id: u64,
+            plugin_id: String,
+            scope_id: String,
+            query: String,
+            result: Result<Vec<DynamicPluginItem>, String>,
+        },
+        Action {
+            request_id: u64,
+            plugin_id: String,
+            result: Result<DynamicActionOutcome, String>,
+        },
+    }
+
+    struct EventLog {
+        events: Mutex<Vec<RecordedEvent>>,
+        wake: Condvar,
+    }
+
+    impl EventLog {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+                wake: Condvar::new(),
+            }
+        }
+
+        fn callback(self: &Arc<Self>) -> impl Fn(PluginServiceEvent) + Send + Sync + 'static {
+            let log = Arc::clone(self);
+            move |event| {
+                let recorded = match event {
+                    PluginServiceEvent::QueryFinished {
+                        request_id,
+                        plugin_id,
+                        scope_id,
+                        query,
+                        result,
+                    } => RecordedEvent::Query {
+                        request_id,
+                        plugin_id,
+                        scope_id,
+                        query,
+                        result,
+                    },
+                    PluginServiceEvent::ActionFinished {
+                        request_id,
+                        plugin_id,
+                        result,
+                    } => RecordedEvent::Action {
+                        request_id,
+                        plugin_id,
+                        result,
+                    },
+                };
+                let mut events = log.events.lock().unwrap_or_else(|err| err.into_inner());
+                events.push(recorded);
+                log.wake.notify_all();
+            }
+        }
+
+        fn wait_for(&self, predicate: impl Fn(&RecordedEvent) -> bool) -> RecordedEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+            loop {
+                if let Some(event) = events.iter().find(|event| predicate(event)) {
+                    return event.clone();
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    panic!("timed out waiting for plugin event; got {events:?}");
+                }
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(events, deadline - now)
+                    .unwrap_or_else(|err| err.into_inner());
+                events = guard;
+            }
+        }
+
+        fn wait_for_query(&self, request_id: u64) -> RecordedEvent {
+            self.wait_for(|event| {
+                matches!(event, RecordedEvent::Query { request_id: id, .. } if *id == request_id)
+            })
+        }
+
+        fn wait_for_action(&self, request_id: u64) -> RecordedEvent {
+            self.wait_for(|event| {
+                matches!(event, RecordedEvent::Action { request_id: id, .. } if *id == request_id)
+            })
+        }
+
+        fn snapshot(&self) -> Vec<RecordedEvent> {
+            self.events
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        trace: Vec<String>,
+        releases: HashSet<String>,
+        lane_created: Vec<String>,
+        lane_dropped: Vec<String>,
+        active_lanes: usize,
+        max_active_lanes: usize,
+        unloaded: Vec<String>,
+        unload_all: usize,
+        reap_idle: usize,
+        query_started: Vec<(String, String)>,
+        query_cancelled: Vec<(String, String)>,
+        execute_started: Vec<(String, String)>,
+    }
+
+    struct FakeLog {
+        state: Mutex<FakeState>,
+        wake: Condvar,
+    }
+
+    impl FakeLog {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(FakeState::default()),
+                wake: Condvar::new(),
+            })
+        }
+
+        fn with<R>(&self, inspect: impl FnOnce(&FakeState) -> R) -> R {
+            let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            inspect(&state)
+        }
+
+        fn modify(&self, change: impl FnOnce(&mut FakeState)) {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            change(&mut state);
+            self.wake.notify_all();
+        }
+
+        fn wait_until(&self, label: &str, predicate: impl Fn(&FakeState) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            loop {
+                if predicate(&state) {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    panic!("timed out waiting for {label}; trace: {:?}", state.trace);
+                }
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|err| err.into_inner());
+                state = guard;
+            }
+        }
+
+        fn wait_step(&self) {
+            let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = self
+                .wake
+                .wait_timeout(state, Duration::from_millis(5))
+                .unwrap_or_else(|err| err.into_inner());
+        }
+
+        fn lane_created(&self, plugin_id: &str) {
+            self.modify(|state| {
+                state.trace.push(format!("lane-created {plugin_id}"));
+                state.lane_created.push(plugin_id.to_owned());
+                state.active_lanes += 1;
+                state.max_active_lanes = state.max_active_lanes.max(state.active_lanes);
+            });
+        }
+
+        fn lane_dropped(&self, plugin_id: &str) {
+            self.modify(|state| {
+                state.trace.push(format!("lane-dropped {plugin_id}"));
+                state.lane_dropped.push(plugin_id.to_owned());
+                state.active_lanes = state.active_lanes.saturating_sub(1);
+            });
+        }
+
+        fn release(&self, plugin_id: &str) {
+            self.modify(|state| {
+                state.trace.push(format!("release {plugin_id}"));
+                state.releases.insert(plugin_id.to_owned());
+            });
+        }
+
+        fn is_released(&self, plugin_id: &str) -> bool {
+            self.with(|state| state.releases.contains(plugin_id))
+        }
+
+        fn query_started(&self, plugin_id: &str, query: &str) {
+            self.modify(|state| {
+                state.trace.push(format!("query-start {plugin_id} {query}"));
+                state
+                    .query_started
+                    .push((plugin_id.to_owned(), query.to_owned()));
+            });
+        }
+
+        fn query_cancelled(&self, plugin_id: &str, query: &str) {
+            self.modify(|state| {
+                state
+                    .trace
+                    .push(format!("query-cancel {plugin_id} {query}"));
+                state
+                    .query_cancelled
+                    .push((plugin_id.to_owned(), query.to_owned()));
+            });
+        }
+
+        fn execute_started(&self, plugin_id: &str, command_id: &str) {
+            self.modify(|state| {
+                state
+                    .trace
+                    .push(format!("execute-start {plugin_id} {command_id}"));
+                state
+                    .execute_started
+                    .push((plugin_id.to_owned(), command_id.to_owned()));
+            });
+        }
+
+        fn unloaded(&self, plugin_id: &str) {
+            self.modify(|state| {
+                state.trace.push(format!("unloaded {plugin_id}"));
+                state.unloaded.push(plugin_id.to_owned());
+            });
+        }
+
+        fn unload_all(&self) {
+            self.modify(|state| {
+                state.trace.push("unload-all".to_owned());
+                state.unload_all += 1;
+            });
+        }
+
+        fn reap_idle(&self) {
+            self.modify(|state| {
+                state.trace.push("reap-idle".to_owned());
+                state.reap_idle += 1;
+            });
+        }
+    }
+
+    struct FakeBackend {
+        plugin_id: String,
+        log: Arc<FakeLog>,
+    }
+
+    impl FakeBackend {
+        fn new(plugin_id: &str, log: Arc<FakeLog>) -> Self {
+            log.lane_created(plugin_id);
+            Self {
+                plugin_id: plugin_id.to_owned(),
+                log,
+            }
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            self.log.lane_dropped(&self.plugin_id);
+        }
+    }
+
+    fn fake_item(plugin_id: &str, query: &str) -> DynamicPluginItem {
+        DynamicPluginItem {
+            id: format!("{plugin_id}:{query}"),
+            title: query.to_owned(),
+            subtitle: plugin_id.to_owned(),
+            icon_kind: "code".to_owned(),
+            action_kind: "copy_text".to_owned(),
+            action_value: query.to_owned(),
+            action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
+        }
+    }
+
+    impl PluginLaneBackend for FakeBackend {
+        fn query(
+            &mut self,
+            plugin: &InstalledPlugin,
+            _settings_cache: &PluginSettingsCache,
+            _scope_id: &str,
+            query: &str,
+            _limit: u16,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<Vec<DynamicPluginItem>, String> {
+            let plugin_id = plugin.package.id.clone();
+            self.log.query_started(&plugin_id, query);
+            if query.starts_with("block-until-cancel") {
+                while !cancel() {
+                    self.log.wait_step();
+                }
+                self.log.query_cancelled(&plugin_id, query);
+                return Err("plugin call cancelled".to_owned());
+            }
+            if query.starts_with("block-until-release") {
+                loop {
+                    if cancel() {
+                        self.log.query_cancelled(&plugin_id, query);
+                        return Err("plugin call cancelled".to_owned());
+                    }
+                    if self.log.is_released(&plugin_id) {
+                        break;
+                    }
+                    self.log.wait_step();
+                }
+            }
+            Ok(vec![fake_item(&plugin_id, query)])
+        }
+
+        fn execute(
+            &mut self,
+            plugin: &InstalledPlugin,
+            _settings_cache: &PluginSettingsCache,
+            command_id: &str,
+            argument: &str,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<DynamicActionOutcome, String> {
+            let plugin_id = plugin.package.id.clone();
+            self.log.execute_started(&plugin_id, command_id);
+            if command_id.starts_with("block-until-cancel") {
+                while !cancel() {
+                    self.log.wait_step();
+                }
+                self.log.query_cancelled(&plugin_id, command_id);
+                return Err("plugin call cancelled".to_owned());
+            }
+            if command_id.starts_with("block-until-release") {
+                loop {
+                    if cancel() {
+                        return Err("plugin call cancelled".to_owned());
+                    }
+                    if self.log.is_released(&plugin_id) {
+                        break;
+                    }
+                    self.log.wait_step();
+                }
+            }
+            Ok(DynamicActionOutcome {
+                status: "executed".to_owned(),
+                copy_text: Some(argument.to_owned()),
+                open_url: None,
+                notify_title: None,
+                notify_body: None,
+            })
+        }
+
+        fn unload_plugin(&mut self, plugin_id: &str) {
+            self.log.unloaded(plugin_id);
+        }
+
+        fn unload_all(&mut self) {
+            self.log.unload_all();
+        }
+
+        fn reap_idle(&mut self) {
+            self.log.reap_idle();
+        }
+    }
+
+    fn fake_factory(log: &Arc<FakeLog>) -> LaneBackendFactory {
+        let log = Arc::clone(log);
+        Arc::new(move |plugin_id: &str| {
+            Box::new(FakeBackend::new(plugin_id, Arc::clone(&log))) as Box<dyn PluginLaneBackend>
+        })
+    }
+
+    fn fake_service(
+        test_name: &str,
+        max_lanes: usize,
+        idle_timeout: Duration,
+        max_queued_plugins: usize,
+    ) -> (PluginServiceHandle, Arc<FakeLog>, Arc<EventLog>, PathBuf) {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "pipit-plugin-runtime-{test_name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        let _ = std::fs::create_dir_all(&storage_dir);
+        let log = FakeLog::new();
+        let events = Arc::new(EventLog::new());
+        let config = PluginServiceConfig {
+            max_lanes,
+            idle_timeout,
+            max_queued_plugins,
+            supervisor: SupervisorConfig::default(),
+            storage_dir: storage_dir.clone(),
+            backend_factory: Some(fake_factory(&log)),
         };
-        assert_eq!(request_id, 2);
-        assert!(matches!(
-            mailbox.next_command(),
-            Some(PluginServiceCommand::ReapIdle)
-        ));
-
-        mailbox.request_shutdown();
-        assert!(matches!(
-            mailbox.next_command(),
-            Some(PluginServiceCommand::Shutdown)
-        ));
-        assert!(mailbox.next_command().is_none());
+        let handle = PluginServiceHandle::start_with_config(events.callback(), config);
+        (handle, log, events, storage_dir)
     }
 
     #[test]
-    fn service_mailbox_prioritizes_unloads_and_drops_obsolete_work() {
-        let mailbox = ServiceMailbox::new();
-        mailbox.enqueue_query(pending_query(1));
-        mailbox.enqueue_unload("com.example.one".to_owned(), false);
-        mailbox.enqueue_unload("com.example.one".to_owned(), true);
-        mailbox.enqueue_unload_all();
-        mailbox.enqueue_action(PendingActionData {
-            request_id: 7,
-            plugin: Arc::new(queued_plugin()),
-            settings_cache: HashMap::new(),
-            command_id: "open".to_owned(),
-            argument: "{}".to_owned(),
+    fn production_lane_limits_match_adr_0049() {
+        let config = PluginServiceConfig::production(PathBuf::from("plugin-data"));
+        assert_eq!(config.max_lanes, 4);
+        assert_eq!(config.idle_timeout, Duration::from_secs(30));
+        assert_eq!(config.max_queued_plugins, 64);
+        assert_eq!(config.supervisor.max_active_workers, 1);
+        assert_eq!(config.supervisor.execute_timeout, Duration::from_secs(5));
+        assert!(config.backend_factory.is_none());
+    }
+
+    #[test]
+    fn plugin_query_timeout_uses_manifest_or_default() {
+        let v4 = installed_from_manifest(
+            "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.v4\nname = V4\nversion = 1.0.0\n\
+             [scope.find]\nlabel = Find\n",
+        );
+        assert_eq!(v4.package.manifest_version, 4);
+        assert_eq!(
+            plugin_query_timeout(&v4.package),
+            Duration::from_millis(2000)
+        );
+
+        let v5_long = installed_from_manifest(
+            "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.v5\nname = V5\nversion = 1.0.0\n\
+             query_timeout_ms = 8000\n[permissions]\nnetwork = api.example.com\n\
+             [scope.find]\nlabel = Find\n",
+        );
+        assert_eq!(v5_long.package.manifest_version, 5);
+        assert_eq!(
+            plugin_query_timeout(&v5_long.package),
+            Duration::from_millis(8000)
+        );
+
+        let v5_default = installed_from_manifest(
+            "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.v5d\nname = V5D\nversion = 1.0.0\n\
+             [permissions]\nnetwork = api.example.com\n[scope.find]\nlabel = Find\n",
+        );
+        assert_eq!(
+            plugin_query_timeout(&v5_default.package),
+            Duration::from_millis(2000)
+        );
+
+        let v5_min = installed_from_manifest(
+            "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.v5m\nname = V5M\nversion = 1.0.0\n\
+             query_timeout_ms = 1000\n[permissions]\nnetwork = api.example.com\n\
+             [scope.find]\nlabel = Find\n",
+        );
+        assert_eq!(
+            plugin_query_timeout(&v5_min.package),
+            Duration::from_millis(1000)
+        );
+    }
+
+    #[test]
+    fn lane_mailbox_merges_latest_work_and_prioritizes_unload_flags() {
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+        let mailbox = LaneMailbox::new(
+            Some(pending_query_for(&plugin, 1, "initial")),
+            Some(pending_action_for(&plugin, 2, "initial-action")),
+        );
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert_eq!(state.pending_query.as_ref().map(|q| q.request_id), Some(1));
+            assert_eq!(state.pending_action.as_ref().map(|a| a.request_id), Some(2));
+        }
+        mailbox.set_query(pending_query_for(&plugin, 3, "second"));
+        mailbox.set_action(pending_action_for(&plugin, 4, "a2"));
+        mailbox.set_query(pending_query_for(&plugin, 5, "third"));
+        mailbox.request_reap_check();
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert_eq!(state.pending_query.as_ref().map(|q| q.request_id), Some(5));
+            assert_eq!(
+                state.pending_query.as_ref().map(|q| q.query.as_str()),
+                Some("third")
+            );
+            assert_eq!(state.pending_action.as_ref().map(|a| a.request_id), Some(4));
+            assert_eq!(
+                state.pending_action.as_ref().map(|a| a.command_id.as_str()),
+                Some("a2")
+            );
+            assert!(state.reap_check);
+            assert!(!state.unload_all);
+            assert!(!state.shutdown);
+        }
+        mailbox.request_unload(false);
+        mailbox.request_unload(true);
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.pending_query.is_none());
+            assert!(state.pending_action.is_none());
+            assert_eq!(state.pending_unload, Some(true));
+        }
+        mailbox.request_unload_all();
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.unload_all);
+            assert_eq!(state.pending_unload, Some(true));
+        }
+        mailbox.request_shutdown();
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.shutdown);
+            assert!(!state.unload_all);
+            assert!(!state.reap_check);
+            assert!(state.pending_query.is_none());
+            assert!(state.pending_action.is_none());
+            assert!(state.pending_unload.is_none());
+        }
+    }
+
+    #[test]
+    fn latest_only_merging_suppresses_superseded_query_and_action_events() {
+        let (handle, log, events, storage_dir) =
+            fake_service("latest-only", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+
+        let first = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        log.wait_until("first query in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, query)| id == "com.example.aaa" && query == "block-until-release")
+        });
+        let stale = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "stale".to_owned(),
+            10,
+        );
+        let newest = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "newest".to_owned(),
+            10,
+        );
+        match events.wait_for_query(newest) {
+            RecordedEvent::Query {
+                plugin_id,
+                scope_id,
+                query,
+                result,
+                ..
+            } => {
+                assert_eq!(plugin_id, "com.example.aaa");
+                assert_eq!(scope_id, "test");
+                assert_eq!(query, "newest");
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        log.wait_until("in-flight query cancelled", |state| {
+            state
+                .query_cancelled
+                .iter()
+                .any(|(id, query)| id == "com.example.aaa" && query == "block-until-release")
         });
 
-        assert!(matches!(
-            mailbox.next_command(),
-            Some(PluginServiceCommand::UnloadPlugin {
-                ref plugin_id,
-                purge_storage: true
-            }) if plugin_id == "com.example.one"
-        ));
-        assert!(matches!(
-            mailbox.next_command(),
-            Some(PluginServiceCommand::UnloadAll)
-        ));
-        let Some(PluginServiceCommand::Execute { request_id, .. }) = mailbox.next_command() else {
-            panic!("expected the pending action after unloads");
-        };
-        assert_eq!(request_id, 7);
+        let action_first = handle.execute(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "block-until-release".to_owned(),
+            "arg".to_owned(),
+        );
+        log.wait_until("first action in flight", |state| {
+            state
+                .execute_started
+                .iter()
+                .any(|(id, cmd)| id == "com.example.aaa" && cmd == "block-until-release")
+        });
+        let action_stale = handle.execute(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "cmd-stale".to_owned(),
+            "arg".to_owned(),
+        );
+        let action_newest = handle.execute(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "cmd-newest".to_owned(),
+            "arg".to_owned(),
+        );
+        match events.wait_for_action(action_newest) {
+            RecordedEvent::Action {
+                plugin_id, result, ..
+            } => {
+                assert_eq!(plugin_id, "com.example.aaa");
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        let snapshot = events.snapshot();
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(!snapshot.iter().any(|event| matches!(
+            event,
+            RecordedEvent::Query { request_id, .. }
+                if *request_id == first || *request_id == stale
+        )));
+        assert!(!snapshot.iter().any(|event| matches!(
+            event,
+            RecordedEvent::Action { request_id, .. }
+                if *request_id == action_first || *request_id == action_stale
+        )));
+        assert!(log.with(|state| {
+            !state
+                .execute_started
+                .iter()
+                .any(|(_, cmd)| cmd == "cmd-stale")
+        }));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn dispatch_queue_merges_by_plugin_and_evicts_oldest_when_full() {
+        let (handle, log, events, storage_dir) =
+            fake_service("dispatch-queue", 1, Duration::from_secs(30), 2);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let plugin_c = Arc::new(plugin_with_id("com.example.ccc"));
+        let plugin_d = Arc::new(plugin_with_id("com.example.ddd"));
+
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-cancel".to_owned(),
+            10,
+        );
+        log.wait_until("plugin A lane in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        });
+
+        let _b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "b-old".to_owned(),
+            10,
+        );
+        let _b2 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "b-new".to_owned(),
+            10,
+        );
+        let c1 = handle.query(
+            Arc::clone(&plugin_c),
+            HashMap::new(),
+            "test".to_owned(),
+            "c".to_owned(),
+            10,
+        );
+        {
+            let state = lock_scheduler(&handle.shared.state);
+            assert_eq!(
+                state
+                    .queue
+                    .iter()
+                    .map(|entry| entry.plugin_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["com.example.bbb", "com.example.ccc"]
+            );
+            assert_eq!(
+                state.queue[0]
+                    .pending_query
+                    .as_ref()
+                    .map(|query| query.query.as_str()),
+                Some("b-new")
+            );
+        }
+        let d1 = handle.query(
+            Arc::clone(&plugin_d),
+            HashMap::new(),
+            "test".to_owned(),
+            "d".to_owned(),
+            10,
+        );
+        {
+            let state = lock_scheduler(&handle.shared.state);
+            assert_eq!(
+                state
+                    .queue
+                    .iter()
+                    .map(|entry| entry.plugin_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["com.example.ccc", "com.example.ddd"]
+            );
+        }
+
+        handle.unload_plugin("com.example.aaa".to_owned(), false);
+        events.wait_for_query(c1);
+        handle.unload_plugin("com.example.ccc".to_owned(), false);
+        events.wait_for_query(d1);
+        log.wait_until("plugin D finished", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.ddd")
+        });
+        assert!(log.with(|state| {
+            !state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.bbb")
+        }));
+        let snapshot = events.snapshot();
+        assert!(!snapshot.iter().any(|event| matches!(
+            event,
+            RecordedEvent::Query { plugin_id, .. } if plugin_id == "com.example.bbb"
+        )));
+        assert!(!snapshot.iter().any(|event| matches!(
+            event,
+            RecordedEvent::Query { request_id, .. } if *request_id == a1
+        )));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn lane_limit_bounds_concurrency_and_frees_slots_after_unload() {
+        let (handle, log, events, storage_dir) =
+            fake_service("lane-limit", 2, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let plugin_c = Arc::new(plugin_with_id("com.example.ccc"));
+
+        let _a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        let b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        let c1 = handle.query(
+            Arc::clone(&plugin_c),
+            HashMap::new(),
+            "test".to_owned(),
+            "c".to_owned(),
+            10,
+        );
+        log.wait_until("two lanes active", |state| {
+            let started = state
+                .query_started
+                .iter()
+                .filter(|(_, query)| query == "block-until-release")
+                .count();
+            started == 2 && state.active_lanes == 2
+        });
+        assert_eq!(log.with(|state| state.max_active_lanes), 2);
+        assert!(log.with(|state| {
+            !state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.ccc")
+        }));
+
+        handle.unload_plugin("com.example.aaa".to_owned(), false);
+        events.wait_for_query(c1);
+        assert!(log.with(|state| state.max_active_lanes <= 2));
+        log.release("com.example.bbb");
+        events.wait_for_query(b1);
+        let snapshot = events.snapshot();
+        assert!(
+            !snapshot
+                .iter()
+                .any(|event| matches!(event, RecordedEvent::Query { plugin_id, .. } if plugin_id == "com.example.aaa")),
+            "unloaded lane must not emit events: {snapshot:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn idle_lane_reclaims_its_slot_and_queued_plugin_is_promoted() {
+        let (handle, log, events, storage_dir) =
+            fake_service("idle-reclaim", 1, Duration::from_millis(60), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "a".to_owned(),
+            10,
+        );
+        events.wait_for_query(a1);
+        let b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "b".to_owned(),
+            10,
+        );
+        log.wait_until("idle lane A exited so B could start", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.bbb")
+        });
+        events.wait_for_query(b1);
+        log.wait_until("only B's lane remains", |state| {
+            state.lane_dropped.iter().any(|id| id == "com.example.aaa")
+        });
+        handle.shutdown();
+        log.wait_until("all lanes exited", |state| state.active_lanes == 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn reap_idle_wakes_idle_lane_and_reaches_backend() {
+        let (handle, log, events, storage_dir) =
+            fake_service("reap-idle", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+        let request_id = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "a".to_owned(),
+            10,
+        );
+        events.wait_for_query(request_id);
+        handle.reap_idle();
+        log.wait_until("backend reap_idle", |state| state.reap_idle >= 1);
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn slow_lane_does_not_block_another_plugin_lane() {
+        let (handle, log, events, storage_dir) =
+            fake_service("slow-lane", 2, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        log.wait_until("plugin A slow query started", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        });
+        let b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "b".to_owned(),
+            10,
+        );
+        match events.wait_for_query(b1) {
+            RecordedEvent::Query { query, result, .. } => {
+                assert_eq!(query, "b");
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert!(
+            !events
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, RecordedEvent::Query { request_id, .. } if *request_id == a1)),
+            "slow lane should still be in flight while B completed"
+        );
+        assert!(!log.is_released("com.example.aaa"));
+
+        log.release("com.example.aaa");
+        events.wait_for_query(a1);
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn callbacks_are_thread_safe_from_concurrent_lanes() {
+        let (handle, log, events, storage_dir) =
+            fake_service("callbacks", 2, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        let b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        log.wait_until("both lanes in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .filter(|(_, query)| query == "block-until-release")
+                .count()
+                == 2
+        });
+        log.release("com.example.aaa");
+        log.release("com.example.bbb");
+        events.wait_for_query(a1);
+        events.wait_for_query(b1);
+        let snapshot = events.snapshot();
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn unload_plugin_cancels_inflight_suppresses_events_and_purges_storage() {
+        let (handle, log, events, storage_dir) =
+            fake_service("unload-plugin", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+        let kv_path = pipit_capability_broker::kv_store_path(&storage_dir, "com.example.aaa");
+        std::fs::write(&kv_path, b"stored").unwrap();
+
+        let cancelled = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-cancel".to_owned(),
+            10,
+        );
+        log.wait_until("query in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        });
+        handle.unload_plugin("com.example.aaa".to_owned(), true);
+        log.wait_until("backend unloaded", |state| {
+            state.unloaded.iter().any(|id| id == "com.example.aaa")
+        });
+        log.wait_until("lane exited", |state| {
+            state.lane_dropped.iter().any(|id| id == "com.example.aaa")
+        });
+        assert!(log.with(|state| {
+            state
+                .query_cancelled
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        }));
+        assert!(!kv_path.exists(), "purge_storage must remove kv data");
+        assert!(
+            !events
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, RecordedEvent::Query { request_id, .. } if *request_id == cancelled)),
+            "cancelled unload must suppress QueryFinished"
+        );
+
+        let fresh = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "test".to_owned(),
+            "after-unload".to_owned(),
+            10,
+        );
+        events.wait_for_query(fresh);
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn unload_all_cancels_lanes_and_queue_and_service_keeps_working() {
+        let (handle, log, events, storage_dir) =
+            fake_service("unload-all", 1, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let plugin_c = Arc::new(plugin_with_id("com.example.ccc"));
+
+        let _a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-cancel".to_owned(),
+            10,
+        );
+        log.wait_until("plugin A in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        });
+        let _b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "queued".to_owned(),
+            10,
+        );
+        handle.unload_all();
+        log.wait_until("unload_all reached lane", |state| state.unload_all >= 1);
+        log.wait_until("lane exited", |state| {
+            state.lane_dropped.iter().any(|id| id == "com.example.aaa")
+        });
+        assert!(events.snapshot().is_empty(), "{:?}", events.snapshot());
+        assert!(log.with(|state| {
+            !state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.bbb")
+        }));
+
+        let c1 = handle.query(
+            Arc::clone(&plugin_c),
+            HashMap::new(),
+            "test".to_owned(),
+            "fresh".to_owned(),
+            10,
+        );
+        events.wait_for_query(c1);
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn shutdown_cancels_inflight_joins_lanes_and_stops_accepting() {
+        let (handle, log, events, storage_dir) =
+            fake_service("shutdown", 1, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let _a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-cancel".to_owned(),
+            10,
+        );
+        log.wait_until("plugin A in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, _)| id == "com.example.aaa")
+        });
+        let started = Instant::now();
+        handle.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown waited too long: {:?}",
+            started.elapsed()
+        );
+        assert!(log.with(|state| { state.lane_dropped.iter().any(|id| id == "com.example.aaa") }));
+        assert!(events.snapshot().is_empty());
+
+        let _ignored = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "ignored".to_owned(),
+            10,
+        );
+        {
+            let state = lock_scheduler(&handle.shared.state);
+            assert!(!state.accepting);
+            assert!(state.lanes.is_empty());
+            assert!(state.queue.is_empty());
+        }
+        assert!(log.with(|state| { !state.lane_created.iter().any(|id| id == "com.example.bbb") }));
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 
     #[test]
