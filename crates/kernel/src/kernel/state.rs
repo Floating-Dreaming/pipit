@@ -162,3 +162,16 @@ pub struct ToolQueryContext {
     pub previous_query: String,
     pub previous_scope_id: String,
 }
+
+impl KernelState {
+    /// Flushes host-owned state that persists on a debounce window. Called
+    /// explicitly on shutdown so deferred writes do not depend on `Drop`
+    /// running (for example after `process::exit` or with leaked `Rc`s).
+    pub fn flush_debounced_state(&mut self) {
+        self.frecency.flush();
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/state.rs"]
+mod tests;

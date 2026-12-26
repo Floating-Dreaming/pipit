@@ -728,3 +728,120 @@ fn dynamic_query_cleanup_cancels_pending_and_clears_cache_only_for_session_clear
     assert_eq!(DYNAMIC_QUERY_CACHE_MAX_BYTES, 256 * 1024);
     assert_eq!(DYNAMIC_QUERY_CACHE_TTL, std::time::Duration::from_secs(60));
 }
+
+#[test]
+fn dynamic_item_action_mapping_rejects_unknown_kinds_for_v5_and_keeps_v4_fallback() {
+    let v5 = v5_detail_package();
+    assert_eq!(v5.manifest_version, 5);
+    let item = |kind: &str, value: &str| {
+        let mut item = dynamic_item("r", "title");
+        item.action_kind = kind.into();
+        item.action_value = value.into();
+        item
+    };
+    assert_eq!(
+        map_dynamic_item_action(&v5, &item("copy_text", "Hello")),
+        Ok(Action::CopyText("Hello".into()))
+    );
+    assert_eq!(
+        map_dynamic_item_action(&v5, &item("fill_query", "你好")),
+        Ok(Action::FillQuery("你好".into()))
+    );
+    assert_eq!(
+        map_dynamic_item_action(&v5, &item("open_url", "https://example.com/a")),
+        Ok(Action::OpenUri("https://example.com/a".into()))
+    );
+    assert_eq!(
+        map_dynamic_item_action(&v5, &item("notify", "hi")),
+        Ok(Action::Notify {
+            title: "翻译".into(),
+            body: "hi".into(),
+        })
+    );
+    let mut command = item("plugin_command", "ping");
+    command.action_argument = "arg".into();
+    assert_eq!(
+        map_dynamic_item_action(&v5, &command),
+        Ok(Action::PluginCommand {
+            plugin_id: "com.pipit.translate".into(),
+            command_id: "ping".into(),
+            argument: "arg".into(),
+        })
+    );
+    let err = map_dynamic_item_action(&v5, &item("unknown_kind", "secret")).unwrap_err();
+    assert!(err.contains("unknown_kind"), "{err}");
+    assert!(map_dynamic_item_action(&v5, &item("open_url", "file:///C:/secret")).is_err());
+
+    let v4 = crate::plugin_packages::parse_package(
+        "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.v4\nname = V4\nversion = 1.0.0\nruntime = native\n[scope.find]\nlabel = Find\n",
+    )
+    .expect("valid v4 package");
+    assert_eq!(v4.manifest_version, 4);
+    assert_eq!(
+        map_dynamic_item_action(&v4, &item("unknown_kind", "legacy")),
+        Ok(Action::CopyText("legacy".into()))
+    );
+    assert_eq!(
+        map_dynamic_item_action(&v4, &item("open_url", "file:///C:/secret")),
+        Ok(Action::CopyText("file:///C:/secret".into()))
+    );
+    assert_eq!(
+        map_dynamic_item_action(&v4, &item("open_url", "https://example.com")),
+        Ok(Action::OpenUri("https://example.com".into()))
+    );
+}
+
+#[test]
+fn v5_dynamic_query_result_unknown_action_kind_maps_to_unsupported_action() {
+    use std::sync::Arc;
+
+    let package = crate::plugin_packages::parse_package(
+        "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.dyn\nname = 动态\nversion = 1.0.0\nruntime = native\n[scope.find]\nlabel = 查找\n",
+    )
+    .expect("valid v5 package");
+    assert_eq!(package.manifest_version, 5);
+    let installed = vec![crate::plugin_packages::InstalledPlugin {
+        package: package.clone(),
+        enabled: true,
+        bundled: false,
+        bundled_policy: None,
+    }];
+    let mut state = test_kernel_state();
+    state.scope_registry = crate::scopes::ScopeRegistry::build(&installed, &AppSettings::default());
+    state.installed_plugins = installed;
+    state.dynamic_plugin_owner = Some(Arc::new(crate::plugin_packages::InstalledPlugin {
+        package,
+        enabled: true,
+        bundled: false,
+        bundled_policy: None,
+    }));
+    state.dynamic_plugin_scope_id = "com.example.dyn:find".into();
+    state.dynamic_plugin_query = "hello".into();
+    let mut bad = dynamic_item("bad", "Bad");
+    bad.action_kind = "unknown_kind".into();
+    bad.action_value = "must-not-copy".into();
+    state.dynamic_plugin_items = vec![bad, dynamic_item("good", "Good")];
+
+    let resolved = state
+        .scope_registry
+        .parse_scoped_query("hello", "com.example.dyn:find");
+    assert_eq!(resolved.scope_id, "com.example.dyn:find");
+    assert_eq!(resolved.effective_query, "hello");
+    let (_rows, results, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "hello",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(results.len(), 2);
+    match &results[0].action {
+        Action::Unsupported(message) => {
+            assert!(message.contains("unknown_kind"), "{message}");
+            assert!(!message.contains("must-not-copy"), "{message}");
+        }
+        other => panic!("unknown V5 action kind must not fall back to copy: {other:?}"),
+    }
+    assert_eq!(results[1].action, Action::CopyText("Good".into()));
+}

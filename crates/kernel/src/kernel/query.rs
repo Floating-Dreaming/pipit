@@ -29,7 +29,7 @@ use crate::{demo_data, settings};
 use super::navigation::dynamic_result_id;
 use super::plugins::{
     DynamicScopePreflight, dynamic_query_fields, dynamic_scope_preflight, guidance_result_for,
-    map_dynamic_secondary_actions, submit_dynamic_plugin_query,
+    map_dynamic_item_action, map_dynamic_secondary_actions, submit_dynamic_plugin_query,
 };
 use super::state::{KernelState, SearchBackend};
 
@@ -760,21 +760,9 @@ pub fn compute_scoped_view(
             }
             let icon = state.plugin_runtime.icon_for(&plugin.package.id);
             for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
-                let action = match item.action_kind.as_str() {
-                    "open_url" if pipit_protocol::plugin::is_safe_http_url(&item.action_value) => {
-                        Action::OpenUri(item.action_value.clone())
-                    }
-                    "fill_query" => Action::FillQuery(item.action_value.clone()),
-                    "notify" => Action::Notify {
-                        title: plugin.package.name.clone(),
-                        body: item.action_value.clone(),
-                    },
-                    "plugin_command" => Action::PluginCommand {
-                        plugin_id: plugin.package.id.clone(),
-                        command_id: item.action_value.clone(),
-                        argument: item.action_argument.clone(),
-                    },
-                    _ => Action::CopyText(item.action_value.clone()),
+                let action = match map_dynamic_item_action(&plugin.package, item) {
+                    Ok(action) => action,
+                    Err(error) => Action::Unsupported(format!("插件动作不可执行：{error}")),
                 };
                 let secondary_actions = map_dynamic_secondary_actions(&plugin.package, item);
                 filtered.push(SearchResult {

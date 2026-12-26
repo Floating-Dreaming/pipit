@@ -273,6 +273,44 @@ pub fn map_dynamic_action_spec(
     }
 }
 
+/// Maps a dynamic query result item's primary `action_kind` onto a host
+/// [`Action`].
+///
+/// V5+ manifests must use an explicitly supported kind and a safe `open_url`
+/// payload; anything else is rejected with an error. V4 and older manifests
+/// keep the legacy fallback of copying `action_value` for unknown kinds or
+/// unsafe URLs.
+pub fn map_dynamic_item_action(
+    package: &plugin_packages::PluginPackage,
+    item: &pipit_protocol::rpc::DynamicPluginItem,
+) -> Result<Action, String> {
+    let legacy_fallback = package.manifest_version < 5;
+    match item.action_kind.as_str() {
+        "copy_text" => Ok(Action::CopyText(item.action_value.clone())),
+        "open_url" => {
+            if pipit_protocol::plugin::is_safe_http_url(&item.action_value) {
+                Ok(Action::OpenUri(item.action_value.clone()))
+            } else if legacy_fallback {
+                Ok(Action::CopyText(item.action_value.clone()))
+            } else {
+                Err("open_url 只允许安全的 http/https 地址".to_owned())
+            }
+        }
+        "fill_query" => Ok(Action::FillQuery(item.action_value.clone())),
+        "notify" => Ok(Action::Notify {
+            title: package.name.clone(),
+            body: item.action_value.clone(),
+        }),
+        "plugin_command" => Ok(Action::PluginCommand {
+            plugin_id: package.id.clone(),
+            command_id: item.action_value.clone(),
+            argument: item.action_argument.clone(),
+        }),
+        _ if legacy_fallback => Ok(Action::CopyText(item.action_value.clone())),
+        other => Err(format!("不支持的动态动作类型 `{other}`")),
+    }
+}
+
 pub fn map_dynamic_secondary_actions(
     package: &plugin_packages::PluginPackage,
     item: &pipit_protocol::rpc::DynamicPluginItem,

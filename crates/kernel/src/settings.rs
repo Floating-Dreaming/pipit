@@ -331,6 +331,10 @@ pub struct AppSettings {
     hotkey_legacy: Option<String>,
     scope_hotkeys_persisted: HashSet<String>,
     scope_hotkeys_legacy: HashMap<String, String>,
+    /// Set when the on-disk file declares a schema newer than this build
+    /// understands. Such settings load as defaults in memory and are never
+    /// written back, so the newer file survives untouched.
+    future_schema_version: Option<u32>,
     path: Option<PathBuf>,
 }
 
@@ -371,6 +375,7 @@ impl Default for AppSettings {
             hotkey_legacy: None,
             scope_hotkeys_persisted: HashSet::new(),
             scope_hotkeys_legacy: HashMap::new(),
+            future_schema_version: None,
             path: None,
         }
     }
@@ -424,7 +429,10 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        let path = state_path();
+        Self::load_from(state_path())
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
         let mut settings = path
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())
@@ -434,10 +442,23 @@ impl AppSettings {
         settings
     }
 
+    /// Schema version declared by the on-disk file when it is newer than
+    /// [`SETTINGS_SCHEMA_VERSION`]; `None` for files this build can write.
+    pub fn future_schema_version(&self) -> Option<u32> {
+        self.future_schema_version
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if let Some(version) = self.future_schema_version {
+            // The file belongs to a newer Pipit; overwriting it with the
+            // current schema would silently drop settings we cannot read.
+            return Err(format!(
+                "设置文件由更新版本的 Pipit 创建（schema_version={version}），已保留原文件未覆盖"
+            ));
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("无法创建设置目录：{error}"))?;
         }
@@ -787,10 +808,12 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
     }
     let declared_version = declared_schema_version.unwrap_or(0);
     if declared_version > SETTINGS_SCHEMA_VERSION {
-        // A newer Pipit wrote this file; fall back to defaults rather than
-        // guessing at semantics we do not know.
+        // A newer Pipit wrote this file; load defaults in memory rather than
+        // guessing at semantics we do not know, and mark the state so `save`
+        // refuses to overwrite the newer file.
         return AppSettings {
             hotkey: HotkeySpec::default_for(platform),
+            future_schema_version: Some(declared_version),
             ..AppSettings::default()
         };
     }
@@ -1325,6 +1348,7 @@ mod tests {
         let current = serialize(&default);
         assert!(current.contains(&format!("schema_version={SETTINGS_SCHEMA_VERSION}\n")));
         assert_eq!(parse(&current), default);
+        assert_eq!(parse(&current).future_schema_version(), None);
 
         let malformed = parse_for(
             HotkeyPlatform::Windows,
@@ -1332,9 +1356,39 @@ mod tests {
         );
         assert_eq!(malformed.display_mode, DisplayMode::Compact);
         assert_eq!(malformed.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(malformed.future_schema_version(), None);
 
         let future = parse("schema_version=2\nui.display_mode=compact\n");
-        assert_eq!(future, AppSettings::default());
+        assert_eq!(future.future_schema_version(), Some(2));
+        assert_eq!(
+            future.hotkey,
+            HotkeySpec::default_for(current_hotkey_platform())
+        );
         assert_ne!(future.display_mode, DisplayMode::Compact);
+        assert_eq!(future.display_mode, DisplayMode::Expanded);
+    }
+
+    #[test]
+    fn future_schema_version_settings_file_is_not_overwritten_by_save() {
+        let path =
+            std::env::temp_dir().join(format!("pipit-settings-future-{}.conf", std::process::id()));
+        let original = "schema_version=2\nui.display_mode=compact\nfuture_only_key=keep-me\n";
+        fs::write(&path, original).unwrap();
+
+        let mut settings = AppSettings::load_from(Some(path.clone()));
+        assert_eq!(settings.future_schema_version(), Some(2));
+        assert_eq!(settings.display_mode, DisplayMode::Expanded);
+
+        settings.display_mode = DisplayMode::Compact;
+        let error = settings.save().unwrap_err();
+        assert!(error.contains("schema_version=2"), "{error}");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "saving from an older build must leave the newer settings file untouched"
+        );
+        assert!(!path.with_extension("tmp").exists());
+        let _ = fs::remove_file(&path);
     }
 }

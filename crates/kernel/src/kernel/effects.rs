@@ -316,6 +316,7 @@ pub fn execute_effect_action(
             }
             Err(error) => effects.show_error(format!("无法复制结果：{error}")),
         },
+        Action::Unsupported(message) => effects.show_error(message),
         Action::CopyClipboardEntry(sequence) => {
             let text = state
                 .clipboard_entries
