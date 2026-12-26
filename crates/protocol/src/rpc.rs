@@ -7,9 +7,24 @@
 
 use std::io::{self, Read, Write};
 
+use crate::detail::{
+    self, DetailBlock, DynamicActionSpec, DynamicDetail, DynamicDetailAction, MAX_DETAIL_ACTIONS,
+    MAX_DETAIL_BLOCKS, MAX_DETAIL_COPYABLE_LABEL_BYTES, MAX_DETAIL_HEADING_BYTES,
+    MAX_DETAIL_KEY_BYTES, MAX_DETAIL_LIST_ITEM_BYTES, MAX_DETAIL_LIST_ITEMS,
+    MAX_DETAIL_LIST_TITLE_BYTES, MAX_DETAIL_NOTICE_BYTES, MAX_DETAIL_PARAGRAPH_BYTES,
+    MAX_DETAIL_SUBTITLE_BYTES, MAX_DETAIL_TITLE_BYTES, MAX_DETAIL_VALUE_BYTES,
+    MAX_DYNAMIC_ACTION_ARGUMENT_BYTES, MAX_DYNAMIC_ACTION_KIND_BYTES,
+    MAX_DYNAMIC_ACTION_LABEL_BYTES, MAX_DYNAMIC_ACTION_VALUE_BYTES, MAX_DYNAMIC_SECONDARY_ACTIONS,
+    NoticeTone,
+};
 use crate::plugin::{MAX_FILESYSTEM_READ_ROOTS, PluginPermissions};
 
+/// Default RPC protocol version encoded by [`WorkerRequest::encode`] and
+/// [`WorkerResponse::encode`]. Retained for compatibility; new callers that
+/// need dynamic detail or dynamic secondary actions can use `encode_for(4)`.
 pub const RPC_PROTOCOL_VERSION: u16 = 3;
+pub const RPC_PROTOCOL_VERSION_V3: u16 = 3;
+pub const RPC_PROTOCOL_VERSION_V4: u16 = 4;
 pub const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 pub const MAX_INIT_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LIST_ITEMS: usize = 256;
@@ -23,6 +38,8 @@ pub struct DynamicPluginItem {
     pub action_kind: String,
     pub action_value: String,
     pub action_argument: String,
+    pub secondary_actions: Vec<DynamicActionSpec>,
+    pub detail: Option<DynamicDetail>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,9 +331,9 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new() -> Self {
+    fn new(version: u16) -> Self {
         let mut buf = Vec::with_capacity(64);
-        buf.extend_from_slice(&RPC_PROTOCOL_VERSION.to_le_bytes());
+        buf.extend_from_slice(&version.to_le_bytes());
         Self { buf }
     }
 
@@ -393,17 +410,23 @@ impl Encoder {
 struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
+    version: u16,
 }
 
 impl<'a> Decoder<'a> {
     fn new(data: &'a [u8]) -> Result<Self, String> {
-        let mut dec = Self { data, pos: 0 };
+        let mut dec = Self {
+            data,
+            pos: 0,
+            version: 0,
+        };
         let version = dec.u16()?;
-        if version != RPC_PROTOCOL_VERSION {
+        if version != RPC_PROTOCOL_VERSION_V3 && version != RPC_PROTOCOL_VERSION_V4 {
             return Err(format!(
-                "RPC protocol version mismatch: expected {RPC_PROTOCOL_VERSION}, got {version}"
+                "RPC protocol version mismatch: expected {RPC_PROTOCOL_VERSION_V3} or {RPC_PROTOCOL_VERSION_V4}, got {version}"
             ));
         }
+        dec.version = version;
         Ok(dec)
     }
 
@@ -542,8 +565,24 @@ impl<'a> Decoder<'a> {
 }
 
 impl WorkerRequest {
+    /// Encodes this request as an RPC v3 frame (the legacy default).
     pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
+        self.encode_with_version(RPC_PROTOCOL_VERSION_V3)
+    }
+
+    /// Encodes this request with the given protocol version header. Requests
+    /// share the same layout in v3 and v4; other versions are rejected.
+    pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, String> {
+        if version != RPC_PROTOCOL_VERSION_V3 && version != RPC_PROTOCOL_VERSION_V4 {
+            return Err(format!(
+                "unsupported RPC protocol version {version} (expected {RPC_PROTOCOL_VERSION_V3} or {RPC_PROTOCOL_VERSION_V4})"
+            ));
+        }
+        Ok(self.encode_with_version(version))
+    }
+
+    fn encode_with_version(&self, version: u16) -> Vec<u8> {
+        let mut e = Encoder::new(version);
         match self {
             Self::Init {
                 plugin_id,
@@ -788,23 +827,66 @@ impl WorkerRequest {
 }
 
 impl WorkerResponse {
+    /// Encodes this response as an RPC v3 frame. v3 `QueryResult` items carry
+    /// only the seven legacy fields; dynamic secondary actions and detail are
+    /// not representable in v3 and are omitted from the wire format.
     pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
+        self.encode_with_version(RPC_PROTOCOL_VERSION_V3)
+            .expect("v3 encoding is infallible")
+    }
+
+    /// Encodes this response with the given protocol version header. Version 4
+    /// adds `secondary_actions` and `detail` to every `QueryResult` item and
+    /// validates all v4 bounds instead of truncating.
+    pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, String> {
+        match version {
+            RPC_PROTOCOL_VERSION_V3 | RPC_PROTOCOL_VERSION_V4 => self.encode_with_version(version),
+            other => Err(format!(
+                "unsupported RPC protocol version {other} (expected {RPC_PROTOCOL_VERSION_V3} or {RPC_PROTOCOL_VERSION_V4})"
+            )),
+        }
+    }
+
+    fn encode_with_version(&self, version: u16) -> Result<Vec<u8>, String> {
+        let mut e = Encoder::new(version);
         match self {
             Self::Ready => e.u8(1),
             Self::QueryResult { generation, items } => {
                 e.u8(2);
                 e.u64(*generation);
-                let count = items.len().min(MAX_LIST_ITEMS);
-                e.u16(count as u16);
-                for item in &items[..count] {
-                    e.str(&item.id);
-                    e.str(&item.title);
-                    e.str(&item.subtitle);
-                    e.str(&item.icon_kind);
-                    e.str(&item.action_kind);
-                    e.str(&item.action_value);
-                    e.str(&item.action_argument);
+                if version == RPC_PROTOCOL_VERSION_V4 {
+                    if items.len() > MAX_LIST_ITEMS {
+                        return Err(format!(
+                            "QueryResult items {} exceeds {MAX_LIST_ITEMS}",
+                            items.len()
+                        ));
+                    }
+                    detail::validate_query_items(items)
+                        .map_err(|err| format!("invalid v4 QueryResult: {err}"))?;
+                    for item in items {
+                        validate_item_string_bounds(item)?;
+                    }
+                    e.u16(items.len() as u16);
+                    for item in items {
+                        encode_item_base(&mut e, item);
+                        e.u16(item.secondary_actions.len() as u16);
+                        for action in &item.secondary_actions {
+                            encode_action_spec(&mut e, action);
+                        }
+                        match &item.detail {
+                            Some(detail) => {
+                                e.u8(1);
+                                encode_detail(&mut e, detail);
+                            }
+                            None => e.u8(0),
+                        }
+                    }
+                } else {
+                    let count = items.len().min(MAX_LIST_ITEMS);
+                    e.u16(count as u16);
+                    for item in &items[..count] {
+                        encode_item_base(&mut e, item);
+                    }
                 }
             }
             Self::ExecuteResult {
@@ -934,7 +1016,7 @@ impl WorkerResponse {
                 e.str(message);
             }
         }
-        e.buf
+        Ok(e.buf)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -949,17 +1031,52 @@ impl WorkerResponse {
                         "QueryResult items {count} exceeds {MAX_LIST_ITEMS}"
                     ));
                 }
+                let is_v4 = d.version == RPC_PROTOCOL_VERSION_V4;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
+                    let id = d.str(128)?;
+                    let title = d.str(256)?;
+                    let subtitle = d.str(512)?;
+                    let icon_kind = d.str(64)?;
+                    let action_kind = d.str(32)?;
+                    let action_value = d.str(64 * 1024)?;
+                    let action_argument = d.str(8192)?;
+                    let mut secondary_actions = Vec::new();
+                    let mut detail = None;
+                    if is_v4 {
+                        let action_count = usize::from(d.u16()?);
+                        if action_count > MAX_DYNAMIC_SECONDARY_ACTIONS {
+                            return Err(format!(
+                                "secondary_actions {action_count} exceeds {MAX_DYNAMIC_SECONDARY_ACTIONS}"
+                            ));
+                        }
+                        secondary_actions = Vec::with_capacity(action_count);
+                        for _ in 0..action_count {
+                            secondary_actions.push(decode_action_spec(&mut d)?);
+                        }
+                        detail = match d.u8()? {
+                            0 => None,
+                            1 => Some(decode_detail(&mut d)?),
+                            other => {
+                                return Err(format!("invalid detail option tag: {other}"));
+                            }
+                        };
+                    }
                     items.push(DynamicPluginItem {
-                        id: d.str(128)?,
-                        title: d.str(256)?,
-                        subtitle: d.str(512)?,
-                        icon_kind: d.str(64)?,
-                        action_kind: d.str(32)?,
-                        action_value: d.str(64 * 1024)?,
-                        action_argument: d.str(8192)?,
+                        id,
+                        title,
+                        subtitle,
+                        icon_kind,
+                        action_kind,
+                        action_value,
+                        action_argument,
+                        secondary_actions,
+                        detail,
                     });
+                }
+                if is_v4 {
+                    detail::validate_query_items(&items)
+                        .map_err(|err| format!("invalid v4 QueryResult: {err}"))?;
                 }
                 Self::QueryResult { generation, items }
             }
@@ -1067,6 +1184,189 @@ impl WorkerResponse {
         d.finish()?;
         Ok(msg)
     }
+}
+
+fn encode_item_base(e: &mut Encoder, item: &DynamicPluginItem) {
+    e.str(&item.id);
+    e.str(&item.title);
+    e.str(&item.subtitle);
+    e.str(&item.icon_kind);
+    e.str(&item.action_kind);
+    e.str(&item.action_value);
+    e.str(&item.action_argument);
+}
+
+fn validate_item_string_bounds(item: &DynamicPluginItem) -> Result<(), String> {
+    let fields = [
+        ("id", item.id.len(), 128usize),
+        ("title", item.title.len(), 256),
+        ("subtitle", item.subtitle.len(), 512),
+        ("icon_kind", item.icon_kind.len(), 64),
+        ("action_kind", item.action_kind.len(), 32),
+        ("action_value", item.action_value.len(), 64 * 1024),
+        ("action_argument", item.action_argument.len(), 8192),
+    ];
+    for (field, len, max) in fields {
+        if len > max {
+            return Err(format!(
+                "QueryResult item {field} is {len} bytes, exceeding {max} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_action_spec(e: &mut Encoder, spec: &DynamicActionSpec) {
+    e.str(&spec.label);
+    e.str(&spec.action_kind);
+    e.str(&spec.action_value);
+    e.str(&spec.action_argument);
+}
+
+fn notice_tone_tag(tone: NoticeTone) -> u8 {
+    match tone {
+        NoticeTone::Info => 1,
+        NoticeTone::Warning => 2,
+        NoticeTone::Error => 3,
+    }
+}
+
+fn encode_detail(e: &mut Encoder, detail: &DynamicDetail) {
+    e.str(&detail.title);
+    e.str(&detail.subtitle);
+    e.u16(detail.blocks.len() as u16);
+    for block in &detail.blocks {
+        match block {
+            DetailBlock::Heading { text } => {
+                e.u8(1);
+                e.str(text);
+            }
+            DetailBlock::Paragraph { text } => {
+                e.u8(2);
+                e.str(text);
+            }
+            DetailBlock::KeyValue {
+                key,
+                value,
+                copyable,
+            } => {
+                e.u8(3);
+                e.str(key);
+                e.str(value);
+                e.bool(*copyable);
+            }
+            DetailBlock::List { title, items } => {
+                e.u8(4);
+                e.opt_str(title);
+                e.u16(items.len() as u16);
+                for item in items {
+                    e.str(item);
+                }
+            }
+            DetailBlock::Copyable { label, text } => {
+                e.u8(5);
+                e.str(label);
+                e.str(text);
+            }
+            DetailBlock::Notice { tone, text } => {
+                e.u8(6);
+                e.u8(notice_tone_tag(*tone));
+                e.str(text);
+            }
+        }
+    }
+    e.u16(detail.actions.len() as u16);
+    for action in &detail.actions {
+        encode_action_spec(e, &action.spec);
+        e.bool(action.primary);
+    }
+}
+
+fn decode_action_spec(d: &mut Decoder<'_>) -> Result<DynamicActionSpec, String> {
+    Ok(DynamicActionSpec {
+        label: d.str(MAX_DYNAMIC_ACTION_LABEL_BYTES)?,
+        action_kind: d.str(MAX_DYNAMIC_ACTION_KIND_BYTES)?,
+        action_value: d.str(MAX_DYNAMIC_ACTION_VALUE_BYTES)?,
+        action_argument: d.str(MAX_DYNAMIC_ACTION_ARGUMENT_BYTES)?,
+    })
+}
+
+fn decode_detail(d: &mut Decoder<'_>) -> Result<DynamicDetail, String> {
+    let title = d.str(MAX_DETAIL_TITLE_BYTES)?;
+    let subtitle = d.str(MAX_DETAIL_SUBTITLE_BYTES)?;
+    let block_count = usize::from(d.u16()?);
+    if block_count > MAX_DETAIL_BLOCKS {
+        return Err(format!(
+            "detail blocks {block_count} exceeds {MAX_DETAIL_BLOCKS}"
+        ));
+    }
+    let mut blocks = Vec::with_capacity(block_count);
+    for _ in 0..block_count {
+        let tag = d.u8()?;
+        let block = match tag {
+            1 => DetailBlock::Heading {
+                text: d.str(MAX_DETAIL_HEADING_BYTES)?,
+            },
+            2 => DetailBlock::Paragraph {
+                text: d.str(MAX_DETAIL_PARAGRAPH_BYTES)?,
+            },
+            3 => DetailBlock::KeyValue {
+                key: d.str(MAX_DETAIL_KEY_BYTES)?,
+                value: d.str(MAX_DETAIL_VALUE_BYTES)?,
+                copyable: d.bool()?,
+            },
+            4 => {
+                let title = d.opt_str(MAX_DETAIL_LIST_TITLE_BYTES)?;
+                let count = usize::from(d.u16()?);
+                if count > MAX_DETAIL_LIST_ITEMS {
+                    return Err(format!(
+                        "detail list items {count} exceeds {MAX_DETAIL_LIST_ITEMS}"
+                    ));
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(d.str(MAX_DETAIL_LIST_ITEM_BYTES)?);
+                }
+                DetailBlock::List { title, items }
+            }
+            5 => DetailBlock::Copyable {
+                label: d.str(MAX_DETAIL_COPYABLE_LABEL_BYTES)?,
+                text: d.str(MAX_DETAIL_VALUE_BYTES)?,
+            },
+            6 => {
+                let tone = match d.u8()? {
+                    1 => NoticeTone::Info,
+                    2 => NoticeTone::Warning,
+                    3 => NoticeTone::Error,
+                    other => return Err(format!("unknown detail notice tone tag: {other}")),
+                };
+                DetailBlock::Notice {
+                    tone,
+                    text: d.str(MAX_DETAIL_NOTICE_BYTES)?,
+                }
+            }
+            other => return Err(format!("unknown detail block tag: {other}")),
+        };
+        blocks.push(block);
+    }
+    let action_count = usize::from(d.u16()?);
+    if action_count > MAX_DETAIL_ACTIONS {
+        return Err(format!(
+            "detail actions {action_count} exceeds {MAX_DETAIL_ACTIONS}"
+        ));
+    }
+    let mut actions = Vec::with_capacity(action_count);
+    for _ in 0..action_count {
+        let spec = decode_action_spec(d)?;
+        let primary = d.bool()?;
+        actions.push(DynamicDetailAction { spec, primary });
+    }
+    Ok(DynamicDetail {
+        title,
+        subtitle,
+        blocks,
+        actions,
+    })
 }
 
 #[cfg(test)]
@@ -1184,6 +1484,8 @@ mod tests {
                     action_kind: "copy_text".into(),
                     action_value: "hello".into(),
                     action_argument: String::new(),
+                    secondary_actions: Vec::new(),
+                    detail: None,
                 }],
             },
             WorkerResponse::ExecuteResult {
@@ -1370,5 +1672,434 @@ mod tests {
                 .unwrap_err()
                 .contains("too many filesystem roots")
         );
+    }
+
+    fn base_item() -> DynamicPluginItem {
+        DynamicPluginItem {
+            id: "item-1".into(),
+            title: "Result".into(),
+            subtitle: "Sub".into(),
+            icon_kind: "code".into(),
+            action_kind: "copy_text".into(),
+            action_value: "hello".into(),
+            action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
+        }
+    }
+
+    fn action_spec(kind: &str) -> DynamicActionSpec {
+        DynamicActionSpec {
+            label: "Action".into(),
+            action_kind: kind.into(),
+            action_value: "value".into(),
+            action_argument: String::new(),
+        }
+    }
+
+    fn full_detail() -> DynamicDetail {
+        DynamicDetail {
+            title: "Title".into(),
+            subtitle: "Subtitle".into(),
+            blocks: vec![
+                DetailBlock::Heading {
+                    text: "Heading".into(),
+                },
+                DetailBlock::Paragraph {
+                    text: "Line1\nLine2\tTab".into(),
+                },
+                DetailBlock::KeyValue {
+                    key: "key".into(),
+                    value: "value".into(),
+                    copyable: true,
+                },
+                DetailBlock::List {
+                    title: Some("List".into()),
+                    items: vec!["one".into(), "two".into()],
+                },
+                DetailBlock::Copyable {
+                    label: "Copy".into(),
+                    text: "copy me".into(),
+                },
+                DetailBlock::Notice {
+                    tone: NoticeTone::Warning,
+                    text: "careful".into(),
+                },
+            ],
+            actions: vec![
+                DynamicDetailAction {
+                    spec: action_spec("copy_text"),
+                    primary: true,
+                },
+                DynamicDetailAction {
+                    spec: action_spec("retry_query"),
+                    primary: false,
+                },
+            ],
+        }
+    }
+
+    fn raw_v4_query_result(items: &[DynamicPluginItem]) -> Vec<u8> {
+        let mut e = Encoder::new(RPC_PROTOCOL_VERSION_V4);
+        e.u8(2);
+        e.u64(7);
+        e.u16(items.len() as u16);
+        for item in items {
+            encode_item_base(&mut e, item);
+            e.u16(item.secondary_actions.len() as u16);
+            for action in &item.secondary_actions {
+                encode_action_spec(&mut e, action);
+            }
+            match &item.detail {
+                Some(detail) => {
+                    e.u8(1);
+                    encode_detail(&mut e, detail);
+                }
+                None => e.u8(0),
+            }
+        }
+        e.buf
+    }
+
+    fn raw_v4_single_detail(build_detail: impl FnOnce(&mut Encoder)) -> Vec<u8> {
+        let mut e = Encoder::new(RPC_PROTOCOL_VERSION_V4);
+        e.u8(2);
+        e.u64(7);
+        e.u16(1);
+        encode_item_base(&mut e, &base_item());
+        e.u16(0);
+        e.u8(1);
+        build_detail(&mut e);
+        e.buf
+    }
+
+    #[test]
+    fn v3_encoding_keeps_legacy_layout_and_drops_dynamic_fields() {
+        let mut item = base_item();
+        item.secondary_actions = vec![action_spec("copy_text")];
+        item.detail = Some(full_detail());
+        let response = WorkerResponse::QueryResult {
+            generation: 9,
+            items: vec![item],
+        };
+
+        let encoded = response.encode();
+        assert_eq!(&encoded[..2], &RPC_PROTOCOL_VERSION_V3.to_le_bytes());
+        assert_eq!(encoded, response.encode_for(3).expect("v3 encode_for"));
+        let decoded = WorkerResponse::decode(&encoded).expect("decode v3");
+        let WorkerResponse::QueryResult { items, .. } = decoded else {
+            panic!("expected QueryResult");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(items[0].secondary_actions.is_empty());
+        assert_eq!(items[0].detail, None);
+
+        for request in [
+            WorkerRequest::Query {
+                generation: 1,
+                scope_id: "scope".into(),
+                query: "q".into(),
+                limit: 5,
+            },
+            WorkerRequest::Shutdown,
+        ] {
+            let v3 = request.encode();
+            assert_eq!(&v3[..2], &RPC_PROTOCOL_VERSION_V3.to_le_bytes());
+            let v4 = request.encode_for(4).expect("request v4");
+            assert_eq!(&v4[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+            assert_eq!(WorkerRequest::decode(&v4).unwrap(), request);
+            assert!(request.encode_for(2).is_err());
+            assert!(request.encode_for(5).is_err());
+        }
+    }
+
+    #[test]
+    fn v4_round_trips_query_result_with_secondary_actions_and_detail() {
+        let mut item = base_item();
+        item.secondary_actions = vec![action_spec("notify"), action_spec("plugin_command")];
+        item.detail = Some(full_detail());
+        let response = WorkerResponse::QueryResult {
+            generation: 42,
+            items: vec![item.clone(), base_item()],
+        };
+
+        let encoded = response.encode_for(4).expect("v4 encode");
+        assert_eq!(&encoded[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+        let decoded = WorkerResponse::decode(&encoded).expect("v4 decode");
+        assert_eq!(decoded, response);
+
+        let encoded_v3 = response.encode_for(3).expect("v3 encode");
+        let decoded_v3 = WorkerResponse::decode(&encoded_v3).expect("v3 decode");
+        let WorkerResponse::QueryResult { items, .. } = decoded_v3 else {
+            panic!("expected QueryResult");
+        };
+        assert_eq!(items[0], {
+            let mut stripped = item;
+            stripped.secondary_actions = Vec::new();
+            stripped.detail = None;
+            stripped
+        });
+
+        for response in [
+            WorkerResponse::Ready,
+            WorkerResponse::ExecuteResult {
+                generation: 1,
+                outcome: DynamicActionOutcome::default(),
+            },
+            WorkerResponse::Error {
+                generation: 1,
+                code: "trap".into(),
+                message: "boom".into(),
+            },
+            WorkerResponse::HostCall {
+                call_id: 1,
+                call: HostCapabilityCall::ResolveHome,
+            },
+        ] {
+            let v4 = response.encode_for(4).expect("v4 encode");
+            assert_eq!(&v4[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+            assert_eq!(WorkerResponse::decode(&v4).unwrap(), response);
+        }
+        assert!(
+            WorkerResponse::Ready
+                .encode_for(2)
+                .unwrap_err()
+                .contains("unsupported RPC protocol version")
+        );
+    }
+
+    #[test]
+    fn v4_decode_rejects_version_trailing_truncated_and_oversized_frames() {
+        let mut item = base_item();
+        item.detail = Some(full_detail());
+        let frame = raw_v4_query_result(&[item]);
+
+        let mut bad_version = frame.clone();
+        bad_version[..2].copy_from_slice(&5u16.to_le_bytes());
+        assert!(
+            WorkerResponse::decode(&bad_version)
+                .unwrap_err()
+                .contains("version mismatch")
+        );
+
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        assert!(
+            WorkerResponse::decode(&trailing)
+                .unwrap_err()
+                .contains("trailing bytes")
+        );
+
+        let truncated = &frame[..frame.len() - 1];
+        assert!(WorkerResponse::decode(truncated).is_err());
+
+        let mut oversized_item = base_item();
+        oversized_item.title = "t".repeat(257);
+        let frame = raw_v4_query_result(&[oversized_item]);
+        assert!(
+            WorkerResponse::decode(&frame)
+                .unwrap_err()
+                .contains("exceeds 256")
+        );
+
+        let frame = raw_v4_query_result(&[DynamicPluginItem {
+            secondary_actions: vec![action_spec("copy_text"); 7],
+            ..base_item()
+        }]);
+        assert!(
+            WorkerResponse::decode(&frame)
+                .unwrap_err()
+                .contains("secondary_actions")
+        );
+    }
+
+    #[test]
+    fn v4_decode_rejects_unknown_tags_and_oversized_details() {
+        let unknown_block = raw_v4_single_detail(|e| {
+            e.str("T");
+            e.str("S");
+            e.u16(1);
+            e.u8(99);
+        });
+        assert!(
+            WorkerResponse::decode(&unknown_block)
+                .unwrap_err()
+                .contains("unknown detail block tag")
+        );
+
+        let unknown_tone = raw_v4_single_detail(|e| {
+            e.str("T");
+            e.str("S");
+            e.u16(1);
+            e.u8(6);
+            e.u8(9);
+            e.str("notice");
+        });
+        assert!(
+            WorkerResponse::decode(&unknown_tone)
+                .unwrap_err()
+                .contains("unknown detail notice tone tag")
+        );
+
+        let too_many_blocks = raw_v4_single_detail(|e| {
+            e.str("T");
+            e.str("S");
+            e.u16(25);
+        });
+        assert!(
+            WorkerResponse::decode(&too_many_blocks)
+                .unwrap_err()
+                .contains("exceeds 24")
+        );
+
+        let too_many_list_items = raw_v4_single_detail(|e| {
+            e.str("T");
+            e.str("S");
+            e.u16(1);
+            e.u8(4);
+            e.u8(0);
+            e.u16(17);
+        });
+        assert!(
+            WorkerResponse::decode(&too_many_list_items)
+                .unwrap_err()
+                .contains("list items")
+        );
+
+        let unknown_action_kind = {
+            let mut item = base_item();
+            item.secondary_actions = vec![action_spec("fill_query")];
+            raw_v4_query_result(&[item])
+        };
+        assert!(
+            WorkerResponse::decode(&unknown_action_kind)
+                .unwrap_err()
+                .contains("unsupported dynamic action kind")
+        );
+
+        let control_in_action = {
+            let mut item = base_item();
+            item.secondary_actions = vec![DynamicActionSpec {
+                label: "bad\nlabel".into(),
+                ..action_spec("copy_text")
+            }];
+            raw_v4_query_result(&[item])
+        };
+        assert!(
+            WorkerResponse::decode(&control_in_action)
+                .unwrap_err()
+                .contains("control")
+        );
+
+        let two_primaries = {
+            let mut detail = full_detail();
+            detail.actions = vec![
+                DynamicDetailAction {
+                    spec: action_spec("copy_text"),
+                    primary: true,
+                },
+                DynamicDetailAction {
+                    spec: action_spec("notify"),
+                    primary: true,
+                },
+            ];
+            raw_v4_single_detail(|e| encode_detail(e, &detail))
+        };
+        assert!(
+            WorkerResponse::decode(&two_primaries)
+                .unwrap_err()
+                .contains("primary")
+        );
+
+        let oversized_detail = {
+            let detail = DynamicDetail {
+                title: String::new(),
+                subtitle: String::new(),
+                blocks: (0..5)
+                    .map(|_| DetailBlock::Paragraph {
+                        text: "a".repeat(MAX_DETAIL_PARAGRAPH_BYTES),
+                    })
+                    .collect(),
+                actions: Vec::new(),
+            };
+            raw_v4_single_detail(|e| encode_detail(e, &detail))
+        };
+        assert!(
+            WorkerResponse::decode(&oversized_detail)
+                .unwrap_err()
+                .contains("detail size")
+        );
+
+        let oversized_list_total = raw_v4_single_detail(|e| {
+            e.str("T");
+            e.str("S");
+            e.u16(1);
+            e.u8(4);
+            e.u8(0);
+            e.u16(9);
+            for _ in 0..9 {
+                e.str(&"i".repeat(456));
+            }
+            e.u16(0);
+        });
+        assert!(
+            WorkerResponse::decode(&oversized_list_total)
+                .unwrap_err()
+                .contains("list items total")
+        );
+    }
+
+    #[test]
+    fn v4_decode_enforces_detail_item_count_and_total_query_limits() {
+        let small_detail = || DynamicDetail {
+            title: "T".into(),
+            subtitle: String::new(),
+            blocks: vec![DetailBlock::Paragraph {
+                text: "body".into(),
+            }],
+            actions: Vec::new(),
+        };
+        let items = (0..17)
+            .map(|_| DynamicPluginItem {
+                detail: Some(small_detail()),
+                ..base_item()
+            })
+            .collect::<Vec<_>>();
+        let frame = raw_v4_query_result(&items);
+        assert!(
+            WorkerResponse::decode(&frame)
+                .unwrap_err()
+                .contains("items with detail")
+        );
+
+        let full_detail = || DynamicDetail {
+            title: String::new(),
+            subtitle: String::new(),
+            blocks: (0..4)
+                .map(|_| DetailBlock::Paragraph {
+                    text: "a".repeat(MAX_DETAIL_PARAGRAPH_BYTES),
+                })
+                .collect(),
+            actions: Vec::new(),
+        };
+        let items = (0..5)
+            .map(|_| DynamicPluginItem {
+                detail: Some(full_detail()),
+                ..base_item()
+            })
+            .collect::<Vec<_>>();
+        let frame = raw_v4_query_result(&items);
+        assert!(
+            WorkerResponse::decode(&frame)
+                .unwrap_err()
+                .contains("total detail size")
+        );
+
+        // `encode_for(4)` refuses to produce frames that its own decoder rejects.
+        let invalid = WorkerResponse::QueryResult {
+            generation: 1,
+            items,
+        };
+        assert!(invalid.encode_for(4).is_err());
     }
 }

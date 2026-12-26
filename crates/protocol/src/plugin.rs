@@ -1,5 +1,5 @@
-//! Canonical `.pipitpkg` v1 / v2 / v3 / v4 manifest schema, parser, validator,
-//! template expander, and keyword conflict detector.
+//! Canonical `.pipitpkg` v1 / v2 / v3 / v4 / v5 manifest schema, parser,
+//! validator, template expander, and keyword conflict detector.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ pub const MAGIC_HEADER_V1: &str = "PIPIT-PLUGIN-V1";
 pub const MAGIC_HEADER_V2: &str = "PIPIT-PLUGIN-V2";
 pub const MAGIC_HEADER_V3: &str = "PIPIT-PLUGIN-V3";
 pub const MAGIC_HEADER_V4: &str = "PIPIT-PLUGIN-V4";
+pub const MAGIC_HEADER_V5: &str = "PIPIT-PLUGIN-V5";
 pub const MAX_PACKAGE_BYTES: usize = 256 * 1024;
 pub const MAX_INSTALLED_PLUGINS: usize = 64;
 pub const MAX_COMMANDS_PER_PLUGIN: usize = 64;
@@ -258,6 +259,7 @@ pub struct PluginSettingSpec {
     pub default_value: String,
     pub secret: bool,
     pub placeholder: String,
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +355,9 @@ pub struct PluginScopeSpec {
     pub placeholder: String,
     pub pinned: bool,
     pub action: Option<PluginActionSpec>,
+    pub surfaces: Vec<PluginSurface>,
+    pub suggest_label: Option<String>,
+    pub suggest_priority: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +407,7 @@ pub struct PluginPageSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginPackage {
+    pub manifest_version: u16,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -411,6 +417,7 @@ pub struct PluginPackage {
     pub host_api: Option<String>,
     pub kind: PluginKind,
     pub runtime: PluginRuntime,
+    pub query_timeout_ms: u32,
     pub permissions: PluginPermissions,
     pub theme: Option<PluginThemeSpec>,
     pub settings: Vec<PluginSettingSpec>,
@@ -768,7 +775,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         .find(|line| !line.trim().is_empty())
         .ok_or_else(|| "插件包内容为空".to_string())?;
     let header = first_non_empty.trim();
-    let manifest_version = if header == MAGIC_HEADER_V4 {
+    let manifest_version: u16 = if header == MAGIC_HEADER_V5 {
+        5
+    } else if header == MAGIC_HEADER_V4 {
         4
     } else if header == MAGIC_HEADER_V3 {
         3
@@ -778,7 +787,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         1
     } else {
         return Err(format!(
-            "插件包格式头无效，期望 `{MAGIC_HEADER_V4}`、`{MAGIC_HEADER_V3}`、`{MAGIC_HEADER_V2}` 或 `{MAGIC_HEADER_V1}`，实际 `{header}`"
+            "插件包格式头无效，期望 `{MAGIC_HEADER_V5}`、`{MAGIC_HEADER_V4}`、`{MAGIC_HEADER_V3}`、`{MAGIC_HEADER_V2}` 或 `{MAGIC_HEADER_V1}`，实际 `{header}`"
         ));
     };
 
@@ -791,6 +800,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
     let mut host_api: Option<String> = None;
     let mut explicit_kind: Option<PluginKind> = None;
     let mut runtime = PluginRuntime::Declarative;
+    let mut query_timeout_ms: u32 = 2000;
     let mut permissions = PluginPermissions::default();
 
     #[derive(Default)]
@@ -845,9 +855,11 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         default_value: String,
         secret: bool,
         placeholder: String,
+        required: bool,
     }
 
     struct RawScope {
+        line_no: usize,
         id: String,
         label: Option<String>,
         parent: Option<String>,
@@ -856,6 +868,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         pinned: bool,
         action_kind: Option<String>,
         action_value: Option<String>,
+        surfaces: Vec<PluginSurface>,
+        suggest_label: Option<String>,
+        suggest_priority: Option<u8>,
     }
 
     struct RawPage {
@@ -1096,6 +1111,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 return Err(format!("插件作用域数量超过上限 ({MAX_SCOPES_PER_PLUGIN})"));
             }
             section = Section::Scope(RawScope {
+                line_no,
                 id: scope_id.to_owned(),
                 label: None,
                 parent: None,
@@ -1104,6 +1120,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 pinned: false,
                 action_kind: None,
                 action_value: None,
+                surfaces: Vec::new(),
+                suggest_label: None,
+                suggest_priority: None,
             });
             continue;
         }
@@ -1132,6 +1151,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 default_value: String::new(),
                 secret: false,
                 placeholder: String::new(),
+                required: false,
             });
             continue;
         }
@@ -1255,6 +1275,18 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                         ));
                     }
                 },
+                "query_timeout_ms" if manifest_version >= 5 => {
+                    let invalid =
+                        || format!("第 {line_no} 行: `query_timeout_ms` 需为 1000-8000 的整数");
+                    if val.is_empty() || !val.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(invalid());
+                    }
+                    let parsed = val.parse::<u32>().map_err(|_| invalid())?;
+                    if !(1000..=8000).contains(&parsed) {
+                        return Err(invalid());
+                    }
+                    query_timeout_ms = parsed;
+                }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知插件字段 `{other}`"));
                 }
@@ -1460,6 +1492,11 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                         cmd.prefix = Some(p);
                     }
                 }
+                "surfaces" if manifest_version >= 5 => {
+                    return Err(format!(
+                        "第 {line_no} 行: V5 清单不支持命令级 `surfaces`，请在 `[scope.<id>]` 中使用 `surfaces = suggest`"
+                    ));
+                }
                 "surfaces" => {
                     let mut parsed = Vec::new();
                     for s in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
@@ -1538,6 +1575,15 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                     s.secret = parse_bool_strict(val)
                         .ok_or_else(|| format!("第 {line_no} 行: `secret` 需为 true 或 false"))?;
                 }
+                "required" if manifest_version >= 5 => {
+                    s.required = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!("第 {line_no} 行: `required` 需为 true 或 false"));
+                        }
+                    };
+                }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知配置字段 `{other}`"));
                 }
@@ -1583,6 +1629,40 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 }
                 "action" => sc.action_kind = Some(parse_action_kind(line_no, val)?),
                 "value" => sc.action_value = Some(unescape_value(val)),
+                "surfaces" if manifest_version >= 5 => {
+                    if val.is_empty() {
+                        return Err(format!(
+                            "第 {line_no} 行: 作用域 `surfaces` 不能为空（仅允许 `suggest`）"
+                        ));
+                    }
+                    let mut parsed = Vec::new();
+                    for s in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                        if s.is_empty() {
+                            return Err(format!(
+                                "第 {line_no} 行: 作用域 `surfaces` 包含空项（仅允许 `suggest`）"
+                            ));
+                        }
+                        match s.as_str() {
+                            "suggest" => {
+                                if !parsed.contains(&PluginSurface::Suggest) {
+                                    parsed.push(PluginSurface::Suggest);
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "第 {line_no} 行: 作用域 `surfaces` 不支持 `{other}`（仅允许 `suggest`；scope 本身即 scoped，第三方插件禁止 `inline`）"
+                                ));
+                            }
+                        }
+                    }
+                    sc.surfaces = parsed;
+                }
+                "suggest_label" if manifest_version >= 5 => {
+                    sc.suggest_label = Some(parse_suggest_label(line_no, val)?);
+                }
+                "suggest_priority" if manifest_version >= 5 => {
+                    sc.suggest_priority = Some(parse_suggest_priority(line_no, val)?);
+                }
                 other => {
                     return Err(format!("第 {line_no} 行: 未知作用域字段 `{other}`"));
                 }
@@ -1869,6 +1949,17 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
             }
         };
         let is_secret = raw.secret || matches!(setting_type, PluginSettingType::Secret);
+        if raw.required
+            && !matches!(
+                setting_type,
+                PluginSettingType::String | PluginSettingType::Secret
+            )
+        {
+            return Err(format!(
+                "配置项 `{}` 的 `required = true` 仅支持 string 或 secret 类型",
+                raw.key
+            ));
+        }
         let label = raw
             .label
             .map(|s| s.trim().to_owned())
@@ -1882,6 +1973,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
             default_value: raw.default_value,
             secret: is_secret,
             placeholder: raw.placeholder,
+            required: raw.required,
         };
         let default_value = if spec.default_value.is_empty() {
             match &spec.setting_type {
@@ -2081,6 +2173,20 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
                 ));
             }
         };
+        let has_suggest = raw.surfaces.contains(&PluginSurface::Suggest);
+        if !has_suggest && raw.suggest_label.is_some() {
+            return Err(format!(
+                "第 {} 行: 作用域 `{}` 未声明 `surfaces = suggest`，不能设置 `suggest_label`",
+                raw.line_no, raw.id
+            ));
+        }
+        if !has_suggest && raw.suggest_priority.is_some() {
+            return Err(format!(
+                "第 {} 行: 作用域 `{}` 未声明 `surfaces = suggest`，不能设置 `suggest_priority`",
+                raw.line_no, raw.id
+            ));
+        }
+        let suggest_priority = raw.suggest_priority.unwrap_or(50);
         scopes.push(PluginScopeSpec {
             id: raw.id,
             label,
@@ -2089,6 +2195,9 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
             placeholder: raw.placeholder,
             pinned: raw.pinned,
             action,
+            surfaces: raw.surfaces,
+            suggest_label: raw.suggest_label,
+            suggest_priority,
         });
     }
 
@@ -2317,7 +2426,14 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         });
     }
 
+    if query_timeout_ms > 2000 && permissions.network.is_empty() {
+        return Err(format!(
+            "`query_timeout_ms = {query_timeout_ms}` 超过 2000 需要在 `[permissions]` 中声明 `network` 权限"
+        ));
+    }
+
     Ok(PluginPackage {
+        manifest_version,
         id,
         name,
         version,
@@ -2327,6 +2443,7 @@ pub fn parse_package(content: &str) -> Result<PluginPackage, String> {
         host_api,
         kind,
         runtime,
+        query_timeout_ms,
         permissions,
         theme,
         settings,
@@ -2496,6 +2613,65 @@ fn parse_context_platforms(
 fn parse_context_priority(line_no: usize, action_id: &str, raw: &str) -> Result<u8, String> {
     let invalid =
         || format!("第 {line_no} 行: context_action `{action_id}` 的 `priority` 需为 0-100 的整数");
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let priority = raw.parse::<u16>().map_err(|_| invalid())?;
+    if priority > 100 {
+        return Err(invalid());
+    }
+    Ok(priority as u8)
+}
+
+fn parse_suggest_label(line_no: usize, raw: &str) -> Result<String, String> {
+    let unescaped = unescape_value(raw);
+    let label = unescaped.trim();
+    if label.is_empty() {
+        return Err(format!("第 {line_no} 行: 作用域 `suggest_label` 不能为空"));
+    }
+    if label.chars().count() > 64 {
+        return Err(format!(
+            "第 {line_no} 行: 作用域 `suggest_label` 不能超过 64 个字符"
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(format!(
+            "第 {line_no} 行: 作用域 `suggest_label` 不能包含控制字符"
+        ));
+    }
+    let mut occurrences = 0usize;
+    let mut chars = label.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '{' => {
+                if !label[idx..].starts_with("{query}") {
+                    return Err(format!(
+                        "第 {line_no} 行: 作用域 `suggest_label` 仅允许占位符 `{{query}}`（不支持其它 `{{...}}` 或未闭合的 `{{`）"
+                    ));
+                }
+                occurrences += 1;
+                if occurrences > 1 {
+                    return Err(format!(
+                        "第 {line_no} 行: 作用域 `suggest_label` 最多包含一个 `{{query}}` 占位符"
+                    ));
+                }
+                for _ in 0..6 {
+                    chars.next();
+                }
+            }
+            '}' => {
+                return Err(format!(
+                    "第 {line_no} 行: 作用域 `suggest_label` 存在多余的 `}}`"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(label.to_owned())
+}
+
+fn parse_suggest_priority(line_no: usize, raw: &str) -> Result<u8, String> {
+    let invalid = || format!("第 {line_no} 行: 作用域 `suggest_priority` 需为 0-100 的整数");
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid());
     }
@@ -2955,6 +3131,7 @@ network = api.example.com
             default_value: "false".into(),
             secret: false,
             placeholder: String::new(),
+            required: false,
         };
         assert_eq!(validate_setting_value(&bool_spec, "yes").unwrap(), "true");
         assert!(validate_setting_value(&bool_spec, "maybe").is_err());
@@ -2970,6 +3147,7 @@ network = api.example.com
             default_value: "5".into(),
             secret: false,
             placeholder: String::new(),
+            required: false,
         };
         assert_eq!(validate_setting_value(&num_spec, "7").unwrap(), "7");
         assert!(validate_setting_value(&num_spec, "11").is_err());
@@ -3448,5 +3626,381 @@ priority = 100
         assert!(
             parse_package(&manifest_with(format!("process_spawn = {}", programs(33)))).is_err()
         );
+    }
+
+    fn v5_manifest(plugin_extra: &str, sections: &str) -> String {
+        format!(
+            "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.v5\nname = V5 Demo\nversion = 1.0.0\nruntime = wasm\n{plugin_extra}\n{sections}\n"
+        )
+    }
+
+    fn assert_v5_error(manifest: &str, fragments: &[&str]) {
+        let error = parse_package(manifest).expect_err("v5 manifest should be rejected");
+        for fragment in fragments {
+            assert!(
+                error.contains(fragment),
+                "expected {fragment:?} in error {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_v5_manifest_with_timeout_required_settings_and_suggest_scope() {
+        let manifest = "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.example.v5
+name = V5 Workbench
+version = 1.0.0
+host_api = ^2
+runtime = native
+query_timeout_ms = 5000
+
+[permissions]
+network = api.example.com
+storage = true
+
+[setting.api_key]
+label = API Key
+type = secret
+secret = true
+required = true
+
+[setting.endpoint]
+label = Endpoint
+type = string
+required = false
+
+[setting.mode]
+label = Mode
+type = select
+options = fast, full
+
+[setting.retries]
+label = Retries
+type = number
+
+[scope.recent]
+label = Recent
+keywords = recent, 最近
+surfaces = suggest
+suggest_label = 最近记录 {query}
+suggest_priority = 75
+
+[scope.plain]
+label = Plain
+
+[command.open]
+title = Open
+action = copy_text
+value = pong
+
+[context_action.open_editor]
+label = Open in Editor
+command = open
+targets = file, folder
+";
+        let pkg = parse_package(manifest).expect("valid v5 manifest");
+        assert_eq!(pkg.manifest_version, 5);
+        assert_eq!(pkg.query_timeout_ms, 5000);
+        assert_eq!(pkg.permissions.network, vec!["api.example.com"]);
+        assert!(pkg.permissions.storage);
+        assert_eq!(pkg.context_actions.len(), 1);
+        assert_eq!(pkg.context_actions[0].id, "open_editor");
+
+        assert_eq!(pkg.settings.len(), 4);
+        assert!(pkg.settings[0].required);
+        assert_eq!(pkg.settings[0].setting_type, PluginSettingType::Secret);
+        assert!(!pkg.settings[1].required);
+        assert_eq!(pkg.settings[1].setting_type, PluginSettingType::String);
+        assert!(!pkg.settings[2].required);
+        assert!(matches!(
+            pkg.settings[2].setting_type,
+            PluginSettingType::Select(_)
+        ));
+        assert!(!pkg.settings[3].required);
+
+        assert_eq!(pkg.scopes.len(), 2);
+        let recent = &pkg.scopes[0];
+        assert_eq!(recent.surfaces, vec![PluginSurface::Suggest]);
+        assert_eq!(recent.suggest_label.as_deref(), Some("最近记录 {query}"));
+        assert_eq!(recent.suggest_priority, 75);
+        let plain = &pkg.scopes[1];
+        assert!(plain.surfaces.is_empty());
+        assert_eq!(plain.suggest_label, None);
+        assert_eq!(plain.suggest_priority, 50);
+
+        let bytes = parse_package_bytes(manifest.as_bytes()).expect("v5 text bytes");
+        assert_eq!(bytes.package.manifest_version, 5);
+
+        let defaults = v5_manifest("", "[scope.find]\nlabel = Find\nsurfaces = suggest\n");
+        let pkg = parse_package(&defaults).expect("v5 defaults");
+        assert_eq!(pkg.query_timeout_ms, 2000);
+        assert_eq!(pkg.scopes[0].suggest_priority, 50);
+        assert_eq!(pkg.scopes[0].suggest_label, None);
+        assert_eq!(pkg.scopes[0].surfaces, vec![PluginSurface::Suggest]);
+
+        for (header, version) in [
+            (MAGIC_HEADER_V1, 1u16),
+            (MAGIC_HEADER_V2, 2),
+            (MAGIC_HEADER_V3, 3),
+            (MAGIC_HEADER_V4, 4),
+        ] {
+            let legacy = format!(
+                "{header}\n[plugin]\nid = com.example.legacy\nname = Legacy\nversion = 1.0.0\n[scope.find]\nlabel = Find\n"
+            );
+            let pkg = parse_package(&legacy).expect("legacy manifest");
+            assert_eq!(pkg.manifest_version, version);
+            assert_eq!(pkg.query_timeout_ms, 2000);
+            assert!(pkg.scopes[0].surfaces.is_empty());
+            assert_eq!(pkg.scopes[0].suggest_priority, 50);
+            assert!(!pkg.settings.iter().any(|setting| setting.required));
+        }
+    }
+
+    #[test]
+    fn v5_header_error_message_lists_v5() {
+        let error = parse_package("PIPIT-PLUGIN-V9\n[plugin]\nid = com.example.bad\nname = Bad\n")
+            .expect_err("unknown header");
+        assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+    }
+
+    #[test]
+    fn v5_query_timeout_ms_bounds_and_network_requirement() {
+        let manifest = |timeout: Option<&str>, network: bool| {
+            let timeout_line = timeout
+                .map(|value| format!("query_timeout_ms = {value}\n"))
+                .unwrap_or_default();
+            let network_line = if network {
+                "network = api.example.com\n"
+            } else {
+                ""
+            };
+            format!(
+                "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.timeout\nname = Timeout\nversion = 1.0.0\nruntime = wasm\n{timeout_line}[permissions]\n{network_line}"
+            )
+        };
+
+        let pkg = parse_package(&manifest(None, false)).expect("default timeout");
+        assert_eq!(pkg.query_timeout_ms, 2000);
+        for timeout in [1000u32, 2000] {
+            let pkg = parse_package(&manifest(Some(&timeout.to_string()), false))
+                .expect("<= 2000 needs no network");
+            assert_eq!(pkg.query_timeout_ms, timeout);
+        }
+        for timeout in [2001u32, 8000] {
+            let pkg = parse_package(&manifest(Some(&timeout.to_string()), true))
+                .expect("> 2000 allowed with network");
+            assert_eq!(pkg.query_timeout_ms, timeout);
+            let error = parse_package(&manifest(Some(&timeout.to_string()), false))
+                .expect_err("> 2000 requires network");
+            assert!(error.contains("query_timeout_ms"), "{error}");
+            assert!(error.contains("network"), "{error}");
+        }
+        for invalid in ["999", "0", "-1", "8001", "abc", "2000.5", ""] {
+            let error = parse_package(&manifest(Some(invalid), true))
+                .expect_err("invalid timeout must be rejected");
+            assert!(error.contains("query_timeout_ms"), "{error}");
+            assert!(error.contains("1000-8000"), "{error}");
+        }
+        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\nquery_timeout_ms = 2000\n";
+        let error = parse_package(old).expect_err("v4 rejects query_timeout_ms");
+        assert!(error.contains("未知插件字段"), "{error}");
+        assert!(error.contains("query_timeout_ms"), "{error}");
+    }
+
+    #[test]
+    fn v5_required_setting_rules_and_strict_bool() {
+        let manifest = |setting: &str| {
+            format!(
+                "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.settings\nname = Settings\nversion = 1.0.0\nruntime = wasm\n[setting.key]\n{setting}\n"
+            )
+        };
+
+        let pkg =
+            parse_package(&manifest("type = string\nrequired = true")).expect("string required");
+        assert!(pkg.settings[0].required);
+        let pkg =
+            parse_package(&manifest("type = secret\nrequired = true")).expect("secret required");
+        assert!(pkg.settings[0].required);
+        let pkg = parse_package(&manifest("secret = true\nrequired = true")).expect("secret flag");
+        assert!(pkg.settings[0].required);
+        let pkg = parse_package(&manifest("type = string")).expect("default false");
+        assert!(!pkg.settings[0].required);
+        let pkg =
+            parse_package(&manifest("type = string\nrequired = false")).expect("explicit false");
+        assert!(!pkg.settings[0].required);
+
+        for (setting, kind) in [
+            ("type = bool\nrequired = true", "bool"),
+            ("type = number\nrequired = true", "number"),
+            ("type = path\nrequired = true", "path"),
+            ("type = select\noptions = a, b\nrequired = true", "select"),
+        ] {
+            let error = parse_package(&manifest(setting)).expect_err("non-string required");
+            assert!(error.contains("required"), "{error}");
+            assert!(
+                error.contains(kind) || error.contains("string 或 secret"),
+                "{error}"
+            );
+        }
+
+        for invalid in ["yes", "1", "on", "TRUE", ""] {
+            let setting = format!("type = string\nrequired = {invalid}");
+            let error = parse_package(&manifest(&setting)).expect_err("strict bool");
+            assert!(error.contains("required"), "{error}");
+        }
+
+        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old\nname = Old\nversion = 1.0.0\nruntime = wasm\n[setting.key]\ntype = string\nrequired = true\n";
+        let error = parse_package(old).expect_err("v4 rejects required");
+        assert!(error.contains("未知配置字段"), "{error}");
+        assert!(error.contains("required"), "{error}");
+    }
+
+    #[test]
+    fn v5_command_surfaces_key_is_rejected_with_scope_hint() {
+        let manifest = "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.example.cmd-send
+name = Cmd Send
+version = 1.0.0
+runtime = wasm
+[command.send]
+title = Send
+surfaces = suggest
+action = copy_text
+value = hi
+";
+        let error = parse_package(manifest).expect_err("v5 command surfaces rejected");
+        assert!(error.contains("surfaces = suggest"), "{error}");
+        assert!(error.contains("scope"), "{error}");
+
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let legacy = format!(
+                "{header}\n[plugin]\nid = com.example.legacy-surfaces\nname = Legacy\nversion = 1.0.0\n[command.send]\ntitle = Send\nsurfaces = suggest, scoped\naction = copy_text\nvalue = hi\n"
+            );
+            let pkg = parse_package(&legacy).expect("v1-v4 command surfaces still parse");
+            assert_eq!(
+                pkg.commands[0].surfaces,
+                vec![PluginSurface::Suggest, PluginSurface::Scoped]
+            );
+            let inline = legacy.replace("surfaces = suggest, scoped", "surfaces = inline");
+            assert!(parse_package(&inline).is_err());
+        }
+    }
+
+    #[test]
+    fn v5_scope_surfaces_accepts_only_suggest() {
+        let manifest = |surfaces: &str| {
+            format!(
+                "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.surfaces\nname = Surfaces\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsurfaces = {surfaces}\n"
+            )
+        };
+        let pkg = parse_package(&manifest("suggest")).expect("suggest allowed");
+        assert_eq!(pkg.scopes[0].surfaces, vec![PluginSurface::Suggest]);
+        let pkg = parse_package(&manifest("suggest, SUGGEST")).expect("deduped suggest");
+        assert_eq!(pkg.scopes[0].surfaces, vec![PluginSurface::Suggest]);
+
+        for invalid in [
+            "scoped",
+            "inline",
+            "other",
+            "suggest, scoped",
+            "",
+            "suggest,",
+        ] {
+            let error = parse_package(&manifest(invalid)).expect_err("invalid scope surfaces");
+            assert!(error.contains("surfaces"), "invalid {invalid:?}: {error}");
+            assert!(error.contains("suggest"), "invalid {invalid:?}: {error}");
+        }
+
+        let old = "PIPIT-PLUGIN-V4\n[plugin]\nid = com.example.old-scope\nname = Old\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\nsurfaces = suggest\n";
+        let error = parse_package(old).expect_err("v4 rejects scope surfaces");
+        assert!(error.contains("未知作用域字段"), "{error}");
+    }
+
+    #[test]
+    fn v5_suggest_label_placeholder_and_length_rules() {
+        let manifest = |scope_extra: &str| {
+            format!(
+                "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.label\nname = Label\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\n{scope_extra}\n"
+            )
+        };
+        let with_surfaces =
+            |label: &str| manifest(&format!("surfaces = suggest\nsuggest_label = {label}"));
+
+        for valid in [
+            "搜索 {query}",
+            "无占位符",
+            "{query}",
+            "前缀{query}后缀",
+            "a",
+        ] {
+            let pkg = parse_package(&with_surfaces(valid)).expect("valid suggest_label");
+            assert_eq!(pkg.scopes[0].suggest_label.as_deref(), Some(valid));
+        }
+        let exact_64 = "a".repeat(64);
+        assert!(parse_package(&with_surfaces(&exact_64)).is_ok());
+
+        let long = "a".repeat(65);
+        assert_v5_error(&with_surfaces(&long), &["suggest_label", "64"]);
+        assert_v5_error(&with_surfaces("   "), &["suggest_label", "不能为空"]);
+        assert_v5_error(
+            &with_surfaces("bad\\nlabel"),
+            &["suggest_label", "控制字符"],
+        );
+        for bad in [
+            "{foo}",
+            "{query",
+            "query}",
+            "{query} {query}",
+            "{{query}}",
+            "{query}{",
+            "{Query}",
+        ] {
+            assert_v5_error(&with_surfaces(bad), &["suggest_label"]);
+        }
+
+        let no_surfaces = manifest("suggest_label = 搜索 {query}");
+        assert_v5_error(&no_surfaces, &["surfaces = suggest", "suggest_label"]);
+    }
+
+    #[test]
+    fn v5_suggest_priority_rules_and_default() {
+        let manifest = |scope_extra: &str| {
+            format!(
+                "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.priority\nname = Priority\nversion = 1.0.0\nruntime = wasm\n[scope.find]\nlabel = Find\n{scope_extra}\n"
+            )
+        };
+        for priority in ["0", "50", "100"] {
+            let pkg = parse_package(&manifest(&format!(
+                "surfaces = suggest\nsuggest_priority = {priority}"
+            )))
+            .expect("valid priority");
+            assert_eq!(
+                pkg.scopes[0].suggest_priority,
+                priority.parse::<u8>().unwrap()
+            );
+        }
+        let pkg = parse_package(&manifest("surfaces = suggest")).expect("default priority");
+        assert_eq!(pkg.scopes[0].suggest_priority, 50);
+
+        for invalid in ["101", "-1", "high", "5.5", ""] {
+            let error = parse_package(&manifest(&format!(
+                "surfaces = suggest\nsuggest_priority = {invalid}"
+            )))
+            .expect_err("invalid priority");
+            assert!(error.contains("suggest_priority"), "{error}");
+            assert!(error.contains("0-100"), "{error}");
+        }
+
+        let no_surfaces = manifest("suggest_priority = 80");
+        assert_v5_error(&no_surfaces, &["surfaces = suggest", "suggest_priority"]);
     }
 }

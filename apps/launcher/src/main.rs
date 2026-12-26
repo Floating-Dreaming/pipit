@@ -8487,6 +8487,8 @@ mod tests {
             action_kind: "plugin_command".into(),
             action_value: "open".into(),
             action_argument: "{}".into(),
+            secondary_actions: Vec::new(),
+            detail: None,
         }];
 
         let accepted = accept_plugin_query_result(

@@ -660,6 +660,8 @@ fn decode_packed_query_result(
                 action_kind: r.str(32)?,
                 action_value: r.str(64 * 1024)?,
                 action_argument: r.str(8192)?,
+                secondary_actions: Vec::new(),
+                detail: None,
             })
         })();
         match item {
