@@ -28,6 +28,8 @@ pub const MAX_KV_STORE_BYTES: usize = 256 * 1024;
 pub const MAX_HTTP_REQ_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_RESP_BYTES: usize = 256 * 1024;
 pub const HTTP_TIMEOUT_MS: u32 = 5_000;
+/// Result message used when a host capability call exceeds the query deadline.
+pub const HOST_CALL_TIMEOUT_MESSAGE: &str = "宿主能力调用超时";
 pub const MAX_HTTP_CONTENT_TYPE_BYTES: usize = 64;
 pub const HTTP_CONTENT_TYPE_FORM: &str = "application/x-www-form-urlencoded";
 pub const HTTP_CONTENT_TYPE_JSON: &str = "application/json";
@@ -153,6 +155,39 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
     }
 
     pub fn handle_call(&mut self, call: HostCapabilityCall) -> HostCapabilityResult {
+        self.handle_call_inner(call, None)
+    }
+
+    /// Handles a host capability call bounded by the caller's query deadline.
+    ///
+    /// An expired deadline fails immediately without reaching the HTTP
+    /// transport, and HTTP calls receive `min(HTTP_TIMEOUT_MS, remaining)` so a
+    /// slow host call cannot outlive the in-flight query budget. A transport
+    /// that still returns after the deadline is treated as a timeout.
+    pub fn handle_call_with_deadline(
+        &mut self,
+        call: HostCapabilityCall,
+        deadline: Instant,
+    ) -> HostCapabilityResult {
+        self.handle_call_inner(call, Some(deadline))
+    }
+
+    fn handle_call_inner(
+        &mut self,
+        call: HostCapabilityCall,
+        deadline: Option<Instant>,
+    ) -> HostCapabilityResult {
+        let http_timeout_ms = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return HostCapabilityResult::Failed(HOST_CALL_TIMEOUT_MESSAGE.to_owned());
+                }
+                let remaining_ms = u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX);
+                HTTP_TIMEOUT_MS.min(remaining_ms)
+            }
+            None => HTTP_TIMEOUT_MS,
+        };
         match call {
             HostCapabilityCall::GetSetting { key } => {
                 if key == HOST_PATH_SERVICE_SETTING {
@@ -225,20 +260,7 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                     Err(reason) => return HostCapabilityResult::Denied(reason),
                 };
                 let _ = host;
-                match self.http.send(
-                    &method,
-                    &url,
-                    &body,
-                    None,
-                    HTTP_TIMEOUT_MS,
-                    MAX_HTTP_RESP_BYTES,
-                ) {
-                    Ok((status, resp_body)) => HostCapabilityResult::HttpResponse {
-                        status,
-                        body: resp_body,
-                    },
-                    Err(err) => HostCapabilityResult::Failed(err),
-                }
+                self.perform_http(&method, &url, &body, None, http_timeout_ms, deadline)
             }
             HostCapabilityCall::HttpRequestWithContentType {
                 method,
@@ -262,20 +284,14 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                 if let Err(reason) = validate_content_type(&content_type) {
                     return HostCapabilityResult::Failed(reason);
                 }
-                match self.http.send(
+                self.perform_http(
                     &method,
                     &url,
                     &body,
                     Some(&content_type),
-                    HTTP_TIMEOUT_MS,
-                    MAX_HTTP_RESP_BYTES,
-                ) {
-                    Ok((status, resp_body)) => HostCapabilityResult::HttpResponse {
-                        status,
-                        body: resp_body,
-                    },
-                    Err(err) => HostCapabilityResult::Failed(err),
-                }
+                    http_timeout_ms,
+                    deadline,
+                )
             }
             HostCapabilityCall::Notify { title, body } => {
                 if !self.permissions.notify {
@@ -534,6 +550,35 @@ impl<H: HttpTransport, A: HostActionSink> CapabilityBroker<H, A> {
                 }
                 HostCapabilityResult::ResolvedPath(path)
             }
+        }
+    }
+
+    fn perform_http(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+        timeout_ms: u32,
+        deadline: Option<Instant>,
+    ) -> HostCapabilityResult {
+        let response = self.http.send(
+            method,
+            url,
+            body,
+            content_type,
+            timeout_ms,
+            MAX_HTTP_RESP_BYTES,
+        );
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return HostCapabilityResult::Failed(HOST_CALL_TIMEOUT_MESSAGE.to_owned());
+        }
+        match response {
+            Ok((status, resp_body)) => HostCapabilityResult::HttpResponse {
+                status,
+                body: resp_body,
+            },
+            Err(err) => HostCapabilityResult::Failed(err),
         }
     }
 
@@ -1048,6 +1093,42 @@ mod tests {
                 return Err(message.clone());
             }
             Ok((200, url.as_bytes().to_vec()))
+        }
+    }
+
+    struct SleepingHttp {
+        timeouts_ms: Rc<RefCell<Vec<u32>>>,
+        delay: Duration,
+    }
+
+    impl SleepingHttp {
+        fn new(delay: Duration) -> (Self, Rc<RefCell<Vec<u32>>>) {
+            let timeouts_ms = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    timeouts_ms: Rc::clone(&timeouts_ms),
+                    delay,
+                },
+                timeouts_ms,
+            )
+        }
+    }
+
+    impl HttpTransport for SleepingHttp {
+        fn send(
+            &mut self,
+            _method: &str,
+            _url: &str,
+            _body: &[u8],
+            _content_type: Option<&str>,
+            timeout_ms: u32,
+            _max_bytes: usize,
+        ) -> Result<(u16, Vec<u8>), String> {
+            self.timeouts_ms.borrow_mut().push(timeout_ms);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            Ok((200, b"ok".to_vec()))
         }
     }
 
@@ -1827,6 +1908,130 @@ mod tests {
                 body: Vec::new(),
             }),
             HostCapabilityResult::Failed("连接失败".into())
+        );
+    }
+
+    fn deadline_broker(
+        name: &str,
+        http: SleepingHttp,
+    ) -> CapabilityBroker<SleepingHttp, MockActions> {
+        CapabilityBroker::new(
+            "com.test.deadline".into(),
+            PluginPermissions {
+                network: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            temp_dir(name),
+            http,
+            MockActions {
+                notified: 0,
+                copied: Vec::new(),
+                spawned: Vec::new(),
+            },
+        )
+    }
+
+    fn http_call(call_id: &str) -> HostCapabilityCall {
+        HostCapabilityCall::HttpRequest {
+            method: "GET".into(),
+            url: format!("https://api.example.com/{call_id}"),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn host_call_deadline_propagates_remaining_budget_and_caps_at_http_timeout() {
+        let (http, timeouts_ms) = SleepingHttp::new(Duration::ZERO);
+        let mut broker = deadline_broker("deadline-budget", http);
+
+        let short_deadline = Instant::now() + Duration::from_millis(300);
+        assert_eq!(
+            broker.handle_call_with_deadline(http_call("short"), short_deadline),
+            HostCapabilityResult::HttpResponse {
+                status: 200,
+                body: b"ok".to_vec(),
+            }
+        );
+        let long_deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            broker.handle_call_with_deadline(http_call("long"), long_deadline),
+            HostCapabilityResult::HttpResponse {
+                status: 200,
+                body: b"ok".to_vec(),
+            }
+        );
+        let recorded = timeouts_ms.borrow();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            (1..=300).contains(&recorded[0]),
+            "remaining budget must bound the HTTP timeout: {}",
+            recorded[0]
+        );
+        assert_eq!(
+            recorded[1], HTTP_TIMEOUT_MS,
+            "a large remaining budget must still be capped by HTTP_TIMEOUT_MS"
+        );
+    }
+
+    #[test]
+    fn expired_deadline_fails_host_call_without_reaching_transport() {
+        let (http, timeouts_ms) = SleepingHttp::new(Duration::ZERO);
+        let mut broker = deadline_broker("deadline-expired", http);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("instant supports subtracting 1ms");
+
+        let result = broker.handle_call_with_deadline(http_call("expired"), expired);
+        assert!(
+            matches!(result, HostCapabilityResult::Failed(ref message) if message == HOST_CALL_TIMEOUT_MESSAGE),
+            "expired deadline must yield a timeout failure: {result:?}"
+        );
+        assert!(
+            timeouts_ms.borrow().is_empty(),
+            "expired host calls must not reach the HTTP transport"
+        );
+        assert!(
+            matches!(
+                broker.handle_call_with_deadline(
+                    HostCapabilityCall::HttpRequestWithContentType {
+                        method: "POST".into(),
+                        url: "https://api.example.com/expired".into(),
+                        body: b"q=1".to_vec(),
+                        content_type: HTTP_CONTENT_TYPE_JSON.into(),
+                    },
+                    expired,
+                ),
+                HostCapabilityResult::Failed(ref message) if message == HOST_CALL_TIMEOUT_MESSAGE
+            ),
+            "content-type HTTP calls must honor expired deadlines too"
+        );
+        assert!(timeouts_ms.borrow().is_empty());
+    }
+
+    #[test]
+    fn host_call_that_overruns_deadline_returns_timeout_instead_of_late_response() {
+        let (http, timeouts_ms) = SleepingHttp::new(Duration::from_millis(120));
+        let mut broker = deadline_broker("deadline-overrun", http);
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let started = Instant::now();
+
+        let result = broker.handle_call_with_deadline(http_call("slow"), deadline);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, HostCapabilityResult::Failed(ref message) if message == HOST_CALL_TIMEOUT_MESSAGE),
+            "a transport that ignores its timeout must not return a late success: {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "transport delay was not exercised: {elapsed:?}"
+        );
+        let recorded = timeouts_ms.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            (1..=30).contains(&recorded[0]),
+            "HTTP timeout must be bounded by the remaining deadline: {}",
+            recorded[0]
         );
     }
 }
