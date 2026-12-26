@@ -1,0 +1,19 @@
+//! Launcher kernel: host-owned domain logic.
+//!
+//! The kernel owns query orchestration, the hot catalog view assembly, scope
+//! routing, action resolution/options, settings snapshot building, page models
+//! and pure domain helpers. It operates on [`state::KernelState`] plus explicit
+//! inputs and returns view-model snapshots or plans.
+//!
+//! Boundary rules:
+//! - No Slint view handles (`LauncherWindow`, `LauncherHandle`,
+//!   `LauncherActivationHandle`, Slint `Timer`) and no platform OS handles
+//!   (`GlobalHotkey`, `HotkeyCapture`, `ClipboardWatcher`, HWND/isize) appear
+//!   in kernel code or its signatures. The shell layer owns those and passes
+//!   what the kernel needs in, then applies returned plans/outcomes to the view.
+//! - Plain view-model data types from `pipit_protocol::view` (e.g.
+//!   `LauncherItem`, `LauncherPage`, `UiAction`) and `pipit_ui` snapshot structs
+//!   are allowed; they are values, not handles.
+//! - New domain logic goes in `kernel/`, not `main.rs`.
+
+pub(crate) mod state;

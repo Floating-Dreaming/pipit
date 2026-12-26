@@ -13,6 +13,7 @@ mod dynamic_query;
 mod file_index;
 pub use pipit_catalog::frecency;
 mod ime_log;
+mod kernel;
 mod perf_monitor;
 mod plugin_packages;
 mod plugin_pages;
@@ -65,6 +66,10 @@ use dynamic_query::{
 };
 use frecency::Frecency;
 use ime_log::{ImeCommitLog, ImeCommitRecord};
+use kernel::state::{
+    ActionKind, ActionOption, ActionPanelState, ActivePage, KernelState, SearchBackend,
+    ToolQueryContext,
+};
 use pipit_platform_windows::{
     GlobalHotkey, HotkeyCapture, HotkeyCaptureEvent, HotkeyPlatform, HotkeyRegistrationError,
     HotkeySpec, hotkey_label, hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
@@ -96,151 +101,42 @@ struct BenchmarkProgress {
     pending_injection_at: Option<Instant>,
 }
 
-enum SearchBackend {
-    Demo(Vec<LauncherItem>),
-    Commands(Box<Catalog>),
-}
-
+/// Shell state: runtime handles plus kernel domain state.
+///
+/// Handles (Slint view/activation handles, timers, global hotkeys, clipboard
+/// watcher, benchmark/IME plumbing) stay in the shell. Domain fields live in
+/// [`KernelState`]; `Deref`/`DerefMut` keep existing `state.<field>` access
+/// working while kernel functions only ever receive `&KernelState` /
+/// `&mut KernelState`.
 struct AppState {
-    backend: SearchBackend,
-    current_results: Vec<SearchResult>,
-    full_results: Vec<SearchResult>,
-    scope_registry: scopes::ScopeRegistry,
-    active_scope_id: String,
-    visible_primary_scope_ids: Vec<String>,
-    visible_sub_scope_ids: Vec<String>,
-    more_scopes: HashMap<u64, String>,
-    source_hints: HashMap<u64, String>,
-    action_options: Vec<ActionOption>,
-    action_panel: Option<ActionPanelState>,
-    query: String,
-    active_tool: Option<ToolQueryContext>,
-    selected_key: Option<u64>,
-    status_hint: String,
-    frecency: Frecency,
-    search_history: search_history::SearchHistory,
-    settings: AppSettings,
-    perf: perf_monitor::PerfMonitor,
+    core: KernelState,
     hotkey_guard: Option<GlobalHotkey>,
-    hotkey_warning: Option<String>,
     hotkey_capture: Option<HotkeyCapture>,
     scope_hotkeys_guards: HashMap<String, GlobalHotkey>,
     activation_handle: LauncherActivationHandle,
-    content_generation: Arc<AtomicU64>,
-    content_cancel: Arc<AtomicBool>,
     clipboard_watcher: Option<pipit_platform_windows::ClipboardWatcher>,
-    clipboard_entries: Vec<ClipboardEntry>,
-    clipboard_sequence: u64,
-    clipboard_persist: bool,
     started_at: Instant,
     ime_log: Option<ImeCommitLog>,
     ime_sequence: u64,
     recorder: Option<Rc<RefCell<Recorder>>>,
     benchmark: Option<BenchmarkProgress>,
-    runtime_error: Option<String>,
-    active_page: Option<ActivePage>,
-    installed_plugins: Vec<plugin_packages::InstalledPlugin>,
-    bundled_warning: Option<String>,
-    plugin_settings_cache: plugin_packages::PluginSettingsCache,
-    plugin_runtime: plugin_runtime::PluginRuntimeManager,
-    plugin_service: plugin_runtime::PluginServiceHandle,
-    dynamic_plugin_owner: Option<Arc<plugin_packages::InstalledPlugin>>,
-    dynamic_plugin_scope_id: String,
-    dynamic_plugin_query: String,
-    dynamic_plugin_items: Vec<pipit_protocol::rpc::DynamicPluginItem>,
-    dynamic_plugin_error: Option<String>,
-    plugin_query_generation: u64,
-    dynamic_query_debounce: DynamicQueryDebounce,
-    dynamic_query_cache: DynamicQueryCache,
     dynamic_query_timer: Option<Timer>,
     last_theme_key: String,
     idle_reap_timer: Option<Timer>,
-    full_results_query: String,
-    content_hit_count: usize,
-    content_hits: Vec<SearchResult>,
-    last_file_refresh: Option<Instant>,
-    file_refresh_in_flight: Arc<AtomicBool>,
-    volatile_refresh_in_flight: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Debug)]
-enum ActivePage {
-    Json {
-        status: String,
-        output_is_error: bool,
-    },
-    Diff {
-        diff_lines: Vec<PageDiffLineItem>,
-        added: usize,
-        removed: usize,
-        output: String,
-        status: String,
-        output_is_error: bool,
-    },
-    Clipboard {
-        filter: String,
-        selected: Option<u64>,
-        status: String,
-    },
-    Windows {
-        filter: String,
-        selected: Option<u64>,
-        status: String,
-    },
-    PluginList {
-        plugin_id: String,
-        page_id: String,
-        filter: String,
-        selected: Option<u64>,
-        status: String,
-    },
-    PluginDetail {
-        plugin_id: String,
-        page_id: String,
-        status: String,
-    },
-    DynamicDetail {
-        plugin_id: String,
-        plugin_name: String,
-        result_key: u64,
-        resolved_scope_id: String,
-        raw_scope_id: String,
-        query: String,
-        detail: DynamicDetail,
-        actions: Vec<DynamicDetailAction>,
-        status: String,
-    },
+impl std::ops::Deref for AppState {
+    type Target = KernelState;
+
+    fn deref(&self) -> &KernelState {
+        &self.core
+    }
 }
 
-#[derive(Clone)]
-struct ActionOption {
-    ui: UiAction,
-    kind: ActionKind,
-}
-
-#[derive(Clone)]
-enum ActionKind {
-    Primary(Action),
-    Secondary(Action),
-    Context(Box<ContextActionSnapshot>),
-    PageNext,
-    PageBack,
-}
-
-#[derive(Clone)]
-struct ActionPanelState {
-    result_key: u64,
-    target: Option<HostContextTarget>,
-    all_options: Vec<ActionOption>,
-    page: usize,
-}
-
-#[derive(Clone, Debug)]
-struct ToolQueryContext {
-    prefix: String,
-    label: String,
-    previous_query: String,
-    previous_scope_id: String,
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut KernelState {
+        &mut self.core
+    }
 }
 
 /// 以尾随空白结尾的 `FillQuery` 表示“进入工具并等待参数”的导航 token。
@@ -339,16 +235,21 @@ struct DynamicQueryFieldsMut<'a> {
 }
 
 fn dynamic_query_fields(state: &mut AppState) -> DynamicQueryFieldsMut<'_> {
+    let AppState {
+        core,
+        dynamic_query_timer,
+        ..
+    } = state;
     DynamicQueryFieldsMut {
-        owner: &mut state.dynamic_plugin_owner,
-        resolved_scope_id: &mut state.dynamic_plugin_scope_id,
-        query: &mut state.dynamic_plugin_query,
-        items: &mut state.dynamic_plugin_items,
-        error: &mut state.dynamic_plugin_error,
-        generation: &mut state.plugin_query_generation,
-        debounce: &mut state.dynamic_query_debounce,
-        cache: &mut state.dynamic_query_cache,
-        timer: &state.dynamic_query_timer,
+        owner: &mut core.dynamic_plugin_owner,
+        resolved_scope_id: &mut core.dynamic_plugin_scope_id,
+        query: &mut core.dynamic_plugin_query,
+        items: &mut core.dynamic_plugin_items,
+        error: &mut core.dynamic_plugin_error,
+        generation: &mut core.plugin_query_generation,
+        debounce: &mut core.dynamic_query_debounce,
+        cache: &mut core.dynamic_query_cache,
+        timer: dynamic_query_timer,
     }
 }
 
@@ -704,36 +605,11 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     );
     let initial_query_key = initial_query.trim().to_owned();
     let state = Rc::new(RefCell::new(AppState {
-        backend,
-        current_results: current_results.clone(),
-        full_results: current_results,
-        scope_registry: initial_scopes,
-        active_scope_id: "all".to_owned(),
-        visible_primary_scope_ids: Vec::new(),
-        visible_sub_scope_ids: Vec::new(),
-        more_scopes: HashMap::new(),
-        source_hints: HashMap::new(),
-        action_options: Vec::new(),
-        action_panel: None,
-        query: initial_query,
-        active_tool: None,
-        selected_key: initial_selection,
-        status_hint: initial_status,
-        frecency,
-        search_history,
-        settings,
-        perf: perf_monitor::PerfMonitor::new(),
         hotkey_guard: None,
-        hotkey_warning: None,
         hotkey_capture: None,
         scope_hotkeys_guards: HashMap::new(),
         activation_handle,
-        content_generation: Arc::new(AtomicU64::new(0)),
-        content_cancel: Arc::new(AtomicBool::new(false)),
         clipboard_watcher: None,
-        clipboard_entries: Vec::new(),
-        clipboard_sequence: 0,
-        clipboard_persist: false,
         started_at: main_started_at,
         ime_log,
         ime_sequence: 0,
@@ -743,30 +619,57 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             completed_samples: 0,
             pending_injection_at: None,
         }),
-        runtime_error: None,
-        active_page: None,
-        installed_plugins,
-        bundled_warning,
-        plugin_settings_cache,
-        plugin_runtime,
-        plugin_service,
-        dynamic_plugin_owner: None,
-        dynamic_plugin_scope_id: String::new(),
-        dynamic_plugin_query: String::new(),
-        dynamic_plugin_items: Vec::new(),
-        dynamic_plugin_error: None,
-        plugin_query_generation: 0,
-        dynamic_query_debounce: DynamicQueryDebounce::default(),
-        dynamic_query_cache: DynamicQueryCache::new(),
         dynamic_query_timer: None,
         last_theme_key: String::new(),
         idle_reap_timer: None,
-        full_results_query: initial_query_key,
-        content_hit_count: 0,
-        content_hits: Vec::new(),
-        last_file_refresh: None,
-        file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
-        volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        core: KernelState {
+            backend,
+            current_results: current_results.clone(),
+            full_results: current_results,
+            scope_registry: initial_scopes,
+            active_scope_id: "all".to_owned(),
+            visible_primary_scope_ids: Vec::new(),
+            visible_sub_scope_ids: Vec::new(),
+            more_scopes: HashMap::new(),
+            source_hints: HashMap::new(),
+            action_options: Vec::new(),
+            action_panel: None,
+            query: initial_query,
+            active_tool: None,
+            selected_key: initial_selection,
+            status_hint: initial_status,
+            frecency,
+            search_history,
+            settings,
+            perf: perf_monitor::PerfMonitor::new(),
+            hotkey_warning: None,
+            content_generation: Arc::new(AtomicU64::new(0)),
+            content_cancel: Arc::new(AtomicBool::new(false)),
+            clipboard_entries: Vec::new(),
+            clipboard_sequence: 0,
+            clipboard_persist: false,
+            runtime_error: None,
+            active_page: None,
+            installed_plugins,
+            bundled_warning,
+            plugin_settings_cache,
+            plugin_runtime,
+            plugin_service,
+            dynamic_plugin_owner: None,
+            dynamic_plugin_scope_id: String::new(),
+            dynamic_plugin_query: String::new(),
+            dynamic_plugin_items: Vec::new(),
+            dynamic_plugin_error: None,
+            plugin_query_generation: 0,
+            dynamic_query_debounce: DynamicQueryDebounce::default(),
+            dynamic_query_cache: DynamicQueryCache::new(),
+            full_results_query: initial_query_key,
+            content_hit_count: 0,
+            content_hits: Vec::new(),
+            last_file_refresh: None,
+            file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        },
     }));
 
     let weak_view = view.downgrade();
@@ -2130,7 +2033,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             };
             let accepted = {
                 let mut state_ref = state.borrow_mut();
-                let AppState {
+                let KernelState {
                     plugin_query_generation,
                     dynamic_plugin_owner,
                     dynamic_plugin_scope_id,
@@ -2139,7 +2042,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     dynamic_plugin_error,
                     dynamic_query_cache,
                     ..
-                } = &mut *state_ref;
+                } = &mut state_ref.core;
                 let owner_matches = dynamic_plugin_owner
                     .as_ref()
                     .is_some_and(|plugin| plugin.package.id == plugin_id);
@@ -3143,12 +3046,12 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     let mut state_ref = state.borrow_mut();
                     let activation = state_ref.activation_handle.clone();
                     let AppState {
-                        settings,
+                        core,
                         scope_hotkeys_guards,
                         ..
                     } = &mut *state_ref;
                     apply_scope_hotkey_edit(
-                        settings,
+                        &mut core.settings,
                         scope_hotkeys_guards,
                         |guard| guard.spec(),
                         edit,
@@ -5034,7 +4937,7 @@ fn take_action_panel(
 }
 
 fn clear_action_panel(state: &mut AppState) -> bool {
-    take_action_panel(&mut state.action_options, &mut state.action_panel)
+    take_action_panel(&mut state.core.action_options, &mut state.core.action_panel)
 }
 
 fn should_close_action_overlay(had_panel: bool, actions_open: bool) -> bool {
@@ -5062,12 +4965,13 @@ fn select_result_key(
 }
 
 fn select_result_in_state(state: &mut AppState, key: u64) -> bool {
-    select_result_key(
-        &mut state.selected_key,
-        &mut state.action_options,
-        &mut state.action_panel,
-        key,
-    )
+    let KernelState {
+        selected_key,
+        action_options,
+        action_panel,
+        ..
+    } = &mut state.core;
+    select_result_key(selected_key, action_options, action_panel, key)
 }
 
 fn page_action(
