@@ -1,5 +1,3 @@
-extern crate pipit_platform as pipit_platform_windows;
-
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -906,53 +904,37 @@ impl LauncherHandle {
     }
 }
 
+const ACTIVATION_TOGGLE: i32 = 0;
+const ACTIVATION_SHOW: i32 = 1;
+const ACTIVATION_SHOW_WITH_SCOPE: i32 = 2;
+
 #[derive(Clone)]
 pub struct LauncherActivationHandle {
     ui: slint::Weak<LauncherUi>,
 }
 
-thread_local! {
-    static ACTIVE_LAUNCHER_STATE: RefCell<Option<std::rc::Weak<LauncherState>>> = const { RefCell::new(None) };
-}
-
-fn current_launcher_state() -> Option<Rc<LauncherState>> {
-    ACTIVE_LAUNCHER_STATE.with(|state| state.borrow().as_ref().and_then(std::rc::Weak::upgrade))
-}
-
 impl LauncherActivationHandle {
-    pub fn toggle(&self) {
+    /// Posts an activation request to the event loop. The UI callback owns the
+    /// window state, so this handle stays `Send` without a process-global slot.
+    fn request(&self, action: i32, scope_id: String) {
         let ui = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) {
-                toggle_launcher(&ui, &state);
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_activation_requested(action, scope_id.into());
             }
         });
+    }
+
+    pub fn toggle(&self) {
+        self.request(ACTIVATION_TOGGLE, String::new());
     }
 
     pub fn show(&self) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) else {
-                return;
-            };
-            if ui.window().is_visible() {
-                center_and_activate(&ui);
-                focus_after_show(&ui);
-                ui.window().request_redraw();
-            } else {
-                toggle_launcher(&ui, &state);
-            }
-        });
+        self.request(ACTIVATION_SHOW, String::new());
     }
 
     pub fn show_with_scope(&self, scope_id: String) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let (Some(ui), Some(state)) = (ui.upgrade(), current_launcher_state()) else {
-                return;
-            };
-            show_launcher_with_scope(&ui, &state, scope_id);
-        });
+        self.request(ACTIVATION_SHOW_WITH_SCOPE, scope_id);
     }
 }
 
@@ -1140,8 +1122,30 @@ impl LauncherWindow {
 
         let ui = LauncherUi::new()?;
         let state = Rc::new(LauncherState::new());
-        ACTIVE_LAUNCHER_STATE.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::downgrade(&state));
+
+        let activation_ui = ui.as_weak();
+        let activation_state = Rc::downgrade(&state);
+        ui.on_activation_requested(move |action, scope_id| {
+            let (Some(ui), Some(state)) = (activation_ui.upgrade(), activation_state.upgrade())
+            else {
+                return;
+            };
+            match action {
+                ACTIVATION_TOGGLE => toggle_launcher(&ui, &state),
+                ACTIVATION_SHOW => {
+                    if ui.window().is_visible() {
+                        center_and_activate(&ui);
+                        focus_after_show(&ui);
+                        ui.window().request_redraw();
+                    } else {
+                        toggle_launcher(&ui, &state);
+                    }
+                }
+                ACTIVATION_SHOW_WITH_SCOPE => {
+                    show_launcher_with_scope(&ui, &state, scope_id.to_string());
+                }
+                _ => {}
+            }
         });
 
         let close_state = Rc::downgrade(&state);
@@ -2542,13 +2546,13 @@ fn reset_query_ui(ui: &LauncherUi) {
 
 fn remember_external_foreground() {
     #[cfg(any(windows, target_os = "macos"))]
-    pipit_platform_windows::remember_foreground_window();
+    pipit_platform::remember_foreground_window();
 }
 
 fn foreground_is_lock_screen() -> bool {
     #[cfg(windows)]
     {
-        pipit_platform_windows::foreground_is_lock_screen()
+        pipit_platform::foreground_is_lock_screen()
     }
     #[cfg(not(windows))]
     {
@@ -2559,12 +2563,12 @@ fn foreground_is_lock_screen() -> bool {
 fn restore_external_foreground() {
     #[cfg(windows)]
     {
-        if pipit_platform_windows::foreground_is_lock_screen() {
+        if pipit_platform::foreground_is_lock_screen() {
             return;
         }
-        let hwnd = pipit_platform_windows::last_foreground_window();
+        let hwnd = pipit_platform::last_foreground_window();
         if hwnd != 0 {
-            pipit_platform_windows::activate_window(hwnd);
+            pipit_platform::activate_window(hwnd);
         }
     }
 }
@@ -2629,7 +2633,7 @@ fn center_and_activate(ui: &LauncherUi) {
     let (logical_width, logical_height) = desired_launcher_logical_size(ui);
     let app_page = ui.get_app_page();
     #[cfg(windows)]
-    let cursor_bounds = pipit_platform_windows::cursor_monitor_bounds();
+    let cursor_bounds = pipit_platform::cursor_monitor_bounds();
     ui.window().with_winit_window(|window| {
         window.set_decorations(false);
         #[cfg(windows)]
@@ -2705,13 +2709,13 @@ fn activate_native_window(window: &winit::window::Window) {
     if let Ok(handle) = window.window_handle()
         && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
-        pipit_platform_windows::configure_frameless_window(win32.hwnd.get());
-        pipit_platform_windows::activate_window(win32.hwnd.get());
+        pipit_platform::configure_frameless_window(win32.hwnd.get());
+        pipit_platform::activate_window(win32.hwnd.get());
     }
     #[cfg(target_os = "macos")]
     {
         let _ = window;
-        pipit_platform_windows::activate_window(0);
+        pipit_platform::activate_window(0);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = window;

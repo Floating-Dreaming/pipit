@@ -22,15 +22,83 @@ pub use pipit_platform_api::{
     classify_windows_error, conflict_message, format_hotkey, modifier_labels, presets,
 };
 pub use pipit_protocol::hotkey::{
-    HotkeyCaptureEvent, HotkeyModifiers, HotkeyPlatform as HotkeySpecPlatform, MacOsModifiers,
-    WindowsModifiers,
+    HotkeyCaptureEvent, HotkeyKey, HotkeyModifiers, HotkeyPlatform as HotkeySpecPlatform,
+    HotkeySpec, MacOsModifiers, WindowsModifiers,
 };
 
+// The concrete adapters stay behind this curated facade. New host services
+// must be added to the lists below explicitly so the application surface is
+// reviewable instead of silently mirroring an adapter crate.
 #[cfg(windows)]
-pub use pipit_platform_windows::*;
+use pipit_platform_windows as adapter;
 
 #[cfg(target_os = "macos")]
-pub use pipit_platform_macos::*;
+use pipit_platform_macos as adapter;
+
+/// Window activation, foreground tracking, and window/process control.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{
+    activate_window, center_window_on_monitor, configure_frameless_window, cursor_monitor_bounds,
+    find_window_by_process_names, focus_window, foreground_is_lock_screen, last_foreground_window,
+    list_processes, list_windows, maximize_window, minimize_window, remember_foreground_window,
+    restore_window, snap_window_left, snap_window_right, snap_window_top_left,
+    snap_window_top_right, terminate_process,
+};
+
+/// System power, session, and recycle-bin actions.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{
+    empty_recycle_bin, lock_workstation, log_off_user, open_recycle_bin, power_off_system,
+    restart_system, sleep_system,
+};
+
+/// Shell integration: installed apps, paths, URLs, and settings pages.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{
+    move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_settings_uri,
+    open_url, resolve_app_path, reveal_path, scan_installed_apps, shell_open,
+    shortcut_target_missing,
+};
+
+/// Native confirmation dialogs, file pickers, and theme query.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{confirm, pick_pipitpkg_file, pick_text_file, system_uses_light_theme};
+
+/// Clipboard watching and protected clipboard history persistence.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{
+    ClipboardWatcher, StoredClipboardEntry, clear_clipboard_store, clipboard_store,
+    load_clipboard_store, persist_clipboard_store, start_clipboard_watcher,
+};
+
+/// Icon extraction and host secret protection.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{dpapi, icons, load_or_extract_icon_raster};
+
+/// Executable materialization and atomic file replacement.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{atomic_replace_file, make_executable};
+
+/// Single-instance acquisition and reactivation.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{InstanceAcquisition, acquire_single_instance, signal_existing_instance};
+
+/// Notifications, HTTP requests, and autostart registration.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{
+    is_auto_start_enabled, send_http_request, set_auto_start_enabled, show_notification,
+};
+
+/// Global hotkey registration on the host platform.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::{GlobalHotkey, register_spec};
+
+/// macOS-only diagnostics and app-bundle launch helpers used by the launcher.
+#[cfg(target_os = "macos")]
+pub use pipit_platform_macos::{
+    build_plugin_invocation, build_terminal_invocation, mac_fd_count, mac_sample,
+    resolve_plugin_program, window_access,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;

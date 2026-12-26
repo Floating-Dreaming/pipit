@@ -580,6 +580,9 @@ export component LauncherUi inherits Window {
     callback launcher-shown();
     callback launcher-shown-with-scope(scope-id: string);
     callback launcher-hidden();
+    // Activation requests posted from other threads (for example the global
+    // hotkey thread). action: 0 = toggle, 1 = show, 2 = show with scope-id.
+    callback activation-requested(action: int, scope-id: string);
     callback page-action(key: string);
     callback page-filter-edited(text: string);
     callback page-row-selected(index: int);
