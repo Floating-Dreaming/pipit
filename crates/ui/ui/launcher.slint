@@ -93,6 +93,16 @@ export struct PageDiffLine {
     tone: string,
 }
 
+export struct PageBlock {
+    kind: string,
+    label: string,
+    title: string,
+    text: string,
+    tone: string,
+    copyable: bool,
+    items: [string],
+}
+
 component KeyCap inherits Rectangle {
     in property <string> label;
     in property <length> cap-height: 19px;
@@ -442,6 +452,7 @@ export component LauncherUi inherits Window {
     in property <[PageAction]> page-actions;
     in property <[PageRow]> page-rows;
     in property <[PageDiffLine]> page-diff-lines;
+    in property <[PageBlock]> page-blocks;
     in property <int> page-diff-added: 0;
     in property <int> page-diff-removed: 0;
     in property <int> page-selected-row: -1;
@@ -548,6 +559,7 @@ export component LauncherUi inherits Window {
     callback query-edited(text: string);
     callback row-selected(index: int);
     callback row-activated();
+    callback row-clicked();
     callback row-secondary-activated();
     callback move-selection(delta: int);
     callback scope-selected(key: string);
@@ -574,6 +586,7 @@ export component LauncherUi inherits Window {
     callback page-row-activated(index: int);
     callback page-row-secondary-activated(index: int);
     callback page-move-selection(delta: int);
+    callback page-block-copy(index: int);
     callback page-close-requested();
     callback app-back-requested();
     callback settings-tab-changed(tab: int);
@@ -668,8 +681,10 @@ export component LauncherUi inherits Window {
     public function focus-page() {
         if (root.page-kind == "json" || root.page-kind == "diff") {
             page-input-a.focus-input();
-        } else {
+        } else if (root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list") {
             page-filter.focus-input();
+        } else {
+            search-scope.focus();
         }
     }
 
@@ -843,6 +858,10 @@ export component LauncherUi inherits Window {
                         root.page-row-activated(root.page-selected-row);
                         return accept;
                     }
+                }
+                if (root.page-kind == "plugin_dynamic_detail" && event.text == Key.Return && !root.page-primary-key.is-empty) {
+                    root.page-action(root.page-primary-key);
+                    return accept;
                 }
                 return reject;
             }
@@ -2290,6 +2309,216 @@ export component LauncherUi inherits Window {
                         }
                     }
                 }
+
+                // V5 dynamic detail page: host-rendered text blocks from a plugin detail
+                Rectangle {
+                    visible: root.page-kind == "plugin_dynamic_detail";
+                    x: 16px;
+                    y: root.page-actions.length > 0 ? 104px : 64px;
+                    width: parent.width - 32px;
+                    height: root.page-actions.length > 0 ? parent.height - 120px : parent.height - 80px;
+                    border-radius: 10px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+
+                    blocks-flick := Flickable {
+                        x: 14px;
+                        y: 10px;
+                        width: parent.width - 28px;
+                        height: parent.height - 20px;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: max(self.height, blocks-col.preferred-height);
+
+                        blocks-col := VerticalLayout {
+                            x: 0;
+                            y: 0;
+                            width: blocks-flick.width;
+                            alignment: start;
+                            spacing: 10px;
+
+                            if root.page-blocks.length == 0 : Text {
+                                width: blocks-col.width;
+                                text: "（此详情暂无内容）";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+
+                            for block[index] in root.page-blocks : VerticalLayout {
+                                width: blocks-col.width;
+                                spacing: 4px;
+
+                                if (block.kind == "heading") : Text {
+                                    width: parent.width;
+                                    text: block.text;
+                                    color: Theme.text-muted;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+
+                                if (block.kind == "paragraph") : Text {
+                                    width: parent.width;
+                                    text: block.text;
+                                    color: Theme.text-primary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                if (block.kind == "key_value") : VerticalLayout {
+                                    width: parent.width;
+                                    spacing: 2px;
+
+                                    Text {
+                                        width: parent.width;
+                                        text: block.label;
+                                        color: Theme.text-muted;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        width: parent.width;
+                                        text: block.text;
+                                        color: Theme.text-primary;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if (block.kind == "list") : VerticalLayout {
+                                    width: parent.width;
+                                    spacing: 2px;
+
+                                    if !block.title.is-empty : Text {
+                                        width: parent.width;
+                                        text: block.title;
+                                        color: Theme.text-muted;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    for entry in block.items : Text {
+                                        width: parent.width;
+                                        text: "• " + entry;
+                                        color: Theme.text-primary;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if (block.kind == "copyable") : VerticalLayout {
+                                    width: parent.width;
+                                    spacing: 4px;
+
+                                    Text {
+                                        width: parent.width;
+                                        text: block.label;
+                                        color: Theme.text-muted;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Rectangle {
+                                        width: parent.width;
+                                        height: copyable-text.preferred-height + 20px;
+                                        border-radius: 8px;
+                                        background: Theme.pill-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.card-border;
+
+                                        copyable-text := Text {
+                                            x: 10px;
+                                            y: 10px;
+                                            width: parent.width - 86px;
+                                            text: block.text;
+                                            color: Theme.text-primary;
+                                            font-family: "Microsoft YaHei UI";
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Rectangle {
+                                            x: parent.width - 66px;
+                                            y: 10px;
+                                            width: 56px;
+                                            height: 24px;
+                                            border-radius: 6px;
+                                            background: copyable-copy-touch.has-hover ? Theme.card-hover : Theme.card-bg;
+                                            border-width: 1px;
+                                            border-color: Theme.card-border;
+
+                                            Text {
+                                                text: "复制";
+                                                color: copyable-copy-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                                font-family: "Microsoft YaHei UI";
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+
+                                            copyable-copy-touch := TouchArea {
+                                                clicked => { root.page-block-copy(index); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (block.kind == "notice") : Rectangle {
+                                    width: parent.width;
+                                    height: notice-text.preferred-height + 18px;
+                                    border-radius: 8px;
+                                    background: block.tone == "error"
+                                        ? Theme.danger-bg
+                                        : (block.tone == "warning" ? Theme.pill-bg : Theme.accent-soft);
+                                    border-width: 1px;
+                                    border-color: block.tone == "error"
+                                        ? Theme.danger-border
+                                        : (block.tone == "warning"
+                                            ? Theme.warning-text.with-alpha(0.35)
+                                            : Theme.accent.with-alpha(0.35));
+
+                                    notice-text := Text {
+                                        x: 10px;
+                                        y: 9px;
+                                        width: parent.width - 20px;
+                                        text: block.text;
+                                        color: block.tone == "error"
+                                            ? Theme.danger-text
+                                            : (block.tone == "warning" ? Theme.warning-text : Theme.accent-text);
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FloatingScrollbar {
+                        x: parent.width - self.width;
+                        y: 10px;
+                        height: parent.height - 20px;
+                        maximum: max(0px, blocks-flick.content-height - blocks-flick.height);
+                        page-size: blocks-flick.height;
+                        value <=> blocks-flick.content-y;
+                    }
+                }
             }
 
             Rectangle {
@@ -2552,7 +2781,7 @@ export component LauncherUi inherits Window {
                                     root.nav-zone = 0;
                                     root.row-selected(index);
                                     if (root.single-click-open) {
-                                        root.row-activated();
+                                        root.row-clicked();
                                     } else {
                                         search-input.focus();
                                     }
@@ -2562,7 +2791,7 @@ export component LauncherUi inherits Window {
                                     if (!root.single-click-open) {
                                         root.nav-zone = 0;
                                         root.row-selected(index);
-                                        root.row-activated();
+                                        root.row-clicked();
                                     }
                                 }
 
@@ -2931,6 +3160,17 @@ export component LauncherUi inherits Window {
                     Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
                     Hint { x: 74px; y: 0; key-label: "Enter"; action-label: "执行"; }
                     Hint { x: 162px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.page-open && root.page-kind == "plugin_dynamic_detail" : Rectangle {
+                    x: parent.width - 200px;
+                    y: 9px;
+                    width: 186px;
+                    height: 20px;
+                    background: transparent;
+
+                    if !root.page-primary-key.is-empty : Hint { x: 0; y: 0; key-label: "Enter"; action-label: "执行"; }
+                    Hint { x: 104px; y: 0; key-label: "Esc"; action-label: "返回"; }
                 }
 
                 if root.actions-open : Rectangle {

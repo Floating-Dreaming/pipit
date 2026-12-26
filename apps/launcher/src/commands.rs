@@ -102,6 +102,20 @@ pub enum Action {
         command_id: String,
         argument: String,
     },
+    OpenDynamicDetail {
+        plugin_id: String,
+        result_key: u64,
+    },
+    DynamicEnterScope {
+        plugin_id: String,
+        scope_id: String,
+    },
+    DynamicRetryQuery {
+        plugin_id: String,
+    },
+    OpenPluginSettings {
+        plugin_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3272,7 +3286,9 @@ fn semantic_icon_for_command(group: &str, action: &Action) -> &'static str {
         Action::OpenJsonTool => "json",
         Action::OpenDiffTool => "diff",
         Action::OpenWindowsPage => "window",
-        Action::OpenPluginPage { .. } => "plugin",
+        Action::OpenPluginPage { .. } | Action::OpenPluginSettings { .. } => "plugin",
+        Action::OpenDynamicDetail { .. } => "plugin",
+        Action::DynamicEnterScope { .. } | Action::DynamicRetryQuery { .. } => "plugin",
         Action::Notify { .. } => "bell",
         Action::PluginCommand { .. } => "code",
         Action::RefreshFileIndex | Action::OpenSearchFoldersFile => "folder",

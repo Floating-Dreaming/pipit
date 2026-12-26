@@ -70,7 +70,10 @@ use pipit_platform_windows::{
     HotkeySpec, hotkey_label, hotkey_label_for, hotkey_modifier_hint, hotkey_presets_for,
     start_hotkey_capture,
 };
-use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
+use pipit_protocol::detail::{DetailBlock, DynamicActionSpec, DynamicDetail, DynamicDetailAction};
+use pipit_protocol::view::{
+    LauncherPageBlock, PLUGIN_DYNAMIC_DETAIL_PAGE_KIND, SettingsSnapshot as BaseSettingsSnapshot,
+};
 use pipit_ui::{
     LauncherActivationHandle, LauncherHandle, LauncherItem, LauncherPage, LauncherWindow,
     PageActionItem, PageDiffLineItem, PageRowItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
@@ -194,6 +197,17 @@ enum ActivePage {
     PluginDetail {
         plugin_id: String,
         page_id: String,
+        status: String,
+    },
+    DynamicDetail {
+        plugin_id: String,
+        plugin_name: String,
+        result_key: u64,
+        resolved_scope_id: String,
+        raw_scope_id: String,
+        query: String,
+        detail: DynamicDetail,
+        actions: Vec<DynamicDetailAction>,
         status: String,
     },
 }
@@ -370,6 +384,20 @@ impl DynamicQueryFieldsMut<'_> {
     fn clear_session(&mut self) {
         self.cache.clear();
         self.reset_snapshot();
+    }
+
+    /// Prepares an explicit retry for `request`: removes the cached entry so
+    /// the next submit cannot reuse a stale result, cancels any pending
+    /// debounce, clears the visible snapshot and invalidates in-flight
+    /// responses. The caller submits the query immediately afterwards.
+    fn prepare_retry(&mut self, request: &DynamicQueryRequest) {
+        self.cache.remove(&request.cache_key());
+        self.cancel_pending();
+        *self.resolved_scope_id = request.resolved_scope_id.clone();
+        *self.query = request.query.clone();
+        self.items.clear();
+        *self.error = None;
+        *self.generation = (*self.generation).wrapping_add(1);
     }
 }
 
@@ -1266,6 +1294,10 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             }
             let is_explicit_content = explicit_content.is_some();
             if is_explicit_content {
+                // Leaving for the content-search view must drop any pending
+                // dynamic debounce and snapshot so an old timer cannot fire a
+                // stale dynamic query while the content view is showing.
+                dynamic_query_fields(&mut state).reset_snapshot();
                 let needle = explicit_content.unwrap_or_else(|| resolved.effective_query.clone());
                 let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1415,51 +1447,44 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
             let Some(view) = weak_view.upgrade() else {
                 return;
             };
-            let activation = {
+            activate_row(&view, state, key);
+        }
+        UiEvent::RowClicked(key) => {
+            let Some(view) = weak_view.upgrade() else {
+                return;
+            };
+            let target = {
                 let state_ref = state.borrow();
-                row_activation_target(key, &state_ref.source_hints, &state_ref.more_scopes)
+                row_clicked_target(
+                    key,
+                    &state_ref.source_hints,
+                    &state_ref.more_scopes,
+                    &state_ref.current_results,
+                    state_ref
+                        .dynamic_plugin_owner
+                        .as_ref()
+                        .map(|plugin| plugin.package.id.as_str()),
+                    &state_ref.dynamic_plugin_items,
+                )
             };
-            match activation {
-                RowActivationTarget::SourceHint(scope_key) => {
-                    if view.is_actions_open() {
-                        view.close_actions();
-                    }
-                    select_scope(&view, state, &scope_key);
-                    return;
+            if target == RowClickedTarget::DynamicDetail {
+                {
+                    let mut state_ref = state.borrow_mut();
+                    invalidate_action_panel(Some(&view), &mut state_ref);
                 }
-                RowActivationTarget::BrowseScope(scope_key) => {
-                    let had_panel = {
-                        let mut state = state.borrow_mut();
-                        select_result_in_state(&mut state, key)
-                    };
-                    if should_close_action_overlay(had_panel, view.is_actions_open()) {
-                        view.close_actions();
-                    }
-                    select_scope(&view, state, &scope_key);
-                    return;
-                }
-                RowActivationTarget::Result => {}
+                let plugin_id = {
+                    let state_ref = state.borrow();
+                    state_ref
+                        .current_results
+                        .iter()
+                        .find(|result| result.item.id == key)
+                        .and_then(|result| result.plugin_id.clone())
+                        .unwrap_or_default()
+                };
+                open_dynamic_detail(&view, state, &plugin_id, key);
+                return;
             }
-            let (action, had_panel) = {
-                let mut state = state.borrow_mut();
-                let had_panel = select_result_in_state(&mut state, key);
-                let action = state
-                    .current_results
-                    .iter()
-                    .find(|result| result.item.id == key)
-                    .map(|result| result.action.clone());
-                (action, had_panel)
-            };
-            if should_close_action_overlay(had_panel, view.is_actions_open()) {
-                view.close_actions();
-            }
-
-            if let Some(action) = action {
-                execute_action(action, &view, state, key);
-            } else {
-                view.set_status("演示数据项 · 不执行真实动作");
-                view.request_redraw();
-            }
+            activate_row(&view, state, key);
         }
         UiEvent::PageAction { key } => {
             if let Some(view) = weak_view.upgrade() {
@@ -1491,8 +1516,17 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 handle_page_move_selection(&view, state, delta);
             }
         }
+        UiEvent::PageBlockCopy(index) => {
+            if let Some(view) = weak_view.upgrade() {
+                handle_page_block_copy(&view, state, index);
+            }
+        }
         UiEvent::PageClosed => {
-            state.borrow_mut().active_page = None;
+            let mut state_ref = state.borrow_mut();
+            let mut selected_key = state_ref.selected_key;
+            restore_selection_after_page_close(&state_ref.active_page, &mut selected_key);
+            state_ref.selected_key = selected_key;
+            state_ref.active_page = None;
         }
         UiEvent::ScopeSelected(scope_key) => {
             let Some(view) = weak_view.upgrade() else {
@@ -1595,7 +1629,9 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                         .find(|result| result.item.id == key)?;
                     let (target, context_choices) =
                         collect_context_choices_for_state(&state_ref, result);
-                    let all_options = action_options_for_panel(result, &context_choices);
+                    let has_detail = result_is_dynamic_detail(&state_ref, result);
+                    let all_options =
+                        action_options_for_panel(result, &context_choices, has_detail);
                     let (page_options, plan) = paginated_action_options(&all_options, 0);
                     Some((key, target, all_options, page_options, plan.page))
                 })
@@ -2214,6 +2250,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                     Some(ActivePage::Diff { .. }) => Some("diff"),
                     Some(ActivePage::PluginList { .. }) => Some("plugin_list"),
                     Some(ActivePage::PluginDetail { .. }) => Some("plugin_detail"),
+                    Some(ActivePage::DynamicDetail { .. }) => Some("plugin_dynamic_detail"),
                     None => None,
                 };
                 let now = Instant::now();
@@ -2249,7 +2286,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                 Some("clipboard") => {
                     refresh_page_dynamic(&view, state);
                 }
-                Some("json") | Some("diff") => {}
+                Some("json") | Some("diff") | Some("plugin_dynamic_detail") => {}
                 _ => {
                     refresh_current_view(&view, state);
                 }
@@ -2883,6 +2920,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
                             .borrow_mut()
                             .plugin_runtime
                             .refresh_secret_keys(&plugin_id);
+                        refresh_current_view(&view, state);
                         view.update_settings(build_settings_snapshot(&state.borrow()));
                         view.set_settings_feedback("插件配置已保存", false);
                     }
@@ -3984,6 +4022,516 @@ fn secondary_activation_target(
     )
 }
 
+/// First synthetic id assigned to a dynamic plugin query result. Dynamic
+/// results occupy `DYNAMIC_RESULT_ID_BASE - index`.
+const DYNAMIC_RESULT_ID_BASE: u64 = u64::MAX - 400;
+const GUIDANCE_RESULT_ID: u64 = u64::MAX - 5_000;
+
+fn dynamic_result_id(index: usize) -> u64 {
+    DYNAMIC_RESULT_ID_BASE - index as u64
+}
+
+fn dynamic_result_index(key: u64) -> Option<usize> {
+    const MAX_DYNAMIC_RESULTS: u64 = 1024;
+    let offset = DYNAMIC_RESULT_ID_BASE.checked_sub(key)?;
+    (offset < MAX_DYNAMIC_RESULTS).then_some(offset as usize)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowClickedTarget {
+    SourceHint(String),
+    BrowseScope(String),
+    DynamicDetail,
+    ActivateResult,
+}
+
+fn row_clicked_target(
+    key: u64,
+    source_hints: &HashMap<u64, String>,
+    more_scopes: &HashMap<u64, String>,
+    current_results: &[SearchResult],
+    dynamic_owner_id: Option<&str>,
+    dynamic_items: &[pipit_protocol::rpc::DynamicPluginItem],
+) -> RowClickedTarget {
+    if let Some(target) = source_hints.get(&key) {
+        return RowClickedTarget::SourceHint(target.clone());
+    }
+    if let Some(target) = more_scopes.get(&key) {
+        return RowClickedTarget::BrowseScope(target.clone());
+    }
+    let has_detail = current_results
+        .iter()
+        .find(|result| result.item.id == key)
+        .is_some_and(|result| {
+            let Some(plugin_id) = result.plugin_id.as_deref() else {
+                return false;
+            };
+            dynamic_owner_id == Some(plugin_id)
+                && dynamic_result_index(key)
+                    .and_then(|index| dynamic_items.get(index))
+                    .is_some_and(|item| item.detail.is_some())
+        });
+    if has_detail {
+        RowClickedTarget::DynamicDetail
+    } else {
+        RowClickedTarget::ActivateResult
+    }
+}
+
+fn result_is_dynamic_detail(state: &AppState, result: &SearchResult) -> bool {
+    let Some(plugin_id) = result.plugin_id.as_deref() else {
+        return false;
+    };
+    state
+        .dynamic_plugin_owner
+        .as_ref()
+        .is_some_and(|owner| owner.package.id == plugin_id)
+        && dynamic_result_index(result.item.id)
+            .and_then(|index| state.dynamic_plugin_items.get(index))
+            .is_some_and(|item| item.detail.is_some())
+}
+
+/// Maps one validated dynamic action spec onto a host `Action`, enforcing the
+/// ADR-0047 per-kind checks before anything executes. Unknown kinds and
+/// invalid payloads are rejected instead of falling back to copy.
+fn map_dynamic_action_spec(
+    package: &plugin_packages::PluginPackage,
+    spec: &DynamicActionSpec,
+) -> Result<Action, String> {
+    match spec.action_kind.as_str() {
+        "copy_text" => Ok(Action::CopyText(spec.action_value.clone())),
+        "open_url" => {
+            if pipit_protocol::plugin::is_safe_http_url(&spec.action_value) {
+                Ok(Action::OpenUri(spec.action_value.clone()))
+            } else {
+                Err("open_url 只允许安全的 http/https 地址".to_owned())
+            }
+        }
+        "notify" => Ok(Action::Notify {
+            title: package.name.clone(),
+            body: spec.action_value.clone(),
+        }),
+        "enter_scope" => {
+            let raw = spec.action_value.as_str();
+            let valid_raw =
+                !raw.trim().is_empty() && raw.len() <= 48 && !raw.chars().any(char::is_control);
+            if valid_raw && package.scopes.iter().any(|scope| scope.id == raw) {
+                Ok(Action::DynamicEnterScope {
+                    plugin_id: package.id.clone(),
+                    scope_id: raw.to_owned(),
+                })
+            } else {
+                Err("enter_scope 必须指向同一插件声明的 scope".to_owned())
+            }
+        }
+        "retry_query" => Ok(Action::DynamicRetryQuery {
+            plugin_id: package.id.clone(),
+        }),
+        "open_plugin_settings" => Ok(Action::OpenPluginSettings {
+            plugin_id: package.id.clone(),
+        }),
+        "plugin_command" => {
+            let command_id = spec.action_value.as_str();
+            let runtime_ok = matches!(
+                package.runtime,
+                plugin_packages::PluginRuntime::Wasm | plugin_packages::PluginRuntime::Native
+            );
+            let declared = package
+                .commands
+                .iter()
+                .any(|command| command.id == command_id);
+            if runtime_ok && declared && !command_id.trim().is_empty() {
+                Ok(Action::PluginCommand {
+                    plugin_id: package.id.clone(),
+                    command_id: command_id.to_owned(),
+                    argument: spec.action_argument.clone(),
+                })
+            } else {
+                Err("plugin_command 必须指向该插件声明的命令".to_owned())
+            }
+        }
+        other => Err(format!("不支持的动态动作类型 `{other}`")),
+    }
+}
+
+fn map_dynamic_secondary_actions(
+    package: &plugin_packages::PluginPackage,
+    item: &pipit_protocol::rpc::DynamicPluginItem,
+) -> Vec<(String, Action)> {
+    item.secondary_actions
+        .iter()
+        .filter_map(|spec| {
+            map_dynamic_action_spec(package, spec)
+                .ok()
+                .map(|action| (spec.label.clone(), action))
+        })
+        .take(pipit_protocol::detail::MAX_DYNAMIC_SECONDARY_ACTIONS)
+        .collect()
+}
+
+/// Labels of required settings whose effective value is missing or blank.
+/// Only labels/keys are returned; values (including secrets) never appear.
+fn missing_required_settings(
+    package: &plugin_packages::PluginPackage,
+    settings: Option<&HashMap<String, String>>,
+) -> Vec<String> {
+    package
+        .settings
+        .iter()
+        .filter(|spec| spec.required)
+        .filter(|spec| {
+            settings
+                .and_then(|values| values.get(&spec.key))
+                .is_none_or(|value| value.trim().is_empty())
+        })
+        .map(|spec| {
+            let label = spec.label.trim();
+            if label.is_empty() {
+                spec.key.clone()
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DynamicScopePreflight {
+    Guidance(Vec<String>),
+    Query,
+}
+
+/// Preflight for entering a dynamic plugin scope. Missing required settings
+/// short-circuit before any cache lookup, debounce scheduling or plugin query.
+fn dynamic_scope_preflight(
+    package: &plugin_packages::PluginPackage,
+    settings: Option<&HashMap<String, String>>,
+) -> DynamicScopePreflight {
+    let missing = missing_required_settings(package, settings);
+    if missing.is_empty() {
+        DynamicScopePreflight::Query
+    } else {
+        DynamicScopePreflight::Guidance(missing)
+    }
+}
+
+fn guidance_result_for(
+    plugin: &plugin_packages::InstalledPlugin,
+    missing_labels: &[String],
+    icon: Option<pipit_protocol::IconImage>,
+) -> SearchResult {
+    let (icon_kind, icon_text, accent) = plugin_packages::plugin_visual(&plugin.package);
+    SearchResult {
+        item: LauncherItem {
+            id: GUIDANCE_RESULT_ID,
+            title: format!(
+                "「{}」需要配置：{}",
+                plugin.package.name,
+                missing_labels.join(" / ")
+            ),
+            subtitle: format!("前往 设置 → 插件 → {} 填写", plugin.package.name),
+            description: String::new(),
+            group: "插件".to_owned(),
+            icon_text,
+            icon_kind,
+            accent,
+            shortcut: "Enter".to_owned(),
+            is_header: false,
+            icon,
+        },
+        action: Action::OpenPluginSettings {
+            plugin_id: plugin.package.id.clone(),
+        },
+        plugin_id: Some(plugin.package.id.clone()),
+        telemetry_id: Some(plugin.package.id.clone()),
+        secondary_actions: Vec::new(),
+    }
+}
+
+fn current_dynamic_plugin_id(state: &AppState) -> Option<String> {
+    let scope_id = state.active_scope_id.as_str();
+    match &state.scope_registry.get(scope_id)?.provider {
+        scopes::ScopeProvider::PluginScoped { plugin_id, .. } => state
+            .installed_plugins
+            .iter()
+            .any(|installed| installed.enabled && installed.package.id == *plugin_id)
+            .then(|| plugin_id.clone()),
+        _ => None,
+    }
+}
+
+fn current_dynamic_request(
+    state: &AppState,
+) -> Option<(Arc<plugin_packages::InstalledPlugin>, DynamicQueryRequest)> {
+    let scope_id = state.active_scope_id.clone();
+    let (plugin_id, raw_scope_id) = match &state.scope_registry.get(&scope_id)?.provider {
+        scopes::ScopeProvider::PluginScoped {
+            plugin_id,
+            scope_id,
+            ..
+        } => (plugin_id.clone(), scope_id.clone()),
+        _ => return None,
+    };
+    let plugin = state
+        .installed_plugins
+        .iter()
+        .find(|installed| installed.enabled && installed.package.id == plugin_id)?
+        .clone();
+    if !state
+        .dynamic_plugin_owner
+        .as_ref()
+        .is_some_and(|owner| owner.package.id == plugin_id)
+    {
+        return None;
+    }
+    let resolved = state
+        .scope_registry
+        .parse_scoped_query(&state.query, &scope_id);
+    if resolved.scope_id != scope_id {
+        return None;
+    }
+    let request =
+        DynamicQueryRequest::new(plugin_id, scope_id, raw_scope_id, resolved.effective_query);
+    if state.dynamic_plugin_scope_id != request.resolved_scope_id
+        || state.dynamic_plugin_query != request.query
+    {
+        return None;
+    }
+    Some((Arc::new(plugin), request))
+}
+
+fn prepare_dynamic_retry(
+    state: &mut AppState,
+) -> Option<(Arc<plugin_packages::InstalledPlugin>, DynamicQueryRequest)> {
+    let (plugin, request) = current_dynamic_request(state)?;
+    dynamic_query_fields(state).prepare_retry(&request);
+    Some((plugin, request))
+}
+
+fn launcher_page_block(kind: &str) -> LauncherPageBlock {
+    LauncherPageBlock {
+        kind: kind.to_owned(),
+        label: String::new(),
+        title: String::new(),
+        text: String::new(),
+        tone: String::new(),
+        copyable: false,
+        items: Vec::new(),
+    }
+}
+
+fn page_block_for_detail_block(block: &DetailBlock) -> LauncherPageBlock {
+    match block {
+        DetailBlock::Heading { text } => {
+            let mut item = launcher_page_block("heading");
+            item.text = text.clone();
+            item
+        }
+        DetailBlock::Paragraph { text } => {
+            let mut item = launcher_page_block("paragraph");
+            item.text = text.clone();
+            item
+        }
+        DetailBlock::KeyValue {
+            key,
+            value,
+            copyable,
+        } => {
+            let mut item = launcher_page_block("key_value");
+            item.label = key.clone();
+            item.text = value.clone();
+            item.copyable = *copyable;
+            item
+        }
+        DetailBlock::List { title, items } => {
+            let mut item = launcher_page_block("list");
+            item.title = title.clone().unwrap_or_default();
+            item.items = items.clone();
+            item
+        }
+        DetailBlock::Copyable { label, text } => {
+            let mut item = launcher_page_block("copyable");
+            item.label = label.clone();
+            item.text = text.clone();
+            item.copyable = true;
+            item
+        }
+        DetailBlock::Notice { tone, text } => {
+            let mut item = launcher_page_block("notice");
+            item.tone = tone.as_str().to_owned();
+            item.text = text.clone();
+            item
+        }
+    }
+}
+
+fn detail_action_key(index: usize) -> String {
+    format!("detail-action-{index}")
+}
+
+fn detail_action_index(key: &str) -> Option<usize> {
+    key.strip_prefix("detail-action-")?.parse::<usize>().ok()
+}
+
+fn dynamic_detail_page(
+    plugin_name: &str,
+    scope_label: &str,
+    detail: &DynamicDetail,
+    actions: &[DynamicDetailAction],
+    status: &str,
+) -> LauncherPage {
+    let title = if detail.title.trim().is_empty() {
+        if !scope_label.trim().is_empty() {
+            scope_label.to_owned()
+        } else {
+            plugin_name.to_owned()
+        }
+    } else {
+        detail.title.clone()
+    };
+    let subtitle = if detail.subtitle.trim().is_empty() {
+        plugin_name.to_owned()
+    } else {
+        detail.subtitle.clone()
+    };
+    let blocks = detail
+        .blocks
+        .iter()
+        .map(page_block_for_detail_block)
+        .collect();
+    let page_actions: Vec<PageActionItem> = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| PageActionItem {
+            key: detail_action_key(index),
+            label: action.spec.label.clone(),
+            primary: action.primary,
+            danger: false,
+            align_right: false,
+        })
+        .collect();
+    let primary_key = actions
+        .iter()
+        .position(|action| action.primary)
+        .map(detail_action_key)
+        .unwrap_or_default();
+    LauncherPage {
+        kind: PLUGIN_DYNAMIC_DETAIL_PAGE_KIND.to_owned(),
+        title,
+        subtitle,
+        status: status.to_owned(),
+        primary_key,
+        actions: page_actions,
+        blocks,
+        ..LauncherPage::default()
+    }
+}
+
+fn detail_copyable_block(detail: &DynamicDetail, index: usize) -> Option<(&str, &str)> {
+    match detail.blocks.get(index)? {
+        DetailBlock::Copyable { label, text } => Some((label.as_str(), text.as_str())),
+        _ => None,
+    }
+}
+
+fn plugin_settings_route_allowed(
+    current_plugin_id: Option<&str>,
+    installed: &[plugin_packages::InstalledPlugin],
+    plugin_id: &str,
+) -> bool {
+    current_plugin_id == Some(plugin_id)
+        && installed
+            .iter()
+            .any(|plugin| plugin.enabled && plugin.package.id == plugin_id)
+}
+
+fn dynamic_enter_scope_target(
+    current_plugin_id: Option<&str>,
+    installed: &[plugin_packages::InstalledPlugin],
+    registry: &scopes::ScopeRegistry,
+    plugin_id: &str,
+    raw_scope_id: &str,
+) -> Result<String, &'static str> {
+    if current_plugin_id != Some(plugin_id) {
+        return Err("只能进入当前插件的作用域");
+    }
+    let declared = installed.iter().any(|plugin| {
+        plugin.enabled
+            && plugin.package.id == plugin_id
+            && plugin
+                .package
+                .scopes
+                .iter()
+                .any(|scope| scope.id == raw_scope_id)
+    });
+    let full = format!("{plugin_id}:{raw_scope_id}");
+    if !declared || registry.get(&full).is_none() {
+        return Err("该插件未声明目标作用域");
+    }
+    Ok(full)
+}
+
+fn page_closes_on_plugin_reload(active_page: &Option<ActivePage>) -> bool {
+    matches!(active_page, Some(ActivePage::DynamicDetail { .. }))
+}
+
+fn restore_selection_after_page_close(
+    active_page: &Option<ActivePage>,
+    selected_key: &mut Option<u64>,
+) {
+    if let Some(ActivePage::DynamicDetail { result_key, .. }) = active_page {
+        *selected_key = Some(*result_key);
+    }
+}
+
+fn activate_row(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
+    let activation = {
+        let state_ref = state.borrow();
+        row_activation_target(key, &state_ref.source_hints, &state_ref.more_scopes)
+    };
+    match activation {
+        RowActivationTarget::SourceHint(scope_key) => {
+            if view.is_actions_open() {
+                view.close_actions();
+            }
+            select_scope(view, state, &scope_key);
+            return;
+        }
+        RowActivationTarget::BrowseScope(scope_key) => {
+            let had_panel = {
+                let mut state = state.borrow_mut();
+                select_result_in_state(&mut state, key)
+            };
+            if should_close_action_overlay(had_panel, view.is_actions_open()) {
+                view.close_actions();
+            }
+            select_scope(view, state, &scope_key);
+            return;
+        }
+        RowActivationTarget::Result => {}
+    }
+    let (action, had_panel) = {
+        let mut state = state.borrow_mut();
+        let had_panel = select_result_in_state(&mut state, key);
+        let action = state
+            .current_results
+            .iter()
+            .find(|result| result.item.id == key)
+            .map(|result| result.action.clone());
+        (action, had_panel)
+    };
+    if should_close_action_overlay(had_panel, view.is_actions_open()) {
+        view.close_actions();
+    }
+
+    if let Some(action) = action {
+        execute_action(action, view, state, key);
+    } else {
+        view.set_status("演示数据项 · 不执行真实动作");
+        view.request_redraw();
+    }
+}
+
 fn content_search_placeholder(needle: &str) -> SearchResult {
     let item = LauncherItem {
         id: u64::MAX - 60,
@@ -4390,19 +4938,31 @@ fn secondary_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
 
 #[cfg(test)]
 fn action_options_for(result: &SearchResult) -> Vec<ActionOption> {
-    let mut options = host_action_options_for(result);
-    options.extend(secondary_action_options_for(result));
-    options
+    action_options_for_panel(result, &[], false)
 }
 
 /// Fixed action-panel order: host actions (including copy title), then plugin
-/// context actions, then the result's existing secondary actions.
+/// context actions, then the host "查看详情" entry for V5 dynamic results that
+/// carry a detail, then the result's existing secondary actions.
 fn action_options_for_panel(
     result: &SearchResult,
     context_choices: &[ContextActionChoice],
+    has_dynamic_detail: bool,
 ) -> Vec<ActionOption> {
     let mut options = host_action_options_for(result);
     options.extend(context_choices.iter().map(context_action_option));
+    if has_dynamic_detail {
+        options.push(action_option(
+            "查看详情",
+            result.item.title.clone(),
+            "详",
+            4,
+            ActionKind::Primary(Action::OpenDynamicDetail {
+                plugin_id: result.plugin_id.clone().unwrap_or_default(),
+                result_key: result.item.id,
+            }),
+        ));
+    }
     options.extend(secondary_action_options_for(result));
     options
 }
@@ -4865,7 +5425,8 @@ fn set_page_status(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, message
         Some(ActivePage::Clipboard { status, .. })
         | Some(ActivePage::Windows { status, .. })
         | Some(ActivePage::PluginList { status, .. })
-        | Some(ActivePage::PluginDetail { status, .. }) => {
+        | Some(ActivePage::PluginDetail { status, .. })
+        | Some(ActivePage::DynamicDetail { status, .. }) => {
             *status = message.to_owned();
         }
         None => {}
@@ -5051,6 +5612,16 @@ fn refresh_page_dynamic(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
             };
             view.update_page_dynamic(&page);
         }
+        ActivePage::DynamicDetail {
+            plugin_name,
+            detail,
+            actions,
+            status,
+            ..
+        } => {
+            let page = dynamic_detail_page(&plugin_name, "", &detail, &actions, &status);
+            view.update_page_dynamic(&page);
+        }
     }
 }
 
@@ -5081,7 +5652,320 @@ fn handle_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key:
                 execute_action(action, view, state, 0);
             }
         }
+        Some(ActivePage::DynamicDetail { .. }) => {
+            if let Some(index) = detail_action_index(key) {
+                handle_dynamic_detail_action(view, state, index);
+            }
+        }
         None => {}
+    }
+}
+
+fn handle_dynamic_detail_action(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    let (plugin_id, spec, snapshot_current) = {
+        let state_ref = state.borrow();
+        let Some(ActivePage::DynamicDetail {
+            plugin_id,
+            resolved_scope_id,
+            raw_scope_id,
+            query,
+            actions,
+            ..
+        }) = &state_ref.active_page
+        else {
+            return;
+        };
+        let Some(action) = actions.get(index) else {
+            return;
+        };
+        let expected_scope = format!("{plugin_id}:{raw_scope_id}");
+        let current = *resolved_scope_id == state_ref.dynamic_plugin_scope_id
+            && expected_scope == state_ref.active_scope_id
+            && *query == state_ref.dynamic_plugin_query;
+        (plugin_id.clone(), action.spec.clone(), current)
+    };
+    if !snapshot_current {
+        set_page_status(view, state, "详情已过期，请重新查询");
+        return;
+    }
+    let Some(package) = state
+        .borrow()
+        .installed_plugins
+        .iter()
+        .find(|plugin| plugin.enabled && plugin.package.id == plugin_id)
+        .map(|plugin| plugin.package.clone())
+    else {
+        set_page_status(view, state, "插件已停用或已卸载");
+        return;
+    };
+    let action = match map_dynamic_action_spec(&package, &spec) {
+        Ok(action) => action,
+        Err(error) => {
+            set_page_status(view, state, &format!("动作不可执行：{error}"));
+            return;
+        }
+    };
+    match action {
+        Action::CopyText(text) => {
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+                Ok(()) => set_page_status(view, state, &format!("已复制{}", spec.label)),
+                Err(error) => set_page_status(view, state, &format!("无法复制：{error}")),
+            }
+        }
+        Action::OpenUri(uri) => {
+            execute_action(Action::OpenUri(uri), view, state, 0);
+        }
+        Action::Notify { title, body } => {
+            let _ = pipit_platform_windows::show_notification(&title, &body);
+            set_page_status(view, state, "已发送通知");
+        }
+        Action::DynamicEnterScope {
+            plugin_id,
+            scope_id,
+        } => {
+            execute_dynamic_enter_scope(view, state, &plugin_id, &scope_id);
+        }
+        Action::DynamicRetryQuery { plugin_id } => {
+            execute_dynamic_retry_query(view, state, &plugin_id);
+        }
+        Action::OpenPluginSettings { plugin_id } => {
+            open_plugin_settings_page(view, state, &plugin_id);
+        }
+        Action::PluginCommand {
+            plugin_id,
+            command_id,
+            argument,
+        } => {
+            queue_plugin_command(view, state, &plugin_id, &command_id, &argument);
+            let still_detail = matches!(
+                state.borrow().active_page,
+                Some(ActivePage::DynamicDetail { .. })
+            );
+            if still_detail {
+                set_page_status(view, state, "插件正在执行…");
+            }
+        }
+        _ => set_page_status(view, state, "动作不可执行"),
+    }
+}
+
+fn handle_page_block_copy(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, index: usize) {
+    let candidate = {
+        let state_ref = state.borrow();
+        let Some(ActivePage::DynamicDetail { detail, .. }) = &state_ref.active_page else {
+            return;
+        };
+        detail_copyable_block(detail, index)
+            .map(|(label, text)| (label.to_owned(), text.to_owned()))
+    };
+    let Some((label, text)) = candidate else {
+        return;
+    };
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        Ok(()) => set_page_status(view, state, &format!("已复制{label}")),
+        Err(error) => set_page_status(view, state, &format!("无法复制：{error}")),
+    }
+}
+
+fn open_dynamic_detail(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+    result_key: u64,
+) {
+    let prepared = {
+        let state_ref = state.borrow();
+        let Some(result) = state_ref
+            .current_results
+            .iter()
+            .find(|result| result.item.id == result_key)
+        else {
+            drop(state_ref);
+            view.set_status("当前结果已失效");
+            view.request_redraw();
+            return;
+        };
+        if result.plugin_id.as_deref() != Some(plugin_id) {
+            drop(state_ref);
+            view.set_status("当前结果不属于该插件");
+            view.request_redraw();
+            return;
+        }
+        let Some(owner) = state_ref
+            .dynamic_plugin_owner
+            .as_ref()
+            .filter(|owner| owner.package.id == plugin_id)
+            .cloned()
+        else {
+            drop(state_ref);
+            view.set_status("当前插件结果已失效");
+            view.request_redraw();
+            return;
+        };
+        let resolved = state_ref
+            .scope_registry
+            .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
+        if resolved.scope_id != state_ref.dynamic_plugin_scope_id
+            || resolved.effective_query != state_ref.dynamic_plugin_query
+        {
+            drop(state_ref);
+            view.set_status("详情已过期，请重新查询");
+            view.request_redraw();
+            return;
+        }
+        let raw_scope_id = match state_ref
+            .scope_registry
+            .get(&resolved.scope_id)
+            .map(|scope| &scope.provider)
+        {
+            Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
+            _ => {
+                drop(state_ref);
+                view.set_status("当前作用域没有可用的插件详情");
+                view.request_redraw();
+                return;
+            }
+        };
+        let Some(index) = dynamic_result_index(result_key) else {
+            drop(state_ref);
+            view.set_status("当前结果没有详情");
+            view.request_redraw();
+            return;
+        };
+        let Some(detail) = state_ref
+            .dynamic_plugin_items
+            .get(index)
+            .and_then(|item| item.detail.clone())
+        else {
+            drop(state_ref);
+            view.set_status("当前结果没有详情");
+            view.request_redraw();
+            return;
+        };
+        let scope_label = state_ref
+            .scope_registry
+            .get(&resolved.scope_id)
+            .map(|scope| scope.label.clone())
+            .unwrap_or_default();
+        let plugin_name = owner.package.name.clone();
+        let status = format!("{plugin_name} · Esc 返回");
+        let actions = detail.actions.clone();
+        let page = dynamic_detail_page(&plugin_name, &scope_label, &detail, &actions, &status);
+        let active_page = ActivePage::DynamicDetail {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name,
+            result_key,
+            resolved_scope_id: resolved.scope_id.clone(),
+            raw_scope_id,
+            query: resolved.effective_query.clone(),
+            detail,
+            actions,
+            status: status.clone(),
+        };
+        (active_page, page)
+    };
+    let (active_page, page) = prepared;
+    state.borrow_mut().active_page = Some(active_page);
+    view.set_status(&page.status);
+    view.show_page(page);
+}
+
+fn close_dynamic_detail_if_open(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) -> bool {
+    let open = matches!(
+        state.borrow().active_page,
+        Some(ActivePage::DynamicDetail { .. })
+    );
+    if open {
+        state.borrow_mut().active_page = None;
+        view.close_page();
+    }
+    open
+}
+
+fn execute_dynamic_enter_scope(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+    raw_scope_id: &str,
+) {
+    let target = {
+        let state_ref = state.borrow();
+        let current = current_dynamic_plugin_id(&state_ref);
+        match dynamic_enter_scope_target(
+            current.as_deref(),
+            &state_ref.installed_plugins,
+            &state_ref.scope_registry,
+            plugin_id,
+            raw_scope_id,
+        ) {
+            Ok(full) => full,
+            Err(message) => {
+                drop(state_ref);
+                view.set_status(message);
+                view.request_redraw();
+                return;
+            }
+        }
+    };
+    close_dynamic_detail_if_open(view, state);
+    select_scope(view, state, &target);
+}
+
+fn execute_dynamic_retry_query(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+) {
+    if current_dynamic_plugin_id(&state.borrow()).as_deref() != Some(plugin_id) {
+        view.set_status("只能重试当前插件的查询");
+        view.request_redraw();
+        return;
+    }
+    retry_dynamic_query(view, state);
+}
+
+fn retry_dynamic_query(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    close_dynamic_detail_if_open(view, state);
+    let prepared = {
+        let mut state_ref = state.borrow_mut();
+        prepare_dynamic_retry(&mut state_ref)
+    };
+    let Some((_plugin, _request)) = prepared else {
+        view.set_status("当前没有可重试的动态查询");
+        view.request_redraw();
+        return;
+    };
+    refresh_current_view_with_mode(view, state, true, DynamicQueryMode::Retry);
+    view.set_status("正在重新查询…");
+    view.request_redraw();
+}
+
+fn open_plugin_settings_page(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    plugin_id: &str,
+) {
+    let allowed = {
+        let state_ref = state.borrow();
+        let current = current_dynamic_plugin_id(&state_ref);
+        plugin_settings_route_allowed(current.as_deref(), &state_ref.installed_plugins, plugin_id)
+    };
+    if !allowed {
+        view.set_status("只能打开当前插件的设置");
+        view.request_redraw();
+        return;
+    }
+    state.borrow_mut().active_page = None;
+    if view.is_page_open() {
+        view.close_page();
+    }
+    let snapshot = build_settings_snapshot(&state.borrow());
+    if let Err(error) = view.show_settings_plugin(snapshot, plugin_id) {
+        show_action_error(view, format!("无法打开插件设置：{error}"));
     }
 }
 
@@ -5996,6 +6880,20 @@ fn execute_action(action: Action, view: &LauncherWindow, state: &Rc<RefCell<AppS
         Action::OpenPluginPage { plugin_id, page_id } => {
             open_plugin_page(view, state, &plugin_id, &page_id, key)
         }
+        Action::OpenDynamicDetail {
+            plugin_id,
+            result_key,
+        } => open_dynamic_detail(view, state, &plugin_id, result_key),
+        Action::DynamicEnterScope {
+            plugin_id,
+            scope_id,
+        } => execute_dynamic_enter_scope(view, state, &plugin_id, &scope_id),
+        Action::DynamicRetryQuery { plugin_id } => {
+            execute_dynamic_retry_query(view, state, &plugin_id)
+        }
+        Action::OpenPluginSettings { plugin_id } => {
+            open_plugin_settings_page(view, state, &plugin_id)
+        }
         Action::Notify { title, body } => {
             let _ = pipit_platform_windows::show_notification(&title, &body);
             view.set_status("已发送通知");
@@ -6642,6 +7540,7 @@ fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
     let reg = scopes::ScopeRegistry::build_with_cache(&installed, &state_ref.settings, &cache);
     state_ref.active_scope_id = reg.normalize_scope_id(&state_ref.active_scope_id);
     state_ref.scope_registry = reg;
+    let close_dynamic_detail = page_closes_on_plugin_reload(&state_ref.active_page);
     let should_close_page = match &state_ref.active_page {
         Some(ActivePage::PluginList {
             plugin_id, page_id, ..
@@ -6649,6 +7548,7 @@ fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
         | Some(ActivePage::PluginDetail {
             plugin_id, page_id, ..
         }) => plugin_pages::find_page(&installed, plugin_id, page_id).is_none(),
+        Some(ActivePage::DynamicDetail { .. }) => true,
         _ => false,
     };
     if should_close_page {
@@ -6661,6 +7561,10 @@ fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>
     state_ref.installed_plugins = installed;
     state_ref.plugin_settings_cache = cache;
     invalidate_action_panel(Some(view), &mut state_ref);
+    drop(state_ref);
+    if close_dynamic_detail {
+        view.close_page();
+    }
 }
 
 fn open_plugin_page(
@@ -7031,95 +7935,124 @@ fn compute_scoped_view(
             raw_scope_id,
             resolved.effective_query.clone(),
         );
-        let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
-            && state.dynamic_plugin_query == request.query;
-        let pending_matches = state
-            .dynamic_query_debounce
-            .pending()
-            .is_some_and(|pending| pending.request == request);
-        let cached_items = if snapshot_matches {
-            None
-        } else {
-            state
-                .dynamic_query_cache
-                .get(&request.cache_key(), Instant::now())
-        };
-        let decision = decide_dynamic_query(
-            snapshot_matches,
-            dynamic_query_mode,
-            cached_items.is_some(),
-            pending_matches,
+        let preflight = dynamic_scope_preflight(
+            &plugin.package,
+            state.plugin_settings_cache.get(&plugin.package.id),
         );
-        match decision {
-            DynamicQueryDecision::KeepCurrent => {}
-            DynamicQueryDecision::UseCache => {
-                dynamic_query_fields(state).cancel_pending();
-                state.dynamic_plugin_scope_id = request.resolved_scope_id;
-                state.dynamic_plugin_query = request.query;
-                state.dynamic_plugin_items = cached_items.unwrap_or_default();
-                state.dynamic_plugin_error = None;
-                state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-            }
-            DynamicQueryDecision::ScheduleDebounce => {
-                state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                state.dynamic_plugin_query = request.query.clone();
-                state.dynamic_plugin_items.clear();
-                state.dynamic_plugin_error = None;
-                state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-                state.dynamic_query_debounce.schedule(request);
-            }
-            DynamicQueryDecision::SubmitNow => {
-                dynamic_query_fields(state).cancel_pending();
-                state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                state.dynamic_plugin_query = request.query.clone();
-                state.dynamic_plugin_items.clear();
-                state.dynamic_plugin_error = None;
-                submit_dynamic_plugin_query(state, &plugin, request.raw_scope_id, request.query);
-            }
-        }
-        let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-        for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
-            let action = match item.action_kind.as_str() {
-                "open_url" if pipit_protocol::plugin::is_safe_http_url(&item.action_value) => {
-                    Action::OpenUri(item.action_value.clone())
-                }
-                "fill_query" => Action::FillQuery(item.action_value.clone()),
-                "notify" => Action::Notify {
-                    title: plugin.package.name.clone(),
-                    body: item.action_value.clone(),
-                },
-                "plugin_command" => Action::PluginCommand {
-                    plugin_id: plugin.package.id.clone(),
-                    command_id: item.action_value.clone(),
-                    argument: item.action_argument.clone(),
-                },
-                _ => Action::CopyText(item.action_value.clone()),
+        if let DynamicScopePreflight::Guidance(missing_required) = preflight {
+            // ADR-0047: required settings are missing, so the host shows a
+            // guidance row instead of querying, caching, debouncing or
+            // starting a worker.
+            dynamic_query_fields(state).cancel_pending();
+            state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+            state.dynamic_plugin_query = request.query.clone();
+            state.dynamic_plugin_items.clear();
+            state.dynamic_plugin_error = None;
+            state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
+            filtered.clear();
+            filtered.push(guidance_result_for(
+                plugin.as_ref(),
+                &missing_required,
+                icon,
+            ));
+        } else {
+            let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
+                && state.dynamic_plugin_query == request.query;
+            let pending_matches = state
+                .dynamic_query_debounce
+                .pending()
+                .is_some_and(|pending| pending.request == request);
+            let cached_items = if snapshot_matches {
+                None
+            } else {
+                state
+                    .dynamic_query_cache
+                    .get(&request.cache_key(), Instant::now())
             };
-            filtered.push(SearchResult {
-                item: LauncherItem {
-                    id: u64::MAX - 400 - idx as u64,
-                    title: item.title.clone(),
-                    subtitle: item.subtitle.clone(),
-                    description: String::new(),
-                    group: "插件".to_owned(),
-                    icon_text: plugin
-                        .package
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "W".to_owned()),
-                    icon_kind: item.icon_kind.clone(),
-                    accent: 4,
-                    shortcut: "Enter".to_owned(),
-                    is_header: false,
-                    icon: icon.clone(),
-                },
-                action,
-                secondary_actions: Vec::new(),
-                plugin_id: Some(plugin.package.id.clone()),
-                telemetry_id: Some(plugin.package.id.clone()),
-            });
+            let decision = decide_dynamic_query(
+                snapshot_matches,
+                dynamic_query_mode,
+                cached_items.is_some(),
+                pending_matches,
+            );
+            match decision {
+                DynamicQueryDecision::KeepCurrent => {}
+                DynamicQueryDecision::UseCache => {
+                    dynamic_query_fields(state).cancel_pending();
+                    state.dynamic_plugin_scope_id = request.resolved_scope_id;
+                    state.dynamic_plugin_query = request.query;
+                    state.dynamic_plugin_items = cached_items.unwrap_or_default();
+                    state.dynamic_plugin_error = None;
+                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+                }
+                DynamicQueryDecision::ScheduleDebounce => {
+                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                    state.dynamic_plugin_query = request.query.clone();
+                    state.dynamic_plugin_items.clear();
+                    state.dynamic_plugin_error = None;
+                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+                    state.dynamic_query_debounce.schedule(request);
+                }
+                DynamicQueryDecision::SubmitNow => {
+                    dynamic_query_fields(state).cancel_pending();
+                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                    state.dynamic_plugin_query = request.query.clone();
+                    state.dynamic_plugin_items.clear();
+                    state.dynamic_plugin_error = None;
+                    submit_dynamic_plugin_query(
+                        state,
+                        &plugin,
+                        request.raw_scope_id,
+                        request.query,
+                    );
+                }
+            }
+            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
+            for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
+                let action = match item.action_kind.as_str() {
+                    "open_url" if pipit_protocol::plugin::is_safe_http_url(&item.action_value) => {
+                        Action::OpenUri(item.action_value.clone())
+                    }
+                    "fill_query" => Action::FillQuery(item.action_value.clone()),
+                    "notify" => Action::Notify {
+                        title: plugin.package.name.clone(),
+                        body: item.action_value.clone(),
+                    },
+                    "plugin_command" => Action::PluginCommand {
+                        plugin_id: plugin.package.id.clone(),
+                        command_id: item.action_value.clone(),
+                        argument: item.action_argument.clone(),
+                    },
+                    _ => Action::CopyText(item.action_value.clone()),
+                };
+                let secondary_actions = map_dynamic_secondary_actions(&plugin.package, item);
+                filtered.push(SearchResult {
+                    item: LauncherItem {
+                        id: dynamic_result_id(idx),
+                        title: item.title.clone(),
+                        subtitle: item.subtitle.clone(),
+                        description: String::new(),
+                        group: "插件".to_owned(),
+                        icon_text: plugin
+                            .package
+                            .name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "W".to_owned()),
+                        icon_kind: item.icon_kind.clone(),
+                        accent: 4,
+                        shortcut: "Enter".to_owned(),
+                        is_header: false,
+                        icon: icon.clone(),
+                    },
+                    action,
+                    secondary_actions,
+                    plugin_id: Some(plugin.package.id.clone()),
+                    telemetry_id: Some(plugin.package.id.clone()),
+                });
+            }
         }
     } else if !state.dynamic_plugin_scope_id.is_empty()
         || state.dynamic_plugin_owner.is_some()
@@ -7655,6 +8588,15 @@ fn refresh_current_view_cached(
     state: &Rc<RefCell<AppState>>,
     reuse_cached_base: bool,
 ) {
+    refresh_current_view_with_mode(view, state, reuse_cached_base, DynamicQueryMode::Immediate);
+}
+
+fn refresh_current_view_with_mode(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    reuse_cached_base: bool,
+    dynamic_query_mode: DynamicQueryMode,
+) {
     let (rows, selected, hint, primary_chips, sub_chips, active_label, scope_placeholder) = {
         let mut state = state.borrow_mut();
         invalidate_action_panel(Some(view), &mut state);
@@ -7678,7 +8620,7 @@ fn refresh_current_view_cached(
                 &resolved,
                 show_home,
                 reuse_cached_base,
-                DynamicQueryMode::Immediate,
+                dynamic_query_mode,
             );
         let selected = if query.trim().is_empty() {
             default_selection_for_rows(&rows, &state.source_hints)
@@ -8978,14 +9920,20 @@ fn icon_from_path(path: &std::path::Path, key: u64) -> Option<pipit_ui::IconImag
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionKind, CONTEXT_ACTION_STALE_MESSAGE, DynamicQueryFieldsMut, HotkeyRebindError,
-        PluginQueryAcceptContext, ScopeHotkeyEdit, ScopeHotkeyEditError,
-        accept_and_cache_plugin_query, accept_plugin_query_result, action_options_for,
-        action_options_for_panel, apply_scope_hotkey_edit, context_action_option,
-        format_plugin_list_entry, host_action_options_for, hotkey_snapshot_for,
-        optional_uninstall_confirmation_message, paginated_action_options,
+        ActionKind, ActivePage, CONTEXT_ACTION_STALE_MESSAGE, DynamicQueryFieldsMut,
+        DynamicScopePreflight, HotkeyRebindError, PluginQueryAcceptContext, RowActivationTarget,
+        RowClickedTarget, ScopeHotkeyEdit, ScopeHotkeyEditError, accept_and_cache_plugin_query,
+        accept_plugin_query_result, action_options_for, action_options_for_panel,
+        apply_scope_hotkey_edit, context_action_option, detail_action_index, detail_action_key,
+        detail_copyable_block, dynamic_detail_page, dynamic_enter_scope_target, dynamic_result_id,
+        dynamic_result_index, dynamic_scope_preflight, format_plugin_list_entry,
+        guidance_result_for, host_action_options_for, hotkey_snapshot_for, map_dynamic_action_spec,
+        map_dynamic_secondary_actions, missing_required_settings,
+        optional_uninstall_confirmation_message, page_closes_on_plugin_reload,
+        paginated_action_options, plan_scope_selection, plugin_settings_route_allowed,
         plugin_subcommand_triggers_sync, push_clipboard_entry, register_startup_hotkey,
-        release_hotkey_capture, run_plugin_cli_with_paths, scope_hotkey_conflicts_with_main,
+        release_hotkey_capture, restore_selection_after_page_close, row_activation_target,
+        row_clicked_target, run_plugin_cli_with_paths, scope_hotkey_conflicts_with_main,
         scope_hotkey_edit_feedback, scope_hotkey_failure_feedback, search_history_rows,
         select_result_key, should_close_action_overlay, sync_scope_hotkeys, tool_prefix_label,
         transactional_rebind_hotkey,
@@ -8997,7 +9945,8 @@ mod tests {
     };
     use crate::dynamic_query::{
         DYNAMIC_QUERY_CACHE_MAX_BYTES, DYNAMIC_QUERY_CACHE_TTL, DynamicQueryCache,
-        DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryRequest,
+        DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryDecision, DynamicQueryMode,
+        DynamicQueryRequest, decide_dynamic_query,
     };
     use crate::plugin_packages::{
         ContextActionPlatform, ContextActionTargetKind, PluginContextActionSpec, PluginPermissions,
@@ -9005,6 +9954,9 @@ mod tests {
     use crate::search_history::SearchHistory;
     use crate::settings::AppSettings;
     use pipit_platform_windows::{HotkeyPlatform, HotkeyRegistrationError, HotkeySpec};
+    use pipit_protocol::detail::{
+        DetailBlock, DynamicActionSpec, DynamicDetail, DynamicDetailAction, NoticeTone,
+    };
     use pipit_protocol::hotkey::HotkeyPlatform as HotkeySpecPlatform;
     use pipit_ui::{LauncherItem, UiAction};
     use std::{
@@ -9106,6 +10058,691 @@ mod tests {
             secondary_actions: Vec::new(),
             detail: None,
         }
+    }
+
+    fn v5_detail_package() -> crate::plugin_packages::PluginPackage {
+        crate::plugin_packages::parse_package(
+            "\
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.pipit.translate
+name = 翻译
+version = 0.1.0
+runtime = native
+host_api = ^3
+query_timeout_ms = 3000
+[permissions]
+network = openapi.youdao.com
+secrets = true
+[setting.appkey]
+label = AppKey
+type = string
+required = true
+[setting.appsecret]
+label = AppSecret
+type = secret
+required = true
+[scope.translate]
+label = 翻译
+keywords = fy
+surfaces = suggest
+[scope.to-zh]
+label = 译为中文
+[command.ping]
+title = Ping
+action = copy_text
+value = pong
+",
+        )
+        .expect("valid v5 dynamic detail package")
+    }
+
+    fn v5_detail_plugin(enabled: bool) -> crate::plugin_packages::InstalledPlugin {
+        crate::plugin_packages::InstalledPlugin {
+            package: v5_detail_package(),
+            enabled,
+            bundled: false,
+            bundled_policy: None,
+        }
+    }
+
+    fn detail_spec(label: &str, kind: &str, value: &str, argument: &str) -> DynamicActionSpec {
+        DynamicActionSpec {
+            label: label.into(),
+            action_kind: kind.into(),
+            action_value: value.into(),
+            action_argument: argument.into(),
+        }
+    }
+
+    fn sample_dynamic_detail() -> DynamicDetail {
+        DynamicDetail {
+            title: "你好 → Hello".into(),
+            subtitle: "有道翻译".into(),
+            blocks: vec![
+                DetailBlock::Heading {
+                    text: "译文".into(),
+                },
+                DetailBlock::Paragraph {
+                    text: "Hello\nworld".into(),
+                },
+                DetailBlock::KeyValue {
+                    key: "源语言".into(),
+                    value: "中文".into(),
+                    copyable: false,
+                },
+                DetailBlock::List {
+                    title: Some("语种".into()),
+                    items: vec!["英语".into(), "日语".into()],
+                },
+                DetailBlock::Copyable {
+                    label: "译文".into(),
+                    text: "Hello".into(),
+                },
+                DetailBlock::Notice {
+                    tone: NoticeTone::Warning,
+                    text: "提示".into(),
+                },
+            ],
+            actions: vec![
+                DynamicDetailAction {
+                    spec: detail_spec("复制译文", "copy_text", "Hello", ""),
+                    primary: true,
+                },
+                DynamicDetailAction {
+                    spec: detail_spec("译为中文", "enter_scope", "to-zh", ""),
+                    primary: false,
+                },
+                DynamicDetailAction {
+                    spec: detail_spec("重试", "retry_query", "", ""),
+                    primary: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn row_clicked_routes_hints_scopes_plain_and_detail_results() {
+        let mut hints = HashMap::new();
+        hints.insert(900, "com.pipit.translate:translate".to_owned());
+        let mut more_scopes = HashMap::new();
+        more_scopes.insert(901, "files".to_owned());
+
+        let mut detail_result = result(Action::CopyText("Hello".into()), "你好");
+        detail_result.item.id = dynamic_result_id(0);
+        detail_result.plugin_id = Some("com.pipit.translate".into());
+        let mut plain_result = result(Action::CopyText("plain".into()), "plain");
+        plain_result.item.id = dynamic_result_id(1);
+        plain_result.plugin_id = Some("com.pipit.translate".into());
+        let host_result = result(Action::CopyText("host".into()), "host");
+
+        let mut detail_item = dynamic_item("r1", "你好");
+        detail_item.detail = Some(sample_dynamic_detail());
+        let items = vec![detail_item, dynamic_item("r2", "plain")];
+        let current_results = vec![
+            detail_result.clone(),
+            plain_result.clone(),
+            host_result.clone(),
+        ];
+
+        assert_eq!(
+            row_clicked_target(
+                900,
+                &hints,
+                &more_scopes,
+                &current_results,
+                Some("com.pipit.translate"),
+                &items,
+            ),
+            RowClickedTarget::SourceHint("com.pipit.translate:translate".into())
+        );
+        let mut colliding_hints = hints.clone();
+        colliding_hints.insert(
+            detail_result.item.id,
+            "com.pipit.translate:translate".into(),
+        );
+        assert_eq!(
+            row_clicked_target(
+                detail_result.item.id,
+                &colliding_hints,
+                &more_scopes,
+                &current_results,
+                Some("com.pipit.translate"),
+                &items,
+            ),
+            RowClickedTarget::SourceHint("com.pipit.translate:translate".into())
+        );
+        assert_eq!(
+            row_clicked_target(
+                901,
+                &hints,
+                &more_scopes,
+                &current_results,
+                Some("com.pipit.translate"),
+                &items,
+            ),
+            RowClickedTarget::BrowseScope("files".into())
+        );
+        assert_eq!(
+            row_clicked_target(
+                detail_result.item.id,
+                &HashMap::new(),
+                &HashMap::new(),
+                &current_results,
+                Some("com.pipit.translate"),
+                &items,
+            ),
+            RowClickedTarget::DynamicDetail
+        );
+        // RowActivated stays on the plain activation path for the same key.
+        assert_eq!(
+            row_activation_target(detail_result.item.id, &HashMap::new(), &HashMap::new()),
+            RowActivationTarget::Result
+        );
+        // Results without detail (including host results) activate normally.
+        for key in [
+            plain_result.item.id,
+            host_result.item.id,
+            detail_result.item.id,
+        ] {
+            let owner = (key != host_result.item.id).then_some("com.pipit.translate");
+            if key == detail_result.item.id {
+                // wrong owner must not open the detail
+                assert_eq!(
+                    row_clicked_target(
+                        key,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &current_results,
+                        Some("com.other.plugin"),
+                        &items,
+                    ),
+                    RowClickedTarget::ActivateResult
+                );
+            } else {
+                assert_eq!(
+                    row_clicked_target(
+                        key,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &current_results,
+                        owner,
+                        &items,
+                    ),
+                    RowClickedTarget::ActivateResult
+                );
+            }
+        }
+        assert_eq!(dynamic_result_index(dynamic_result_id(4)), Some(4));
+        assert_eq!(dynamic_result_index(42), None);
+    }
+
+    #[test]
+    fn dynamic_action_specs_map_whitelist_and_reject_invalid_payloads() {
+        let package = v5_detail_package();
+        let map = |kind: &str, value: &str, argument: &str| {
+            map_dynamic_action_spec(&package, &detail_spec("label", kind, value, argument))
+        };
+        assert_eq!(
+            map("copy_text", "Hello", ""),
+            Ok(Action::CopyText("Hello".into()))
+        );
+        assert_eq!(
+            map("open_url", "https://example.com/a", ""),
+            Ok(Action::OpenUri("https://example.com/a".into()))
+        );
+        assert!(map("open_url", "file:///C:/secret.txt", "").is_err());
+        assert!(map("open_url", "javascript:alert(1)", "").is_err());
+        assert_eq!(
+            map("notify", "hello", ""),
+            Ok(Action::Notify {
+                title: "翻译".into(),
+                body: "hello".into(),
+            })
+        );
+        assert_eq!(
+            map("enter_scope", "to-zh", ""),
+            Ok(Action::DynamicEnterScope {
+                plugin_id: "com.pipit.translate".into(),
+                scope_id: "to-zh".into(),
+            })
+        );
+        assert!(map("enter_scope", "missing", "").is_err());
+        assert!(map("enter_scope", "com.other:to-zh", "").is_err());
+        assert!(map("enter_scope", "to-zh\nother", "").is_err());
+        assert_eq!(
+            map("retry_query", "", ""),
+            Ok(Action::DynamicRetryQuery {
+                plugin_id: "com.pipit.translate".into(),
+            })
+        );
+        assert_eq!(
+            map("open_plugin_settings", "", ""),
+            Ok(Action::OpenPluginSettings {
+                plugin_id: "com.pipit.translate".into(),
+            })
+        );
+        assert_eq!(
+            map("plugin_command", "ping", "arg"),
+            Ok(Action::PluginCommand {
+                plugin_id: "com.pipit.translate".into(),
+                command_id: "ping".into(),
+                argument: "arg".into(),
+            })
+        );
+        assert!(map("plugin_command", "missing", "").is_err());
+        assert!(map("unknown_kind", "x", "").is_err());
+        assert!(map("fill_query", "x", "").is_err());
+
+        let mut declarative = package.clone();
+        declarative.runtime = crate::plugin_packages::PluginRuntime::Declarative;
+        assert!(
+            map_dynamic_action_spec(
+                &declarative,
+                &detail_spec("ping", "plugin_command", "ping", "")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dynamic_secondary_actions_keep_order_skip_invalid_and_cap_at_six() {
+        let package = v5_detail_package();
+        let mut item = dynamic_item("r", "title");
+        item.secondary_actions = vec![
+            detail_spec("Copy", "copy_text", "a", ""),
+            detail_spec("Bad URL", "open_url", "javascript:1", ""),
+            detail_spec("Scope", "enter_scope", "to-zh", ""),
+            detail_spec("Retry", "retry_query", "", ""),
+            detail_spec("Settings", "open_plugin_settings", "", ""),
+            detail_spec("Ping", "plugin_command", "ping", "arg"),
+            detail_spec("Notify", "notify", "hi", ""),
+            detail_spec("Unknown", "bogus", "", ""),
+        ];
+        let mapped = map_dynamic_secondary_actions(&package, &item);
+        let labels: Vec<&str> = mapped.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Copy", "Scope", "Retry", "Settings", "Ping", "Notify"]
+        );
+        assert!(matches!(mapped[0].1, Action::CopyText(_)));
+        assert!(matches!(mapped[1].1, Action::DynamicEnterScope { .. }));
+        assert!(matches!(mapped[2].1, Action::DynamicRetryQuery { .. }));
+        assert!(matches!(mapped[3].1, Action::OpenPluginSettings { .. }));
+        assert!(matches!(mapped[4].1, Action::PluginCommand { .. }));
+        assert!(matches!(mapped[5].1, Action::Notify { .. }));
+
+        let mut all_valid = dynamic_item("r", "title");
+        all_valid.secondary_actions = (0..7)
+            .map(|index| detail_spec(&format!("Action {index}"), "notify", "x", ""))
+            .collect();
+        let mapped = map_dynamic_secondary_actions(&package, &all_valid);
+        assert_eq!(mapped.len(), 6);
+        assert_eq!(mapped[5].0, "Action 5");
+    }
+
+    #[test]
+    fn action_panel_places_view_detail_before_dynamic_secondary_actions() {
+        let mut res = result(Action::CopyText("Hello".into()), "你好");
+        res.item.id = dynamic_result_id(0);
+        res.plugin_id = Some("com.pipit.translate".into());
+        res.secondary_actions = vec![
+            (
+                "译为中文".into(),
+                Action::DynamicEnterScope {
+                    plugin_id: "com.pipit.translate".into(),
+                    scope_id: "to-zh".into(),
+                },
+            ),
+            (
+                "重试".into(),
+                Action::DynamicRetryQuery {
+                    plugin_id: "com.pipit.translate".into(),
+                },
+            ),
+        ];
+        let host = host_action_options_for(&res);
+        let panel = action_options_for_panel(&res, &[], true);
+        assert_eq!(panel.len(), host.len() + 1 + 2);
+        assert_eq!(panel[host.len()].ui.title, "查看详情");
+        assert!(matches!(
+            &panel[host.len()].kind,
+            ActionKind::Primary(Action::OpenDynamicDetail { plugin_id, result_key })
+                if plugin_id == "com.pipit.translate" && *result_key == res.item.id
+        ));
+        assert_eq!(panel[host.len() + 1].ui.title, "译为中文");
+        assert_eq!(panel[host.len() + 2].ui.title, "重试");
+
+        let without_detail = action_options_for_panel(&res, &[], false);
+        assert_eq!(without_detail.len(), host.len() + 2);
+        assert!(
+            without_detail
+                .iter()
+                .all(|option| option.ui.title != "查看详情")
+        );
+    }
+
+    #[test]
+    fn dynamic_detail_page_maps_blocks_actions_and_title_fallbacks() {
+        let detail = sample_dynamic_detail();
+        let actions = detail.actions.clone();
+        let page = dynamic_detail_page("翻译", "翻译", &detail, &actions, "翻译 · Esc 返回");
+        assert_eq!(page.kind, "plugin_dynamic_detail");
+        assert_eq!(page.title, "你好 → Hello");
+        assert_eq!(page.subtitle, "有道翻译");
+        assert_eq!(page.status, "翻译 · Esc 返回");
+        assert_eq!(page.blocks.len(), 6);
+        assert_eq!(
+            (page.blocks[0].kind.as_str(), page.blocks[0].text.as_str()),
+            ("heading", "译文")
+        );
+        assert_eq!(
+            (page.blocks[1].kind.as_str(), page.blocks[1].text.as_str()),
+            ("paragraph", "Hello\nworld")
+        );
+        assert_eq!(
+            (
+                page.blocks[2].kind.as_str(),
+                page.blocks[2].label.as_str(),
+                page.blocks[2].text.as_str(),
+                page.blocks[2].copyable
+            ),
+            ("key_value", "源语言", "中文", false)
+        );
+        assert_eq!(
+            (
+                page.blocks[3].kind.as_str(),
+                page.blocks[3].title.as_str(),
+                page.blocks[3].items.as_slice()
+            ),
+            ("list", "语种", &["英语".to_owned(), "日语".to_owned()][..])
+        );
+        assert_eq!(
+            (
+                page.blocks[4].kind.as_str(),
+                page.blocks[4].label.as_str(),
+                page.blocks[4].text.as_str(),
+                page.blocks[4].copyable
+            ),
+            ("copyable", "译文", "Hello", true)
+        );
+        assert_eq!(
+            (
+                page.blocks[5].kind.as_str(),
+                page.blocks[5].tone.as_str(),
+                page.blocks[5].text.as_str()
+            ),
+            ("notice", "warning", "提示")
+        );
+        assert_eq!(page.actions.len(), 3);
+        assert_eq!(page.actions[0].key, "detail-action-0");
+        assert_eq!(page.actions[0].label, "复制译文");
+        assert!(page.actions[0].primary);
+        assert_eq!(page.actions[1].key, "detail-action-1");
+        assert_eq!(page.actions[1].label, "译为中文");
+        assert!(!page.actions[1].primary);
+        assert_eq!(page.primary_key, "detail-action-0");
+
+        let mut empty = detail.clone();
+        empty.title = "   ".into();
+        empty.subtitle = String::new();
+        let page = dynamic_detail_page("翻译", "翻译", &empty, &[], "");
+        assert_eq!(page.title, "翻译");
+        assert_eq!(page.subtitle, "翻译");
+        assert!(page.primary_key.is_empty());
+        let page = dynamic_detail_page("翻译", "", &empty, &[], "");
+        assert_eq!(page.title, "翻译");
+        let mut subtitle_only = detail.clone();
+        subtitle_only.title = String::new();
+        subtitle_only.subtitle = "自定副标题".into();
+        let page = dynamic_detail_page("翻译", "译为中文", &subtitle_only, &[], "");
+        assert_eq!(page.title, "译为中文");
+        assert_eq!(page.subtitle, "自定副标题");
+    }
+
+    #[test]
+    fn copyable_block_lookup_and_detail_action_keys_are_bounded() {
+        let detail = sample_dynamic_detail();
+        assert_eq!(detail_copyable_block(&detail, 4), Some(("译文", "Hello")));
+        assert_eq!(detail_copyable_block(&detail, 0), None);
+        assert_eq!(detail_copyable_block(&detail, 99), None);
+        assert_eq!(
+            format!("已复制{}", detail_copyable_block(&detail, 4).unwrap().0),
+            "已复制译文"
+        );
+        assert_eq!(detail_action_index(&detail_action_key(2)), Some(2));
+        assert_eq!(detail_action_index("detail-action-x"), None);
+        assert_eq!(detail_action_index("0"), None);
+    }
+
+    #[test]
+    fn dynamic_enter_scope_and_settings_routes_reject_cross_or_missing_plugin() {
+        let plugin = v5_detail_plugin(true);
+        let installed = vec![plugin];
+        let registry = crate::scopes::ScopeRegistry::build(&installed, &AppSettings::default());
+        let current = Some("com.pipit.translate");
+        assert_eq!(
+            dynamic_enter_scope_target(
+                current,
+                &installed,
+                &registry,
+                "com.pipit.translate",
+                "to-zh"
+            ),
+            Ok("com.pipit.translate:to-zh".to_owned())
+        );
+        assert!(
+            dynamic_enter_scope_target(
+                current,
+                &installed,
+                &registry,
+                "com.pipit.translate",
+                "missing"
+            )
+            .is_err()
+        );
+        assert!(
+            dynamic_enter_scope_target(
+                Some("com.other.plugin"),
+                &installed,
+                &registry,
+                "com.pipit.translate",
+                "to-zh"
+            )
+            .is_err()
+        );
+        let plan = plan_scope_selection(
+            &registry,
+            "com.pipit.translate:translate",
+            "你好",
+            "com.pipit.translate:to-zh",
+        );
+        assert_eq!(plan.target_scope_id, "com.pipit.translate:to-zh");
+        assert!(!plan.replaced_query);
+        assert_eq!(plan.updated_query, "你好");
+        assert_eq!(plan.needle, "你好");
+
+        assert!(plugin_settings_route_allowed(
+            current,
+            &installed,
+            "com.pipit.translate"
+        ));
+        assert!(!plugin_settings_route_allowed(
+            current,
+            &installed,
+            "com.other.plugin"
+        ));
+        assert!(!plugin_settings_route_allowed(
+            Some("com.other.plugin"),
+            &installed,
+            "com.pipit.translate"
+        ));
+        let disabled = vec![v5_detail_plugin(false)];
+        assert!(!plugin_settings_route_allowed(
+            current,
+            &disabled,
+            "com.pipit.translate"
+        ));
+    }
+
+    #[test]
+    fn required_settings_guidance_lists_missing_labels_and_opens_plugin_settings() {
+        let package = v5_detail_package();
+        let none = missing_required_settings(&package, None);
+        assert_eq!(none, ["AppKey".to_owned(), "AppSecret".to_owned()]);
+        let empty = HashMap::new();
+        assert_eq!(
+            missing_required_settings(&package, Some(&empty)),
+            ["AppKey".to_owned(), "AppSecret".to_owned()]
+        );
+        let mut only_key = HashMap::new();
+        only_key.insert("appkey".to_owned(), " key-value ".to_owned());
+        assert_eq!(
+            missing_required_settings(&package, Some(&only_key)),
+            ["AppSecret".to_owned()]
+        );
+        let mut blank_key = HashMap::new();
+        blank_key.insert("appkey".to_owned(), "   ".to_owned());
+        blank_key.insert("appsecret".to_owned(), "s3cr3t-value".to_owned());
+        assert_eq!(
+            missing_required_settings(&package, Some(&blank_key)),
+            ["AppKey".to_owned()]
+        );
+        let mut all = HashMap::new();
+        all.insert("appkey".to_owned(), "key-value".to_owned());
+        all.insert("appsecret".to_owned(), "s3cr3t-value".to_owned());
+        assert!(missing_required_settings(&package, Some(&all)).is_empty());
+
+        let plugin = v5_detail_plugin(true);
+        let guidance = guidance_result_for(&plugin, &none, None);
+        assert_eq!(guidance.item.title, "「翻译」需要配置：AppKey / AppSecret");
+        assert_eq!(guidance.item.subtitle, "前往 设置 → 插件 → 翻译 填写");
+        assert_eq!(guidance.item.group, "插件");
+        assert_eq!(guidance.item.id, super::GUIDANCE_RESULT_ID);
+        assert_eq!(
+            guidance.action,
+            Action::OpenPluginSettings {
+                plugin_id: "com.pipit.translate".into(),
+            }
+        );
+        assert_eq!(guidance.plugin_id.as_deref(), Some("com.pipit.translate"));
+        assert!(!guidance.item.title.contains("s3cr3t-value"));
+        assert!(!guidance.item.subtitle.contains("s3cr3t-value"));
+        assert!(!guidance.item.description.contains("s3cr3t-value"));
+
+        // Preflight short-circuits to the guidance outcome when required
+        // values are missing, and allows normal queries only when all exist.
+        assert_eq!(
+            dynamic_scope_preflight(&package, Some(&empty)),
+            DynamicScopePreflight::Guidance(vec!["AppKey".to_owned(), "AppSecret".to_owned()])
+        );
+        assert_eq!(
+            dynamic_scope_preflight(&package, Some(&all)),
+            DynamicScopePreflight::Query
+        );
+    }
+
+    #[test]
+    fn prepare_retry_removes_cache_bypasses_hits_and_recaches_the_new_result() {
+        let now = std::time::Instant::now();
+        let mut fixture = DynamicQueryFixture::new();
+        fixture.error = Some("old error".into());
+        let request = DynamicQueryRequest::new(
+            "com.pipit.translate",
+            "com.pipit.translate:translate",
+            "translate",
+            "你好",
+        );
+        let entry_key = DynamicQueryCacheKey::new("com.pipit.translate", "translate", "你好");
+        assert!(
+            fixture
+                .cache
+                .insert(entry_key.clone(), vec![dynamic_item("r1", "旧译文")], now)
+        );
+        let token = fixture.debounce.schedule(request.clone());
+        {
+            let mut fields = fixture.fields();
+            fields.prepare_retry(&request);
+        }
+        assert!(fixture.cache.get(&entry_key, now).is_none());
+        assert_eq!(fixture.cache.len(), 0);
+        assert_eq!(fixture.debounce.pending_token(), None);
+        assert_eq!(fixture.debounce.take_if_current(token, &request), None);
+        assert!(fixture.items.is_empty());
+        assert!(fixture.error.is_none());
+        assert_eq!(fixture.generation, 8);
+        assert_eq!(fixture.resolved_scope_id, request.resolved_scope_id);
+        assert_eq!(fixture.query, request.query);
+
+        // Retry mode ignores matching snapshots and cached results.
+        assert_eq!(
+            decide_dynamic_query(true, DynamicQueryMode::Retry, true, false),
+            DynamicQueryDecision::SubmitNow
+        );
+        assert_eq!(
+            decide_dynamic_query(false, DynamicQueryMode::Retry, false, false),
+            DynamicQueryDecision::SubmitNow
+        );
+
+        let accepted = accept_and_cache_plugin_query(
+            &mut fixture.cache,
+            &mut fixture.query,
+            &mut fixture.items,
+            &mut fixture.error,
+            PluginQueryAcceptContext {
+                current_generation: fixture.generation,
+                request_id: fixture.generation,
+                owner_matches: true,
+                current_resolved_scope_id: "com.pipit.translate:translate",
+                event_plugin_id: "com.pipit.translate",
+                event_raw_scope_id: "translate",
+                event_query: "你好",
+                event_items: vec![dynamic_item("r2", "新译文")],
+                event_error: None,
+            },
+            now,
+        );
+        assert!(accepted);
+        assert_eq!(fixture.cache.len(), 1);
+        assert_eq!(
+            fixture.cache.get(&entry_key, now).expect("re-cached")[0].title,
+            "新译文"
+        );
+    }
+
+    #[test]
+    fn reload_closes_dynamic_detail_and_closing_restores_selected_result() {
+        let detail = sample_dynamic_detail();
+        let active = Some(ActivePage::DynamicDetail {
+            plugin_id: "com.pipit.translate".into(),
+            plugin_name: "翻译".into(),
+            result_key: dynamic_result_id(0),
+            resolved_scope_id: "com.pipit.translate:translate".into(),
+            raw_scope_id: "translate".into(),
+            query: "你好".into(),
+            detail,
+            actions: Vec::new(),
+            status: "翻译 · Esc 返回".into(),
+        });
+        assert!(page_closes_on_plugin_reload(&active));
+        assert!(!page_closes_on_plugin_reload(&Some(ActivePage::Json {
+            status: String::new(),
+            output_is_error: false,
+        })));
+        assert!(!page_closes_on_plugin_reload(&None));
+
+        let mut selected = Some(123);
+        restore_selection_after_page_close(&active, &mut selected);
+        assert_eq!(selected, Some(dynamic_result_id(0)));
+        let mut other_selected = Some(99);
+        restore_selection_after_page_close(
+            &Some(ActivePage::Json {
+                status: String::new(),
+                output_is_error: false,
+            }),
+            &mut other_selected,
+        );
+        assert_eq!(other_selected, Some(99));
     }
 
     #[test]
@@ -10087,7 +11724,7 @@ suggest_priority = 80
                 1,
             ),
         ];
-        let panel = action_options_for_panel(&file, &choices);
+        let panel = action_options_for_panel(&file, &choices, false);
         let host = host_action_options_for(&file);
         assert!(host.len() >= 4);
         assert_eq!(panel.len(), host.len() + choices.len() + 1);
@@ -10210,7 +11847,7 @@ suggest_priority = 80
             .into_iter()
             .map(|option| option.ui.title)
             .collect();
-        let all = action_options_for_panel(&file, &choices);
+        let all = action_options_for_panel(&file, &choices, false);
         assert!(all.len() > 24);
         assert_eq!(all.len(), host_titles.len() + 24 + 2);
 

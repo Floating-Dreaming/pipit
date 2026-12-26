@@ -64,6 +64,20 @@ pub struct PageDiffLineItem {
     pub tone: String,
 }
 
+/// Read-only text block rendered inside a host-owned page (for example the
+/// dynamic detail page). `kind` is one of `heading`, `paragraph`,
+/// `key_value`, `list`, `copyable`, `notice`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LauncherPageBlock {
+    pub kind: String,
+    pub label: String,
+    pub title: String,
+    pub text: String,
+    pub tone: String,
+    pub copyable: bool,
+    pub items: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LauncherPage {
     pub kind: String,
@@ -83,10 +97,14 @@ pub struct LauncherPage {
     pub actions: Vec<PageActionItem>,
     pub rows: Vec<PageRowItem>,
     pub diff_lines: Vec<PageDiffLineItem>,
+    pub blocks: Vec<LauncherPageBlock>,
     pub diff_added: usize,
     pub diff_removed: usize,
     pub selected_row: i32,
 }
+
+/// Page kind used for the host-rendered V5 dynamic detail page.
+pub const PLUGIN_DYNAMIC_DETAIL_PAGE_KIND: &str = "plugin_dynamic_detail";
 
 impl Default for LauncherPage {
     fn default() -> Self {
@@ -108,6 +126,7 @@ impl Default for LauncherPage {
             actions: Vec::new(),
             rows: Vec::new(),
             diff_lines: Vec::new(),
+            blocks: Vec::new(),
             diff_added: 0,
             diff_removed: 0,
             selected_row: -1,

@@ -11,9 +11,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use pipit_ui::{
-    LauncherAction, LauncherRow, LauncherUi, PageAction, PageDiffLine, PageRow, PipitSettings,
-    SearchScopeChip, SettingsFolderRow, SettingsInstalledPluginRow, SettingsPluginRow,
-    SettingsPluginSettingRow, SettingsQuickLinkRow, SettingsScopeRow, SettingsThemeRow, Theme,
+    LauncherAction, LauncherRow, LauncherUi, PageAction, PageBlock, PageDiffLine, PageRow,
+    PipitSettings, SearchScopeChip, SettingsFolderRow, SettingsInstalledPluginRow,
+    SettingsPluginRow, SettingsPluginSettingRow, SettingsQuickLinkRow, SettingsScopeRow,
+    SettingsThemeRow, Theme,
 };
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -284,6 +285,79 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
                 ),
             ])));
             ui.set_page_selected_row(0);
+        }
+        "page-dynamic-detail" => {
+            ui.set_page_kind("plugin_dynamic_detail".into());
+            ui.set_page_title("你好 → Hello".into());
+            ui.set_page_subtitle("翻译 · 来自插件「翻译」".into());
+            ui.set_page_primary_key("detail-action-0".into());
+            ui.set_page_status("翻译 · Esc 返回".into());
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("detail-action-0", "复制译文", true, false, false),
+                page_action("detail-action-1", "切换语种", false, false, false),
+                page_action("detail-action-2", "重试", false, false, false),
+            ])));
+            let blocks = vec![
+                PageBlock {
+                    kind: "heading".into(),
+                    label: String::new().into(),
+                    title: String::new().into(),
+                    text: "译文".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "paragraph".into(),
+                    label: String::new().into(),
+                    title: String::new().into(),
+                    text: "Hello, welcome to Pipit.".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "key_value".into(),
+                    label: "源语言".into(),
+                    title: String::new().into(),
+                    text: "中文（自动检测）".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "list".into(),
+                    label: String::new().into(),
+                    title: "可切换语种".into(),
+                    text: String::new().into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(vec![
+                        SharedString::from("英语"),
+                        SharedString::from("日语"),
+                        SharedString::from("韩语"),
+                    ])),
+                },
+                PageBlock {
+                    kind: "copyable".into(),
+                    label: "译文".into(),
+                    title: String::new().into(),
+                    text: "Hello, welcome to Pipit.".into(),
+                    tone: String::new().into(),
+                    copyable: true,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "notice".into(),
+                    label: String::new().into(),
+                    title: String::new().into(),
+                    text: "译文由在线服务返回，请核对后使用。".into(),
+                    tone: "warning".into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+            ];
+            ui.set_page_blocks(ModelRc::new(VecModel::from(blocks)));
         }
         "page-windows" => {
             ui.set_page_kind("windows".into());
@@ -827,7 +901,7 @@ fn main() {
     let tool_demo = query == "tool-demo" || query == "tool-demo-arg";
     let page_demo = matches!(
         query.as_str(),
-        "page-json" | "page-diff" | "page-clipboard" | "page-windows"
+        "page-json" | "page-diff" | "page-clipboard" | "page-windows" | "page-dynamic-detail"
     );
     let preview_height = if page_demo { 640 } else { HEIGHT };
     let empty = false;

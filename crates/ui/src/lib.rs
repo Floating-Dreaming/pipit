@@ -215,6 +215,7 @@ pub enum UiEvent {
     },
     RowSelected(u64),
     RowActivated(u64),
+    RowClicked(u64),
     RowSecondaryActivated(u64),
     ScopeSelected(String),
     CycleScope(i32),
@@ -353,6 +354,7 @@ pub enum UiEvent {
     PageRowActivated(usize),
     PageRowSecondaryActivated(usize),
     PageMoveSelection(i32),
+    PageBlockCopy(usize),
     PageClosed,
     OpenPathFailed {
         path: String,
@@ -864,6 +866,13 @@ fn activated_row_event(store: &RowStore) -> Option<UiEvent> {
         .map(|item| UiEvent::RowActivated(item.id))
 }
 
+fn clicked_row_event(store: &RowStore) -> Option<UiEvent> {
+    store
+        .selected_item()
+        .or_else(|| store.items.iter().find(|item| !item.is_header))
+        .map(|item| UiEvent::RowClicked(item.id))
+}
+
 fn secondary_row_event(store: &RowStore) -> Option<UiEvent> {
     store
         .selected_item()
@@ -1299,6 +1308,8 @@ impl LauncherWindow {
             }
         });
 
+        wire_row_clicked_callback(&ui, &state);
+
         let secondary_state = Rc::downgrade(&state);
         ui.on_row_secondary_activated(move || {
             let Some(state) = secondary_state.upgrade() else {
@@ -1353,6 +1364,8 @@ impl LauncherWindow {
                 state.emit(UiEvent::PageMoveSelection(delta));
             }
         });
+
+        wire_page_block_copy_callback(&ui, &state);
 
         let page_close_ui = ui.as_weak();
         let page_close_state = Rc::downgrade(&state);
@@ -1841,6 +1854,32 @@ impl LauncherWindow {
         self.open_settings_route(Some(tab), Some(snapshot))
     }
 
+    /// Opens the embedded settings page directly on one plugin's detail view,
+    /// keeping the search route underneath so Esc returns to the launcher with
+    /// its query, scope and rows intact.
+    pub fn show_settings_plugin(
+        &self,
+        snapshot: SettingsSnapshot,
+        plugin_id: &str,
+    ) -> Result<(), slint::PlatformError> {
+        let was_visible = self.ui.window().is_visible();
+        let plugin_id = plugin_id.to_owned();
+        apply_route_transition(&self.ui, &self.state, |route| {
+            route.open_settings(Some(3));
+            route.open_nested(SettingsNested::Plugin(plugin_id));
+        });
+        apply_settings_snapshot(&self.ui, snapshot);
+        self.ui.set_settings_feedback_text(SharedString::default());
+        self.ui.set_settings_feedback_error(false);
+        self.ui.window().request_redraw();
+        if was_visible {
+            self.ui.invoke_focus_current_page();
+        } else {
+            self.show()?;
+        }
+        Ok(())
+    }
+
     fn open_settings_route(
         &self,
         tab: Option<i32>,
@@ -2003,6 +2042,28 @@ impl LauncherWindow {
     }
 }
 
+fn wire_row_clicked_callback(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let clicked_state = Rc::downgrade(state);
+    ui.on_row_clicked(move || {
+        let Some(state) = clicked_state.upgrade() else {
+            return;
+        };
+        let event = clicked_row_event(&state.rows.borrow());
+        if let Some(event) = event {
+            state.emit(event);
+        }
+    });
+}
+
+fn wire_page_block_copy_callback(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let page_block_copy_state = Rc::downgrade(state);
+    ui.on_page_block_copy(move |index| {
+        if let Some(state) = page_block_copy_state.upgrade() {
+            state.emit(UiEvent::PageBlockCopy(index.max(0) as usize));
+        }
+    });
+}
+
 fn close_actions_ui(ui: &LauncherUi, state: &LauncherState) {
     ui.set_actions_open(false);
     ui.set_actions(ModelRc::new(VecModel::from(Vec::<LauncherAction>::new())));
@@ -2094,6 +2155,26 @@ fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) 
         })
         .collect();
     ui.set_page_diff_lines(ModelRc::new(VecModel::from(diff_lines)));
+    let blocks: Vec<PageBlock> = page
+        .blocks
+        .iter()
+        .map(|block| PageBlock {
+            kind: block.kind.as_str().into(),
+            label: block.label.as_str().into(),
+            title: block.title.as_str().into(),
+            text: block.text.as_str().into(),
+            tone: block.tone.as_str().into(),
+            copyable: block.copyable,
+            items: ModelRc::new(VecModel::from(
+                block
+                    .items
+                    .iter()
+                    .map(|item| SharedString::from(item.as_str()))
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect();
+    ui.set_page_blocks(ModelRc::new(VecModel::from(blocks)));
     ui.set_page_diff_added(page.diff_added as i32);
     ui.set_page_diff_removed(page.diff_removed as i32);
 }
@@ -2115,6 +2196,7 @@ fn clear_page_ui(ui: &LauncherUi) {
     ui.set_page_actions(ModelRc::new(VecModel::from(Vec::<PageAction>::new())));
     ui.set_page_rows(ModelRc::new(VecModel::from(Vec::<PageRow>::new())));
     ui.set_page_diff_lines(ModelRc::new(VecModel::from(Vec::<PageDiffLine>::new())));
+    ui.set_page_blocks(ModelRc::new(VecModel::from(Vec::<PageBlock>::new())));
     ui.set_page_diff_added(0);
     ui.set_page_diff_removed(0);
     ui.set_page_selected_row(-1);
@@ -4149,6 +4231,8 @@ mod tests {
         let recorder = Rc::clone(&events);
         state.set_event_handler(move |event| recorder.borrow_mut().push(event));
         wire_settings_callbacks(&ui, &state);
+        wire_row_clicked_callback(&ui, &state);
+        wire_page_block_copy_callback(&ui, &state);
         let escape_state = Rc::downgrade(&state);
         ui.on_escape_pressed(move || {
             if let Some(state) = escape_state.upgrade() {
@@ -5392,5 +5476,278 @@ mod tests {
                 button: slint::platform::PointerEventButton::Left,
             });
         assert_eq!(ui.get_query_text().as_str(), "");
+    }
+
+    #[test]
+    fn clicked_row_event_uses_selected_row_with_first_row_fallback() {
+        let mut store = RowStore::new();
+        store.replace(vec![item(7, "First"), item(8, "Second")], None);
+        assert_eq!(clicked_row_event(&store), Some(UiEvent::RowClicked(7)));
+        store.selected_index = None;
+        assert_eq!(clicked_row_event(&store), Some(UiEvent::RowClicked(7)));
+        assert_eq!(activated_row_event(&store), Some(UiEvent::RowActivated(7)));
+    }
+
+    #[test]
+    fn row_clicked_and_page_block_copy_callbacks_emit_events() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let state = Rc::new(LauncherState::new());
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let recorder = Rc::clone(&recorded);
+        state.set_event_handler(move |event| recorder.borrow_mut().push(event));
+        wire_row_clicked_callback(&ui, &state);
+        wire_page_block_copy_callback(&ui, &state);
+        state
+            .rows
+            .borrow_mut()
+            .replace(vec![item(11, "First"), item(12, "Second")], Some(12));
+        ui.invoke_row_clicked();
+        ui.invoke_page_block_copy(3);
+        ui.invoke_page_block_copy(-2);
+        assert_eq!(
+            recorded.borrow().as_slice(),
+            &[
+                UiEvent::RowClicked(12),
+                UiEvent::PageBlockCopy(3),
+                UiEvent::PageBlockCopy(0),
+            ]
+        );
+    }
+
+    fn dispatch_pointer_click(
+        ui: &LauncherUi,
+        x: f32,
+        y: f32,
+        button: slint::platform::PointerEventButton,
+    ) {
+        let position = slint::LogicalPosition::new(x, y);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+    }
+
+    struct RowPointerLog {
+        clicked: Rc<RefCell<i32>>,
+        activated: Rc<RefCell<i32>>,
+        secondary: Rc<RefCell<i32>>,
+        actions_requested: Rc<RefCell<i32>>,
+    }
+
+    fn row_pointer_ui() -> (LauncherUi, RowPointerLog) {
+        let ui = LauncherUi::new().unwrap();
+        let log = RowPointerLog {
+            clicked: Rc::new(RefCell::new(0)),
+            activated: Rc::new(RefCell::new(0)),
+            secondary: Rc::new(RefCell::new(0)),
+            actions_requested: Rc::new(RefCell::new(0)),
+        };
+        let clicked = Rc::clone(&log.clicked);
+        ui.on_row_clicked(move || *clicked.borrow_mut() += 1);
+        let activated = Rc::clone(&log.activated);
+        ui.on_row_activated(move || *activated.borrow_mut() += 1);
+        let secondary = Rc::clone(&log.secondary);
+        ui.on_row_secondary_activated(move || *secondary.borrow_mut() += 1);
+        let actions_requested = Rc::clone(&log.actions_requested);
+        ui.on_actions_requested(move || *actions_requested.borrow_mut() += 1);
+        ui.set_rows(ModelRc::new(VecModel::from(vec![
+            row(1, "Only", false),
+            row(2, "Second", false),
+        ])));
+        ui.show().unwrap();
+        (ui, log)
+    }
+
+    #[test]
+    fn row_single_click_open_emits_row_clicked_and_right_click_requests_actions() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (ui, log) = row_pointer_ui();
+        ui.set_single_click_open(true);
+        dispatch_pointer_click(&ui, 360.0, 105.0, slint::platform::PointerEventButton::Left);
+        assert_eq!(*log.clicked.borrow(), 1);
+        assert_eq!(*log.activated.borrow(), 0);
+
+        ui.invoke_focus_search();
+        dispatch_key(&ui, slint::platform::Key::Return);
+        assert_eq!(*log.activated.borrow(), 1);
+        assert_eq!(*log.clicked.borrow(), 1);
+
+        let (ui, log) = row_pointer_ui();
+        ui.set_single_click_open(true);
+        dispatch_pointer_click(
+            &ui,
+            360.0,
+            105.0,
+            slint::platform::PointerEventButton::Right,
+        );
+        assert_eq!(*log.actions_requested.borrow(), 1);
+        assert_eq!(*log.secondary.borrow(), 0);
+        assert_eq!(*log.clicked.borrow(), 0);
+        assert_eq!(*log.activated.borrow(), 0);
+    }
+
+    #[test]
+    fn row_double_click_when_single_click_disabled_emits_row_clicked() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (ui, log) = row_pointer_ui();
+        ui.set_single_click_open(false);
+        dispatch_pointer_click(&ui, 360.0, 105.0, slint::platform::PointerEventButton::Left);
+        assert_eq!(*log.clicked.borrow(), 0);
+        assert_eq!(*log.activated.borrow(), 0);
+        // The testing backend keeps a constant clock, so the next press is
+        // recognized as the second click of a double click.
+        dispatch_pointer_click(&ui, 360.0, 105.0, slint::platform::PointerEventButton::Left);
+        assert_eq!(*log.clicked.borrow(), 1);
+        assert_eq!(*log.activated.borrow(), 0);
+
+        ui.invoke_focus_search();
+        dispatch_key(&ui, slint::platform::Key::Return);
+        assert_eq!(*log.activated.borrow(), 1);
+    }
+
+    #[test]
+    fn dynamic_detail_page_enter_runs_primary_action_and_escape_closes() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let closed = Rc::new(RefCell::new(0));
+        let action_log = Rc::clone(&actions);
+        ui.on_page_action(move |key| action_log.borrow_mut().push(key.to_string()));
+        let close_counter = Rc::clone(&closed);
+        ui.on_page_close_requested(move || *close_counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_page_open(true);
+        ui.set_page_kind("plugin_dynamic_detail".into());
+        ui.set_page_primary_key("detail-action-0".into());
+        ui.invoke_focus_page();
+
+        dispatch_key(&ui, slint::platform::Key::Return);
+        assert_eq!(actions.borrow().as_slice(), ["detail-action-0"]);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(*closed.borrow(), 1);
+
+        // Without a primary key Enter does not trigger a page action.
+        ui.set_page_primary_key("".into());
+        ui.invoke_focus_page();
+        dispatch_key(&ui, slint::platform::Key::Return);
+        assert_eq!(actions.borrow().as_slice(), ["detail-action-0"]);
+    }
+
+    #[test]
+    fn page_blocks_map_to_slint_model_and_clear_on_close() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.set_page_open(true);
+        let page = LauncherPage {
+            kind: "plugin_dynamic_detail".into(),
+            title: "详情".into(),
+            subtitle: "插件".into(),
+            primary_key: "detail-action-0".into(),
+            status: "插件 · Esc 返回".into(),
+            actions: vec![PageActionItem {
+                key: "detail-action-0".into(),
+                label: "复制译文".into(),
+                primary: true,
+                danger: false,
+                align_right: false,
+            }],
+            blocks: vec![
+                LauncherPageBlock {
+                    kind: "heading".into(),
+                    text: "标题".into(),
+                    ..Default::default()
+                },
+                LauncherPageBlock {
+                    kind: "paragraph".into(),
+                    text: "正文".into(),
+                    ..Default::default()
+                },
+                LauncherPageBlock {
+                    kind: "key_value".into(),
+                    label: "源语言".into(),
+                    text: "中文".into(),
+                    copyable: false,
+                    ..Default::default()
+                },
+                LauncherPageBlock {
+                    kind: "list".into(),
+                    title: "语种".into(),
+                    items: vec!["英语".into(), "日语".into()],
+                    ..Default::default()
+                },
+                LauncherPageBlock {
+                    kind: "copyable".into(),
+                    label: "译文".into(),
+                    text: "Hello".into(),
+                    copyable: true,
+                    ..Default::default()
+                },
+                LauncherPageBlock {
+                    kind: "notice".into(),
+                    tone: "warning".into(),
+                    text: "提示".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        apply_page_to_ui(&ui, &page, true);
+        assert_eq!(ui.get_page_kind().as_str(), "plugin_dynamic_detail");
+        assert_eq!(ui.get_page_blocks().row_count(), 6);
+        let blocks = ui.get_page_blocks();
+        assert_eq!(blocks.row_data(0).unwrap().kind, "heading");
+        assert_eq!(blocks.row_data(0).unwrap().text, "标题");
+        assert_eq!(blocks.row_data(2).unwrap().label, "源语言");
+        assert_eq!(blocks.row_data(2).unwrap().text, "中文");
+        let list = blocks.row_data(3).unwrap();
+        assert_eq!(list.title, "语种");
+        assert_eq!(list.items.row_count(), 2);
+        assert_eq!(list.items.row_data(1).unwrap().as_str(), "日语");
+        let copyable = blocks.row_data(4).unwrap();
+        assert_eq!(copyable.kind, "copyable");
+        assert_eq!(copyable.label, "译文");
+        assert!(copyable.copyable);
+        let notice = blocks.row_data(5).unwrap();
+        assert_eq!(notice.kind, "notice");
+        assert_eq!(notice.tone, "warning");
+        assert_eq!(ui.get_page_primary_key().as_str(), "detail-action-0");
+        assert_eq!(ui.get_page_actions().row_count(), 1);
+
+        clear_page_ui(&ui);
+        assert_eq!(ui.get_page_blocks().row_count(), 0);
+        assert_eq!(ui.get_page_actions().row_count(), 0);
+        assert!(!ui.get_page_open());
+    }
+
+    #[test]
+    fn settings_plugin_route_keeps_return_stack_to_search() {
+        let mut route = RouteState::new();
+        route.open_settings(Some(3));
+        route.open_nested(SettingsNested::Plugin("com.pipit.translate".into()));
+        assert_eq!(
+            route.settings_props(),
+            Some((3, String::new(), "com.pipit.translate".into()))
+        );
+        assert_eq!(route.stack.len(), 3);
+        assert!(route.back());
+        assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 3 });
+        assert!(route.back());
+        assert!(route.is_search());
+    }
+
+    #[test]
+    fn launcher_slint_exposes_row_clicked_and_dynamic_detail_blocks() {
+        let launcher = include_str!("../ui/launcher.slint");
+        assert!(launcher.contains("callback row-clicked();"));
+        assert!(launcher.contains("callback page-block-copy(index: int);"));
+        assert!(launcher.contains("row-clicked()"));
+        assert!(launcher.contains("plugin_dynamic_detail"));
+        assert!(launcher.contains("page-blocks"));
+        assert!(launcher.contains("block.kind == \"copyable\""));
+        assert!(launcher.contains("root.page-block-copy(index)"));
+        assert!(launcher.contains("root.page-primary-key"));
     }
 }

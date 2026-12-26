@@ -189,6 +189,18 @@ impl DynamicQueryCache {
         true
     }
 
+    /// Removes the entry stored under `key`, if any, returning whether an
+    /// entry was removed. Used by explicit retries so the next query cannot be
+    /// satisfied from a stale cache hit.
+    pub fn remove(&mut self, key: &DynamicQueryCacheKey) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| &entry.key == key) else {
+            return false;
+        };
+        let removed = self.entries.remove(index);
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        true
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -217,6 +229,9 @@ impl DynamicQueryCache {
 pub enum DynamicQueryMode {
     Immediate,
     Debounced,
+    /// Explicit retry: bypass the cache and any matching snapshot, and submit
+    /// the query immediately.
+    Retry,
 }
 
 /// Pure scheduling decision for one dynamic query request.
@@ -244,6 +259,7 @@ pub fn decide_dynamic_query(
     pending_matches: bool,
 ) -> DynamicQueryDecision {
     match (mode, snapshot_matches) {
+        (DynamicQueryMode::Retry, _) => DynamicQueryDecision::SubmitNow,
         (_, false) if cache_has_result => DynamicQueryDecision::UseCache,
         (DynamicQueryMode::Immediate, false) => DynamicQueryDecision::SubmitNow,
         (DynamicQueryMode::Debounced, false) => DynamicQueryDecision::ScheduleDebounce,
