@@ -86,6 +86,11 @@ jobs:
             test -f "$PWD/dist/Pipit.app/Contents/Resources/plugin-packages/$id.pipitpkg"
             test -f "$PWD/dist/plugin-packages/$id.pipitpkg"
           done
+          if [ -e "$PWD/dist/Pipit.app/Contents/Resources/plugin-packages/com.pipit.translate.pipitpkg" ] ||
+             [ -e "$PWD/dist/plugin-packages/com.pipit.translate.pipitpkg" ]; then
+            echo "macOS package must not include com.pipit.translate (Windows-only per ADR-0050)" >&2
+            exit 1
+          fi
           temporary=$(mktemp -d "${TMPDIR:-/tmp}/pipit-bundled-verify.XXXXXX")
           cleanup() {
             rm -rf "$temporary"
@@ -95,14 +100,26 @@ jobs:
           mkdir -p "$app_home"
           list=$(HOME="$app_home" "$app_exe" plugin list)
           for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
-            printf '%s\n' "$list" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+            printf '%s\n' "$list" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
           done
+          if printf '%s\n' "$list" | grep -q "^com\.pipit\.translate"; then
+            echo "macOS first-run sync must not include com.pipit.translate" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$list" | grep -q "bundled=optional"; then
+            echo "macOS first-run sync must not report optional bundled plugins" >&2
+            exit 1
+          fi
           HOME="$app_home" "$app_exe" plugin disable com.pipit.agent-sessions
           list_again=$(HOME="$app_home" "$app_exe" plugin list)
-          printf '%s\n' "$list_again" | awk -F '\t' '$1=="com.pipit.agent-sessions" && $3=="disabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+          printf '%s\n' "$list_again" | awk -F '\t' '$1=="com.pipit.agent-sessions" && $3=="disabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
           for id in com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
-            printf '%s\n' "$list_again" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="source=bundled"{ok=1} END{exit !ok}'
+            printf '%s\n' "$list_again" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
           done
+          if printf '%s\n' "$list_again" | grep -q "^com\.pipit\.translate"; then
+            echo "macOS list after disable must not include com.pipit.translate" >&2
+            exit 1
+          fi
           bare_home="$temporary/bare-home"
           mkdir -p "$bare_home"
           bare_list=$(HOME="$bare_home" "$PWD/dist/pipit" plugin list)

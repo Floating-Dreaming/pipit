@@ -70,11 +70,11 @@ $pluginPackages = @()
 if (Test-Path -LiteralPath $pluginPackagesDir) {
     $pluginPackages = @(Get-ChildItem -LiteralPath $pluginPackagesDir -Filter "*.pipitpkg" -File -ErrorAction SilentlyContinue)
 }
-if ($pluginPackages.Count -ne 4) {
+if ($pluginPackages.Count -ne 5) {
     if ($SkipBuild) {
-        throw "SkipBuild requires 4 existing first-party plugin packages in $pluginPackagesDir (found $($pluginPackages.Count)); run without -SkipBuild or build them first"
+        throw "SkipBuild requires 5 existing first-party plugin packages in $pluginPackagesDir (found $($pluginPackages.Count)); run without -SkipBuild or build them first"
     }
-    throw "Expected 4 first-party plugin packages in $pluginPackagesDir, found $($pluginPackages.Count)"
+    throw "Expected 5 first-party plugin packages in $pluginPackagesDir, found $($pluginPackages.Count)"
 }
 
 $target = Join-Path $installDirectory "pipit.exe"

@@ -5,6 +5,7 @@ if [[ -x target/toolchain/bin/cargo ]]; then
     export PATH="$PWD/target/toolchain/bin:$PATH"
 fi
 export CARGO_TARGET_DIR="$PWD/target"
+# macOS packages keep the four Required bundled plugins only; com.pipit.translate ships on Windows only (ADR-0050).
 cargo build --locked --release \
     -p pipit \
     -p pipit-plugin-host \
@@ -18,6 +19,7 @@ version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
 label="${PIPIT_PACKAGE_LABEL:-v$version}"
 mkdir -p dist
 stage=$(mktemp -d "$PWD/target/package.XXXXXX")
+# The translate plugin is not built or packaged on macOS (Windows-only per ADR-0050).
 packages=(
     "pipit-plugin-agent-sessions|com.pipit.agent-sessions|plugins/first-party/agent-sessions|pipit-plugin-agent-sessions"
     "pipit-plugin-developer-tools|com.pipit.developer-tools|plugins/first-party/developer-tools|pipit-plugin-developer-tools"

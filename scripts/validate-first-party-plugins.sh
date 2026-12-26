@@ -14,6 +14,7 @@ case "$packages" in
     *) packages="$PWD/$packages" ;;
 esac
 
+# com.pipit.translate is Windows-only (Optional bundled per ADR-0050), so the macOS validation list stays at four packages.
 plugin_ids=(
     com.pipit.agent-sessions
     com.pipit.developer-tools
@@ -97,7 +98,7 @@ done
 
 bare_list=$("$pipit" plugin list)
 for plugin_id in "${plugin_ids[@]}"; do
-    printf '%s\n' "$bare_list" | awk -F '\t' -v id="$plugin_id" '$1==id && $3=="enabled" && $7=="source=user"{ok=1} END{exit !ok}'
+    printf '%s\n' "$bare_list" | awk -F '\t' -v id="$plugin_id" '$1==id && $3=="enabled" && $7=="bundled=none" && $8=="source=user"{ok=1} END{exit !ok}'
 done
 if printf '%s\n' "$bare_list" | grep -q "source=bundled"; then
     echo "bare validation executable must not report bundled plugins" >&2

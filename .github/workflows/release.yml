@@ -122,7 +122,8 @@ jobs:
             "com.pipit.agent-sessions.pipitpkg",
             "com.pipit.developer-tools.pipitpkg",
             "com.pipit.ide-projects.pipitpkg",
-            "com.pipit.system-tools.pipitpkg"
+            "com.pipit.system-tools.pipitpkg",
+            "com.pipit.translate.pipitpkg"
           )
           foreach ($pluginPackage in $pluginPackages) {
             $source = Join-Path $PWD "artifacts\plugin-packages\$pluginPackage"
@@ -144,6 +145,7 @@ jobs:
           $devtoolsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $ideProjectsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $systemHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $translateHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.translate.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = @(
             "$exeHash  pipit.exe",
             "$hostHash  pipit-plugin-host.exe",
@@ -151,7 +153,8 @@ jobs:
             "$agentHash  com.pipit.agent-sessions.pipitpkg",
             "$devtoolsHash  com.pipit.developer-tools.pipitpkg",
             "$ideProjectsHash  com.pipit.ide-projects.pipitpkg",
-            "$systemHash  com.pipit.system-tools.pipitpkg"
+            "$systemHash  com.pipit.system-tools.pipitpkg",
+            "$translateHash  com.pipit.translate.pipitpkg"
           )
           Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Value $sums -Encoding ascii
 
@@ -162,6 +165,7 @@ jobs:
           "DEVELOPER_TOOLS_SHA256=$devtoolsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "IDE_PROJECTS_SHA256=$ideProjectsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TRANSLATE_SHA256=$translateHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
       - name: Verify bundled first-party plugins on first run
@@ -184,12 +188,19 @@ jobs:
                   Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
               }
           }
-          $ids = @(
+          $requiredIds = @(
               "com.pipit.agent-sessions",
               "com.pipit.developer-tools",
               "com.pipit.ide-projects",
               "com.pipit.system-tools"
           )
+          $optionalIds = @(
+              "com.pipit.translate"
+          )
+          function Get-BundledPattern {
+              param([string]$Id, [string]$Policy, [string]$Status = "enabled")
+              return "(?m)^$([regex]::Escape($Id))\t[^\r\n]*\t$Status\t[^\r\n]*\tbundled=$Policy\tsource=bundled$"
+          }
           $root = Join-Path ([System.IO.Path]::GetTempPath()) "pipit-bundled-verify-$([Guid]::NewGuid().ToString('N'))"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           $oldLocal = $env:LOCALAPPDATA
@@ -203,24 +214,32 @@ jobs:
               $distExe = Join-Path $PWD "dist\pipit.exe"
               $list = Invoke-Pipit $distExe @("plugin", "list")
               if ($list.ExitCode -ne 0) { throw "dist pipit plugin list failed: $($list.StdErr)" }
-              foreach ($id in $ids) {
-                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
-                  if ($list.StdOut -notmatch $pattern) {
-                      throw "First-run bundled sync missing enabled $id`n$($list.StdOut)"
+              foreach ($id in $requiredIds) {
+                  if ($list.StdOut -notmatch (Get-BundledPattern $id "required")) {
+                      throw "First-run bundled sync missing enabled required plugin $id`n$($list.StdOut)"
+                  }
+              }
+              foreach ($id in $optionalIds) {
+                  if ($list.StdOut -notmatch (Get-BundledPattern $id "optional")) {
+                      throw "First-run bundled sync missing enabled optional plugin $id`n$($list.StdOut)"
                   }
               }
               $disable = Invoke-Pipit $distExe @("plugin", "disable", "com.pipit.agent-sessions")
               if ($disable.ExitCode -ne 0) { throw "plugin disable failed: $($disable.StdErr)" }
               $listAgain = Invoke-Pipit $distExe @("plugin", "list")
               if ($listAgain.ExitCode -ne 0) { throw "plugin list after disable failed: $($listAgain.StdErr)" }
-              if ($listAgain.StdOut -notmatch "(?m)^com\.pipit\.agent-sessions\t[^\r\n]*\tdisabled\t[^\r\n]*\tsource=bundled$") {
+              if ($listAgain.StdOut -notmatch (Get-BundledPattern "com.pipit.agent-sessions" "required" "disabled")) {
                   throw "disable state was not preserved after sync`n$($listAgain.StdOut)"
               }
-              foreach ($id in $ids) {
+              foreach ($id in $requiredIds) {
                   if ($id -eq "com.pipit.agent-sessions") { continue }
-                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
-                  if ($listAgain.StdOut -notmatch $pattern) {
+                  if ($listAgain.StdOut -notmatch (Get-BundledPattern $id "required")) {
                       throw "other bundled plugin not enabled after disable: $id`n$($listAgain.StdOut)"
+                  }
+              }
+              foreach ($id in $optionalIds) {
+                  if ($listAgain.StdOut -notmatch (Get-BundledPattern $id "optional")) {
+                      throw "optional bundled plugin not enabled after disable: $id`n$($listAgain.StdOut)"
                   }
               }
 
@@ -234,17 +253,51 @@ jobs:
               $installedDir = Join-Path $installLocal "Programs\Pipit"
               $bundledDir = Join-Path $installedDir "plugin-packages"
               $installedPackages = @(Get-ChildItem -LiteralPath $bundledDir -Filter "*.pipitpkg" -File -ErrorAction SilentlyContinue)
-              if ($installedPackages.Count -ne 4) {
-                  throw "Installed plugin-packages directory does not contain 4 packages: $bundledDir"
+              if ($installedPackages.Count -ne 5) {
+                  throw "Installed plugin-packages directory does not contain 5 packages: $bundledDir"
               }
               $installedExe = Join-Path $installedDir "pipit.exe"
               $installedList = Invoke-Pipit $installedExe @("plugin", "list")
               if ($installedList.ExitCode -ne 0) { throw "installed pipit plugin list failed: $($installedList.StdErr)" }
-              foreach ($id in $ids) {
-                  $pattern = "(?m)^$([regex]::Escape($id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=bundled$"
-                  if ($installedList.StdOut -notmatch $pattern) {
-                      throw "Installed app first-run sync missing $id`n$($installedList.StdOut)"
+              foreach ($id in $requiredIds) {
+                  if ($installedList.StdOut -notmatch (Get-BundledPattern $id "required")) {
+                      throw "Installed app first-run sync missing enabled required plugin $id`n$($installedList.StdOut)"
                   }
+              }
+              foreach ($id in $optionalIds) {
+                  if ($installedList.StdOut -notmatch (Get-BundledPattern $id "optional")) {
+                      throw "Installed app first-run sync missing enabled optional plugin $id`n$($installedList.StdOut)"
+                  }
+              }
+
+              $requiredUninstall = Invoke-Pipit $installedExe @("plugin", "uninstall", "com.pipit.system-tools")
+              if ($requiredUninstall.ExitCode -eq 0) {
+                  throw "Required bundled plugin uninstall unexpectedly succeeded: com.pipit.system-tools"
+              }
+              $uninstall = Invoke-Pipit $installedExe @("plugin", "uninstall", "com.pipit.translate")
+              if ($uninstall.ExitCode -ne 0) {
+                  throw "Optional bundled plugin uninstall failed: $($uninstall.StdErr)"
+              }
+              $listAfterUninstall = Invoke-Pipit $installedExe @("plugin", "list")
+              if ($listAfterUninstall.ExitCode -ne 0) { throw "plugin list after optional uninstall failed: $($listAfterUninstall.StdErr)" }
+              if ($listAfterUninstall.StdOut -match "(?m)^com\.pipit\.translate\t") {
+                  throw "Uninstalled optional plugin was automatically reinstalled`n$($listAfterUninstall.StdOut)"
+              }
+              foreach ($id in $requiredIds) {
+                  if ($listAfterUninstall.StdOut -notmatch (Get-BundledPattern $id "required")) {
+                      throw "required bundled plugin missing after optional uninstall: $id`n$($listAfterUninstall.StdOut)"
+                  }
+              }
+              $restorePackage = Join-Path $bundledDir "com.pipit.translate.pipitpkg"
+              if (-not (Test-Path -LiteralPath $restorePackage)) { throw "Missing bundled restore package: $restorePackage" }
+              $restore = Invoke-Pipit $installedExe @("plugin", "install", $restorePackage)
+              if ($restore.ExitCode -ne 0) {
+                  throw "Optional bundled plugin restore failed: $($restore.StdErr)"
+              }
+              $listAfterRestore = Invoke-Pipit $installedExe @("plugin", "list")
+              if ($listAfterRestore.ExitCode -ne 0) { throw "plugin list after optional restore failed: $($listAfterRestore.StdErr)" }
+              if ($listAfterRestore.StdOut -notmatch (Get-BundledPattern "com.pipit.translate" "optional")) {
+                  throw "Restored optional plugin is not enabled bundled optional`n$($listAfterRestore.StdOut)"
               }
           } finally {
               $env:LOCALAPPDATA = $oldLocal
@@ -324,6 +377,7 @@ jobs:
             "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
             "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
             "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
+            "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
             "release-windows/SHA256SUMS.txt" \
             "$macos_zip" \
             "release-macos/SHA256SUMS-macOS-arm64.txt"; do
@@ -341,6 +395,7 @@ jobs:
           devtools_hash="$(hash "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg")"
           ide_hash="$(hash "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg")"
           system_hash="$(hash "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg")"
+          translate_hash="$(hash "release-windows/plugin-packages/com.pipit.translate.pipitpkg")"
           macos_zip_hash="$(hash "$macos_zip")"
 
           (cd release-macos && sha256sum --check --strict SHA256SUMS-macOS-arm64.txt)
@@ -354,6 +409,7 @@ jobs:
           body="${body//'{{DEVELOPER_TOOLS_SHA256}}'/$devtools_hash}"
           body="${body//'{{IDE_PROJECTS_SHA256}}'/$ide_hash}"
           body="${body//'{{SYSTEM_TOOLS_SHA256}}'/$system_hash}"
+          body="${body//'{{TRANSLATE_SHA256}}'/$translate_hash}"
           body="${body//'{{MACOS_ZIP_SHA256}}'/$macos_zip_hash}"
           if [[ "$body" == *"{{"* ]]; then
             echo "Unreplaced placeholder remains in release notes" >&2
@@ -379,6 +435,7 @@ jobs:
             "com.pipit.developer-tools.pipitpkg"
             "com.pipit.ide-projects.pipitpkg"
             "com.pipit.system-tools.pipitpkg"
+            "com.pipit.translate.pipitpkg"
             "SHA256SUMS.txt"
             "Pipit-${tag}-macOS-arm64.zip"
             "SHA256SUMS-macOS-arm64.txt"
@@ -393,6 +450,7 @@ jobs:
               "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
               "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
               "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
+              "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
               "release-windows/SHA256SUMS.txt" \
               "$macos_zip" \
               "release-macos/SHA256SUMS-macOS-arm64.txt"

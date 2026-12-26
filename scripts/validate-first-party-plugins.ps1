@@ -36,6 +36,12 @@ $packages = @(
         Id = "com.pipit.system-tools"
         Source = "plugins\first-party\system-tools"
         Binary = "pipit-plugin-system-tools.exe"
+    },
+    @{
+        Crate = "pipit-plugin-translate"
+        Id = "com.pipit.translate"
+        Source = "plugins\first-party\translate"
+        Binary = "pipit-plugin-translate.exe"
     }
 )
 
@@ -223,7 +229,7 @@ try {
             throw "Bare exe plugin list failed: $($bareList.StdErr)"
         }
         foreach ($package in $packages) {
-            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=user$"
+            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tbundled=none\tsource=user$"
             if ($bareList.StdOut -notmatch $pattern) {
                 throw "Bare exe plugin list missing user plugin $($package.Id): $($bareList.StdOut)"
             }
@@ -234,7 +240,7 @@ try {
             throw "Bare exe plugin list failed: $($bareList.StdErr)"
         }
         foreach ($package in $packages) {
-            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tsource=user$"
+            $pattern = "(?m)^$([regex]::Escape($package.Id))\t[^\r\n]*\tenabled\t[^\r\n]*\tbundled=none\tsource=user$"
             if ($bareList.StdOut -notmatch $pattern) {
                 throw "Bare exe plugin list missing user plugin $($package.Id): $($bareList.StdOut)"
             }
@@ -279,6 +285,15 @@ try {
         Invoke-Smoke $pipit "com.pipit.system-tools" "power" "sleep" 5 "power:sleep" | Out-Null
         Invoke-Smoke $pipit "com.pipit.system-tools" "windows" "" 5 "QUERIED" | Out-Null
         Invoke-Smoke $pipit "com.pipit.system-tools" "processes" "svchost" 5 "QUERIED" | Out-Null
+
+        $translate = Invoke-Smoke $pipit "com.pipit.translate" "translate" "hello" 5 "translation-setup"
+        if ($translate -notmatch "QUERIED com\.pipit\.translate scope=translate count=1") {
+            throw "Translate package did not return the setup guide smoke result: $translate"
+        }
+        $translateToEnglish = Invoke-Smoke $pipit "com.pipit.translate" "to-en" "hello" 5 "translation-setup"
+        if ($translateToEnglish -notmatch "QUERIED com\.pipit\.translate scope=to-en count=1") {
+            throw "Translate package did not return the to-en setup guide smoke result: $translateToEnglish"
+        }
 
         foreach ($package in $packages) {
             Invoke-Checked $pipit @("plugin", "uninstall", $package.Id)
