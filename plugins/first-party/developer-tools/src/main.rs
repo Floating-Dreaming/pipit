@@ -25,6 +25,8 @@ impl PipitPlugin for DeveloperToolsPlugin {
                     action_kind: "copy_text".to_owned(),
                     action_value: output,
                     action_argument: String::new(),
+                    secondary_actions: Vec::new(),
+                    detail: None,
                 }
             })
             .collect()
@@ -165,6 +167,8 @@ fn guide_items(scope_id: &str) -> Vec<QueryItem> {
             action_kind: "fill_query".to_owned(),
             action_value: (*fill).to_owned(),
             action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
         })
         .collect()
 }

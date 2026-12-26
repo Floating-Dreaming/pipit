@@ -316,6 +316,8 @@ fn action_item(
         action_kind: "plugin_command".to_owned(),
         action_value: command_id.to_owned(),
         action_argument: serde_json::to_string(reference)?,
+        secondary_actions: Vec::new(),
+        detail: None,
     })
 }
 

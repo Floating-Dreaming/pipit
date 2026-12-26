@@ -257,6 +257,8 @@ fn query_item(session: &Session) -> Option<QueryItem> {
         action_kind: "plugin_command".to_owned(),
         action_value: "open".to_owned(),
         action_argument,
+        secondary_actions: Vec::new(),
+        detail: None,
     })
 }
 

@@ -9,8 +9,8 @@ use std::io::{self, BufReader, BufWriter};
 
 use pipit_protocol::rpc::{
     DynamicActionOutcome, DynamicPluginItem, HostCapabilityCall, HostCapabilityResult,
-    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, SystemActionKind, WindowControlAction,
-    WorkerRequest, WorkerResponse, read_frame, write_frame,
+    MAX_INIT_FRAME_BYTES, MAX_RPC_FRAME_BYTES, RPC_PROTOCOL_VERSION_V3, RPC_PROTOCOL_VERSION_V4,
+    SystemActionKind, WindowControlAction, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use wasmi::{
     Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -19,6 +19,7 @@ use wasmi::{
 const MAX_GUEST_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const CALL_FUEL_BUDGET: u64 = 50_000_000;
 const MAX_HOST_CALLS_PER_INVOCATION: u32 = 32;
+const GUEST_ABI_VERSION_V4: i32 = 4;
 
 struct WorkerState {
     limits: StoreLimits,
@@ -106,13 +107,13 @@ fn run() -> Result<(), String> {
                 let call_id = caller.data().next_call_id;
                 caller.data_mut().next_call_id += 1;
 
+                let Ok(frame) = (WorkerResponse::HostCall { call_id, call })
+                    .encode_for(RPC_PROTOCOL_VERSION_V4)
+                else {
+                    return 0;
+                };
                 let mut out = io::stdout().lock();
-                if write_frame(
-                    &mut out,
-                    &WorkerResponse::HostCall { call_id, call }.encode(),
-                )
-                .is_err()
-                {
+                if write_frame(&mut out, &frame).is_err() {
                     return 0;
                 }
                 drop(out);
@@ -135,15 +136,15 @@ fn run() -> Result<(), String> {
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| {
-            let _ = write_frame(
-                &mut writer,
-                &WorkerResponse::Error {
-                    generation: 0,
-                    code: "instantiate".to_owned(),
-                    message: e.to_string(),
-                }
-                .encode(),
-            );
+            if let Ok(frame) = (WorkerResponse::Error {
+                generation: 0,
+                code: "instantiate".to_owned(),
+                message: e.to_string(),
+            })
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            {
+                let _ = write_frame(&mut writer, &frame);
+            }
             format!("instantiate: {e}")
         })?;
 
@@ -159,9 +160,20 @@ fn run() -> Result<(), String> {
     let execute_fn = instance
         .get_typed_func::<(i32, i32), i64>(&store, "pipit_execute")
         .ok();
+    let probed_abi_version = instance
+        .get_typed_func::<(), i32>(&store, "pipit_abi_version")
+        .ok()
+        .and_then(|abi_fn| {
+            let _ = store.set_fuel(CALL_FUEL_BUDGET);
+            abi_fn.call(&mut store, ()).ok()
+        });
+    let guest_protocol_version = guest_query_protocol_version(probed_abi_version);
+    let _ = store.set_fuel(CALL_FUEL_BUDGET);
 
-    write_frame(&mut writer, &WorkerResponse::Ready.encode())
-        .map_err(|e| format!("write ready: {e}"))?;
+    let ready = WorkerResponse::Ready
+        .encode_for(RPC_PROTOCOL_VERSION_V4)
+        .map_err(|e| format!("encode ready: {e}"))?;
+    write_frame(&mut writer, &ready).map_err(|e| format!("write ready: {e}"))?;
     drop(reader);
     drop(writer);
 
@@ -205,9 +217,13 @@ fn run() -> Result<(), String> {
                 let payload = encode_query_payload(&scope_id, &query, limit);
                 let resp = match write_guest_bytes(&mut store, &memory, alloc, &payload) {
                     Ok(ptr) => match qfn.call(&mut store, (ptr, payload.len() as i32)) {
-                        Ok(packed) => {
-                            decode_packed_query_result(&memory, &store, packed, generation)
-                        }
+                        Ok(packed) => decode_packed_query_result(
+                            &memory,
+                            &store,
+                            packed,
+                            generation,
+                            guest_protocol_version,
+                        ),
                         Err(err) => WorkerResponse::Error {
                             generation,
                             code: "trap".to_owned(),
@@ -272,9 +288,23 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn guest_query_protocol_version(probed_abi_version: Option<i32>) -> u16 {
+    if probed_abi_version == Some(GUEST_ABI_VERSION_V4) {
+        RPC_PROTOCOL_VERSION_V4
+    } else {
+        RPC_PROTOCOL_VERSION_V3
+    }
+}
+
+fn encode_response_frame(resp: &WorkerResponse) -> Result<Vec<u8>, String> {
+    resp.encode_for(RPC_PROTOCOL_VERSION_V4)
+        .map_err(|e| format!("encode response: {e}"))
+}
+
 fn send_response(resp: WorkerResponse) -> Result<(), String> {
+    let frame = encode_response_frame(&resp)?;
     let mut out = io::stdout().lock();
-    write_frame(&mut out, &resp.encode()).map_err(|e| format!("write response: {e}"))
+    write_frame(&mut out, &frame).map_err(|e| format!("write response: {e}"))
 }
 
 fn read_guest_bytes(
@@ -620,6 +650,7 @@ fn decode_packed_query_result(
     store: &Store<WorkerState>,
     packed: i64,
     generation: u64,
+    guest_protocol_version: u16,
 ) -> WorkerResponse {
     if packed == 0 {
         return WorkerResponse::QueryResult {
@@ -638,44 +669,66 @@ fn decode_packed_query_result(
             };
         }
     };
-    let mut r = WireReader::new(&raw);
-    let count = match r.u16() {
-        Ok(c) => usize::from(c).min(128),
-        Err(msg) => {
-            return WorkerResponse::Error {
-                generation,
-                code: "decode".to_owned(),
-                message: msg,
-            };
-        }
+    decode_query_result_payload(&raw, generation, guest_protocol_version)
+}
+
+fn decode_query_result_payload(
+    raw: &[u8],
+    generation: u64,
+    guest_protocol_version: u16,
+) -> WorkerResponse {
+    let result = if guest_protocol_version == RPC_PROTOCOL_VERSION_V4 {
+        decode_v4_guest_query_items(raw, generation)
+    } else {
+        decode_v3_guest_query_items(raw)
     };
+    match result {
+        Ok(items) => WorkerResponse::QueryResult { generation, items },
+        Err(message) => WorkerResponse::Error {
+            generation,
+            code: "decode".to_owned(),
+            message,
+        },
+    }
+}
+
+fn decode_v4_guest_query_items(
+    raw: &[u8],
+    generation: u64,
+) -> Result<Vec<DynamicPluginItem>, String> {
+    // The ABI v4 guest payload is the item section of an RPC v4 QueryResult:
+    // `u16 count` followed by the v4 item bytes. Wrapping it in an RPC v4
+    // envelope lets the protocol decoder enforce every field bound, count
+    // limit, tag, semantic rule, and the trailing-byte check.
+    let mut frame = Vec::with_capacity(raw.len() + 11);
+    frame.extend_from_slice(&RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+    frame.push(2);
+    frame.extend_from_slice(&generation.to_le_bytes());
+    frame.extend_from_slice(raw);
+    match WorkerResponse::decode(&frame)? {
+        WorkerResponse::QueryResult { items, .. } => Ok(items),
+        _ => Err("guest QueryResult payload did not decode as QueryResult".to_owned()),
+    }
+}
+
+fn decode_v3_guest_query_items(raw: &[u8]) -> Result<Vec<DynamicPluginItem>, String> {
+    let mut r = WireReader::new(raw);
+    let count = usize::from(r.u16()?).min(128);
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
-        let item = (|| -> Result<DynamicPluginItem, String> {
-            Ok(DynamicPluginItem {
-                id: r.str(128)?,
-                title: r.str(256)?,
-                subtitle: r.str(512)?,
-                icon_kind: r.str(64)?,
-                action_kind: r.str(32)?,
-                action_value: r.str(64 * 1024)?,
-                action_argument: r.str(8192)?,
-                secondary_actions: Vec::new(),
-                detail: None,
-            })
-        })();
-        match item {
-            Ok(it) => items.push(it),
-            Err(msg) => {
-                return WorkerResponse::Error {
-                    generation,
-                    code: "decode".to_owned(),
-                    message: msg,
-                };
-            }
-        }
+        items.push(DynamicPluginItem {
+            id: r.str(128)?,
+            title: r.str(256)?,
+            subtitle: r.str(512)?,
+            icon_kind: r.str(64)?,
+            action_kind: r.str(32)?,
+            action_value: r.str(64 * 1024)?,
+            action_argument: r.str(8192)?,
+            secondary_actions: Vec::new(),
+            detail: None,
+        });
     }
-    WorkerResponse::QueryResult { generation, items }
+    Ok(items)
 }
 
 fn decode_packed_execute_result(
@@ -727,6 +780,106 @@ fn decode_packed_execute_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pipit_protocol::detail::{
+        DetailBlock, DynamicActionSpec, DynamicDetail, DynamicDetailAction, NoticeTone,
+    };
+
+    /// Shared fixed ABI v4 / RPC v4 `QueryResult` item-section fixture. The
+    /// same byte sequence is asserted in the SDK unit tests.
+    const V4_GUEST_FIXTURE: &[u8] = &[
+        0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x69, 0x31, 0x01, 0x00, 0x00, 0x00, 0x54, 0x01, 0x00,
+        0x00, 0x00, 0x53, 0x04, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x64, 0x65, 0x09, 0x00, 0x00, 0x00,
+        0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74, 0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x06, 0x00, 0x00, 0x00, 0x6e,
+        0x6f, 0x74, 0x69, 0x66, 0x79, 0x01, 0x00, 0x00, 0x00, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x01, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x00, 0x48, 0x02, 0x01, 0x00, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x00, 0x00, 0x6b, 0x01,
+        0x00, 0x00, 0x00, 0x76, 0x01, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x02, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x61, 0x01, 0x00, 0x00, 0x00, 0x62, 0x05, 0x01, 0x00, 0x00, 0x00, 0x43,
+        0x01, 0x00, 0x00, 0x00, 0x54, 0x06, 0x02, 0x01, 0x00, 0x00, 0x00, 0x57, 0x01, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x47, 0x6f, 0x09, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74,
+        0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+
+    fn fixture_item() -> DynamicPluginItem {
+        DynamicPluginItem {
+            id: "i1".into(),
+            title: "T".into(),
+            subtitle: "S".into(),
+            icon_kind: "code".into(),
+            action_kind: "copy_text".into(),
+            action_value: "v".into(),
+            action_argument: String::new(),
+            secondary_actions: vec![DynamicActionSpec {
+                label: "A".into(),
+                action_kind: "notify".into(),
+                action_value: "n".into(),
+                action_argument: String::new(),
+            }],
+            detail: Some(DynamicDetail {
+                title: "D".into(),
+                subtitle: String::new(),
+                blocks: vec![
+                    DetailBlock::Heading { text: "H".into() },
+                    DetailBlock::Paragraph { text: "P".into() },
+                    DetailBlock::KeyValue {
+                        key: "k".into(),
+                        value: "v".into(),
+                        copyable: true,
+                    },
+                    DetailBlock::List {
+                        title: Some("L".into()),
+                        items: vec!["a".into(), "b".into()],
+                    },
+                    DetailBlock::Copyable {
+                        label: "C".into(),
+                        text: "T".into(),
+                    },
+                    DetailBlock::Notice {
+                        tone: NoticeTone::Warning,
+                        text: "W".into(),
+                    },
+                ],
+                actions: vec![DynamicDetailAction {
+                    spec: DynamicActionSpec {
+                        label: "Go".into(),
+                        action_kind: "copy_text".into(),
+                        action_value: "x".into(),
+                        action_argument: String::new(),
+                    },
+                    primary: true,
+                }],
+            }),
+        }
+    }
+
+    fn raw_v4_with(build: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        for value in ["i1", "T", "S", "code", "copy_text", "v", ""] {
+            push_str(&mut raw, value);
+        }
+        build(&mut raw);
+        raw
+    }
+
+    fn assert_decode_error(raw: &[u8], needle: &str) {
+        match decode_query_result_payload(raw, 7, RPC_PROTOCOL_VERSION_V4) {
+            WorkerResponse::Error {
+                generation,
+                code,
+                message,
+            } => {
+                assert_eq!(generation, 7);
+                assert_eq!(code, "decode");
+                assert!(
+                    message.contains(needle),
+                    "expected {needle:?} in error message {message:?}"
+                );
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn guest_path_service_call_and_result_round_trip() {
@@ -748,5 +901,154 @@ mod tests {
         let mut expected = vec![10];
         push_str(&mut expected, "/canonical/opencode.db");
         assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn guest_abi_probe_only_maps_version_4_to_the_v4_layout() {
+        assert_eq!(
+            guest_query_protocol_version(Some(4)),
+            RPC_PROTOCOL_VERSION_V4
+        );
+        for probed in [None, Some(0), Some(3), Some(5), Some(-1)] {
+            assert_eq!(
+                guest_query_protocol_version(probed),
+                RPC_PROTOCOL_VERSION_V3,
+                "{probed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_are_encoded_as_rpc_v4() {
+        assert_eq!(
+            encode_response_frame(&WorkerResponse::Ready).expect("ready"),
+            vec![4, 0, 1]
+        );
+        let frame = encode_response_frame(&WorkerResponse::QueryResult {
+            generation: 7,
+            items: vec![fixture_item()],
+        })
+        .expect("query result");
+        assert_eq!(&frame[..2], &RPC_PROTOCOL_VERSION_V4.to_le_bytes());
+        assert_eq!(frame[2], 2);
+        assert_eq!(&frame[11..], V4_GUEST_FIXTURE);
+    }
+
+    #[test]
+    fn v4_guest_payload_matches_the_shared_fixture_and_round_trips() {
+        let expected = WorkerResponse::QueryResult {
+            generation: 7,
+            items: vec![fixture_item()],
+        };
+        let protocol_frame = expected
+            .encode_for(RPC_PROTOCOL_VERSION_V4)
+            .expect("protocol v4 encode");
+        assert_eq!(&protocol_frame[11..], V4_GUEST_FIXTURE);
+
+        let decoded = decode_query_result_payload(V4_GUEST_FIXTURE, 7, RPC_PROTOCOL_VERSION_V4);
+        assert_eq!(decoded, expected);
+
+        let reencoded = encode_response_frame(&decoded).expect("re-encode v4");
+        assert_eq!(reencoded, protocol_frame);
+        assert_eq!(
+            WorkerResponse::decode(&reencoded).expect("protocol v4 decode"),
+            expected
+        );
+    }
+
+    #[test]
+    fn v4_guest_payload_rejects_invalid_and_oversized_shapes() {
+        assert_decode_error(&[0x01, 0x01], "exceeds 256");
+
+        let mut trailing = V4_GUEST_FIXTURE.to_vec();
+        trailing.push(0);
+        assert_decode_error(&trailing, "trailing bytes");
+
+        assert_decode_error(&V4_GUEST_FIXTURE[..V4_GUEST_FIXTURE.len() - 1], "truncated");
+
+        let unknown_block_tag = raw_v4_with(|raw| {
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.push(1);
+            push_str(raw, "D");
+            push_str(raw, "");
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.push(99);
+        });
+        assert_decode_error(&unknown_block_tag, "unknown detail block tag");
+
+        let unknown_tone = raw_v4_with(|raw| {
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.push(1);
+            push_str(raw, "D");
+            push_str(raw, "");
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.push(6);
+            raw.push(9);
+        });
+        assert_decode_error(&unknown_tone, "unknown detail notice tone tag");
+
+        let unknown_action_kind = raw_v4_with(|raw| {
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            for value in ["A", "fill_query", "", ""] {
+                push_str(raw, value);
+            }
+            raw.push(0);
+        });
+        assert_decode_error(&unknown_action_kind, "unsupported dynamic action kind");
+
+        let too_many_secondary = raw_v4_with(|raw| {
+            raw.extend_from_slice(&7u16.to_le_bytes());
+        });
+        assert_decode_error(&too_many_secondary, "secondary_actions");
+
+        let empty_paragraph = raw_v4_with(|raw| {
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.push(1);
+            push_str(raw, "D");
+            push_str(raw, "");
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.push(2);
+            push_str(raw, "");
+            raw.extend_from_slice(&0u16.to_le_bytes());
+        });
+        assert_decode_error(&empty_paragraph, "paragraph.text must not be empty");
+    }
+
+    #[test]
+    fn v3_guest_payload_keeps_legacy_layout_and_compatibility() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        for value in ["legacy", "Old", "Sub", "code", "copy_text", "v", ""] {
+            push_str(&mut raw, value);
+        }
+        match decode_query_result_payload(&raw, 9, RPC_PROTOCOL_VERSION_V3) {
+            WorkerResponse::QueryResult { generation, items } => {
+                assert_eq!(generation, 9);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "legacy");
+                assert!(items[0].secondary_actions.is_empty());
+                assert!(items[0].detail.is_none());
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // Legacy v3 decoding ignored trailing bytes and capped the count at 128.
+        raw.push(0xFF);
+        assert!(matches!(
+            decode_query_result_payload(&raw, 9, RPC_PROTOCOL_VERSION_V3),
+            WorkerResponse::QueryResult { .. }
+        ));
+
+        let mut many = Vec::new();
+        many.extend_from_slice(&129u16.to_le_bytes());
+        for _ in 0..129 {
+            for _ in 0..7 {
+                push_str(&mut many, "");
+            }
+        }
+        match decode_query_result_payload(&many, 10, RPC_PROTOCOL_VERSION_V3) {
+            WorkerResponse::QueryResult { items, .. } => assert_eq!(items.len(), 128),
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
     }
 }

@@ -5,6 +5,9 @@
 //! pack with `pipit plugin pack <dir>`.
 
 pub mod context;
+pub mod detail;
+
+pub use detail::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryRequest {
@@ -22,6 +25,8 @@ pub struct QueryItem {
     pub action_kind: String,
     pub action_value: String,
     pub action_argument: String,
+    pub secondary_actions: Vec<DynamicActionSpec>,
+    pub detail: Option<DynamicDetail>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +55,10 @@ pub trait PipitPlugin {
 }
 
 pub mod wire {
-    use super::{ActionRequest, ActionResponse, QueryItem, QueryRequest};
+    use super::{
+        ActionRequest, ActionResponse, DetailBlock, DynamicActionSpec, DynamicDetail, NoticeTone,
+        QueryItem, QueryRequest,
+    };
 
     pub fn push_str(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -67,6 +75,93 @@ pub mod wire {
             Some(v) => {
                 buf.push(1);
                 push_str(buf, v);
+            }
+            None => buf.push(0),
+        }
+    }
+
+    fn push_action_spec(buf: &mut Vec<u8>, spec: &DynamicActionSpec) {
+        push_str(buf, &spec.label);
+        push_str(buf, &spec.action_kind);
+        push_str(buf, &spec.action_value);
+        push_str(buf, &spec.action_argument);
+    }
+
+    fn notice_tone_tag(tone: NoticeTone) -> u8 {
+        match tone {
+            NoticeTone::Info => 1,
+            NoticeTone::Warning => 2,
+            NoticeTone::Error => 3,
+        }
+    }
+
+    fn push_detail(buf: &mut Vec<u8>, detail: &DynamicDetail) {
+        push_str(buf, &detail.title);
+        push_str(buf, &detail.subtitle);
+        buf.extend_from_slice(&(detail.blocks.len() as u16).to_le_bytes());
+        for block in &detail.blocks {
+            match block {
+                DetailBlock::Heading { text } => {
+                    buf.push(1);
+                    push_str(buf, text);
+                }
+                DetailBlock::Paragraph { text } => {
+                    buf.push(2);
+                    push_str(buf, text);
+                }
+                DetailBlock::KeyValue {
+                    key,
+                    value,
+                    copyable,
+                } => {
+                    buf.push(3);
+                    push_str(buf, key);
+                    push_str(buf, value);
+                    buf.push(u8::from(*copyable));
+                }
+                DetailBlock::List { title, items } => {
+                    buf.push(4);
+                    push_opt_str(buf, title);
+                    buf.extend_from_slice(&(items.len() as u16).to_le_bytes());
+                    for item in items {
+                        push_str(buf, item);
+                    }
+                }
+                DetailBlock::Copyable { label, text } => {
+                    buf.push(5);
+                    push_str(buf, label);
+                    push_str(buf, text);
+                }
+                DetailBlock::Notice { tone, text } => {
+                    buf.push(6);
+                    buf.push(notice_tone_tag(*tone));
+                    push_str(buf, text);
+                }
+            }
+        }
+        buf.extend_from_slice(&(detail.actions.len() as u16).to_le_bytes());
+        for action in &detail.actions {
+            push_action_spec(buf, &action.spec);
+            buf.push(u8::from(action.primary));
+        }
+    }
+
+    pub(crate) fn push_query_item_v4(buf: &mut Vec<u8>, item: &QueryItem) {
+        push_str(buf, &item.id);
+        push_str(buf, &item.title);
+        push_str(buf, &item.subtitle);
+        push_str(buf, &item.icon_kind);
+        push_str(buf, &item.action_kind);
+        push_str(buf, &item.action_value);
+        push_str(buf, &item.action_argument);
+        buf.extend_from_slice(&(item.secondary_actions.len() as u16).to_le_bytes());
+        for action in &item.secondary_actions {
+            push_action_spec(buf, action);
+        }
+        match &item.detail {
+            Some(detail) => {
+                buf.push(1);
+                push_detail(buf, detail);
             }
             None => buf.push(0),
         }
@@ -141,18 +236,17 @@ pub mod wire {
         })
     }
 
+    /// Encodes a query result in the ABI v4 guest layout: `u16 count` followed
+    /// by each item's seven base strings, `u16 secondary_actions` count with
+    /// four strings per action, a `u8` detail presence tag, and the detail
+    /// body. Each item's layout matches an RPC v4 `QueryResult` item byte for
+    /// byte; the host validates all fields and bounds.
     pub fn encode_query_items(items: &[QueryItem]) -> Vec<u8> {
         let mut b = Vec::new();
         let count = items.len().min(u16::MAX as usize);
         b.extend_from_slice(&(count as u16).to_le_bytes());
         for item in &items[..count] {
-            push_str(&mut b, &item.id);
-            push_str(&mut b, &item.title);
-            push_str(&mut b, &item.subtitle);
-            push_str(&mut b, &item.icon_kind);
-            push_str(&mut b, &item.action_kind);
-            push_str(&mut b, &item.action_value);
-            push_str(&mut b, &item.action_argument);
+            push_query_item_v4(&mut b, item);
         }
         b
     }
@@ -628,6 +722,11 @@ pub fn __leak_bytes(mut bytes: Vec<u8>) -> i64 {
 macro_rules! export_plugin {
     ($plugin_ty:ty) => {
         #[unsafe(no_mangle)]
+        pub extern "C" fn pipit_abi_version() -> i32 {
+            4
+        }
+
+        #[unsafe(no_mangle)]
         pub extern "C" fn pipit_alloc(len: i32) -> i32 {
             if len <= 0 {
                 return 0;
@@ -673,7 +772,83 @@ macro_rules! export_plugin {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Shared fixed fixture: the raw ABI v4 / RPC v4 `QueryResult` item section
+    /// (starting at the `u16` item count) for [`sample_v4_item`]. The same
+    /// byte sequence is asserted in the protocol/plugin-host tests.
+    pub(crate) const V4_SAMPLE_PAYLOAD: &[u8] = &[
+        0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x69, 0x31, 0x01, 0x00, 0x00, 0x00, 0x54, 0x01, 0x00,
+        0x00, 0x00, 0x53, 0x04, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x64, 0x65, 0x09, 0x00, 0x00, 0x00,
+        0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74, 0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x06, 0x00, 0x00, 0x00, 0x6e,
+        0x6f, 0x74, 0x69, 0x66, 0x79, 0x01, 0x00, 0x00, 0x00, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x01, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x00, 0x48, 0x02, 0x01, 0x00, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x00, 0x00, 0x6b, 0x01,
+        0x00, 0x00, 0x00, 0x76, 0x01, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x02, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x61, 0x01, 0x00, 0x00, 0x00, 0x62, 0x05, 0x01, 0x00, 0x00, 0x00, 0x43,
+        0x01, 0x00, 0x00, 0x00, 0x54, 0x06, 0x02, 0x01, 0x00, 0x00, 0x00, 0x57, 0x01, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x47, 0x6f, 0x09, 0x00, 0x00, 0x00, 0x63, 0x6f, 0x70, 0x79, 0x5f, 0x74,
+        0x65, 0x78, 0x74, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+
+    pub(crate) fn sample_v4_item() -> QueryItem {
+        QueryItem {
+            id: "i1".into(),
+            title: "T".into(),
+            subtitle: "S".into(),
+            icon_kind: "code".into(),
+            action_kind: "copy_text".into(),
+            action_value: "v".into(),
+            action_argument: String::new(),
+            secondary_actions: vec![DynamicActionSpec {
+                label: "A".into(),
+                action_kind: "notify".into(),
+                action_value: "n".into(),
+                action_argument: String::new(),
+            }],
+            detail: Some(DynamicDetail {
+                title: "D".into(),
+                subtitle: String::new(),
+                blocks: vec![
+                    DetailBlock::Heading { text: "H".into() },
+                    DetailBlock::Paragraph { text: "P".into() },
+                    DetailBlock::KeyValue {
+                        key: "k".into(),
+                        value: "v".into(),
+                        copyable: true,
+                    },
+                    DetailBlock::List {
+                        title: Some("L".into()),
+                        items: vec!["a".into(), "b".into()],
+                    },
+                    DetailBlock::Copyable {
+                        label: "C".into(),
+                        text: "T".into(),
+                    },
+                    DetailBlock::Notice {
+                        tone: NoticeTone::Warning,
+                        text: "W".into(),
+                    },
+                ],
+                actions: vec![DynamicDetailAction {
+                    spec: DynamicActionSpec {
+                        label: "Go".into(),
+                        action_kind: "copy_text".into(),
+                        action_value: "x".into(),
+                        action_argument: String::new(),
+                    },
+                    primary: true,
+                }],
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{V4_SAMPLE_PAYLOAD, sample_v4_item};
     use super::*;
 
     #[test]
@@ -695,6 +870,8 @@ mod tests {
             action_kind: "copy_text".into(),
             action_value: "val".into(),
             action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
         }]);
         assert!(encoded_items.len() > 2);
 
@@ -707,9 +884,56 @@ mod tests {
     }
 
     #[test]
+    fn v4_wire_encoding_matches_shared_fixture_byte_for_byte() {
+        let encoded = wire::encode_query_items(&[sample_v4_item()]);
+        assert_eq!(encoded, V4_SAMPLE_PAYLOAD);
+    }
+
+    #[test]
+    fn v4_wire_encoding_encodes_empty_dynamic_fields() {
+        let item = QueryItem {
+            id: "x".into(),
+            title: "y".into(),
+            subtitle: String::new(),
+            icon_kind: "code".into(),
+            action_kind: "copy_text".into(),
+            action_value: "z".into(),
+            action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
+        };
+        let mut expected = Vec::new();
+        wire::push_str(&mut expected, "x");
+        wire::push_str(&mut expected, "y");
+        wire::push_str(&mut expected, "");
+        wire::push_str(&mut expected, "code");
+        wire::push_str(&mut expected, "copy_text");
+        wire::push_str(&mut expected, "z");
+        wire::push_str(&mut expected, "");
+        let mut payload = 1u16.to_le_bytes().to_vec();
+        payload.extend_from_slice(&expected);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(0);
+        assert_eq!(wire::encode_query_items(&[item]), payload);
+    }
+
+    #[test]
     fn path_service_input_guards_do_not_need_a_host() {
         assert_eq!(host::HOST_PATH_SERVICE_SETTING, "pipit.host.path_service");
         assert!(host::resolve_read_path("").is_err());
         assert!(host::resolve_read_path(&"a".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn export_plugin_macro_exports_abi_version_4() {
+        mod export_probe {
+            #[derive(Default)]
+            pub struct AbiProbe;
+
+            impl crate::PipitPlugin for AbiProbe {}
+
+            crate::export_plugin!(AbiProbe);
+        }
+        assert_eq!(export_probe::pipit_abi_version(), 4);
     }
 }

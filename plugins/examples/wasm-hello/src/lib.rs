@@ -28,6 +28,8 @@ impl PipitPlugin for WasmHello {
             action_kind: "copy_text".into(),
             action_value: text,
             action_argument: String::new(),
+            secondary_actions: Vec::new(),
+            detail: None,
         }]
     }
 

@@ -1,4 +1,4 @@
-package pipit:plugin@0.1.0;
+package pipit:plugin@0.2.0;
 
 /// Canonical host capability interface mediated by `pipit-capability-broker`.
 /// Every call is checked against the plugin manifest's `[permissions]` section,
@@ -20,6 +20,23 @@ interface host {
     /// Allowlisted HTTP/HTTPS request with SSRF blocking (requires `network = ...`).
     http-request: func(method: string, url: string, body: list<u8>) -> result<http-response, string>;
 
+    /// `POST` with `Content-Type: application/x-www-form-urlencoded` (requires
+    /// `network = ...`). Keeps the existing domain allowlist, SSRF blocking,
+    /// 64 KiB request / 256 KiB response limits, 5 second timeout, and
+    /// no-redirect transport rules; callers must not log request bodies or secrets.
+    http-post-form: func(url: string, body: string) -> result<http-response, string>;
+
+    /// HTTP/HTTPS request with an explicit controlled `Content-Type` header
+    /// (requires `network = ...`). Only whitelisted media types are accepted;
+    /// CR/LF, overlong values, and non-allowlisted values are rejected. Keeps
+    /// the existing allowlist, SSRF, size, timeout, and no-redirect rules.
+    http-request-with-content-type: func(
+        method: string,
+        url: string,
+        body: list<u8>,
+        content-type: string,
+    ) -> result<http-response, string>;
+
     /// Rate-limited desktop notification (requires `notify = true`).
     notify: func(title: string, body: string) -> result<_, string>;
 
@@ -34,6 +51,61 @@ interface types {
         limit: u16,
     }
 
+    /// Dynamic action specification shared by `secondary-actions` and detail
+    /// toolbar actions. `action-kind` must be one of `copy_text`, `open_url`,
+    /// `notify`, `enter_scope`, `retry_query`, `open_plugin_settings`, or
+    /// `plugin_command`; `label` is single-line and non-empty (<=64 chars /
+    /// 256 bytes); `action-value` (<=64 KiB) and `action-argument` (<=8192
+    /// bytes) allow `\n`/`\t` and reject other controls and NUL.
+    record dynamic-action-spec {
+        label: string,
+        action-kind: string,
+        action-value: string,
+        action-argument: string,
+    }
+
+    /// Tone of a `notice` detail block (`info`, `warning`, or `error`).
+    enum notice-tone {
+        info,
+        warning,
+        error,
+    }
+
+    /// Plain-text detail blocks only; HTML, Markdown links, images, and
+    /// arbitrary view trees are forbidden. Text fields allow `\n`/`\t` and
+    /// reject other control characters and NUL.
+    variant detail-block {
+        /// Non-empty heading text, <=256 bytes.
+        heading(string),
+        /// Non-empty paragraph text, <=4096 bytes.
+        paragraph(string),
+        /// Non-empty single-line key (<=128 bytes) and non-empty value (<=4096 bytes).
+        key-value(key: string, value: string, copyable: bool),
+        /// Optional non-empty title (<=128 bytes), at most 16 non-empty items
+        /// (<=512 bytes each, <=4096 bytes total).
+        list(title: option<string>, items: list<string>),
+        /// Non-empty single-line label (<=64 chars) and non-empty text (<=4096 bytes).
+        copyable(label: string, text: string),
+        /// Non-empty text, <=1024 bytes.
+        notice(tone: notice-tone, text: string),
+    }
+
+    record dynamic-detail-action {
+        spec: dynamic-action-spec,
+        primary: bool,
+    }
+
+    /// Inline dynamic detail. `title` <=256 bytes, `subtitle` <=512 bytes,
+    /// at most 24 blocks, at most 6 actions with at most one `primary = true`,
+    /// and `encoded_bytes()` (sum of all text field UTF-8 lengths, no wire
+    /// overhead) <=16 KiB.
+    record dynamic-detail {
+        title: string,
+        subtitle: string,
+        blocks: list<detail-block>,
+        actions: list<dynamic-detail-action>,
+    }
+
     record query-item {
         id: string,
         title: string,
@@ -41,6 +113,12 @@ interface types {
         icon-kind: string,
         action-kind: string,
         action-value: string,
+        action-argument: string,
+        /// Up to 6 dynamic secondary actions (action panel entries).
+        secondary-actions: list<dynamic-action-spec>,
+        /// Optional inline detail; at most 16 items per query may carry a
+        /// detail and their `encoded_bytes()` must total <=64 KiB.
+        detail: option<dynamic-detail>,
     }
 
     record action-request {
@@ -63,4 +141,10 @@ world pipit-plugin {
 
     export query: func(req: query-request) -> list<query-item>;
     export execute: func(req: action-request) -> action-response;
+
+    /// Optional guest export `pipit_abi_version() -> i32` (WIT `abi-version`).
+    /// Returning `4` advertises the v4 query-item layout with
+    /// `secondary-actions` and `detail`; guests without this export are decoded
+    /// with the legacy v3 layout.
+    export abi-version: func() -> s32;
 }
