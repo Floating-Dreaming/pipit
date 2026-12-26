@@ -28,6 +28,8 @@ OPTIONS:
     --actions               Open the action panel for the first result
     --action-index <N>      Select an action before the verification screenshot
     --benchmark-dir <DIR>   Run the deterministic UI benchmark and write CSV files
+    --real-catalog-benchmark
+                            Benchmark the real catalog (~20000 apps/files) via the UI hot path
     --samples <N>           Query updates in the benchmark (default: 100)
     --idle-ms <N>           Visible idle observation window in benchmark (default: 1000)
     -h, --help              Show this help
@@ -44,6 +46,7 @@ pub struct Cli {
     pub open_actions: bool,
     pub initial_action: Option<usize>,
     pub benchmark_dir: Option<PathBuf>,
+    pub real_catalog_benchmark: bool,
     pub samples: u32,
     pub idle_ms: u64,
 }
@@ -59,6 +62,7 @@ impl Default for Cli {
             open_actions: false,
             initial_action: None,
             benchmark_dir: None,
+            real_catalog_benchmark: false,
             samples: 100,
             idle_ms: 1_000,
         }
@@ -149,6 +153,7 @@ where
                     "--benchmark-dir",
                 )?));
             }
+            "--real-catalog-benchmark" => cli.real_catalog_benchmark = true,
             "--samples" => {
                 cli.samples = take_value(&mut arguments, "--samples")?
                     .parse()
@@ -308,6 +313,12 @@ fn validate(cli: &Cli) -> Result<(), String> {
     if cli.idle_ms > 3_600_000 {
         return Err("`--idle-ms` must be no greater than 3600000".to_owned());
     }
+    if cli.real_catalog_benchmark && cli.benchmark_dir.is_none() {
+        return Err("`--real-catalog-benchmark` requires `--benchmark-dir`".to_owned());
+    }
+    if cli.real_catalog_benchmark && cli.items > 0 {
+        return Err("`--real-catalog-benchmark` cannot be combined with `--items`".to_owned());
+    }
     if cli.auto_close_ms == Some(0) {
         return Err("`--auto-close-ms` must be positive".to_owned());
     }
@@ -361,6 +372,27 @@ mod tests {
         );
         assert_eq!(cli.samples, 25);
         assert_eq!(cli.idle_ms, 0);
+    }
+
+    #[test]
+    fn parses_real_catalog_benchmark() {
+        let ParseOutcome::Run(cli) = parse(["--real-catalog-benchmark", "--benchmark-dir", "out"])
+            .expect("real catalog benchmark flag should parse")
+        else {
+            panic!("expected a runnable command");
+        };
+        assert!(cli.real_catalog_benchmark);
+        assert!(parse(["--real-catalog-benchmark"]).is_err());
+        assert!(
+            parse([
+                "--real-catalog-benchmark",
+                "--benchmark-dir",
+                "out",
+                "--items",
+                "5"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

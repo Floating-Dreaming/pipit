@@ -55,6 +55,7 @@ struct BenchmarkProgress {
     target_samples: u32,
     completed_samples: u32,
     pending_injection_at: Option<Instant>,
+    queries: Vec<&'static str>,
 }
 
 /// Shell state: runtime handles plus kernel domain state.
@@ -127,6 +128,12 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     };
 
     let recorder = create_recorder(&cli)?;
+    let benchmark_queries = recorder
+        .as_ref()
+        .map(|_| benchmark::benchmark_queries(cli.real_catalog_benchmark));
+    if let (Some(recorder), Some(queries)) = (&recorder, &benchmark_queries) {
+        recorder.borrow_mut().set_query_schedule(queries);
+    }
     let demo_mode = cli.items > 0 || cli.benchmark_dir.is_some();
     let frecency = Frecency::load_from(
         pipit_platform_windows::paths::current().map(|paths| paths.frecency_file()),
@@ -226,7 +233,26 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     });
     let initial_tray_items = tray_menu::build_tray_quick_items(&settings, &installed_plugins);
     view.set_tray_quick_items(&initial_tray_items);
-    let (backend, mut rows, mut current_results, initial_status) = if demo_mode {
+    let (backend, mut rows, mut current_results, initial_status) = if cli.real_catalog_benchmark {
+        let dataset_started_at = Instant::now();
+        let (catalog, summary) = benchmark::build_real_catalog(benchmark::REAL_CATALOG_TARGET);
+        record_startup(&recorder, "catalog_dataset_loaded", dataset_started_at);
+        if let Some(recorder) = &recorder {
+            recorder.borrow_mut().set_dataset_summary(summary);
+        }
+        let status = format!(
+            "{} 条真实目录基准数据 · {} 窗口",
+            summary.total, summary.real_windows
+        );
+        let results = catalog.home_suggestions_with_settings(&frecency, &settings);
+        let rows = rows_for_results(&results, "", settings.suggestions.limit);
+        (
+            SearchBackend::Commands(Box::new(catalog)),
+            rows,
+            results,
+            status,
+        )
+    } else if demo_mode {
         let items = demo_data::generate(cli.items);
         let status = format!("{} 条演示结果 · 用于基准测试", items.len());
         (
@@ -292,6 +318,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             target_samples: cli.samples,
             completed_samples: 0,
             pending_injection_at: None,
+            queries: benchmark_queries.clone().unwrap_or_default(),
         }),
         dynamic_query_timer: None,
         last_theme_key: String::new(),
@@ -761,10 +788,12 @@ fn start_query_sweep(
             let Some(progress) = state.benchmark.as_mut() else {
                 return;
             };
-            if progress.completed_samples >= progress.target_samples {
+            if progress.completed_samples >= progress.target_samples || progress.queries.is_empty()
+            {
                 (None, progress.target_samples)
             } else {
-                let query = demo_data::benchmark_queries()[progress.completed_samples as usize % 8];
+                let query =
+                    progress.queries[progress.completed_samples as usize % progress.queries.len()];
                 progress.pending_injection_at = Some(Instant::now());
                 (Some(query), progress.target_samples)
             }
