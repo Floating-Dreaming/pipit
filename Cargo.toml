@@ -18,6 +18,7 @@ members = [
     "plugins/first-party/developer-tools",
     "plugins/first-party/ide-projects",
     "plugins/first-party/system-tools",
+    "plugins/first-party/translate",
     "sdk/rust",
     "workers/plugin-host",
 ]

@@ -1,0 +1,17 @@
+[package]
+name = "pipit-plugin-translate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pipit-plugin-translate"
+path = "src/main.rs"
+
+[dependencies]
+pipit-plugin-sdk = { path = "../../../sdk/rust" }
+serde_json.workspace = true
+sha2 = "=0.10.9"
+
+[lints]
+workspace = true

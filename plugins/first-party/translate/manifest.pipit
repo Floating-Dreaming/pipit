@@ -1,0 +1,103 @@
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.pipit.translate
+name = 翻译
+version = 0.1.0
+author = Pipit
+description = 使用有道智云在应用内翻译文本；需要用户填写自己的 AppKey 与 AppSecret。
+icon = convert
+runtime = native
+host_api = ^3
+query_timeout_ms = 8000
+
+[permissions]
+network = openapi.youdao.com
+secrets = true
+
+[setting.app_key]
+label = 有道智云 AppKey
+description = 在 ai.youdao.com 控制台创建应用并绑定文本翻译服务后查看；未配置时显示配置引导。
+required = true
+placeholder = 填写应用 ID（AppKey）
+
+[setting.app_secret]
+label = 有道智云 AppSecret
+description = 仅经当前用户系统密钥加密保存，不写入配置文件或回显。
+type = secret
+required = true
+placeholder = 填写应用密钥
+
+[setting.default_target]
+label = 默认目标语言
+type = select
+options = smart, zh-CHS, en, ja, ko, fr, es
+default = smart
+
+[scope.translate]
+label = 翻译
+keywords = fy, fanyi, translate, 翻译
+pinned = false
+surfaces = suggest
+suggest_label = 翻译 “{query}”
+suggest_priority = 60
+placeholder = 输入要翻译的文本，或切换语种…
+
+[scope.to-zh]
+label = 译为中文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为中文…
+
+[scope.to-en]
+label = 译为英文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为英文…
+
+[scope.to-ja]
+label = 译为日文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为日文…
+
+[scope.to-ko]
+label = 译为韩文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为韩文…
+
+[scope.to-fr]
+label = 译为法文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为法文…
+
+[scope.to-es]
+label = 译为西班牙文
+parent = translate
+placeholder = 输入文本，自动检测语种并翻译为西班牙文…
+
+[scope.zh-en]
+label = 中译英
+parent = translate
+placeholder = 输入中文，翻译为英文…
+
+[scope.en-zh]
+label = 英译中
+parent = translate
+placeholder = 输入英文，翻译为中文…
+
+[scope.zh-ja]
+label = 中译日
+parent = translate
+placeholder = 输入中文，翻译为日文…
+
+[scope.ja-zh]
+label = 日译中
+parent = translate
+placeholder = 输入日文，翻译为中文…
+
+[scope.zh-ko]
+label = 中译韩
+parent = translate
+placeholder = 输入中文，翻译为韩文…
+
+[scope.ko-zh]
+label = 韩译中
+parent = translate
+placeholder = 输入韩文，翻译为中文…
