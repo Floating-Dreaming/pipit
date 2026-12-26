@@ -16,4 +16,5 @@
 //!   are allowed; they are values, not handles.
 //! - New domain logic goes in `kernel/`, not `main.rs`.
 
+pub(crate) mod navigation;
 pub(crate) mod state;
