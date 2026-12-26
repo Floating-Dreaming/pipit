@@ -582,6 +582,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     };
     {
         let mut s = state.borrow_mut();
+        s.flush_debounced_state();
         s.hotkey_guard.take();
         s.scope_hotkeys_guards.clear();
         s.idle_reap_timer.take();

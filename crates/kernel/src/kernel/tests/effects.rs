@@ -377,3 +377,17 @@ fn window_layout_hides_only_on_success() {
     ));
     assert_eq!(effects.log, ["apply_window_layout:12:Left", "hide"]);
 }
+
+#[test]
+fn unsupported_action_reports_error_without_copying_or_hiding() {
+    let mut state = test_kernel_state();
+    let mut effects = RecordingEffects::default();
+    assert!(execute_effect_action(
+        Action::Unsupported("不支持的动态动作类型 `bogus`".into()),
+        &mut state,
+        1,
+        &mut effects,
+    ));
+    assert_eq!(effects.log, ["error:不支持的动态动作类型 `bogus`"]);
+    assert!(!state.frecency.has(1));
+}

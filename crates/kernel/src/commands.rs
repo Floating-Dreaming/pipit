@@ -116,6 +116,9 @@ pub enum Action {
     OpenPluginSettings {
         plugin_id: String,
     },
+    /// A rejected action (for example an unknown dynamic action kind from a
+    /// V5+ plugin). Executing it reports the message instead of acting.
+    Unsupported(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
