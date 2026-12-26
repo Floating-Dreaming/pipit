@@ -7,10 +7,14 @@
 //!
 //! Boundary rules:
 //! - No Slint view handles (`LauncherWindow`, `LauncherHandle`,
-//!   `LauncherActivationHandle`, Slint `Timer`) and no platform OS handles
-//!   (`GlobalHotkey`, `HotkeyCapture`, `ClipboardWatcher`, HWND/isize) appear
-//!   in kernel code or its signatures. The shell layer owns those and passes
-//!   what the kernel needs in, then applies returned plans/outcomes to the view.
+//!   `LauncherActivationHandle`, Slint `Timer`) and no live platform OS handles
+//!   (`GlobalHotkey`, `HotkeyCapture`, `ClipboardWatcher`) appear in kernel
+//!   code or its signatures. The shell layer owns those and passes what the
+//!   kernel needs in, then applies returned plans/outcomes to the view.
+//! - Platform facts that require OS calls are passed in (for example
+//!   [`settings::SettingsHostFacts`]); kernel hotkey code may use pure
+//!   value/presentation helpers (`HotkeyPlatform`, label/preset formatting),
+//!   and opaque action payloads such as a window HWND may pass through as data.
 //! - Plain view-model data types from `pipit_protocol::view` (e.g.
 //!   `LauncherItem`, `LauncherPage`, `UiAction`) and `pipit_ui` snapshot structs
 //!   are allowed; they are values, not handles.

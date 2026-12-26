@@ -2,7 +2,6 @@
 
 pub(crate) use std::{
     cell::RefCell,
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -11,9 +10,7 @@ pub(crate) use std::{
     time::Instant,
 };
 
-pub(crate) use crate::commands::{
-    Action, AppEntry, ClipboardEntry, FileEntry, ProcessEntry, SearchResult, WindowEntry,
-};
+pub(crate) use crate::commands::{AppEntry, ClipboardEntry, FileEntry, ProcessEntry, WindowEntry};
 pub(crate) use crate::context_actions::CONTEXT_ACTION_STALE_MESSAGE;
 pub(crate) use crate::dynamic_query::DynamicQueryMode;
 pub(crate) use crate::kernel::actions::*;
@@ -34,9 +31,7 @@ pub(crate) use pipit_platform_windows::{
     HotkeyPlatform, HotkeySpec, hotkey_label, hotkey_modifier_hint,
 };
 pub(crate) use pipit_protocol::rpc::{DynamicActionOutcome, DynamicPluginItem};
-pub(crate) use pipit_ui::{
-    ContentHit, FileHit, LauncherHandle, LauncherItem, ProcessHit, UiEvent, WindowHit,
-};
+pub(crate) use pipit_ui::{ContentHit, FileHit, LauncherHandle, ProcessHit, UiEvent, WindowHit};
 pub(crate) use theme::ColorMode;
 
 pub(crate) use crate::AppState;

@@ -60,63 +60,24 @@ pub(crate) fn on_query_edited(
     if !text.trim().is_empty() {
         schedule_volatile_refresh_if_needed(&view, &mut state);
     }
-    let is_explicit_content = explicit_content.is_some();
-    if is_explicit_content {
-        // Leaving for the content-search view must drop any pending
-        // dynamic debounce and snapshot so an old timer cannot fire a
-        // stale dynamic query while the content view is showing.
-        dynamic_query_fields(&mut state).reset_snapshot();
+    if let Some(needle) = explicit_content {
+        let plan = prepare_explicit_content_search(&mut state, needle);
         stop_dynamic_query_timer(&state);
-        let needle = explicit_content.unwrap_or_else(|| resolved.effective_query.clone());
-        let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        state.content_cancel = Arc::clone(&cancel_flag);
-        state.content_hit_count = 0;
-        state.content_hits.clear();
-        if state.full_results_query != needle {
-            let (_, base_results) = search_backend_with_home(
-                &state.backend,
-                &state.frecency,
-                &state.search_history,
-                &state.settings,
-                &needle,
-                false,
-            );
-            state.full_results = base_results;
-            state.full_results_query = needle.clone();
-        }
-        let placeholder = content_search_placeholder(&needle);
-        let rows = vec![placeholder.item.clone()];
-        let selected_key = Some(placeholder.item.id);
-        state.selected_key = selected_key;
-        state.current_results = vec![placeholder];
-        state.more_scopes.clear();
-        state.source_hints.clear();
-        let count_overrides = scope_count_overrides(&state, &needle, None);
-        let primary_chips = state.scope_registry.primary_chips_with_overrides(
-            &state.full_results,
-            "files:content",
-            &count_overrides,
-            state.settings.hide_empty_tabs,
-        );
-        state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-        let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
-            &state.full_results,
-            "files:content",
-            &count_overrides,
-            state.settings.hide_empty_tabs,
-        );
-        state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
-        let scope_placeholder = state
-            .scope_registry
-            .get("files:content")
-            .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
-            .to_owned();
-        let active_label = state.scope_registry.display_label("files:content");
-        let too_short = needle.chars().count() < 2;
-        let files_handle = view.files_handle();
-        if !too_short && state.settings.plugins.files {
-            spawn_content_search_worker(files_handle, next_gen, cancel_flag, needle);
+        let ExplicitContentPlan {
+            needle,
+            next_generation,
+            cancel_flag,
+            should_spawn_worker,
+            rows,
+            selected_key,
+            primary_chips,
+            sub_chips,
+            active_label,
+            scope_placeholder,
+            too_short,
+        } = plan;
+        if should_spawn_worker {
+            spawn_content_search_worker(view.files_handle(), next_generation, cancel_flag, needle);
         }
         view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
         view.set_rows(rows, selected_key);
@@ -669,154 +630,22 @@ pub(crate) fn on_content_hits_ready(
     if generation != current_gen {
         return;
     }
-    let (rows, selected_key, status, primary_chips, sub_chips, active_label, scope_placeholder) = {
-        let mut state_ref = state.borrow_mut();
-        let resolved = state_ref
-            .scope_registry
-            .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
-        let explicit_content =
-            content_search::parse_content_query(&state_ref.query).map(str::to_owned);
-        let in_files_scope = scope_needs_content_scan(&resolved.scope_id);
-        if explicit_content.is_none() && !in_files_scope {
-            return;
-        }
-        let active_scope_id = if explicit_content.is_some() {
-            "files:content"
-        } else {
-            resolved.scope_id.as_str()
-        };
-        let hit_count = hits.len();
-        let content_results = hits
-            .into_iter()
-            .map(|hit| {
-                let path_buf = PathBuf::from(&hit.path);
-                SearchResult {
-                    item: LauncherItem {
-                        id: hit.id,
-                        title: hit.name,
-                        subtitle: format!("第 {} 行 · {}", hit.line_number, hit.snippet),
-                        description: format!("{}（第 {} 行）", hit.path, hit.line_number),
-                        group: "文件内容".to_owned(),
-                        icon_text: "文".to_owned(),
-                        icon_kind: "content".to_owned(),
-                        accent: 2,
-                        shortcut: "打开".to_owned(),
-                        icon: None,
-                        is_header: false,
-                    },
-                    action: Action::OpenPath(path_buf),
-                    plugin_id: None,
-                    telemetry_id: None,
-                    secondary_actions: Vec::new(),
-                }
-            })
-            .collect::<Vec<_>>();
-        state_ref.content_hit_count = hit_count;
-        invalidate_action_panel(Some(&view), &mut state_ref);
-        state_ref.content_hits = content_results.clone();
-        let needle = explicit_content
-            .clone()
-            .unwrap_or_else(|| resolved.effective_query.clone());
-        let scoped_override = (active_scope_id == "files:content")
-            .then_some(("files:content", content_results.len()));
-        let count_overrides = scope_count_overrides(&state_ref, &needle, scoped_override);
-        let primary_chips = state_ref.scope_registry.primary_chips_with_overrides(
-            &state_ref.full_results,
-            active_scope_id,
-            &count_overrides,
-            state_ref.settings.hide_empty_tabs,
-        );
-        state_ref.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-        let sub_chips = state_ref.scope_registry.sub_scope_chips_with_overrides(
-            &state_ref.full_results,
-            active_scope_id,
-            &count_overrides,
-            state_ref.settings.hide_empty_tabs,
-        );
-        state_ref.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
-        let scope_placeholder = state_ref
-            .scope_registry
-            .get(active_scope_id)
-            .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
-            .to_owned();
-        let active_label = if explicit_content.is_some() || active_scope_id != "all" {
-            state_ref.scope_registry.display_label(active_scope_id)
-        } else {
-            String::new()
-        };
-        if explicit_content.is_some() && content_results.is_empty() {
-            let item = LauncherItem {
-                id: u64::MAX - 61,
-                title: "未找到匹配的文本内容".to_owned(),
-                subtitle: "仅扫描常用及自定义目录中的文本/代码文件（≤512 KiB）".to_owned(),
-                description: String::new(),
-                group: "文件内容".to_owned(),
-                icon_text: "文".to_owned(),
-                icon_kind: "content".to_owned(),
-                accent: 2,
-                shortcut: String::new(),
-                icon: None,
-                is_header: false,
-            };
-            let placeholder = SearchResult {
-                item: item.clone(),
-                action: Action::OpenSearchFoldersFile,
-                plugin_id: None,
-                telemetry_id: None,
-                secondary_actions: Vec::new(),
-            };
-            state_ref.current_results = vec![placeholder];
-            state_ref.more_scopes.clear();
-            state_ref.source_hints.clear();
-            state_ref.selected_key = Some(item.id);
-            (
-                vec![item],
-                Some(u64::MAX - 61),
-                "文件内容搜索 · 0 条匹配".to_owned(),
-                primary_chips,
-                sub_chips,
-                active_label,
-                scope_placeholder,
-            )
-        } else {
-            let mut merged = if explicit_content.is_some() || active_scope_id == "files:content" {
-                content_results
-            } else {
-                let mut combined = state_ref
-                    .scope_registry
-                    .filter_results(&state_ref.full_results, "files");
-                combined.extend(content_results);
-                combined
-            };
-            merged.truncate(state_ref.settings.results.limit);
-            let (rows, more_scopes) = rows_for_search_results(
-                &merged,
-                &state_ref.settings,
-                &state_ref.scope_registry,
-                active_scope_id,
-            );
-            let selected = first_selectable_key(&rows);
-            let merged_len = merged.len();
-            state_ref.current_results = merged;
-            state_ref.more_scopes = more_scopes;
-            state_ref.source_hints.clear();
-            state_ref.selected_key = selected;
-            let status = if explicit_content.is_some() {
-                format!("文件内容搜索 · 找到 {hit_count} 个文件")
-            } else {
-                format!("文件搜索 · 共 {merged_len} 项（含 {hit_count} 个内容匹配）")
-            };
-            (
-                rows,
-                selected,
-                status,
-                primary_chips,
-                sub_chips,
-                active_label,
-                scope_placeholder,
-            )
-        }
+    let Some(ContentHitsPlan {
+        rows,
+        selected_key,
+        status,
+        primary_chips,
+        sub_chips,
+        active_label,
+        scope_placeholder,
+        had_action_panel,
+    }) = apply_content_hits(&mut state.borrow_mut(), hits)
+    else {
+        return;
     };
+    if should_close_action_overlay(had_action_panel, view.is_actions_open()) {
+        view.close_actions();
+    }
     view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
     view.set_rows(rows, selected_key);
     view.set_status(&status);
