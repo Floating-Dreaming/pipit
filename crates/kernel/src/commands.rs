@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::PathBuf;
 
 use pipit_protocol::{IconImage, LauncherItem};
@@ -12,7 +14,9 @@ use crate::plugin_packages::{
     plugin_setting_defaults, plugin_visual,
 };
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
-use crate::search_text::{SearchText, is_short_latin_term, short_latin_whole_word_matches};
+use crate::search_text::{
+    SearchText, contains_latin_term, is_short_latin_term, short_latin_whole_word_matches_lower,
+};
 use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
 use crate::transform_tools;
 use crate::units;
@@ -171,6 +175,31 @@ pub struct SearchResult {
     pub secondary_actions: Vec<(String, Action)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Application,
+    System,
+    SystemSettings,
+    QuickLink,
+    DevTools,
+    Window,
+    Folder,
+    Other,
+}
+
+fn group_kind_for(group: &str) -> GroupKind {
+    match group {
+        "应用" => GroupKind::Application,
+        "系统" | "电源" => GroupKind::System,
+        "系统设置" => GroupKind::SystemSettings,
+        "快捷链接" => GroupKind::QuickLink,
+        "开发工具" => GroupKind::DevTools,
+        "窗口" | "窗口管理" => GroupKind::Window,
+        "文件夹" => GroupKind::Folder,
+        _ => GroupKind::Other,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Command {
     item: LauncherItem,
@@ -188,6 +217,19 @@ struct Command {
     title_lower: String,
     subtitle_lower: String,
     group_lower: String,
+    group_kind: GroupKind,
+    /// `99 - title_lower.chars().count().min(60)`，前缀/包含规则的固定分数项。
+    title_length_score: i32,
+    /// 单个合并字符串：所有规则可能搜索的小写文本。用于在跑完整规则前先做一次
+    /// `contains` 预过滤；它只可能产生假阳性（跨字段拼接），不会漏掉匹配项。
+    /// 前缀 `[..match_high_len]` 是高优先级规则（Exact 到 WordInitials）
+    /// 会读取的字段，用于在堆已满时跳过整个高优先级规则段。
+    match_high_len: u32,
+    match_haystack: String,
+    /// `is_home_app(&item.title)`，首页建议路径预计算，避免每次空查询对所有应用做规则判断。
+    home_curated: bool,
+    /// `is_low_value_home_app(&item.title, &item.group)`，同上。
+    low_value_home: bool,
     priority: u8,
 }
 
@@ -195,13 +237,17 @@ impl Command {
     fn new(item: LauncherItem, action: Action, keywords: Vec<String>, priority: u8) -> Self {
         let title_search = SearchText::from_text(&item.title);
         let title_lower = item.title.to_lowercase();
+        let title_length_score = 99 - title_lower.chars().count().min(60) as i32;
         let subtitle_lower = if matches!(&action, Action::TerminateProcess { .. }) {
             String::new()
         } else {
             item.subtitle.to_lowercase()
         };
         let group_lower = item.group.to_lowercase();
+        let group_kind = group_kind_for(&item.group);
         let telemetry_id = telemetry_id_for_group(&item.group);
+        let home_curated = is_home_app(&item.title);
+        let low_value_home = is_low_value_home_app(&item.title, &item.group);
         let keywords = keywords
             .into_iter()
             .map(|keyword| keyword.to_lowercase())
@@ -209,8 +255,8 @@ impl Command {
         let keyword_search = keywords
             .iter()
             .map(|keyword| SearchText::from_text(keyword))
-            .collect();
-        Self {
+            .collect::<Vec<_>>();
+        let mut command = Self {
             item,
             action,
             plugin_id: None,
@@ -223,7 +269,53 @@ impl Command {
             title_lower,
             subtitle_lower,
             group_lower,
+            group_kind,
+            title_length_score,
+            match_high_len: 0,
+            match_haystack: String::new(),
+            home_curated,
+            low_value_home,
             priority,
+        };
+        command.refresh_match_haystack();
+        command
+    }
+
+    fn refresh_match_haystack(&mut self) {
+        let mut haystack = String::new();
+        haystack.push_str(&self.title_lower);
+        haystack.push_str(self.title_search.pinyin_full());
+        haystack.push_str(self.title_search.pinyin_initials());
+        haystack.push_str(self.title_search.word_initials());
+        for keyword in &self.keywords {
+            haystack.push_str(keyword);
+        }
+        self.match_high_len = haystack.len() as u32;
+        haystack.push_str(self.title_search.short_word_initials());
+        haystack.push_str(self.title_search.latin_text());
+        for indexed in &self.keyword_search {
+            haystack.push_str(indexed.pinyin_initials());
+            haystack.push_str(indexed.short_word_initials());
+            haystack.push_str(indexed.latin_text());
+        }
+        haystack.push_str(&self.group_lower);
+        if self.subtitle_lower.is_empty() && !self.item.subtitle.is_empty() {
+            // 进程项的 subtitle_lower 为空（历史行为），但短拉丁 Context 规则
+            // 仍会在原始 subtitle 上做整词匹配，预过滤不能漏掉它。
+            haystack.push_str(&self.item.subtitle.to_lowercase());
+        } else {
+            haystack.push_str(&self.subtitle_lower);
+        }
+        self.match_haystack = haystack;
+    }
+
+    fn to_search_result(&self) -> SearchResult {
+        SearchResult {
+            item: self.item.clone(),
+            action: self.action.clone(),
+            plugin_id: self.plugin_id.clone(),
+            telemetry_id: self.telemetry_id.clone(),
+            secondary_actions: self.secondary_actions.clone(),
         }
     }
 }
@@ -1417,6 +1509,7 @@ impl Catalog {
                     20,
                 );
                 command.title_search = SearchText::from_text(&file_search_title);
+                command.refresh_match_haystack();
                 command.context_target = context_target;
                 command
             })
@@ -1498,6 +1591,7 @@ impl Catalog {
                 20,
             );
             command.title_search = SearchText::from_text(&file_search_title);
+            command.refresh_match_haystack();
             command.context_target = context_target;
             self.files.push(command);
         }
@@ -1669,6 +1763,7 @@ impl Catalog {
                 18,
                 );
                 command.title_search = SearchText::from_text(&process_search_name);
+                command.refresh_match_haystack();
                 command
             })
             .collect();
@@ -1805,6 +1900,7 @@ impl Catalog {
             .split_whitespace()
             .map(str::to_lowercase)
             .collect::<Vec<_>>();
+        let has_frecency = !frecency.is_empty();
         if terms.is_empty() {
             let mut results = self
                 .commands
@@ -1815,19 +1911,14 @@ impl Catalog {
                 .filter(|command| self.command_visible(command))
                 .map(|command| {
                     let score = i32::from(command.priority)
-                        + frecency
-                            .score(command.item.id)
-                            .clamp(0, i64::from(i32::MAX)) as i32;
-                    (
-                        score,
-                        SearchResult {
-                            item: command.item.clone(),
-                            action: command.action.clone(),
-                            plugin_id: command.plugin_id.clone(),
-                            telemetry_id: command.telemetry_id.clone(),
-                            secondary_actions: command.secondary_actions.clone(),
-                        },
-                    )
+                        + if has_frecency {
+                            frecency
+                                .score(command.item.id)
+                                .clamp(0, i64::from(i32::MAX)) as i32
+                        } else {
+                            0
+                        };
+                    (score, command)
                 })
                 .collect::<Vec<_>>();
             results.sort_by(|left, right| {
@@ -1836,10 +1927,28 @@ impl Catalog {
                     .cmp(&left.0)
                     .then(left.1.item.id.cmp(&right.1.item.id))
             });
-            return results.into_iter().map(|(_, result)| result).collect();
+            return results
+                .into_iter()
+                .map(|(_, command)| command.to_search_result())
+                .collect();
         }
 
-        let mut matches = self
+        let awaiting_fill = self.awaiting_fill_query(raw_query);
+        let query_terms = terms
+            .iter()
+            .map(|term| QueryTerm::new(term.as_str()))
+            .collect::<Vec<_>>();
+        let priority = &settings.match_priority;
+        let rule_count = priority.len() as i32;
+        // 规则 detail 的最大值是 KeywordExact 的 120。
+        const MAX_RULE_DETAIL: i64 = 120;
+        let term_max = i64::from(rule_count) * i64::from(RULE_TIER) + MAX_RULE_DETAIL;
+        // 有界 Top-K：堆顶是当前保留的前 MAX_RESULTS 项中最差的一项。
+        // 堆满后，后续条目在规则循环中一旦上界无法超过堆顶即可提前退出，
+        // 不必继续跑低优先级规则（低优先级规则的分差远大于 detail 波动）。
+        let mut heap: BinaryHeap<RankedMatch<'_>> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
+        let mut entry_order: u32 = 0;
+        for command in self
             .commands
             .iter()
             .filter(|command| self.command_allowed_in_search(command, settings))
@@ -1848,58 +1957,141 @@ impl Catalog {
             .chain(self.files.iter().filter(|_| settings.plugins.files))
             .chain(self.windows.iter().filter(|_| settings.plugins.windows))
             .chain(self.processes.iter().filter(|_| settings.plugins.processes))
-            .filter(|command| self.command_visible(command))
-            .filter(|command| {
-                !self.awaiting_fill_query(raw_query)
-                    || !matches!(command.action, Action::FillQuery(_))
-            })
-            .filter_map(|command| {
-                let mut score =
-                    i32::from(command.priority) + frecency.search_boost(command.item.id);
-                for term in &terms {
-                    let term_score = match_priority_score(command, term, &settings.match_priority)?;
-                    score += term_score;
+        {
+            let order = entry_order;
+            entry_order = entry_order.wrapping_add(1);
+            if !self.command_visible(command) {
+                continue;
+            }
+            if awaiting_fill && matches!(command.action, Action::FillQuery(_)) {
+                continue;
+            }
+            let mut score = i32::from(command.priority)
+                + if has_frecency {
+                    frecency.search_boost(command.item.id)
+                } else {
+                    0
+                };
+            let mut matched = true;
+            for (term_index, term) in query_terms.iter().enumerate() {
+                let remaining_terms = (query_terms.len() - 1 - term_index) as i64;
+                let remaining_max = remaining_terms * term_max;
+                let mut term_matched = false;
+                // 每条规则的分差至少为 RULE_TIER，而 detail 振幅小于 RULE_TIER，
+                // 因此“从哪个规则位置开始上界已无法超过堆顶”可以直接算出，
+                // 不必在每个规则位置重复检查截断。
+                let mut prune_from = priority.len();
+                if heap.len() == MAX_RESULTS {
+                    let worst = heap.peek().expect("ranked heap is full");
+                    let worst_score = i64::from(worst.score);
+                    let needed = worst_score - remaining_max - i64::from(score);
+                    let tier = i64::from(RULE_TIER);
+                    let quotient = needed.div_euclid(tier);
+                    if quotient > i64::from(rule_count) {
+                        prune_from = 0;
+                    } else if quotient >= 1 {
+                        let position = (rule_count - quotient as i32) as usize;
+                        let upper = i64::from(score)
+                            + i64::from(rule_count - position as i32) * tier
+                            + rule_max_detail(command, priority[position])
+                            + remaining_max;
+                        let cannot_beat = upper < worst_score
+                            || (upper == worst_score
+                                && (command.item.id > worst.command.item.id
+                                    || (command.item.id == worst.command.item.id
+                                        && order > worst.order)));
+                        prune_from = if cannot_beat { position } else { position + 1 };
+                    }
                 }
-                if matches!(command.action, Action::FocusWindow(_)) {
-                    score -= WINDOW_DEMOTION;
-                } else if matches!(command.action, Action::TerminateProcess { .. }) {
-                    score -= PROCESS_DEMOTION;
+                // 只检查 `prune_from` 之前的规则，并且按需对高/低优先级字段做
+                // `contains` 预过滤：高优先级字段里没有该查询项时跳过所有
+                // Exact..WordInitials 规则，低优先级字段里没有时跳过剩余规则。
+                let high_len = command.match_high_len as usize;
+                let mut high_contains: Option<bool> = None;
+                let mut low_contains: Option<bool> = None;
+                for (position, rule) in priority.iter().take(prune_from).enumerate() {
+                    let contains = if rule_covered_by_high_haystack(*rule, term.short_latin) {
+                        *high_contains.get_or_insert_with(|| {
+                            term.haystack_contains(&command.match_haystack[..high_len])
+                        })
+                    } else {
+                        *low_contains.get_or_insert_with(|| {
+                            term.haystack_contains(&command.match_haystack[high_len..])
+                        })
+                    };
+                    if !contains {
+                        continue;
+                    }
+                    if let Some(detail) = match_rule_detail(command, *rule, term) {
+                        score += (rule_count - position as i32)
+                            .saturating_mul(RULE_TIER)
+                            .saturating_add(detail);
+                        term_matched = true;
+                        break;
+                    }
                 }
+                if !term_matched {
+                    #[cfg(debug_assertions)]
+                    if prune_from == priority.len() {
+                        debug_assert!(
+                            match_priority_score(command, term, priority).is_none(),
+                            "match haystack rejected a matching term {:?} for {:?}",
+                            term.text,
+                            command.item.title
+                        );
+                    }
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+            if matches!(command.action, Action::FocusWindow(_)) {
+                score -= WINDOW_DEMOTION;
+            } else if matches!(command.action, Action::TerminateProcess { .. }) {
+                score -= PROCESS_DEMOTION;
+            }
+            let candidate = RankedMatch {
+                score,
+                order,
+                command,
+            };
+            if heap.len() < MAX_RESULTS {
+                heap.push(candidate);
+            } else {
+                let worst = heap.peek().expect("ranked heap is full");
+                if stage1_order(&candidate, worst) == Ordering::Less {
+                    heap.pop();
+                    heap.push(candidate);
+                }
+            }
+        }
 
-                Some((
-                    score,
-                    SearchResult {
-                        item: command.item.clone(),
-                        action: command.action.clone(),
-                        plugin_id: command.plugin_id.clone(),
-                        telemetry_id: command.telemetry_id.clone(),
-                        secondary_actions: command.secondary_actions.clone(),
-                    },
-                ))
+        // 只保留第一段排序（分数降序、id 升序、原始顺序）的前 MAX_RESULTS 项，
+        // 只对保留项克隆 SearchResult，避免对全部命中项克隆和全量排序。
+        let mut matches = heap.into_vec();
+        matches.sort_by(stage1_order);
+        let mut signed = matches
+            .into_iter()
+            .map(|ranked| {
+                (
+                    i64::from(ranked.score)
+                        + rank_adjust(ranked.command)
+                        + quality_bonus(ranked.command),
+                    ranked.command,
+                )
             })
             .collect::<Vec<_>>();
-
-        matches.sort_by(|left, right| {
+        signed.sort_by(|left, right| {
             right
                 .0
                 .cmp(&left.0)
                 .then(left.1.item.id.cmp(&right.1.item.id))
         });
-        matches.truncate(MAX_RESULTS);
-        let mut signed = matches
-            .into_iter()
-            .map(|(score, result)| (score, rank_adjust(&result) + quality_bonus(&result), result))
-            .collect::<Vec<_>>();
-        signed.sort_by(|left, right| {
-            let left_total = i64::from(left.0) + left.1;
-            let right_total = i64::from(right.0) + right.1;
-            right_total
-                .cmp(&left_total)
-                .then(left.2.item.id.cmp(&right.2.item.id))
-        });
         let mut results = signed
             .into_iter()
-            .map(|(_, _, result)| result)
+            .map(|(_, command)| command.to_search_result())
             .collect::<Vec<_>>();
         if results.is_empty()
             && let Some(prefix) = self.awaiting_fill_query_prefix(raw_query)
@@ -1944,35 +2136,32 @@ impl Catalog {
             .suggestions
             .limit
             .clamp(MIN_SUGGESTION_LIMIT, MAX_SUGGESTION_LIMIT);
+        let has_frecency = !frecency.is_empty();
 
         let mut scored = Vec::new();
         if settings.plugins.apps && settings.suggestions.installed_apps {
             for (app_index, app) in self
                 .apps
                 .iter()
-                .filter(|app| frecency.has(app.item.id) || is_home_app(&app.item.title))
+                .filter(|app| (has_frecency && frecency.has(app.item.id)) || app.home_curated)
                 .enumerate()
             {
-                let used = frecency.has(app.item.id);
-                if !self.command_visible(app)
-                    || (!used && is_low_value_home_app(&app.item.title, &app.item.group))
-                {
+                let used = has_frecency && frecency.has(app.item.id);
+                if !self.command_visible(app) || (!used && app.low_value_home) {
                     continue;
                 }
                 scored.push((
                     (
                         u8::from(used) + 1,
-                        600 + frecency.score(app.item.id),
+                        600 + if has_frecency {
+                            frecency.score(app.item.id)
+                        } else {
+                            0
+                        },
                         1_i64,
                         -(app_index as i32),
                     ),
-                    SearchResult {
-                        item: app.item.clone(),
-                        action: app.action.clone(),
-                        plugin_id: None,
-                        telemetry_id: app.telemetry_id.clone(),
-                        secondary_actions: Vec::new(),
-                    },
+                    app,
                 ));
             }
         }
@@ -1984,7 +2173,7 @@ impl Catalog {
             {
                 continue;
             }
-            let used = frecency.has(command.item.id);
+            let used = has_frecency && frecency.has(command.item.id);
             let launchable = match &command.action {
                 Action::Launch(_) | Action::OpenPath(_) | Action::OpenUri(_) => 1_u8,
                 _ => 0_u8,
@@ -1992,36 +2181,33 @@ impl Catalog {
             scored.push((
                 (
                     u8::from(used) + 1,
-                    i64::from(command.priority) * 5 + frecency.score(command.item.id),
+                    i64::from(command.priority) * 5
+                        + if has_frecency {
+                            frecency.score(command.item.id)
+                        } else {
+                            0
+                        },
                     i64::from(launchable),
                     -(command_index as i32),
                 ),
-                SearchResult {
-                    item: command.item.clone(),
-                    action: command.action.clone(),
-                    plugin_id: command.plugin_id.clone(),
-                    telemetry_id: command.telemetry_id.clone(),
-                    secondary_actions: command.secondary_actions.clone(),
-                },
+                command,
             ));
         }
         if settings.plugins.files && settings.suggestions.recent_files {
             for (file_index, file) in self.files.iter().take(10).enumerate() {
-                let used = frecency.has(file.item.id);
+                let used = has_frecency && frecency.has(file.item.id);
                 scored.push((
                     (
                         u8::from(used) + 1,
-                        180 + frecency.score(file.item.id),
+                        180 + if has_frecency {
+                            frecency.score(file.item.id)
+                        } else {
+                            0
+                        },
                         1_i64,
                         -(file_index as i32),
                     ),
-                    SearchResult {
-                        item: file.item.clone(),
-                        action: file.action.clone(),
-                        plugin_id: None,
-                        telemetry_id: file.telemetry_id.clone(),
-                        secondary_actions: Vec::new(),
-                    },
+                    file,
                 ));
             }
         }
@@ -2037,7 +2223,7 @@ impl Catalog {
         let mut results = scored
             .into_iter()
             .take(limit)
-            .map(|(_, result)| result)
+            .map(|(_, command)| command.to_search_result())
             .collect::<Vec<_>>();
         if self.clipboard_enabled && settings.suggestions.clipboard && results.len() < limit {
             let remaining = limit - results.len();
@@ -2052,30 +2238,20 @@ impl Catalog {
     /// landing view), this returns every visible entry so tabs such as
     /// 「软件设置」 or 「文件」 show their complete contents before typing.
     pub fn browse_with_settings(&self, settings: &AppSettings) -> Vec<SearchResult> {
-        let mut entries: Vec<(u8, u64, SearchResult)> = Vec::new();
-        let mut push = |priority: u8, command: &Command| {
+        fn push<'a>(entries: &mut Vec<(u8, u64, &'a Command)>, priority: u8, command: &'a Command) {
             if matches!(command.action, Action::Layout(..)) {
                 return;
             }
-            entries.push((
-                priority,
-                command.item.id,
-                SearchResult {
-                    item: command.item.clone(),
-                    action: command.action.clone(),
-                    plugin_id: command.plugin_id.clone(),
-                    telemetry_id: command.telemetry_id.clone(),
-                    secondary_actions: command.secondary_actions.clone(),
-                },
-            ));
-        };
+            entries.push((priority, command.item.id, command));
+        }
+        let mut entries: Vec<(u8, u64, &Command)> = Vec::new();
         for command in self
             .commands
             .iter()
             .filter(|command| self.command_allowed_in_search(command, settings))
             .filter(|command| self.command_visible(command))
         {
-            push(command.priority, command);
+            push(&mut entries, command.priority, command);
         }
         if settings.plugins.apps {
             for command in self
@@ -2083,11 +2259,11 @@ impl Catalog {
                 .iter()
                 .filter(|command| self.command_visible(command))
             {
-                push(command.priority, command);
+                push(&mut entries, command.priority, command);
             }
         }
         for command in &self.plugin_commands {
-            push(command.priority, command);
+            push(&mut entries, command.priority, command);
         }
         if settings.plugins.files {
             for command in self
@@ -2095,24 +2271,24 @@ impl Catalog {
                 .iter()
                 .filter(|command| self.command_visible(command))
             {
-                push(command.priority, command);
+                push(&mut entries, command.priority, command);
             }
         }
         if settings.plugins.windows {
             for command in &self.windows {
-                push(command.priority, command);
+                push(&mut entries, command.priority, command);
             }
         }
         if settings.plugins.processes {
             for command in &self.processes {
-                push(command.priority, command);
+                push(&mut entries, command.priority, command);
             }
         }
         entries.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
         entries
             .into_iter()
             .take(MAX_RESULTS)
-            .map(|(_, _, result)| result)
+            .map(|(_, _, command)| command.to_search_result())
             .collect()
     }
 
@@ -2130,14 +2306,14 @@ impl Catalog {
         ) {
             return true;
         }
-        match command.item.group.as_str() {
-            "应用" => settings.plugins.apps,
-            "系统" | "电源" | "文件夹" => settings.plugins.system,
-            "系统设置" => settings.plugins.system_settings,
-            "快捷链接" => settings.plugins.web_search,
-            "开发工具" => settings.plugins.transforms,
-            "窗口" | "窗口管理" => settings.plugins.windows,
-            _ => true,
+        match command.group_kind {
+            GroupKind::Application => settings.plugins.apps,
+            GroupKind::System | GroupKind::Folder => settings.plugins.system,
+            GroupKind::SystemSettings => settings.plugins.system_settings,
+            GroupKind::QuickLink => settings.plugins.web_search,
+            GroupKind::DevTools => settings.plugins.transforms,
+            GroupKind::Window => settings.plugins.windows,
+            GroupKind::Other => true,
         }
     }
 
@@ -2362,7 +2538,7 @@ impl Catalog {
             (&self.processes, rest.trim(), true)
         };
         let filter = filter.to_lowercase();
-        let mut ranked: Vec<(i32, SearchResult)> = commands
+        let mut ranked: Vec<(i32, &Command)> = commands
             .iter()
             .filter(|command| !matches!(command.action, Action::Layout(..)))
             .filter_map(|command| {
@@ -2372,26 +2548,17 @@ impl Catalog {
                     // Process names get the crate's exact/prefix/token ranking
                     // instead of a plain substring test.
                     pipit_processes::match_process(&command.item.title, &filter)?
-                } else if command.item.title.to_lowercase().contains(&filter)
+                } else if command.title_lower.contains(&filter)
                     || command
                         .keywords
                         .iter()
-                        .any(|keyword| keyword.to_lowercase().contains(&filter))
+                        .any(|keyword| keyword.contains(&filter))
                 {
                     0
                 } else {
                     return None;
                 };
-                Some((
-                    score,
-                    SearchResult {
-                        item: command.item.clone(),
-                        action: command.action.clone(),
-                        plugin_id: None,
-                        telemetry_id: command.telemetry_id.clone(),
-                        secondary_actions: Vec::new(),
-                    },
-                ))
+                Some((score, command))
             })
             .collect();
         if sort_by_match {
@@ -2406,7 +2573,13 @@ impl Catalog {
             ranked
                 .into_iter()
                 .take(80)
-                .map(|(_, result)| result)
+                .map(|(_, command)| SearchResult {
+                    item: command.item.clone(),
+                    action: command.action.clone(),
+                    plugin_id: None,
+                    telemetry_id: command.telemetry_id.clone(),
+                    secondary_actions: Vec::new(),
+                })
                 .collect(),
         )
     }
@@ -2548,9 +2721,95 @@ impl Catalog {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QueryTerm<'a> {
+    text: &'a str,
+    short_latin: bool,
+}
+
+impl<'a> QueryTerm<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            short_latin: is_short_latin_term(text),
+        }
+    }
+
+    fn haystack_contains(&self, haystack: &str) -> bool {
+        contains_latin_term(haystack, self.text)
+    }
+}
+
+/// 该规则是否只依赖 `match_haystack[..match_high_len]` 覆盖的字段。
+/// Substring / Keyword 的短拉丁分支改查索引字段（低优先级半段），
+/// 非短拉丁分支查标题/原始关键词（高优先级半段）。
+fn rule_covered_by_high_haystack(rule: MatchPriorityRule, short_latin: bool) -> bool {
+    match rule {
+        MatchPriorityRule::Exact
+        | MatchPriorityRule::KeywordExact
+        | MatchPriorityRule::PinyinFull
+        | MatchPriorityRule::PinyinInitials
+        | MatchPriorityRule::Prefix
+        | MatchPriorityRule::WordInitials => true,
+        MatchPriorityRule::Substring | MatchPriorityRule::Keyword => !short_latin,
+        MatchPriorityRule::Context => false,
+    }
+}
+
+/// 单条规则可能给出的最大 detail 值，用于 Top-K 上界剪枝。
+fn rule_max_detail(command: &Command, rule: MatchPriorityRule) -> i64 {
+    match rule {
+        MatchPriorityRule::KeywordExact => 120,
+        MatchPriorityRule::Prefix | MatchPriorityRule::Substring => {
+            i64::from(command.title_length_score)
+        }
+        MatchPriorityRule::Keyword => 80,
+        _ => 100,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RankedMatch<'a> {
+    score: i32,
+    order: u32,
+    command: &'a Command,
+}
+
+/// 第一段排序：分数降序、id 升序、原始顺序升序；返回值 `Less` 表示左边更优。
+fn stage1_order(left: &RankedMatch<'_>, right: &RankedMatch<'_>) -> Ordering {
+    right
+        .score
+        .cmp(&left.score)
+        .then(left.command.item.id.cmp(&right.command.item.id))
+        .then(left.order.cmp(&right.order))
+}
+
+impl PartialEq for RankedMatch<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        stage1_order(self, other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedMatch<'_> {}
+
+impl PartialOrd for RankedMatch<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedMatch<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // 越差的一项 `stage1_order` 越大，因此最差项位于最大堆堆顶，
+        // 供有界 Top-K 淘汰和上界剪枝使用。
+        stage1_order(self, other)
+    }
+}
+
+#[cfg(debug_assertions)]
 fn match_priority_score(
     command: &Command,
-    term: &str,
+    term: &QueryTerm<'_>,
     priority: &[MatchPriorityRule],
 ) -> Option<i32> {
     let count = priority.len() as i32;
@@ -2566,49 +2825,44 @@ fn match_priority_score(
     None
 }
 
-fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> Option<i32> {
+fn match_rule_detail(
+    command: &Command,
+    rule: MatchPriorityRule,
+    term: &QueryTerm<'_>,
+) -> Option<i32> {
+    let term_text = term.text;
     match rule {
-        MatchPriorityRule::Exact => (command.title_lower == term).then_some(100),
+        MatchPriorityRule::Exact => (command.title_lower == term_text).then_some(100),
         MatchPriorityRule::KeywordExact => command
             .keywords
             .iter()
-            .any(|keyword| keyword.eq_ignore_ascii_case(term))
+            .any(|keyword| keyword == term_text)
             .then_some(120),
-        MatchPriorityRule::PinyinFull if command.title_search.has_pinyin() => {
-            if command.title_search.pinyin_full() == term {
-                Some(100)
-            } else if command.title_search.pinyin_starts_with(term) {
-                Some(80)
-            } else if command.title_search.pinyin_contains(term) {
-                Some(60)
-            } else {
-                None
-            }
-        }
+        MatchPriorityRule::PinyinFull => command.title_search.pinyin_match_detail(term_text),
         MatchPriorityRule::PinyinInitials if command.title_search.has_pinyin() => {
             let initials = command.title_search.pinyin_initials();
-            if initials == term {
+            if initials == term_text {
                 Some(100)
-            } else if initials.starts_with(term) {
+            } else if initials.starts_with(term_text) {
                 Some(80)
-            } else if initials.contains(term) {
+            } else if contains_latin_term(initials, term_text) {
                 Some(60)
             } else {
                 None
             }
         }
         MatchPriorityRule::Prefix
-            if command.title_lower.starts_with(term) && command.title_lower != term =>
+            if command.title_lower.starts_with(term_text) && command.title_lower != term_text =>
         {
-            Some(99 - command.title_lower.chars().count().min(60) as i32)
+            Some(command.title_length_score)
         }
         MatchPriorityRule::WordInitials => {
             let initials = command.title_search.word_initials();
-            if initials == term {
+            if initials == term_text {
                 Some(100)
-            } else if initials.starts_with(term) {
+            } else if initials.starts_with(term_text) {
                 Some(80)
-            } else if initials.contains(term) {
+            } else if contains_latin_term(initials, term_text) {
                 Some(60)
             } else {
                 None
@@ -2616,9 +2870,9 @@ fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> 
         }
         MatchPriorityRule::Substring
             if text_matches_term(&command.title_lower, &command.title_search, term)
-                && !command.title_lower.starts_with(term) =>
+                && !command.title_lower.starts_with(term_text) =>
         {
-            Some(99 - command.title_lower.chars().count().min(60) as i32)
+            Some(command.title_length_score)
         }
         MatchPriorityRule::Keyword => {
             if command
@@ -2645,27 +2899,27 @@ fn match_rule_detail(command: &Command, rule: MatchPriorityRule, term: &str) -> 
     }
 }
 
-fn text_matches_term(text_lower: &str, indexed: &SearchText, term: &str) -> bool {
-    if is_short_latin_term(term) {
-        indexed.matches_short_latin_word_fragment(term)
+fn text_matches_term(text_lower: &str, indexed: &SearchText, term: &QueryTerm<'_>) -> bool {
+    if term.short_latin {
+        indexed.matches_short_latin_word_fragment_lower(term.text)
     } else {
-        text_lower.contains(term)
+        text_lower.contains(term.text)
     }
 }
 
-fn keyword_matches_term(text_lower: &str, indexed: &SearchText, term: &str) -> bool {
-    if is_short_latin_term(term) {
-        indexed.matches_term(term)
+fn keyword_matches_term(text_lower: &str, indexed: &SearchText, term: &QueryTerm<'_>) -> bool {
+    if term.short_latin {
+        indexed.matches_short_latin_term_lower(term.text)
     } else {
-        text_lower.contains(term)
+        text_lower.contains(term.text)
     }
 }
 
-fn context_matches_term(text: &str, text_lower: &str, term: &str) -> bool {
-    if is_short_latin_term(term) {
-        short_latin_whole_word_matches(text, term)
+fn context_matches_term(text: &str, text_lower: &str, term: &QueryTerm<'_>) -> bool {
+    if term.short_latin {
+        short_latin_whole_word_matches_lower(text, term.text)
     } else {
-        text_lower.contains(term)
+        text_lower.contains(term.text)
     }
 }
 
@@ -2697,10 +2951,10 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if (lower.starts_with("http://") || lower.starts_with("https://"))
-        && !trimmed.chars().any(char::is_whitespace)
-    {
+    let bytes = trimmed.as_bytes();
+    let is_http = bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
+    let is_https = bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://");
+    if (is_http || is_https) && !trimmed.chars().any(char::is_whitespace) {
         return Some(SearchResult {
             item: LauncherItem {
                 id: u64::MAX - 30,
@@ -2753,8 +3007,6 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
 }
 
 fn is_low_value_home_app(name: &str, group: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    let group = group.trim().to_lowercase();
     const ADMIN_GROUPS: &[&str] = &["administrative tools", "system tools", "windows tools"];
     const ADMIN_NAMES: &[&str] = &[
         "administrative tools",
@@ -2768,12 +3020,24 @@ fn is_low_value_home_app(name: &str, group: &str) -> bool {
         "task scheduler",
         "windows memory diagnostic",
     ];
-    ADMIN_GROUPS.iter().any(|value| group == *value)
-        || ADMIN_NAMES.iter().any(|value| name == *value)
+    let name = name.trim();
+    let group = group.trim();
+    let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let group_lower = (!group.is_ascii()).then(|| group.to_lowercase());
+    let matches = |text: &str, lower: Option<&str>, candidate: &str| match lower {
+        Some(lower) => lower == candidate,
+        None => text.eq_ignore_ascii_case(candidate),
+    };
+    ADMIN_GROUPS
+        .iter()
+        .any(|value| matches(group, group_lower.as_deref(), value))
+        || ADMIN_NAMES
+            .iter()
+            .any(|value| matches(name, name_lower.as_deref(), value))
 }
 
-fn rank_adjust(result: &SearchResult) -> i64 {
-    match &result.action {
+fn rank_adjust(command: &Command) -> i64 {
+    match &command.action {
         Action::OpenClipboardPage => 120,
         Action::OpenJsonTool
         | Action::OpenDiffTool
@@ -2799,7 +3063,7 @@ fn rank_adjust(result: &SearchResult) -> i64 {
                 })
             {
                 90
-            } else if result.item.group == "应用" {
+            } else if command.item.group == "应用" {
                 160
             } else {
                 0
@@ -2812,18 +3076,18 @@ fn rank_adjust(result: &SearchResult) -> i64 {
     }
 }
 
-fn quality_bonus(result: &SearchResult) -> i64 {
-    if result.item.group == "应用" {
+fn quality_bonus(command: &Command) -> i64 {
+    if command.item.group == "应用" {
         300
-    } else if result.item.group == "系统" {
+    } else if command.item.group == "系统" {
         450
     } else if matches!(
-        result.action,
+        command.action,
         Action::OpenPath(_) | Action::Launch(_) | Action::OpenUri(_)
     ) {
         120
     } else if matches!(
-        result.action,
+        command.action,
         Action::FocusWindow(_) | Action::TerminateProcess { .. }
     ) {
         0
@@ -2833,7 +3097,13 @@ fn quality_bonus(result: &SearchResult) -> i64 {
 }
 
 fn is_home_app(name: &str) -> bool {
-    let name = name.trim().to_lowercase();
+    let trimmed = name.trim();
+    if trimmed.is_ascii() {
+        return CURATED
+            .iter()
+            .any(|value| trimmed.eq_ignore_ascii_case(value));
+    }
+    let name = trimmed.to_lowercase();
     const CURATED: &[&str] = &[
         "visual studio code",
         "cursor",
@@ -4925,6 +5195,95 @@ title = Main Page
                 .search("wx")
                 .iter()
                 .any(|result| result.item.title == "微信")
+        );
+    }
+
+    #[test]
+    fn broad_query_truncates_to_top_two_hundred_in_score_then_id_order() {
+        let mut catalog = Catalog::new();
+        // Descending ids so later entries must replace earlier heap entries.
+        let apps = (0..300u64)
+            .map(|index| AppEntry {
+                id: 50_300 - index,
+                name: format!("Benchmark App {index:03}"),
+                path: PathBuf::from(format!(r"C:\Apps\bench-{index}.exe")),
+                group: "Start Menu".into(),
+                icon: None,
+            })
+            .collect();
+        catalog.set_apps(apps);
+
+        let results = catalog.search("benchmark");
+        assert_eq!(results.len(), 200);
+        let ids: Vec<u64> = results.iter().map(|result| result.item.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "equal scores must keep id-ascending order");
+        assert_eq!(ids.first(), Some(&50_001));
+        assert_eq!(ids.last(), Some(&50_200));
+    }
+
+    #[test]
+    fn bounded_top_k_keeps_higher_tier_matches_over_low_tier_ones() {
+        let mut catalog = Catalog::new();
+        let mut apps = Vec::new();
+        for index in 0..150u64 {
+            apps.push(AppEntry {
+                id: 60_000 + index,
+                name: format!("alpha app {index:03}"),
+                path: PathBuf::from(format!(r"C:\Apps\alpha-{index}.exe")),
+                group: "Start Menu".into(),
+                icon: None,
+            });
+        }
+        for index in 0..150u64 {
+            apps.push(AppEntry {
+                id: 61_000 + index,
+                name: format!("zzz alpha {index:03}"),
+                path: PathBuf::from(format!(r"C:\Apps\zzz-alpha-{index}.exe")),
+                group: "Start Menu".into(),
+                icon: None,
+            });
+        }
+        catalog.set_apps(apps);
+
+        let results = catalog.search("alpha");
+        assert_eq!(results.len(), 200);
+        let prefix_count = results
+            .iter()
+            .filter(|result| result.item.title.starts_with("alpha"))
+            .count();
+        assert_eq!(
+            prefix_count, 150,
+            "all higher-tier name-prefix matches must survive truncation"
+        );
+        let mut substring_ids: Vec<u64> = results
+            .iter()
+            .filter(|result| !result.item.title.starts_with("alpha"))
+            .map(|result| result.item.id)
+            .collect();
+        substring_ids.sort_unstable();
+        assert_eq!(substring_ids.len(), 50);
+        assert_eq!(substring_ids.first(), Some(&61_000));
+        assert_eq!(substring_ids.last(), Some(&61_049));
+    }
+
+    #[test]
+    fn short_latin_queries_match_file_stem_even_when_display_name_differs() {
+        let mut catalog = Catalog::new();
+        catalog.set_files(vec![FileEntry {
+            id: 51_001,
+            name: "报告.docx".into(),
+            path: PathBuf::from(r"C:\Users\Test\report.docx"),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+
+        let results = catalog.search("re");
+        assert!(
+            results.iter().any(|result| result.item.id == 51_001),
+            "short Latin term must match the indexed file stem: {results:?}"
         );
     }
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use pinyin::ToPinyin;
 
 const MAX_FOLDED_CHARS: usize = 96;
@@ -14,31 +16,36 @@ pub struct SearchText {
     word_initials: String,
     pinyin_full: String,
     pinyin_initials: String,
-    syllables: Vec<String>,
-    pinyin_syllables: Vec<String>,
-    latin_words: Vec<String>,
+    /// End byte offsets of each syllable inside `full`.
+    syllable_ends: Vec<u32>,
+    /// End byte offsets of each pinyin syllable inside `pinyin_full`.
+    pinyin_syllable_ends: Vec<u32>,
+    /// Concatenated lowercase latin words, split by `latin_word_ends`.
+    latin_text: String,
+    /// End byte offsets of each latin word inside `latin_text`.
+    latin_word_ends: Vec<u32>,
     short_word_initials: String,
 }
 
 impl SearchText {
     pub fn from_text(text: &str) -> Self {
-        let (latin_words, short_word_initials) = extract_latin_words(text);
+        let (latin_text, latin_word_ends, short_word_initials) = extract_latin_words(text);
         let mut full = String::new();
         let mut initials = String::new();
         let mut word_initials = String::new();
         let mut pinyin_full = String::new();
         let mut pinyin_initials = String::new();
-        let mut syllables = Vec::new();
-        let mut pinyin_syllables = Vec::new();
+        let mut syllable_ends = Vec::new();
+        let mut pinyin_syllable_ends = Vec::new();
         let mut word_start = true;
         let mut previous_was_lowercase = false;
         for character in text.chars().take(MAX_FOLDED_CHARS) {
             if let Some(pinyin) = character.to_pinyin() {
                 let plain = pinyin.plain();
                 full.push_str(plain);
-                syllables.push(plain.to_owned());
+                syllable_ends.push(full.len() as u32);
                 pinyin_full.push_str(plain);
-                pinyin_syllables.push(plain.to_owned());
+                pinyin_syllable_ends.push(pinyin_full.len() as u32);
                 if let Some(first) = plain.chars().next() {
                     initials.push(first);
                     pinyin_initials.push(first);
@@ -49,7 +56,7 @@ impl SearchText {
             } else {
                 let lower = character.to_lowercase().next().unwrap_or(character);
                 full.push(lower);
-                syllables.push(lower.to_string());
+                syllable_ends.push(full.len() as u32);
                 initials.push(lower);
                 if character.is_alphabetic()
                     && (word_start || (character.is_uppercase() && previous_was_lowercase))
@@ -66,9 +73,10 @@ impl SearchText {
             word_initials,
             pinyin_full,
             pinyin_initials,
-            syllables,
-            pinyin_syllables,
-            latin_words,
+            syllable_ends,
+            pinyin_syllable_ends,
+            latin_text,
+            latin_word_ends,
             short_word_initials,
         }
     }
@@ -93,8 +101,18 @@ impl SearchText {
         &self.pinyin_initials
     }
 
+    /// Initials of Latin words (used by short-Latin matching).
+    pub fn short_word_initials(&self) -> &str {
+        &self.short_word_initials
+    }
+
+    /// Lowercased Latin words concatenated in source order.
+    pub fn latin_text(&self) -> &str {
+        &self.latin_text
+    }
+
     pub fn has_pinyin(&self) -> bool {
-        !self.pinyin_syllables.is_empty()
+        !self.pinyin_syllable_ends.is_empty()
     }
 
     /// 全拼匹配：查询必须从音节边界开始。
@@ -113,52 +131,87 @@ impl SearchText {
     }
 
     fn syllable_run(&self, term: &str, anchored: bool) -> bool {
-        Self::syllable_run_in(&self.syllables, term, anchored)
+        Self::syllable_run_in(&self.full, &self.syllable_ends, term, anchored)
     }
 
     pub fn pinyin_starts_with(&self, term: &str) -> bool {
-        Self::syllable_run_in(&self.pinyin_syllables, term, true)
+        Self::syllable_run_in(&self.pinyin_full, &self.pinyin_syllable_ends, term, true)
     }
 
     pub fn pinyin_contains(&self, term: &str) -> bool {
-        Self::syllable_run_in(&self.pinyin_syllables, term, false)
+        Self::syllable_run_in(&self.pinyin_full, &self.pinyin_syllable_ends, term, false)
     }
 
-    fn syllable_run_in(syllables: &[String], term: &str, anchored: bool) -> bool {
-        if term.is_empty() || syllables.is_empty() {
+    /// 单次扫描同时判断全拼规则的三种命中方式：100 表示整串精确匹配，
+    /// 80 表示从首个音节边界开始匹配，60 表示从其他音节边界开始匹配。
+    /// 结果与依次调用 `pinyin_full() == term`、`pinyin_starts_with`、
+    /// `pinyin_contains` 一致，但只扫描一次音节边界。
+    pub fn pinyin_match_detail(&self, term: &str) -> Option<i32> {
+        if term.is_empty() || self.pinyin_syllable_ends.is_empty() {
+            return None;
+        }
+        if self.pinyin_full == term {
+            return Some(100);
+        }
+        for start in 0..self.pinyin_syllable_ends.len() {
+            if Self::syllable_run_at(&self.pinyin_full, &self.pinyin_syllable_ends, start, term) {
+                return Some(if start == 0 { 80 } else { 60 });
+            }
+        }
+        None
+    }
+
+    fn syllable_run_in(text: &str, ends: &[u32], term: &str, anchored: bool) -> bool {
+        if term.is_empty() || ends.is_empty() {
             return false;
         }
-        let last_start = if anchored { 0 } else { syllables.len() - 1 };
-        for start in 0..=last_start {
-            let mut rest = term;
-            let mut full_matched = 0usize;
-            for syllable in &syllables[start..] {
-                if rest == *syllable {
-                    return true;
-                }
-                if let Some(next) = rest.strip_prefix(syllable.as_str()) {
-                    rest = next;
-                    full_matched += 1;
-                    if rest.is_empty() {
-                        return true;
-                    }
-                    continue;
-                }
-                // 查询在这个音节中途结束：只有前面已经吃掉完整音节，
-                // 或者残缺部分本身足够长时才接受。
-                if syllable.starts_with(rest)
-                    && (full_matched > 0 || rest.chars().count() >= MIN_PARTIAL_SYLLABLE_CHARS)
-                {
-                    return true;
-                }
-                break;
+        let last_start = if anchored { 0 } else { ends.len() - 1 };
+        (0..=last_start).any(|start| Self::syllable_run_at(text, ends, start, term))
+    }
+
+    fn syllable_run_at(text: &str, ends: &[u32], start: usize, term: &str) -> bool {
+        let mut rest = term;
+        let mut full_matched = 0usize;
+        let mut syllable_start = if start == 0 {
+            0
+        } else {
+            ends[start - 1] as usize
+        };
+        for end in &ends[start..] {
+            let syllable_end = *end as usize;
+            let syllable = &text[syllable_start..syllable_end];
+            syllable_start = syllable_end;
+            if rest == syllable {
+                return true;
             }
+            if let Some(next) = rest.strip_prefix(syllable) {
+                rest = next;
+                full_matched += 1;
+                if rest.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            // 查询在这个音节中途结束：只有前面已经吃掉完整音节，
+            // 或者残缺部分本身足够长时才接受。
+            if syllable.starts_with(rest)
+                && (full_matched > 0 || rest.chars().count() >= MIN_PARTIAL_SYLLABLE_CHARS)
+            {
+                return true;
+            }
+            break;
         }
         false
     }
 
     pub fn matches_term(&self, term: &str) -> bool {
-        self.match_score(term).is_some()
+        let term = lowercase_cow(term);
+        self.match_score_lower(&term).is_some()
+    }
+
+    /// Like [`SearchText::matches_term`], but `term` must already be lowercase.
+    pub fn matches_term_lower(&self, term: &str) -> bool {
+        self.match_score_lower(term).is_some()
     }
 
     /// Returns a relative quality score for a single query term.
@@ -168,8 +221,12 @@ impl SearchText {
     /// `profile_info`, while preventing arbitrary hits inside identifiers such
     /// as `mapping` or encoded blobs.
     pub fn match_score(&self, term: &str) -> Option<i32> {
-        let term = term.to_lowercase();
-        let term = term.as_str();
+        let term = lowercase_cow(term);
+        self.match_score_lower(&term)
+    }
+
+    /// Like [`SearchText::match_score`], but `term` must already be lowercase.
+    pub fn match_score_lower(&self, term: &str) -> Option<i32> {
         if term.is_empty() {
             return None;
         }
@@ -225,7 +282,7 @@ impl SearchText {
             consider(96);
         } else if self.pinyin_initials.starts_with(term) {
             consider(86);
-        } else if self.pinyin_initials.contains(term) {
+        } else if contains_latin_term(&self.pinyin_initials, term) {
             consider(72);
         }
 
@@ -233,17 +290,17 @@ impl SearchText {
             consider(94);
         } else if self.short_word_initials.starts_with(term) {
             consider(84);
-        } else if self.short_word_initials.contains(term) {
+        } else if contains_latin_term(&self.short_word_initials, term) {
             consider(70);
         }
 
-        for word in &self.latin_words {
+        for word in self.latin_words() {
             if word.len() > MAX_SHORT_WORD_CHARS {
                 continue;
             }
             if short_latin_word_matches(word, term, ShortLatinMatchMode::Edge) {
                 if word == term {
-                    consider(104);
+                    return Some(104);
                 } else if word.starts_with(term) {
                     consider(90);
                 } else {
@@ -255,39 +312,104 @@ impl SearchText {
     }
 
     pub fn matches_short_latin_word_fragment(&self, term: &str) -> bool {
-        let term = term.to_lowercase();
-        if !is_short_latin_term(&term) {
+        let term = lowercase_cow(term);
+        self.matches_short_latin_word_fragment_lower(&term)
+    }
+
+    /// Like [`SearchText::matches_short_latin_word_fragment`], but `term` must
+    /// already be lowercase.
+    pub fn matches_short_latin_word_fragment_lower(&self, term: &str) -> bool {
+        if !is_short_latin_term(term) {
             return false;
         }
-        self.latin_words
-            .iter()
+        self.latin_words()
             .filter(|word| word.len() <= MAX_SHORT_WORD_CHARS)
-            .any(|word| short_latin_word_matches(word, &term, ShortLatinMatchMode::Edge))
+            .any(|word| short_latin_word_matches(word, term, ShortLatinMatchMode::Edge))
+    }
+
+    /// Boolean form of [`SearchText::matches_term_lower`] for a short-Latin
+    /// term. Avoids computing the best match score when only the match/no-match
+    /// decision is needed (e.g. the keyword priority rule).
+    pub fn matches_short_latin_term_lower(&self, term: &str) -> bool {
+        if !is_short_latin_term(term) {
+            return false;
+        }
+        contains_latin_term(&self.pinyin_initials, term)
+            || contains_latin_term(&self.short_word_initials, term)
+            || self
+                .latin_words()
+                .filter(|word| word.len() <= MAX_SHORT_WORD_CHARS)
+                .any(|word| short_latin_word_matches(word, term, ShortLatinMatchMode::Edge))
+    }
+
+    fn latin_words(&self) -> impl Iterator<Item = &str> + '_ {
+        let mut start = 0usize;
+        self.latin_word_ends.iter().map(move |end| {
+            let end = *end as usize;
+            let word = &self.latin_text[start..end];
+            start = end;
+            word
+        })
+    }
+}
+
+fn lowercase_cow(term: &str) -> Cow<'_, str> {
+    if term.chars().eq(term.chars().flat_map(char::to_lowercase)) {
+        Cow::Borrowed(term)
+    } else {
+        Cow::Owned(term.to_lowercase())
     }
 }
 
 pub fn is_short_latin_term(term: &str) -> bool {
-    let count = term.chars().count();
-    (1..=SHORT_LATIN_TERM_CHARS).contains(&count)
-        && term
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric())
+    let bytes = term.as_bytes();
+    (1..=SHORT_LATIN_TERM_CHARS).contains(&bytes.len())
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// Substring test tuned for 1–2 byte terms (the short-Latin hot path avoids
+/// the Two-Way setup cost of `str::contains`). Falls back to `str::contains`
+/// for longer terms, so behaviour is identical.
+pub fn contains_latin_term(haystack: &str, term: &str) -> bool {
+    let needle = term.as_bytes();
+    match needle.len() {
+        1 => haystack.as_bytes().contains(&needle[0]),
+        2 => {
+            let (first, second) = (needle[0], needle[1]);
+            let bytes = haystack.as_bytes();
+            let mut index = 0;
+            while index + 1 < bytes.len() {
+                if bytes[index] == first && bytes[index + 1] == second {
+                    return true;
+                }
+                index += 1;
+            }
+            false
+        }
+        _ => haystack.contains(term),
+    }
 }
 
 pub fn short_latin_word_edge_matches(text: &str, term: &str) -> bool {
-    let term = term.to_lowercase();
+    let term = lowercase_cow(term);
     if !is_short_latin_term(&term) {
-        return text.to_lowercase().contains(&term);
+        return text.to_lowercase().contains(term.as_ref());
     }
     short_latin_word_matches_in_text(text, &term, ShortLatinMatchMode::Edge)
 }
 
 pub fn short_latin_whole_word_matches(text: &str, term: &str) -> bool {
-    let term = term.to_lowercase();
-    if !is_short_latin_term(&term) {
-        return text.to_lowercase().contains(&term);
+    let term = lowercase_cow(term);
+    short_latin_whole_word_matches_lower(text, &term)
+}
+
+/// Like [`short_latin_whole_word_matches`], but `term` must already be
+/// lowercase.
+pub fn short_latin_whole_word_matches_lower(text: &str, term: &str) -> bool {
+    if !is_short_latin_term(term) {
+        return text.to_lowercase().contains(term);
     }
-    short_latin_word_matches_in_text(text, &term, ShortLatinMatchMode::Whole)
+    short_latin_word_matches_in_text(text, term, ShortLatinMatchMode::Whole)
 }
 
 #[derive(Clone, Copy)]
@@ -350,8 +472,9 @@ fn ascii_piece_matches(piece: &str, term: &str, mode: ShortLatinMatchMode) -> bo
         || piece[piece.len() - term.len()..].eq_ignore_ascii_case(term)
 }
 
-fn extract_latin_words(text: &str) -> (Vec<String>, String) {
-    let mut words = Vec::new();
+fn extract_latin_words(text: &str) -> (String, Vec<u32>, String) {
+    let mut latin_text = String::new();
+    let mut latin_word_ends: Vec<u32> = Vec::new();
     let mut initials = String::new();
     let bounded = text.chars().take(MAX_FOLDED_CHARS).collect::<String>();
 
@@ -360,30 +483,41 @@ fn extract_latin_words(text: &str) -> (Vec<String>, String) {
     let mut previous_delimiter = None;
     let flush = |raw_word: &mut String,
                  raw_is_initial: bool,
-                 words: &mut Vec<String>,
+                 latin_text: &mut String,
+                 latin_word_ends: &mut Vec<u32>,
                  initials: &mut String| {
         if raw_word.is_empty() || raw_word.len() > MAX_SHORT_WORD_CHARS {
             raw_word.clear();
             return;
         }
-        let first_word_index = words.len();
+        let first_word_index = latin_word_ends.len();
         let mut current = String::new();
         let mut previous_was_lowercase = false;
         for character in raw_word.chars() {
             if character.is_ascii_uppercase() && previous_was_lowercase && !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+                latin_text.push_str(&current);
+                latin_word_ends.push(latin_text.len() as u32);
+                current.clear();
             }
             current.push(character.to_ascii_lowercase());
             previous_was_lowercase = character.is_ascii_lowercase();
         }
         if !current.is_empty() {
-            words.push(current);
+            latin_text.push_str(&current);
+            latin_word_ends.push(latin_text.len() as u32);
         }
         if raw_is_initial {
-            for word in &words[first_word_index..] {
-                if let Some(first) = word.chars().next() {
+            let mut start = if first_word_index == 0 {
+                0
+            } else {
+                latin_word_ends[first_word_index - 1] as usize
+            };
+            for end in &latin_word_ends[first_word_index..] {
+                let end = *end as usize;
+                if let Some(first) = latin_text[start..end].chars().next() {
                     initials.push(first);
                 }
+                start = end;
             }
         }
         raw_word.clear();
@@ -396,12 +530,24 @@ fn extract_latin_words(text: &str) -> (Vec<String>, String) {
             }
             raw_word.push(character);
         } else {
-            flush(&mut raw_word, raw_is_initial, &mut words, &mut initials);
+            flush(
+                &mut raw_word,
+                raw_is_initial,
+                &mut latin_text,
+                &mut latin_word_ends,
+                &mut initials,
+            );
             previous_delimiter = Some(character);
         }
     }
-    flush(&mut raw_word, raw_is_initial, &mut words, &mut initials);
-    (words, initials)
+    flush(
+        &mut raw_word,
+        raw_is_initial,
+        &mut latin_text,
+        &mut latin_word_ends,
+        &mut initials,
+    );
+    (latin_text, latin_word_ends, initials)
 }
 
 #[cfg(test)]
@@ -548,5 +694,49 @@ mod tests {
         let mixed = SearchText::from_text("Visual Studio 微信");
         assert_eq!(mixed.word_initials(), "vswx");
         assert!(mixed.matches_term("vswx"));
+    }
+
+    #[test]
+    fn lowercase_term_helpers_agree_with_public_methods() {
+        use super::short_latin_whole_word_matches_lower;
+
+        let texts = [
+            "Pipit",
+            "微信",
+            "Clash Verge",
+            "系统设置",
+            "package.json",
+            "Visual Studio 代码",
+            "mapping",
+        ];
+        let terms = [
+            "pi", "s", "wx", "xtsz", "weixin", "shipin", "code", "ta", "PIPIT", "cv",
+        ];
+        for text in texts {
+            let indexed = SearchText::from_text(text);
+            for raw in terms {
+                let lower = raw.to_lowercase();
+                assert_eq!(indexed.match_score(raw), indexed.match_score_lower(&lower));
+                assert_eq!(
+                    indexed.matches_term(raw),
+                    indexed.matches_term_lower(&lower)
+                );
+                assert_eq!(
+                    indexed.matches_short_latin_word_fragment(raw),
+                    indexed.matches_short_latin_word_fragment_lower(&lower)
+                );
+                assert_eq!(
+                    super::short_latin_whole_word_matches(text, raw),
+                    short_latin_whole_word_matches_lower(text, &lower)
+                );
+                assert_eq!(super::contains_latin_term(text, raw), text.contains(raw));
+                if super::is_short_latin_term(&lower) {
+                    assert_eq!(
+                        indexed.matches_term_lower(&lower),
+                        indexed.matches_short_latin_term_lower(&lower)
+                    );
+                }
+            }
+        }
     }
 }
