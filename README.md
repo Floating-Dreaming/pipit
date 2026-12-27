@@ -6,7 +6,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 
 ## 当前版本
 
-当前是 **v0.10.0**（2026-12-27），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.10.0 汇总 v0.9.0 之后的架构、性能与搜索能力变更：kernel 迁入独立 workspace crate `crates/kernel`（`pipit-kernel`，通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，启动器 `ShellHost`/`ShellActionEffects` 实现，`main.rs` 815 行）；`pipit-protocol` 拆分 `parse_package` 并新增解析器 fuzz 测试；`ide-projects` 将 `scan.rs` 拆分为 `scan/` 子模块；`pipit-platform` 改为显式门面重导出、`pipit-ui` 移除 `ACTIVE_LAUNCHER_STATE` 线程局部状态并改用窗口级激活回调；首方 `developer-tools`/`system-tools` 插件改为 SDK-only（共享引擎/目录代码移入插件 crate，移除 `pipit-devtools-core` 与 `pipit-system-settings`，workspace 19 个成员），架构文档对齐实际布局；新增 `--real-catalog-benchmark` 真实 20,000 项目录基准模式，并优化 20k 目录搜索热路径（`callback -> model commit` P95 从 42–48 ms 降至 5.7–5.9 ms，加载后私有工作集减少约 24.5 MiB）；插件清单 V5 新增 scope 级 `inline` 字段，启用随附受信首方插件的全局 inline 搜索通道并退役宿主内置计算/换算/转换与系统设置目录（JSON/Diff 静态页面保留并受 `developer-tools` 启用状态门控），随后修正 inline 评审发现 F1–F4（随附包字节来源绑定、复用缓存基线、旧开关一次性迁移、「内联结果」独立分组标题）；`Frecency` 退出前显式刷盘、未来版本设置只读保护、V5+ 未知 `action_kind` 明确拒绝为 `Action::Unsupported`（V4 及更早保持复制文本回退）。第二个评审批次进一步把随附同步改为同版本但字节不同时替换旧安装（恢复随附字节来源信任与 inline 路由）、旧设置开关迁移并入共享同步路径与 CLI、inline 查询最少 2 字符且后台目录刷新防抖、插件缺失统一按停用处理、未来 schema/超大设置只读保护与在途 inline 批量取消。插件清单 V5 / RPC v4 / SDK v4 兼容性、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）保持不变；五个首方插件版本为 `com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0（`developer-tools` 与 `system-tools` 的随附清单已升为 V5 并声明 `inline = true`；v0.9.0 已安装的旧 V3 清单 0.1.0 包会在启动同步时自动替换为 V5 0.2.0）。macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。界面采用紧凑的 Raycast 式单列命令面板：
+当前是 **v0.11.0**（2026-12-27），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.11.0 新增基于 GitHub Releases 的文件级增量自动更新（仅 Windows）：发布流水线在原有资产之外生成并发布 `update-manifest.txt`（头 `pipit-update-manifest v1`，UTF-8 无 BOM、LF，列出 `pipit.exe`、`pipit-plugin-host.exe` 与五个首方插件包的 SHA-256、字节数和发布资产名）；更新器通过 `https://github.com/Floating-Dreaming/pipit/releases/latest/download/update-manifest.txt` 发现正式新版本，比较本地文件 SHA-256 后只下载缺失或已变化的文件，下载时校验字节数与 SHA-256，先暂存在 `%LOCALAPPDATA%\Pipit\update\<version>\`，重启时应用并为旧文件保留 `.old` 备份（失败回滚，下次检查清理）；启动时也会校验并应用已暂存的较新更新。「关于 Pipit」页面提供「检查更新」/「下载并安装」/「重启以更新」并展示当前版本，设置页新增 `update.auto_check`（兼容旧别名 `update_auto_check`，默认开启；开启时启动后在后台检查，只在关于页提示，不会自动安装），CLI 提供 `pipit update check`（退出码 0 已是最新 / 2 可更新 / 1 错误）与 `pipit update install`（下载、校验、暂存并应用，不自动重启，GUI 运行时拒绝）。自动更新仅支持 Windows x64，macOS 在拥有原生 HTTP 实现前显示「当前平台暂不支持自动更新」并禁用按钮（ADR-0056）。**v0.10.0 及更早版本的 Release 没有 `update-manifest.txt`，因此 v0.10.0 用户需要先手工安装一次 v0.11.0；从 v0.11.0 起，后续带清单的版本可在 Windows 上自动更新。** 插件清单 V5（兼容 V1–V4）、RPC v3/v4、SDK/ABI v4 兼容性、五个首方插件版本（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）均与 v0.10.0 相同；macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。v0.10.0 的 kernel 独立 crate 与端口、20k 搜索热路径优化、受信首方 inline 搜索通道及第二批评审修复详见 v0.10.0 发布说明。界面采用紧凑的 Raycast 式单列命令面板：
 
 - 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
 - `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
@@ -14,6 +14,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 - 中文拼音与首字母搜索：`wx` 匹配“微信”，`jsb` 匹配“打开记事本”；应用与系统命令优先于同名缓存文件。
 - 搜索匹配顺序可在设置中调整（完全匹配、精确关键词、拼音、前缀、分词首字母、包含、关键词、分类说明）；文件细分文件夹 / 名称 / 内容，超出预览条数时显示“查看全部”，方向键可在输入框、分类栏与结果区之间往返，`←`/`→` 在当前所在分类层级切换。
 - 设置页按“常规 / 外观 / 搜索 / 插件 / 性能监控”分区，并在常规与搜索页提供页内 Tab；液态玻璃、磨砂与动态高光会跟随主题，关闭动效后保持静态可读层次。
+- **自动更新（Windows，ADR-0056）**：发布流水线在原有资产之外生成 `update-manifest.txt`；「关于 Pipit」展示当前版本并提供「检查更新」/「下载并安装」/「重启以更新」，设置页可开关 `update.auto_check`（默认开启，仅在启动时后台检查并在关于页提示，不自动安装）；`pipit update check|install` 提供同等 CLI。更新只下载缺失或 SHA-256 变化的文件，校验字节数与 SHA-256 后暂存，重启或下次启动时应用，失败回滚 `.old` 备份；macOS 显示「当前平台暂不支持自动更新」。
 - 图标缓存按格式版本隔离并自动迁移旧缓存，容量满时淘汰旧项；升级后不再因旧格式占满配额而反复调用 Shell 提取图标，隐藏驻留内存显著降低。
 - `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由 Spotlight 占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
@@ -75,7 +76,7 @@ link remove docs
 
 ### Windows 11 x64
 
-从 GitHub Release 下载 `Pipit-v0.10.0-windows-x64.zip`，解压后运行 `pipit.exe`；压缩包内已包含 `pipit-plugin-host.exe`、五个首方插件包（4 Required + 1 Optional 翻译）、README、第三方声明、许可证和插件文档。也可分别下载 `pipit.exe`、`pipit-plugin-host.exe` 与所需 `.pipitpkg` 放在同一目录，并用 `SHA256SUMS.txt` 核对（PowerShell 中执行 `Get-FileHash <文件> -Algorithm SHA256`）。Windows 当前未代码签名，SmartScreen 首次运行时可能显示提示。
+从 GitHub Release 下载 `Pipit-v0.11.0-windows-x64.zip`，解压后运行 `pipit.exe`；压缩包内已包含 `pipit-plugin-host.exe`、五个首方插件包（4 Required + 1 Optional 翻译）、README、第三方声明、许可证和插件文档。也可分别下载 `pipit.exe`、`pipit-plugin-host.exe` 与所需 `.pipitpkg` 放在同一目录，并用 `SHA256SUMS.txt` 核对（PowerShell 中执行 `Get-FileHash <文件> -Algorithm SHA256`）。发布同时提供 `update-manifest.txt` 供 v0.11.0 起的自动更新器使用（不替代 `SHA256SUMS.txt`）；**v0.10.0 及更早版本没有更新清单，首次升级到 v0.11.0 需手工下载安装**。Windows 当前未代码签名，SmartScreen 首次运行时可能显示提示。
 
 也可在仓库目录运行本地安装脚本：
 
@@ -100,24 +101,24 @@ powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1
 
 ### macOS Apple Silicon（实验性）
 
-从 GitHub Release 下载 `Pipit-v0.10.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`，在 macOS 终端中校验并解压：
+从 GitHub Release 下载 `Pipit-v0.11.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`，在 macOS 终端中校验并解压：
 
 ```bash
 shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
-unzip Pipit-v0.10.0-macOS-arm64.zip
+unzip Pipit-v0.11.0-macOS-arm64.zip
 ```
 
 打开解压目录中的 `Pipit.app`；系统要求 Apple Silicon（arm64），配置与历史位于 `~/Library/Application Support/Pipit`。应用包内 `Contents/Resources/plugin-packages/` 随附四个首方插件（不含翻译插件；macOS 原生 HTTP 未实现，翻译插件仅 Windows 随附），首次启动自动同步并默认启用；裸 `dist/pipit` 不加载随附包。该包仅使用 ad hoc 临时签名，未经 Developer ID 签名与 Apple 公证，首次打开可能触发 Gatekeeper 提示：可在 Finder 中右键 `Pipit.app` 选择「打开」，或到「系统设置 → 隐私与安全性」中允许打开；它不是正式签名或已通过 Apple 认证的发行版。macOS 上的窗口/辅助功能权限、终端与 IDE 打开等交互仍属实验性，插件 HTTP 与部分电源操作尚未适配。
 
 ### 插件与宿主升级顺序
 
-v0.10.0 保持插件清单 V5（兼容 V1–V4）、RPC 版本（v3/v4）与 SDK/ABI 版本（v4），可作为 v0.9.0 的直接升级：请先退出旧版 Pipit 与 `pipit-plugin-host`，再用 v0.10.0 的 `pipit.exe`/`pipit-plugin-host.exe`（或 macOS `Pipit.app`）替换旧文件。随附首方插件版本为 `com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0，已停用状态与 Optional 卸载墓碑跨升级保留；`com.pipit.developer-tools` 与 `com.pipit.system-tools` 的随附清单为 V5 并声明 `inline = true`，其全局 inline 能力只对与随附包逐字节一致的已安装包生效。从 v0.9.0 升级时，启动同步会自动用随附的 V5 0.2.0 包替换已安装的旧 V3 清单 0.1.0 包（版本相等但字节不同的随附首方包会被替换），无需手工卸载；已安装更高本地版本仍保留。旧设置开关（`calculator`/`units`/`transforms`/`system_settings`）在首次同步（GUI 启动或 `pipit plugin` 同步子命令）时一次性迁移为对应首方插件的停用状态。单独下载插件包时仍运行 `pipit plugin install <目录>/<插件>.pipitpkg`（例如 `com.pipit.ide-projects.pipitpkg`）。v0.10.0 宿主继续兼容 V1–V4 插件包、旧 RPC v3 native worker 与旧的 16 条及以下权限清单；`com.pipit.ide-projects` 0.3.0/0.4.0 的 `filesystem_read` 精确路径超过旧宿主 16 条上限，必须搭配 v0.7.0 及以上宿主（上限 24）。v0.10.0 的 Windows 发布 ZIP 随附五个首方包（4 Required + `com.pipit.translate` Optional），macOS 发布 ZIP 保持四个首方包且不含翻译。第三方 WASM 插件需注意：SDK v4 生成的 guest 在同一 worker 进程生命周期内复用同一个插件实例（状态跨 `query`/`execute` 调用保留，空闲回收或重启 worker 后重新创建），每次调用的 guest 缓冲区上限为 2 MiB，超出时 `pipit_alloc` 返回 `-1`；旧 RPC v3 guest 结果超过 256 条会作为解码错误返回，不再静默截断到 128 条；V5+ 插件动态结果中的未知 `action_kind` 返回明确的不可执行错误（`Action::Unsupported`），不再回退为复制文本，V4 及更早保持复制文本回退。IDE 静态动作不会按本机是否安装对应 IDE 动态隐藏；Zed 需安装官方 `zed` CLI，Sublime Text 需官方 `subl` helper；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配；JetBrains Toolbox 可能需要启用 Shell scripts；Zed Preview、Cursor/Windsurf 等其他 fork 与自定义数据目录不在支持范围；macOS 真机 GUI/IDE 聚焦与启动仍需人工验收。
+v0.11.0 保持插件清单 V5（兼容 V1–V4）、RPC 版本（v3/v4）与 SDK/ABI 版本（v4），五个首方插件版本与 v0.10.0 相同（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0），可作为 v0.10.0 的直接升级：**由于 v0.10.0 的 Release 没有 `update-manifest.txt`，v0.10.0 用户需要先手工安装一次 v0.11.0**——退出旧版 Pipit 与 `pipit-plugin-host`，用 v0.11.0 的 `pipit.exe`/`pipit-plugin-host.exe` 替换旧文件（或使用 Windows ZIP），macOS 用 v0.11.0 的 `Pipit.app` 替换旧应用。从 v0.11.0 起，后续正式版本（Release 带 `update-manifest.txt`）在 Windows 上可通过「关于 Pipit」的「检查更新」/「下载并安装」/「重启以更新」或 `pipit update check|install` 自动更新：按清单比较本地文件 SHA-256，仅下载缺失或变化的文件（版本未变的插件包跳过），校验字节数与 SHA-256 后暂存，重启或下次启动时应用并保留 `.old` 回滚备份；自动更新信任链仅依赖 GitHub 与 HTTPS（发布包尚未代码签名）。macOS 暂不支持自动更新（原生 HTTP 未实现），仍需手工替换 `Pipit.app`；Windows 的 `pipit update install` 在 GUI 运行时会被拒绝。随附首方插件版本与属性沿用 v0.10.0：`com.pipit.developer-tools` 与 `com.pipit.system-tools` 的随附清单为 V5 并声明 `inline = true`，其全局 inline 能力只对与随附包逐字节一致的已安装包生效；已停用状态与 Optional 卸载墓碑跨升级保留；v0.10.0 已安装的 V5 0.2.0 包与随附包字节一致时保留（若字节不同按既有规则替换），旧 V3 0.1.0 包仍会自动升级为 V5 0.2.0。旧设置开关（`calculator`/`units`/`transforms`/`system_settings`）的一次性迁移规则保持不变。单独下载插件包时仍运行 `pipit plugin install <目录>/<插件>.pipitpkg`（例如 `com.pipit.ide-projects.pipitpkg`）。v0.11.0 宿主继续兼容 V1–V4 插件包、旧 RPC v3 native worker 与旧的 16 条及以下权限清单；`com.pipit.ide-projects` 0.3.0/0.4.0 的 `filesystem_read` 精确路径超过旧宿主 16 条上限，必须搭配 v0.7.0 及以上宿主（上限 24）。v0.11.0 的 Windows 发布 ZIP 随附五个首方包（4 Required + `com.pipit.translate` Optional），macOS 发布 ZIP 保持四个首方包且不含翻译。第三方 WASM 插件需注意：SDK v4 生成的 guest 在同一 worker 进程生命周期内复用同一个插件实例（状态跨 `query`/`execute` 调用保留，空闲回收或重启 worker 后重新创建），每次调用的 guest 缓冲区上限为 2 MiB，超出时 `pipit_alloc` 返回 `-1`；旧 RPC v3 guest 结果超过 256 条会作为解码错误返回，不再静默截断到 128 条；V5+ 插件动态结果中的未知 `action_kind` 返回明确的不可执行错误（`Action::Unsupported`），不再回退为复制文本，V4 及更早保持复制文本回退。IDE 静态动作不会按本机是否安装对应 IDE 动态隐藏；Zed 需安装官方 `zed` CLI，Sublime Text 需官方 `subl` helper；Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配；JetBrains Toolbox 可能需要启用 Shell scripts；Zed Preview、Cursor/Windsurf 等其他 fork 与自定义数据目录不在支持范围；macOS 真机 GUI/IDE 聚焦与启动仍需人工验收。
 
 ## 从源码构建
 
 ### macOS（实验性，Apple Silicon）
 
-v0.10.0 提供 macOS Apple Silicon 实验性构建（继续使用 Slint Skia/WGPU 渲染器）。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件（不含翻译插件），在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.10.0-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64（五个首方包，含翻译）与 macOS arm64（四个首方包，不含翻译），并在两个构建都成功后统一发布资产（含 `Pipit-v0.10.0-macOS-arm64.zip` 与 `SHA256SUMS-macOS-arm64.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
+v0.11.0 提供 macOS Apple Silicon 实验性构建（继续使用 Slint Skia/WGPU 渲染器）。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件（不含翻译插件），在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.11.0-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64（五个首方包，含翻译）与 macOS arm64（四个首方包，不含翻译），并在两个构建都成功后统一发布资产（含 `Pipit-v0.11.0-macOS-arm64.zip`、`SHA256SUMS-macOS-arm64.txt` 与 `update-manifest.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
 
 - 用 Option + 空格显示或隐藏。macOS 上 `Command + Space` 通常默认由 Spotlight 占用；若在设置中录制该组合键，Pipit 不会修改系统设置或做占用预查询，注册冲突时会保留原热键并提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
@@ -144,7 +145,7 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 只有主动执行「开启剪贴板历史（加密保存）」才会用当前 Windows 用户的 DPAPI 写入 `%LOCALAPPDATA%\\Pipit\\clipboard.dat`；关闭或清空会删除该文件，明文不落盘。
 - 网页只在用户选择结果并按 `Enter` 后交给默认浏览器；计算、应用与文件搜索不访问网络。
 - WASM 插件在独立 `pipit-plugin-host.exe` 进程中运行，不能直接访问文件系统、进程或注册表；网络仅允许清单声明的域名白名单（并阻断本地/私网地址），存储、通知和剪贴板写入均经 Capability Broker 校验。原生 Rust 插件是用户明确安装的受信代码，通过独立 worker 与宿主 RPC 通信，不享受 WASM 隔离保证。
-- 不包含账号、云同步、遥测上传、在线市场或远程核心依赖。
+- 不包含账号、云同步、遥测上传、在线市场或远程核心依赖；自动更新仅在启动时（`update.auto_check` 开启，默认开启）请求 GitHub Releases 的 `update-manifest.txt` 并在用户确认后下载，关闭后不发起更新请求，核心功能离线可用。
 
 ## 当前边界
 
@@ -155,9 +156,10 @@ release 程序位于 `target\release\pipit.exe`，WASM 插件宿主位于 `targe
 - 翻译插件仅 Windows 随附（macOS 不随附、不注册翻译 scope 与来源提示），使用有道智云官方文本翻译 API（需用户自备 AppKey/AppSecret，未显式进入翻译 scope 不联网、不落盘译文）；有道 `basic`/`web` 词典字段已于 2024-04-22 下线，详情不含音标、释义或例句。其他翻译/词典服务、TTS、OCR 文档翻译、剪贴板自动翻译与翻译历史不在本版范围；真实有道 API 与真实 Windows GUI 人工验收仍待完成。
 - IDE 静态文件夹上下文动作不按本机是否安装对应 IDE 动态隐藏；窗口标题匹配与聚焦是 best-effort，Remote / SSH / WSL / Dev Container 工作区不参与本地最近项目匹配，JetBrains Toolbox 可能需要启用 Shell scripts。Zed 仅支持稳定版（不纳入 Preview），Sublime Text 按官方优先级读取 ST4 或 ST3 数据目录；Sublime session 为私有格式，布局变化时可能无结果；不恢复 Zed 多根分组，映射网络盘无法保证 50ms 返回。宿主上下文目标路径上限为 2048 字节，协议字段上限为 4096 字节。
 - macOS Apple Silicon 仍为实验性支持：ad hoc 临时签名且未公证，不随附翻译插件（macOS 原生 HTTP 未实现），真实 GUI/IDE 窗口聚焦与启动仍需人工验收。
+- 自动更新仅支持 Windows x64：macOS 在拥有原生 HTTP 实现前不支持（关于页显示「当前平台暂不支持自动更新」并禁用操作）；更新信任链仅依赖 GitHub 与 HTTPS，发布包尚无代码签名；v0.10.0 及更早版本没有 `update-manifest.txt`，需手工安装一次 v0.11.0 后才能使用后续版本的自动更新。
 - `kernel` / `protocol` / `catalog` / `capability-broker` / `plugin-supervisor` 已拆为独立 crate；`crates/kernel`（`pipit-kernel`）通过 `KernelHost` 与 `ActionEffects` 端口隔离 OS/视图调用，`apps/launcher/src/shell/` 实现端口，`main.rs` 仅保留启动与接线（815 行）；原 `apps/launcher/src/kernel/` 与 19 个宿主域模块已迁入 `crates/kernel`，启动器以重导出保持调用路径。当前 workspace 共 19 个成员（`apps/launcher`、11 个 `crates/*`、`workers/plugin-host`、`sdk/rust`、5 个首方插件）；`pipit-devtools-core` 与 `pipit-system-settings` 已移除，共享引擎/目录源码归位首方插件 crate（`pipit-kernel` 不再通过 `#[path]` 包含插件源码）；`crates/storage` 尚未拆出，宿主元数据使用 `settings.conf`、`quicklinks.tsv`、`frecency.tsv`、`search-history.tsv`、`clipboard.dat` 与插件 KV `.kv.dat` 等文件而非 SQLite；没有 `workers/builtin-*` 或 `plugins/builtin/*`，`builtin.*` 是宿主内置模块描述符（`crates/kernel/src/plugins.rs`）。
 
-设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0054），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
+设计文档仍是长期架构依据；交付范围与权衡记录在 `docs/decisions.md`（ADR-0009 起，最新到 ADR-0056），当前状态与实测见 `docs/status.md` 和 `docs/benchmarks/`。插件开发请见 `docs/plugin-sdk-guide.md` 与 `docs/plugin-package-spec.md`，各版本变更见 `docs/release-notes/`。
 
 ## 许可证
 
