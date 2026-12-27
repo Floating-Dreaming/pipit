@@ -8,7 +8,7 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 
 - [Pipit 解决什么问题](#pipit-解决什么问题)
 - [已实现能力](#已实现能力)
-- [与 uTools 的对比](#与-utools-的对比)
+- [性能对比（参考）](#性能对比参考)
 - [性能数据](#性能数据)
 - [当前版本](#当前版本)
 - [安装](#安装)
@@ -83,21 +83,36 @@ link remove docs
 
 普通查询会同时匹配内置命令、已安装应用、已索引文件和已开启的剪贴板历史；输入明确算式时只显示计算结果。开启来源提示（默认开启，`search.source_hints`）时，本地结果之后会追加「在其他来源」分组。
 
-## 与 uTools 的对比
+## 性能对比（参考）
 
-Pipit 的出发点写在 `docs/product-brief.md` §1–§2：uTools 与 Raycast 证明了「全局快捷键 + 搜索 + 插件」入口模式，但 uTools 插件基于 Electron 渲染层、DOM 与 Node.js preload，Pipit 希望从架构上避免主进程和每个插件各自携带浏览器或解释器，同时保留统一的搜索体验和插件扩展能力。下表只写本仓库有据可查的事实或明确的差距，不复制也不诋毁 uTools。
+本节只做数字与品类层面的对照，不点名任何具体产品。
 
-| 维度 | Pipit（本仓库事实） | uTools |
+### Pipit 实测与产品门槛
+
+门槛来自 `docs/product-brief.md` §4 与 `docs/architecture-and-mvp.md` §11.1；实测的日期、机器与原始数据见下一节「性能数据」与 `docs/benchmarks/`。
+
+| 指标 | 产品门槛 | Pipit 实测 | 状态 |
+|---|---|---|---|
+| 热键到首帧呈现 | P95 ≤ 30 ms | 未测量；M0-01 只测到 `show()` 返回（自 `main` 起 14.08 ms）等内部阶段耗时，不能证明像素上屏 | 未验收 |
+| 输入到下一渲染帧呈现 | P95 ≤ 16 ms | 未测量；`callback -> model commit` 在 20k 真实目录压力下 P95 5.86 / 5.73 ms（2026-12-26），1000 项下 P95 1.31 ms（2026-12-19），不含键盘队列与绘制上屏 | 呈现未验收；内部状态提交低于门槛 |
+| 20,000 条热目录匹配（单线程） | P95 ≤ 4 ms | 内核探针 17/18 个查询 ≤ 2.7 ms，`wj` 约 4.3 ms（best of 5，20k 真实+合成目录，2026-12-26） | 接近，未对全部查询严格达标 |
+| 主进程隐藏私有内存 | ≤ 35 MB | 7.25 MB（v0.4.0 安装版真实配置，无活跃 worker，2026-12-20）；20k 压力场景 `after_model_loaded` 70.2 MiB（2026-12-26） | 默认配置达标；20k 压力场景超门槛 |
+| 面板可见总进程树 | ≤ 65 MB | 34.79 MB 总工作集（v0.4.0，单进程，2026-12-20）；20k 压力场景 `visible_warm` 私有工作集 75.7 MiB（2026-12-26） | 默认配置达标（单进程）；20k 压力场景超门槛；未测含多个第三方 worker 的场景 |
+| 空闲 CPU（10 分钟平均） | < 0.1% | 未测量；v0.1.0 有一次 15 秒内 CPU 时间增量为 0 的短样本（2026-12-19） | 未验收 |
+| 包体与安装大小 | 无产品门槛 | `pipit.exe` 17.23 MiB、`pipit-plugin-host.exe` 1.42 MiB、5 个首方插件包共 6.26 MiB，安装 7 个文件合计 24.91 MiB，Windows ZIP 12.35 MiB（v0.11.0，2026-12-27） | 实测 |
+
+### 与 Electron 系启动器（品类层面）的差异
+
+右列的体积与内存是公开的典型区间 / 经验值，**不是本仓库实测**，也不是对任何具体产品的评测；不同版本、插件与启用功能差异很大。
+
+| 维度 | Pipit | Electron 系启动器的典型画像 |
 |---|---|---|
-| 技术栈 | Rust + Slint；主程序、UI、worker、插件 SDK 全部 Rust；v0.1 记录中发布二进制只导入 Windows 系统 DLL，无 Node、WebView2、V8 或 Chromium | 插件基于 Electron 渲染层、DOM 与 Node.js preload（`docs/product-brief.md` §1） |
-| 插件运行方式 | 始终进程外：WASM 在独立 `pipit-plugin-host.exe` 中运行，受能力沙箱（网络白名单 + SSRF 阻断、KV、通知、剪贴板写入经 Capability Broker）与燃料/内存/时间限额约束；受信原生 Rust worker 为独立进程（非安全沙箱）；声明式/主题插件无代码 | 插件运行在 Electron 渲染层，依赖浏览器运行时（`docs/product-brief.md` §1） |
-| 插件生态与市场 | **尚无在线插件市场**；插件从本地 `.pipitpkg` 安装；第三方 WASM 插件暂不支持自定义页面；`.pipitpkg` 尚未实现发布者签名；仓库内只有 `plugins/examples/` 示例插件与 5 个随附首方插件 | **明显领先**：成熟的插件市场与庞大的插件生态、更多现成插件、更长的运营和用户积累 |
-| 体积与常驻 | v0.11.0：`pipit.exe` 17.23 MiB、`pipit-plugin-host.exe` 1.42 MiB、5 个首方插件包共 6.26 MiB，安装 7 个文件合计 24.91 MiB，Windows ZIP 12.35 MiB；v0.4.0 安装版隐藏常驻私有工作集实测 7.25 MB（无活跃 worker） | 本仓库未记录 uTools 的同机基线，**不做定量比较**；「隐藏常驻内存比同配置 uTools 低一个数量级」是产品目标，按 `docs/architecture-and-mvp.md` §11.3 须同机、同配置、含完整进程树实测后才能宣称，目前尚未测量 |
-| 本地优先 | 无账号、无云同步、无遥测上传、无在线市场后端、无远程核心依赖；核心功能离线可用；剪贴板历史默认关闭，加密保存需用户显式开启（DPAPI/Keychain） | 本仓库未评估 uTools 的账号与数据处理方式，不作断言 |
-| 平台与成熟度 | Windows 11 x64 一等支持（当前未代码签名，SmartScreen 可能提示）；macOS Apple Silicon 为实验性支持（ad hoc 签名、未公证）；版本 0.11.0 | **明显领先**：长期运营的成熟商业产品，经过更长时间的稳定性打磨 |
-| 性能数据 | 有公开的基准记录与原始 CSV（`docs/benchmarks/`，见下节）；热路径状态提交在 20k 真实目录压力场景下 P95 5.7–5.9 ms；但热键首帧、按键到真实呈现仍缺外部呈现验收 | 本仓库未与 uTools 做同机对比测量，因此不宣称「比 uTools 快多少」 |
+| 运行时 | 主程序、UI、worker 与插件 SDK 全部 Rust，界面由 Slint 原生渲染；发布二进制只导入 Windows 系统 DLL（v0.1 记录），不携带 Chromium、Node 或 WebView | 通常把 Chromium 渲染引擎与 Node.js 运行时打包进应用，插件也运行在同一浏览器/Node 环境中（品类共性） |
+| 安装体积 | 安装 7 个文件合计 24.91 MiB（v0.11.0 实测） | 典型在数百 MB 量级（公开典型区间 / 经验值） |
+| 常驻内存 | 隐藏常驻私有工作集 7.25 MB（v0.4.0 真实配置实测，无活跃 worker） | 典型在百 MB 量级或更高（公开典型区间 / 经验值） |
+| 插件隔离与启动 | 插件始终进程外：WASM 在独立 `pipit-plugin-host.exe` 中受能力沙箱与燃料/内存/时间限额约束，受信原生 worker 为独立进程，声明式/主题插件无代码；插件按需懒启动、空闲 30 秒回收，普通按键不启动第三方 worker | 插件与宿主共享浏览器/Node 运行时（定性差异） |
 
-**结论**：Pipit 的架构优势在于主程序与插件都不携带浏览器运行时、插件进程隔离与 WASM 能力沙箱、本地优先不依赖账号与云端，以及可复核的小体积和内存实测；uTools 的优势在于成熟的插件市场与生态、插件数量与长期积累。这些是互补的事实，不是已经完成的同场比分——想对外宣称「更轻一个数量级」或「更快」，还需按 `docs/architecture-and-mvp.md` §11.3 在同一台机器上实测 uTools。
+无法给出可核验数字的维度只写定性差异：Pipit 不携带 Chromium/Node 运行时；发布形态是少量原生可执行文件（`pipit.exe`，按需配合独立的 WASM 宿主 `pipit-plugin-host.exe`），而不是打包一整套浏览器运行时；插件在进程外隔离运行，不加载进主进程。按 `docs/architecture-and-mvp.md` §11.3，若要对外宣称「常驻内存低一个数量级」等倍数结论，必须在同一台机器、同一系统、相同剪贴板和启用功能下测量完整进程树；目前尚未进行，因此本 README 不给出与任何具体产品的相对倍数。
 
 ## 性能数据
 
@@ -163,7 +178,7 @@ Pipit 的出发点写在 `docs/product-brief.md` §1–§2：uTools 与 Raycast 
 
 - 热键到首帧呈现 P95 ≤ 30 ms、输入到真实上屏 P95 ≤ 16 ms：尚无外部呈现计时；现有全部数字都是进程内状态提交或启动阶段耗时。
 - 空闲 10 分钟平均 CPU < 0.1%、24 小时泄漏与 10,000 次查询稳定性：尚未测量。
-- 与 uTools 的同机、同配置、含完整进程树的基线对比：尚未测量，因此不对外宣称内存或速度的相对倍数。
+- 与 Electron 系启动器或其他同类产品的同机、同配置、含完整进程树的基线对比：尚未测量，因此不对外宣称内存或速度的相对倍数。
 - 20k 基准使用大量合成数据（重复前缀多，与真实用户目录分布不同），真实应用 99 个、真实文件 1,707 个来自基准机；换机器绝对数字会变化，但 20,000 总数与 10,712 条拼音标题是确定性的。
 - macOS 仅有合成 20,000 条、20 个样本的采样（`docs/benchmarks/2026-12-22-macos-arm64/README.md`），其计数器口径与 Windows 不同，记录本身声明不代表真实目录扫描或驻留性能，故不纳入上表。
 
@@ -183,7 +198,7 @@ Pipit 的出发点写在 `docs/product-brief.md` §1–§2：uTools 与 Raycast 
 - 搜索匹配顺序可在设置中调整（完全匹配、精确关键词、拼音、前缀、分词首字母、包含、关键词、分类说明）；文件细分文件夹 / 名称 / 内容，超出预览条数时显示“查看全部”，方向键可在输入框、分类栏与结果区之间往返，`←`/`→` 在当前所在分类层级切换。
 - 设置页按“常规 / 外观 / 搜索 / 插件 / 性能监控”分区，并在常规与搜索页提供页内 Tab；液态玻璃、磨砂与动态高光会跟随主题，关闭动效后保持静态可读层次。
 - 图标缓存按格式版本隔离并自动迁移旧缓存，容量满时淘汰旧项；升级后不再因旧格式占满配额而反复调用 Shell 提取图标，隐藏驻留内存显著降低。
-- `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由 Spotlight 占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
+- `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由系统聚焦搜索（「聚焦」）占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
 - 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
 - 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
 - 支持声明式、WASM 与受信原生插件：`.pipitpkg` v5（兼容 v1–v4）、Rust SDK v4（含 `pipit_plugin_sdk::context` 固定 JSON 上下文动作参数与严格解码、`pipit_plugin_sdk::detail` 动态详情类型、动态次要动作与 `http_post_form`/`http_request_with_content_type`）、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。V4 静态上下文动作仅 `native`/`wasm` 可声明，每插件最多 16 个，不启动 worker。V5 新增 scope 级 `inline = true|false`、`surfaces = suggest`、`[setting] required` 与 `[plugin] query_timeout_ms`；动态结果可带应用内详情（6 种纯文本块）与最多 6 个动态辅助动作（`copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/配置引导/`plugin_command`）；V5 拒绝 command 级 `surfaces`；V1–V4 清单出现 `inline` 字段会被拒绝。
@@ -247,7 +262,7 @@ v0.11.0 保持插件清单 V5（兼容 V1–V4）、RPC 版本（v3/v4）与 SDK
 
 v0.11.0 提供 macOS Apple Silicon 实验性构建（继续使用 Slint Skia/WGPU 渲染器）。安装 Xcode 和适用于本机的 Rust 稳定工具链（本次使用 1.100.1）；`tools/build-macos.sh` 优先使用 `target/toolchain/bin/cargo`，否则沿用已设置的 `RUSTUP_TOOLCHAIN` 或 rustup 默认/当前活动工具链。在仓库根目录运行 `./tools/build-macos.sh`：脚本会构建启动器、WASM 宿主和四个第一方原生插件（不含翻译插件），在隔离 HOME 中完成插件安装、查询与卸载验证，再输出 ad hoc 临时签名的 `dist/Pipit.app`、包含插件包与文档的 `Pipit-v0.11.0-macOS-arm64.zip` 及校验和清单。推送 `v*` tag 会触发 `Release package` 工作流，同时构建 Windows x64（五个首方包，含翻译）与 macOS arm64（四个首方包，不含翻译），并在两个构建都成功后统一发布资产（含 `Pipit-v0.11.0-macOS-arm64.zip`、`SHA256SUMS-macOS-arm64.txt` 与 `update-manifest.txt`）；也可手动运行 `Build macOS package` 工作流，在 `macos-latest` arm64 runner 上仅构建并上传 artifact，不覆盖 Release。
 
-- 用 Option + 空格显示或隐藏。macOS 上 `Command + Space` 通常默认由 Spotlight 占用；若在设置中录制该组合键，Pipit 不会修改系统设置或做占用预查询，注册冲突时会保留原热键并提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏默认关闭，可在设置中开启。
+- 用 Option + 空格显示或隐藏。macOS 上 `Command + Space` 通常默认由系统聚焦搜索（「聚焦」）占用；若在设置中录制该组合键，Pipit 不会修改系统设置或做占用预查询，注册冲突时会保留原热键并提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏默认关闭，可在设置中开启。
 - 搜索「窗口管理」后可进入辅助功能设置授权分屏。剪贴板历史默认关闭，按需在「设置 → 插件」中开启。可选加密保存使用 macOS 钥匙串和 CryptoKit。
 - 配置与历史位于 `~/Library/Application Support/Pipit`。原生插件只选择与当前 Rust target 匹配的执行文件，不能运行 Windows 的 `plugin.exe`；插件 HTTP 和部分电源操作仍未适配。当前仅是 ad hoc 临时签名，未进行 Developer ID 签名与 Apple 公证，真机上的交互与权限行为仍属实验性。详见[功能和验证记录](docs/status.md#本地-macos-arm64-构建)。
 
