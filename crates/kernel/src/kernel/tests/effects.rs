@@ -237,25 +237,25 @@ fn open_path_launch_policy_is_decided_in_the_kernel() {
     );
 
     let mut state = test_kernel_state();
-    let mut app = result(Action::OpenPath("C:\\Apps\\Code.exe".into()), "VS Code");
+    let app_path = if cfg!(windows) {
+        r"C:\Apps\Code.exe"
+    } else {
+        "/Applications/Code.app"
+    };
+    let mut app = result(Action::OpenPath(app_path.into()), "VS Code");
     app.item.id = 9;
     app.item.group = "应用".into();
     state.current_results = vec![app];
     state.settings.default_launch_behavior = LaunchBehavior::FocusExisting;
     let mut effects = RecordingEffects::default();
     assert!(execute_effect_action(
-        Action::OpenPath("C:\\Apps\\Code.exe".into()),
+        Action::OpenPath(app_path.into()),
         &mut state,
         9,
         &mut effects,
     ));
-    assert_eq!(
-        effects.log,
-        [
-            "hide",
-            "launch_path:C:\\Apps\\Code.exe:FocusExisting:Code,VS Code"
-        ]
-    );
+    let expected = format!("launch_path:{app_path}:FocusExisting:Code,VS Code");
+    assert_eq!(effects.log, ["hide", expected.as_str()]);
 }
 
 #[test]

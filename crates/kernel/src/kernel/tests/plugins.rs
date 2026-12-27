@@ -13,6 +13,23 @@ use crate::kernel::test_support::*;
 use crate::settings::AppSettings;
 use std::collections::HashMap;
 
+/// Minimal native executable payload matching the current host's expected
+/// format, with `marker` distinguishing otherwise identical packages.
+fn host_executable_bytes(marker: u8) -> Vec<u8> {
+    let target = pipit_protocol::native::NativeTarget::current().expect("supported test host");
+    if target.is_windows() {
+        vec![b'M', b'Z', marker, 0, 0, 0]
+    } else if matches!(
+        target,
+        pipit_protocol::native::NativeTarget::MacosAarch64
+            | pipit_protocol::native::NativeTarget::MacosX86_64
+    ) {
+        vec![0xcf, 0xfa, 0xed, 0xfe, marker, 0, 0, 0]
+    } else {
+        vec![0x7f, b'E', b'L', b'F', marker, 0, 0, 0]
+    }
+}
+
 #[test]
 fn accepted_plugin_query_keeps_results_for_the_resolved_scope_cache() {
     let resolved_scope_id = "com.pipit.agent-sessions:agent-sessions".to_owned();
@@ -1553,10 +1570,8 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
     let id = "com.pipit.developer-tools";
     let target = pipit_protocol::native::NativeTarget::current().expect("supported test host");
     let entry = target.archive_entry_name();
-    let executable = [b'M', b'Z', 0, 0, 0, 0];
     let package_bytes = |manifest: &str, marker: u8| {
-        let mut exe = executable.to_vec();
-        exe[2] = marker;
+        let exe = host_executable_bytes(marker);
         crate::plugin_packages::create_stored_zip(&[
             ("manifest.pipit", manifest.as_bytes()),
             (entry.as_str(), exe.as_slice()),
@@ -1656,7 +1671,7 @@ fn upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing() {
     let target = pipit_protocol::native::NativeTarget::current().expect("supported test host");
     let entry = target.archive_entry_name();
     let package_bytes = |manifest: &str, marker: u8| {
-        let exe = [b'M', b'Z', marker, 0, 0, 0];
+        let exe = host_executable_bytes(marker);
         crate::plugin_packages::create_stored_zip(&[
             ("manifest.pipit", manifest.as_bytes()),
             (entry.as_str(), exe.as_slice()),
