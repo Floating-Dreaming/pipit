@@ -10,7 +10,40 @@
 - tag 首次 CI（`Release package` run `52083270362`，tag `v0.10.0` → `e61a4ae`）：`windows-x64` 成功、`macos-arm64` 编译失败于 `crates/kernel/src/plugin_runtime.rs:213`（`#[cfg(target_os = "macos")]` 终端启动路径）：`KernelHost::build_terminal_invocation` 期望 `Option<&Path>`，传入的 `request.working_directory.as_deref()` 为 `Option<&str>`（Windows 本地门禁不编译该 cfg 路径；kernel 抽取时端口签名由 `Option<&str>` 改为 `Option<&Path>`，该 macOS 调用点漏改）。修复为 `request.working_directory.as_deref().map(Path::new)`（与同文件 `spawn_process_invocation` 调用一致）；本机用 `cargo check --target aarch64-apple-darwin` 覆盖 `pipit`、`pipit-kernel`、`pipit-platform-macos`、`pipit-ui`、`pipit-plugin-sdk`、`pipit-protocol`、`translate`、`developer-tools`、`system-tools`、`pipit-plugin-host` 及测试目标通过（`agent-sessions`/`ide-projects` 因 bundled sqlite 需要 C 编译器未交叉编译，二者源码无平台 `cfg` 属性、仅运行时 `cfg!(windows)`）；修复后 Windows 门禁重跑（fmt、clippy、`cargo test --workspace --locked` 连续两次 862 passed / 0 failed / 1 ignored、release 构建 `pipit 0.10.0`）通过。修复提交后重新指向并重推 `v0.10.0` tag，双平台 CI 成功结果见下方收口记录。
 - 偶发测试记录：修复后一次本地 `cargo test` 运行中 `pipit` 的 `shell::adapters::tests::secrets_file_encrypts_with_dpapi_and_never_stores_plaintext` 在提交密钥文件 `fs::rename` 时偶发 Windows os error 32（临时文件被占用，疑似 Defender/索引器扫描）；未修改测试与实现，随后连续两次全量 `cargo test --workspace --locked`（各 862 passed / 0 failed / 1 ignored）及该测试单独 5 次均通过，遗留临时文件已清理。
 - tag 第二次 CI（`Release package` run `52085612808`，tag `v0.10.0` → `e96afac`）：`windows-x64` 成功；`macos-arm64` 编译通过但 3 个 kernel 测试因 Windows 假设失败：`kernel::effects::tests::open_path_launch_policy_is_decided_in_the_kernel`（`\` 在 macOS 不是路径分隔符，`Path::file_stem` 得到 `C:\Apps\Code` 而非 `Code`）、`kernel::plugins::tests::spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing` 与 `upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing`（测试夹具用硬编码 `MZ` PE 头构造原生包，macOS `validate_executable` 要求 Mach-O magic）。修复：effects 测试按 `cfg!(windows)` 使用 `C:\Apps\Code.exe` 或 `/Applications/Code.app` 并动态生成期望；plugins 测试新增 `host_executable_bytes(marker)` 按当前 `NativeTarget` 生成 MZ / Mach-O (`0xcf 0xfa 0xed 0xfe`) / ELF 标记字节。修复后本机 Windows fmt、clippy、`cargo test --workspace --locked` 连续两次（862 passed / 0 failed / 1 ignored）通过，`cargo clippy --target aarch64-apple-darwin --all-targets` 覆盖除 bundled sqlite 插件外的全部包与测试通过。再次重推 `v0.10.0` tag，结果见下方收口记录。
-- 当前阶段：macOS 平台的编译与测试夹具问题已修复并重推 `v0.10.0` tag，发布结果与正式资产清单见后续收口记录。
+- 当前阶段：macOS 平台的编译与测试夹具问题已修复并重推 `v0.10.0` tag，发布结果与正式资产清单见下方收口记录。
+
+## v0.10.0 正式发布收口（2026-12-27）
+
+### 发布与工作流
+
+- 最终 tag `v0.10.0`（annotated tag object `5c769e1cb6b392867dc0abc870229e2907204019`）指向 commit `71d162882c24a8c29f3038eafce40a743b013f02`；`main` 与 `origin/main` 已推送至 `71d1628`（发布收口文档 commit 随后位于 `v0.10.0` tag 之后，不改变已发布 tag、Release 或资产）。
+- `Release package` run `52088493523`（https://github.com/Floating-Dreaming/pipit/actions/runs/52088493523）：`status=completed`、`conclusion=success`、`event=push`、`head_sha=71d1628`，`windows-x64` 成功（09:31:19–09:52:40Z，约 21m21s）、`macos-arm64` 成功（09:31:19–09:43:39Z，约 12m20s）、`publish-release` 成功（09:52:51–09:53:21Z）。
+- 此前同一目的 tag 的两次运行失败并已修复重推（`main` 未强推，仅新建修复提交后把 `v0.10.0` tag 重新指向该提交）：run `52083270362`（`e61a4ae`）`windows-x64` 通过、`macos-arm64` 编译失败（`plugin_runtime.rs` macOS 终端启动 `Option<&str>` → `Option<&Path>`，修复提交 `e96afac`）；run `52085612808`（`e96afac`）`windows-x64` 通过、`macos-arm64` 3 个 kernel 测试夹具含 Windows 假设（启动策略路径分隔符与硬编码 PE 头，修复提交 `71d1628`）；`publish-release` 在前两次均跳过，未产生草稿 Release。
+- GitHub Release：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.10.0（id `RE_kwDOWZxltc4dxDSi`），`name` 为 `Pipit v0.10.0`，`publishedAt` 为 `2026-12-27T09:53:18Z`；正式版本、非草稿、非 prerelease，11 个资产齐全，发布正文无 `{{...}}` 占位符（`{{TAG}}` 已替换为 `v0.10.0`，9 个 SHA-256 占位符已替换为实际哈希）。
+
+### 正式发布资产（GitHub API 清单与下载复核 SHA-256）
+
+- Windows x64：
+  - `Pipit-v0.10.0-windows-x64.zip`：12,877,198 bytes，SHA-256 `9e32e540ca9125b77f981e2c1759f6632311dd8a1c51f17be1ad2fdcc188303c`
+  - `pipit.exe`：17,881,088 bytes，SHA-256 `e35abeaf9d5dacfc3de476544c79ce41359c765ae7bf37dce3fdf7c9ce332130`
+  - `pipit-plugin-host.exe`：1,489,408 bytes，SHA-256 `c4255714196ed5cc84135ed2462329374bb9a037455007c3f3144366668a9159`
+  - `com.pipit.agent-sessions.pipitpkg`：2,517,044 bytes，SHA-256 `3bbecd4421e03e89d64d019cba2e8efa5e6cb32ce605cb587a08b211d2024a73`
+  - `com.pipit.developer-tools.pipitpkg`：446,502 bytes，SHA-256 `93cd95e15e1759c86fb3a1757b8da92b2b34864bd9f066b1c8846357ee64f12b`
+  - `com.pipit.ide-projects.pipitpkg`：2,702,714 bytes，SHA-256 `f66295f9ce2bc86dc04d3e9e7ad90dd3733893a3dbdd1e4876b3f73b419cb8b4`
+  - `com.pipit.system-tools.pipitpkg`：477,907 bytes，SHA-256 `1c617819003aff93571c4f5144f3e8f79ff4f5dd6d4a3402b9c18c45ac12b8d1`
+  - `com.pipit.translate.pipitpkg`：419,124 bytes，SHA-256 `79aaf158cfab794764176d9708bfd66876df1ce275e8358314ac8301f9dd2b18`
+  - `SHA256SUMS.txt`：760 bytes，SHA-256 `54afcd811d640842ed5021b21f9892362de16ede616b6a9313e9400fe105d009`
+- macOS Apple Silicon（实验性，ad hoc 临时签名、未公证）：
+  - `Pipit-v0.10.0-macOS-arm64.zip`：16,622,675 bytes，SHA-256 `bec7dbbf491d612b434d1905e23c63dd1edf25aae9f2d398d3ba8d90d6310375`
+  - `SHA256SUMS-macOS-arm64.txt`：96 bytes，SHA-256 `a29f43af08e24d7160f28c238716def343616333f92a09b885cf4c91d8993cba`
+
+### 下载复核与验收边界
+
+- 11 个资产已下载到独立临时目录并逐个计算 SHA-256：与 GitHub API `digest`、`SHA256SUMS.txt`（8 行）与 `SHA256SUMS-macOS-arm64.txt`（1 行）及发布正文哈希表全部一致；发布正文无 `{{` 残留。首次用 `gh release download` 时 3 个大文件（`pipit.exe`、两个 ZIP）因传输中断被截断（工具报 `unexpected EOF`），用 `curl -fL --retry 5` 重新下载后大小与哈希均与 API 一致（仅下载端网络问题，不是发布资产问题）。
+- 正式 `pipit.exe --version` 输出 `pipit 0.10.0 (Slint 1.19.1)`；Windows ZIP 含 27 个文件：`pipit.exe`、`pipit-plugin-host.exe`、5 个 `plugin-packages/*.pipitpkg`（清单 V5；developer-tools 0.2.0、system-tools 0.2.0、agent-sessions 0.2.1、ide-projects 0.4.0、translate 0.1.0）、README、第三方声明、LICENSES 与插件文档；macOS ZIP 外层目录 `Pipit-v0.10.0-macOS-arm64/` 下 `Pipit.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 与 `CFBundleVersion` 均为 `0.10.0`，`Contents/MacOS/pipit`、`pipit-plugin-host` 与 `Contents/Resources/plugin-packages/`、顶层 `plugin-packages/` 均为 4 个首方包且不含翻译。
+- clean runner 的完整门禁/打包验证均在该 run 各 job 内成功执行（Windows job 含格式/Clippy、测试、release 构建、五包隔离验证、首启与卸载恢复验证；macOS job 含 `cargo fmt`/`cargo clippy --workspace --all-targets`、`cargo test --workspace --locked`、`tools/build-macos.sh` 四包布局验证）；未下载 Actions 日志提取 clean runner 的具体测试计数，本机发布门禁计数为连续两次 862 passed / 0 failed / 1 ignored。
+- 未验证边界：真实有道智云 API（真实 AppKey/AppSecret、错误码/限流）、真实 Windows GUI 人工验收（本版新增 inline 异步首方结果、设置开关派生、退出刷盘与未来设置只读需真机确认）、真实 Mac 运行时 GUI/IDE；macOS 不随附翻译插件、macOS 原生 HTTP 未实现；Windows 未代码签名、macOS ad hoc/未公证；本机发布准备未重跑 20k 基准（引用 `perf/search-hot-path` 记录），20k 压力内存仍高于 35/65 MB 门、`wj` 约 4.3 ms 略高于 4 ms 目标。已知非阻塞备注：一次本地 `cargo test` 运行中 `secrets_file_encrypts_with_dpapi_and_never_stores_plaintext` 偶发 Windows `os error 32`（`fs::rename` 临时文件被占用），随后全量两次与该测试单独 5 次均通过；`agent-sessions`/`ide-projects` 因 bundled sqlite 需 C 编译器未做本机 macOS 交叉编译，已在 macOS clean runner 通过测试与打包。
+- 本次收口 commit 仅更新 `docs/status.md`，位于 `v0.10.0` tag 之后，不改变已发布 tag、Release 或资产。
 
 ## 第二批评审修复：随附升级、迁移时机、inline 门限、缺失插件一致性与设置只读保护（2026-12-27，分支 `fix/review-findings-2`）
 
