@@ -11,7 +11,7 @@ USAGE:
 UPDATE SUBCOMMANDS:
     update check            Check GitHub Releases for a newer version
                             (exit codes: 0 up to date, 2 update available, 1 error)
-    update install          Download, verify, stage and apply the latest update
+    update install          Download the update bundle, verify, stage and apply it
 
 PLUGIN SUBCOMMANDS:
     plugin validate <PATH>  Validate a .pipitpkg plugin package file

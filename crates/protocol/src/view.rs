@@ -452,7 +452,9 @@ pub struct UpdateCheckSummary {
     pub latest_version: String,
     pub tag: String,
     pub available: bool,
+    /// Number of installed files that would be staged from the update bundle.
     pub file_count: usize,
+    /// Size in bytes of the bundle archive to download (0 when nothing to do).
     pub total_bytes: u64,
 }
 
@@ -474,7 +476,7 @@ pub struct UpdateUiSnapshot {
     pub busy: bool,
     /// True when a newer version was found and can be downloaded.
     pub available: bool,
-    /// True while planned files are downloading and staging.
+    /// True while the update bundle is downloading and planned files are staging.
     pub downloading: bool,
     /// True when the update is staged and only needs a restart to apply.
     pub staged: bool,
