@@ -534,6 +534,29 @@ pub(crate) fn on_settings_toggle_source_hints(
     }
 }
 
+pub(crate) fn on_settings_toggle_update_auto_check(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    enabled: bool,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        {
+            let mut state_ref = state.borrow_mut();
+            state_ref.settings.update_auto_check = enabled;
+            save_settings_with_feedback(
+                &view,
+                &state_ref.settings,
+                if enabled {
+                    "已开启启动时自动检查更新"
+                } else {
+                    "已关闭启动时自动检查更新"
+                },
+            );
+        }
+        view.update_settings(build_settings_snapshot(&state.borrow()));
+    }
+}
+
 pub(crate) fn on_settings_move_scope(
     weak_view: &LauncherHandle,
     state: &Rc<RefCell<AppState>>,
@@ -696,10 +719,13 @@ pub(crate) fn on_settings_reset_frecency(
     }
 }
 
-pub(crate) fn on_settings_open_about(weak_view: &LauncherHandle) {
-    if let Some(view) = weak_view.upgrade()
-        && let Err(error) = view.show_about()
-    {
-        view.set_settings_feedback(&format!("无法打开关于窗口：{error}"), true);
+pub(crate) fn on_settings_open_about(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
+    if let Some(view) = weak_view.upgrade() {
+        // Refresh the update state and version fields before the About page
+        // becomes visible so a background check result is never stale.
+        view.update_settings(build_settings_snapshot(&state.borrow()));
+        if let Err(error) = view.show_about() {
+            view.set_settings_feedback(&format!("无法打开关于窗口：{error}"), true);
+        }
     }
 }

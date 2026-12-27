@@ -81,6 +81,8 @@ pub(crate) struct AppState {
     dynamic_query_timer: Option<Timer>,
     last_theme_key: String,
     idle_reap_timer: Option<Timer>,
+    update_phase: update::UpdatePhase,
+    instance_guard: Option<pipit_platform_windows::PrimaryInstance>,
 }
 
 impl std::ops::Deref for AppState {
@@ -154,6 +156,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     if !demo_mode {
         quicklinks::QuickLinks::load().ensure_file_exists();
         let _ = file_index::ensure_folders_file();
+        shell::events::update::cleanup_startup_backups();
     }
     record_memory(&recorder, "before_backend")?;
 
@@ -162,6 +165,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         LauncherWindow::new_product()?
     };
+    view.set_app_version(env!("CARGO_PKG_VERSION"));
+    view.apply_update_state(&update::UpdatePhase::Idle.ui_snapshot());
     let bundled_warning = if demo_mode {
         None
     } else {
@@ -330,6 +335,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         dynamic_query_timer: None,
         last_theme_key: String::new(),
         idle_reap_timer: None,
+        update_phase: update::UpdatePhase::Idle,
+        instance_guard: None,
         core: KernelState {
             backend,
             current_results: current_results.clone(),
@@ -388,25 +395,26 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     });
     ensure_idle_reap_timer(&state);
 
-    let _instance_guard =
-        if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
-            let activation = view.activation_handle();
-            match pipit_platform_windows::acquire_single_instance(move || activation.show()) {
-                Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
-                Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
-                    if let Err(error) = pipit_platform_windows::signal_existing_instance() {
-                        eprintln!("pipit: unable to wake existing instance: {error}");
-                    }
-                    return Ok(());
+    let instance_guard = if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none()
+    {
+        let activation = view.activation_handle();
+        match pipit_platform_windows::acquire_single_instance(move || activation.show()) {
+            Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
+            Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
+                if let Err(error) = pipit_platform_windows::signal_existing_instance() {
+                    eprintln!("pipit: unable to wake existing instance: {error}");
                 }
-                Err(error) => {
-                    eprintln!("pipit: single-instance guard unavailable: {error}");
-                    None
-                }
+                return Ok(());
             }
-        } else {
-            None
-        };
+            Err(error) => {
+                eprintln!("pipit: single-instance guard unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    state.borrow_mut().instance_guard = instance_guard;
 
     if !demo_mode {
         let (want_clipboard, want_persist) = {
@@ -564,6 +572,15 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
 
         view.request_redraw();
         record_startup(&recorder, "redraw_requested", main_started_at);
+    }
+
+    if !demo_mode
+        && recorder.is_none()
+        && cli.auto_close_ms.is_none()
+        && cli.initial_query.is_none()
+        && !cli.real_catalog_benchmark
+    {
+        shell::events::update::maybe_start_auto_check(&view.downgrade(), &state);
     }
 
     let run_result = {

@@ -7,6 +7,7 @@ pub(crate) mod plugins;
 pub(crate) mod prelude;
 pub(crate) mod query;
 pub(crate) mod settings;
+pub(crate) mod update;
 pub(crate) mod window;
 
 use crate::AppState;
@@ -199,6 +200,18 @@ pub(crate) fn handle_ui_event(
         UiEvent::SettingsToggleSourceHints(enabled) => {
             settings::on_settings_toggle_source_hints(weak_view, state, enabled)
         }
+        UiEvent::SettingsToggleUpdateAutoCheck(enabled) => {
+            settings::on_settings_toggle_update_auto_check(weak_view, state, enabled)
+        }
+        UiEvent::SettingsCheckUpdate => update::on_settings_check_update(weak_view, state),
+        UiEvent::SettingsInstallUpdate => update::on_settings_install_update(weak_view, state),
+        UiEvent::SettingsRestartToUpdate => update::on_settings_restart_to_update(weak_view, state),
+        UiEvent::UpdateCheckFinished(result) => {
+            update::on_update_check_finished(weak_view, state, result)
+        }
+        UiEvent::UpdateInstallFinished(result) => {
+            update::on_update_install_finished(weak_view, state, result)
+        }
         UiEvent::SettingsMoveScope { id, delta } => {
             settings::on_settings_move_scope(weak_view, state, id, delta)
         }
@@ -220,7 +233,7 @@ pub(crate) fn handle_ui_event(
             settings::on_settings_clear_search_history(weak_view, state)
         }
         UiEvent::SettingsResetFrecency => settings::on_settings_reset_frecency(weak_view, state),
-        UiEvent::SettingsOpenAbout => settings::on_settings_open_about(weak_view),
+        UiEvent::SettingsOpenAbout => settings::on_settings_open_about(weak_view, state),
         UiEvent::OpenPathFailed { path, error } => {
             window::on_open_path_failed(weak_view, state, path, error)
         }

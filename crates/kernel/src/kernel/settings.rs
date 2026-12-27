@@ -14,6 +14,7 @@ use pipit_protocol::view::{
     SettingsPluginSettingItem, SettingsPriorityItem, SettingsQuickLinkItem,
     SettingsRestorableBundledPlugin, SettingsScopeItem, SettingsSuggestionsState,
     SettingsThemeItem, SettingsUiSnapshot as SettingsSnapshot, SettingsWebSearchState,
+    UpdateUiSnapshot,
 };
 
 use crate::bundled_plugins;
@@ -32,6 +33,8 @@ pub struct SettingsHostFacts {
     pub auto_start_enabled: bool,
     pub hotkey_registered: bool,
     pub hotkey_recording: bool,
+    /// Runtime updater phase owned by the shell, rendered on the About page.
+    pub update: UpdateUiSnapshot,
 }
 
 pub fn hotkey_snapshot_for(
@@ -357,6 +360,7 @@ pub fn build_settings_snapshot_for(
             folders: file_index::list_custom_folders(),
             hide_empty_tabs: state.settings.hide_empty_tabs,
             source_hints: state.settings.source_hints,
+            update_auto_check: state.settings.update_auto_check,
             scopes: state
                 .scope_registry
                 .configurable_primary_scopes()
@@ -387,5 +391,58 @@ pub fn build_settings_snapshot_for(
             host.hotkey_recording,
         ),
         bundled_warning: state.bundled_warning.clone().unwrap_or_default(),
+        update: host.update.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::test_support::test_kernel_state;
+    use crate::update::UpdatePhase;
+    use pipit_protocol::view::UpdateCheckSummary;
+
+    fn host_facts(update: UpdateUiSnapshot) -> SettingsHostFacts {
+        SettingsHostFacts {
+            clipboard_enabled: false,
+            auto_start_enabled: false,
+            hotkey_registered: false,
+            hotkey_recording: false,
+            update,
+        }
+    }
+
+    #[test]
+    fn settings_snapshot_carries_update_auto_check_and_runtime_update_state() {
+        let mut state = test_kernel_state();
+        state.settings.update_auto_check = false;
+        let phase = UpdatePhase::Available(UpdateCheckSummary {
+            current_version: "0.10.0".to_owned(),
+            latest_version: "0.11.0".to_owned(),
+            tag: "v0.11.0".to_owned(),
+            available: true,
+            file_count: 2,
+            total_bytes: 1024,
+        });
+        let snapshot = build_settings_snapshot_for(&state, &host_facts(phase.ui_snapshot()));
+        assert!(!snapshot.base.update_auto_check);
+        assert_eq!(snapshot.update, phase.ui_snapshot());
+        assert!(snapshot.update.available);
+        assert!(!snapshot.update.busy);
+        assert!(
+            snapshot
+                .update
+                .status
+                .starts_with("发现新版本 v0.11.0（当前 v0.10.0）"),
+            "{}",
+            snapshot.update.status
+        );
+
+        state.settings.update_auto_check = true;
+        let snapshot =
+            build_settings_snapshot_for(&state, &host_facts(UpdatePhase::Idle.ui_snapshot()));
+        assert!(snapshot.base.update_auto_check);
+        assert_eq!(snapshot.update.status, "尚未检查更新");
+        assert!(!snapshot.update.available && !snapshot.update.error);
     }
 }

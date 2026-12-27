@@ -329,6 +329,8 @@ pub struct AppSettings {
     pub search_history_enabled: bool,
     pub hide_empty_tabs: bool,
     pub source_hints: bool,
+    /// Check GitHub Releases in the background shortly after startup.
+    pub update_auto_check: bool,
     pub default_launch_behavior: LaunchBehavior,
     pub wechat_launch_behavior: LaunchBehavior,
     pub qq_launch_behavior: LaunchBehavior,
@@ -377,6 +379,7 @@ impl Default for AppSettings {
             search_history_enabled: true,
             hide_empty_tabs: true,
             source_hints: true,
+            update_auto_check: true,
             default_launch_behavior: LaunchBehavior::FocusExisting,
             wechat_launch_behavior: LaunchBehavior::FocusExisting,
             qq_launch_behavior: LaunchBehavior::FocusExisting,
@@ -678,6 +681,11 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
                     settings.source_hints = flag;
                 }
             }
+            "update.auto_check" | "update_auto_check" => {
+                if let Some(flag) = parse_bool(value) {
+                    settings.update_auto_check = flag;
+                }
+            }
             "search.priority" => {
                 let mut priority = Vec::new();
                 for rule in value.split(',').filter_map(MatchPriorityRule::parse) {
@@ -924,6 +932,7 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
         ),
         format!("search.hide_empty_tabs={}", settings.hide_empty_tabs),
         format!("search.source_hints={}", settings.source_hints),
+        format!("update.auto_check={}", settings.update_auto_check),
         format!(
             "search.priority={}",
             settings
@@ -1341,6 +1350,38 @@ mod tests {
         );
         assert!(!parse(&encoded).source_hints);
         assert!(serialize(&enabled).contains("search.source_hints=true\n"));
+    }
+
+    #[test]
+    fn update_auto_check_setting_round_trips_and_old_files_default_on() {
+        assert!(AppSettings::default().update_auto_check);
+
+        let disabled = parse("update.auto_check=false\n");
+        assert!(!disabled.update_auto_check);
+        let enabled = parse("update.auto_check=true\n");
+        assert!(enabled.update_auto_check);
+        let legacy_alias = parse("update_auto_check=false\n");
+        assert!(!legacy_alias.update_auto_check);
+        let malformed = parse("update.auto_check=maybe\n");
+        assert!(malformed.update_auto_check);
+        // Older settings files never wrote this key and must keep checking.
+        let legacy_file =
+            "# Pipit settings (key=value)\nui.display_mode=compact\nsearch.source_hints=false\n";
+        assert!(parse_for(HotkeyPlatform::Windows, legacy_file).update_auto_check);
+
+        let encoded = serialize(&disabled);
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == "update.auto_check=false"),
+            "serialized settings must persist update.auto_check: {encoded}"
+        );
+        assert!(!parse(&encoded).update_auto_check);
+        assert!(serialize(&enabled).contains("update.auto_check=true\n"));
+        assert_eq!(
+            parse(&serialize(&AppSettings::default())),
+            AppSettings::default()
+        );
     }
 
     #[test]

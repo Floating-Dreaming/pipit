@@ -82,7 +82,9 @@ pub use adapter::{atomic_replace_file, make_executable};
 
 /// Single-instance acquisition and reactivation.
 #[cfg(any(windows, target_os = "macos"))]
-pub use adapter::{InstanceAcquisition, acquire_single_instance, signal_existing_instance};
+pub use adapter::{
+    InstanceAcquisition, PrimaryInstance, acquire_single_instance, signal_existing_instance,
+};
 
 /// Notifications, HTTP requests, and autostart registration.
 #[cfg(any(windows, target_os = "macos"))]

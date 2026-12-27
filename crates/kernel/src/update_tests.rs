@@ -977,3 +977,161 @@ fn check_and_install_cli_outcomes_and_formatting() {
     .unwrap_err();
     assert!(error.contains("数据目录"), "{error}");
 }
+
+#[test]
+fn update_phase_maps_to_about_page_ui_states() {
+    assert_eq!(format_update_size(512), "512 B");
+    assert_eq!(format_update_size(1536), "1.5 KB");
+    assert_eq!(format_update_size(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+    assert_eq!(
+        staging_dir_for(Path::new("data/update"), "0.11.0"),
+        Path::new("data/update/0.11.0")
+    );
+
+    let idle = UpdatePhase::Idle.ui_snapshot();
+    assert_eq!(idle.status, "尚未检查更新");
+    assert!(!idle.busy && !idle.available && !idle.downloading && !idle.staged && !idle.error);
+
+    let checking = UpdatePhase::Checking.ui_snapshot();
+    assert!(checking.busy);
+    assert!(checking.status.contains("正在检查更新"));
+
+    let available_summary = UpdateCheckSummary {
+        current_version: "0.10.0".to_owned(),
+        latest_version: "0.11.0".to_owned(),
+        tag: "v0.11.0".to_owned(),
+        available: true,
+        file_count: 3,
+        total_bytes: 2 * 1024 * 1024 + 512 * 1024,
+    };
+    let available = UpdatePhase::Available(available_summary.clone()).ui_snapshot();
+    assert_eq!(
+        available.status,
+        "发现新版本 v0.11.0（当前 v0.10.0）· 3 个文件 · 2.5 MB"
+    );
+    assert!(available.available);
+    assert!(!available.busy && !available.staged && !available.error);
+
+    let downloading = UpdatePhase::Downloading(available_summary.clone()).ui_snapshot();
+    assert!(downloading.busy && downloading.downloading);
+    assert!(!downloading.available && !downloading.staged && !downloading.error);
+    assert!(
+        downloading.status.contains("正在下载"),
+        "{}",
+        downloading.status
+    );
+
+    let staged = UpdatePhase::Staged {
+        version: "0.11.0".to_owned(),
+        files: 2,
+    }
+    .ui_snapshot();
+    assert!(staged.staged);
+    assert!(
+        staged.status.contains("更新已就绪，重启后生效"),
+        "{}",
+        staged.status
+    );
+    assert!(!staged.busy && !staged.available && !staged.error);
+
+    let up_to_date = UpdatePhase::UpToDate(UpdateCheckSummary {
+        available: false,
+        file_count: 0,
+        total_bytes: 0,
+        ..available_summary.clone()
+    })
+    .ui_snapshot();
+    assert_eq!(up_to_date.status, "已是最新版本 v0.10.0");
+    assert!(!up_to_date.available && !up_to_date.busy && !up_to_date.error);
+
+    let failed = UpdatePhase::check_failed("超时").ui_snapshot();
+    assert_eq!(failed.status, "检查更新失败：超时");
+    assert!(failed.error && !failed.busy);
+    assert_eq!(
+        UpdatePhase::install_failed("HTTP 500").ui_snapshot().status,
+        "下载更新失败：HTTP 500"
+    );
+    assert_eq!(
+        UpdatePhase::apply_failed("无法写入").ui_snapshot().status,
+        "应用更新失败：无法写入"
+    );
+    assert!(
+        UpdatePhase::restart_failed("拒绝访问")
+            .ui_snapshot()
+            .status
+            .contains("请手动重启 Pipit")
+    );
+
+    // Check/install worker results map back into the phase state machine.
+    let up_to_date_summary = UpdateCheckSummary {
+        available: false,
+        file_count: 0,
+        total_bytes: 0,
+        ..available_summary.clone()
+    };
+    assert_eq!(
+        UpdatePhase::from_check_result(Ok(available_summary.clone())),
+        UpdatePhase::Available(available_summary)
+    );
+    assert_eq!(
+        UpdatePhase::from_check_result(Ok(up_to_date_summary.clone())),
+        UpdatePhase::UpToDate(up_to_date_summary)
+    );
+    assert_eq!(
+        UpdatePhase::from_check_result(Err("离线".to_owned())),
+        UpdatePhase::check_failed("离线")
+    );
+    assert_eq!(
+        UpdatePhase::from_install_result(Ok(UpdateInstallSummary {
+            version: "0.11.0".to_owned(),
+            files: 2,
+        })),
+        UpdatePhase::Staged {
+            version: "0.11.0".to_owned(),
+            files: 2,
+        }
+    );
+    assert_eq!(
+        UpdatePhase::from_install_result(Err("HTTP 403".to_owned())),
+        UpdatePhase::install_failed("HTTP 403")
+    );
+    assert!(UpdatePhase::Checking.is_busy());
+    assert!(
+        UpdatePhase::Downloading(UpdateCheckSummary {
+            current_version: "0.10.0".to_owned(),
+            latest_version: "0.11.0".to_owned(),
+            tag: "v0.11.0".to_owned(),
+            available: true,
+            file_count: 1,
+            total_bytes: 1,
+        })
+        .is_busy()
+    );
+    assert!(!UpdatePhase::Idle.is_busy());
+    assert!(
+        !UpdatePhase::Staged {
+            version: "0.11.0".to_owned(),
+            files: 1
+        }
+        .is_busy()
+    );
+}
+
+#[test]
+fn update_check_summary_reflects_plan_without_paths() {
+    let (root, host, _manifest) = update_fixture("summary", &[("pipit.exe", b"new-exe")]);
+    let install_dir = root.join("install");
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    let summary = check.summary();
+    assert_eq!(summary.current_version, "0.10.0");
+    assert_eq!(summary.latest_version, "0.11.0");
+    assert_eq!(summary.tag, "v0.11.0");
+    assert!(summary.available);
+    assert_eq!(summary.file_count, 1);
+    assert_eq!(summary.total_bytes, 7);
+    assert_eq!(
+        UpdatePhase::from_check(&check),
+        UpdatePhase::Available(summary)
+    );
+}

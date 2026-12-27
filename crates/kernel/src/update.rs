@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::bundled_plugins::compare_versions;
 use crate::cli::UpdateSubcommand;
 use crate::host::KernelHost;
+use pipit_protocol::view::{UpdateCheckSummary, UpdateInstallSummary, UpdateUiSnapshot};
 
 /// Where the release pipeline publishes the latest update manifest.
 pub const MANIFEST_URL: &str =
@@ -405,9 +406,168 @@ pub struct UpdateCheck {
     pub total_bytes: u64,
 }
 
+impl UpdateCheck {
+    /// Plain UI-facing summary (versions and change counts only).
+    pub fn summary(&self) -> UpdateCheckSummary {
+        UpdateCheckSummary {
+            current_version: self.current_version.clone(),
+            latest_version: self.latest_version.clone(),
+            tag: self.tag.clone(),
+            available: self.available,
+            file_count: self.files.len(),
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
 /// `<data_dir>/update`, the parent of per-version staging directories.
 pub fn update_root_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("update")
+}
+
+/// Staging directory for a specific release version under `update_root`.
+pub fn staging_dir_for(update_root: &Path, version: &str) -> PathBuf {
+    update_root.join(version)
+}
+
+/// Runtime phase of the in-app updater. The shell owns one of these in its
+/// app state and converts it to a [`UpdateUiSnapshot`] for the About page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// No check has run in this session.
+    Idle,
+    /// A check is running on a background thread.
+    Checking,
+    /// The running version is current; the payload records the versions seen.
+    UpToDate(UpdateCheckSummary),
+    /// A newer release with downloadable files was found.
+    Available(UpdateCheckSummary),
+    /// Planned files are downloading, verifying and staging in the background.
+    Downloading(UpdateCheckSummary),
+    /// The staged update is verified and applies on the next restart.
+    Staged { version: String, files: usize },
+    /// The last operation failed; the string is the user-facing message.
+    Failed(String),
+}
+
+/// Formats a byte count for the About page (B / KB / MB).
+pub fn format_update_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let bytes_f = bytes as f64;
+    if bytes_f >= MB {
+        format!("{:.1} MB", bytes_f / MB)
+    } else if bytes_f >= KB {
+        format!("{:.1} KB", bytes_f / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl UpdatePhase {
+    /// Maps a fresh check result to the next phase.
+    pub fn from_check(check: &UpdateCheck) -> Self {
+        let summary = check.summary();
+        if check.available {
+            Self::Available(summary)
+        } else {
+            Self::UpToDate(summary)
+        }
+    }
+
+    /// Maps a background check result posted back to the UI thread.
+    pub fn from_check_result(result: Result<UpdateCheckSummary, String>) -> Self {
+        match result {
+            Ok(summary) if summary.available => Self::Available(summary),
+            Ok(summary) => Self::UpToDate(summary),
+            Err(error) => Self::check_failed(&error),
+        }
+    }
+
+    /// Maps a background install (download + verify + stage) result.
+    pub fn from_install_result(result: Result<UpdateInstallSummary, String>) -> Self {
+        match result {
+            Ok(summary) => Self::Staged {
+                version: summary.version,
+                files: summary.files,
+            },
+            Err(error) => Self::install_failed(&error),
+        }
+    }
+
+    pub fn check_failed(error: &str) -> Self {
+        Self::Failed(format!("检查更新失败：{error}"))
+    }
+
+    pub fn install_failed(error: &str) -> Self {
+        Self::Failed(format!("下载更新失败：{error}"))
+    }
+
+    pub fn apply_failed(error: &str) -> Self {
+        Self::Failed(format!("应用更新失败：{error}"))
+    }
+
+    pub fn restart_failed(error: &str) -> Self {
+        Self::Failed(format!(
+            "更新已应用，但无法自动启动新版本（{error}）。请手动重启 Pipit。"
+        ))
+    }
+
+    /// True while a background check or download is in flight.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading(_))
+    }
+
+    /// UI-facing snapshot rendered by the About page controls.
+    pub fn ui_snapshot(&self) -> UpdateUiSnapshot {
+        let mut snapshot = UpdateUiSnapshot {
+            status: String::new(),
+            busy: false,
+            available: false,
+            downloading: false,
+            staged: false,
+            error: false,
+        };
+        match self {
+            Self::Idle => snapshot.status = "尚未检查更新".to_owned(),
+            Self::Checking => {
+                snapshot.status = "正在检查更新…".to_owned();
+                snapshot.busy = true;
+            }
+            Self::UpToDate(summary) => {
+                snapshot.status = format!("已是最新版本 v{}", summary.current_version);
+            }
+            Self::Available(summary) => {
+                snapshot.status = format!(
+                    "发现新版本 v{}（当前 v{}）· {} 个文件 · {}",
+                    summary.latest_version,
+                    summary.current_version,
+                    summary.file_count,
+                    format_update_size(summary.total_bytes)
+                );
+                snapshot.available = true;
+            }
+            Self::Downloading(summary) => {
+                snapshot.status = format!(
+                    "正在下载并安装更新…（v{} · {} 个文件 · {}）",
+                    summary.latest_version,
+                    summary.file_count,
+                    format_update_size(summary.total_bytes)
+                );
+                snapshot.busy = true;
+                snapshot.downloading = true;
+            }
+            Self::Staged { version, files } => {
+                snapshot.status = format!("更新已就绪，重启后生效（v{version} · {files} 个文件）");
+                snapshot.staged = true;
+            }
+            Self::Failed(message) => {
+                snapshot.status = message.clone();
+                snapshot.error = true;
+            }
+        }
+        snapshot
+    }
 }
 
 /// Fetches and parses the latest update manifest through the installed host.
@@ -532,7 +692,7 @@ pub fn download_and_stage_with_host(
     if check.files.len() > MAX_MANIFEST_FILES {
         return Err("更新文件数量超过上限".to_owned());
     }
-    let staging = update_root.join(&check.latest_version);
+    let staging = staging_dir_for(update_root, &check.latest_version);
     if staging.exists() {
         std::fs::remove_dir_all(&staging)
             .map_err(|error| format!("无法清理旧的暂存目录：{error}"))?;
