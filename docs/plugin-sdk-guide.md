@@ -104,7 +104,7 @@ pipit plugin install my-plugin.pipitpkg
   - `storage`：独立 KV 文件（≤ `64` 键、单值 ≤ `4 KiB`、总计 ≤ `256 KiB`）；卸载自动清理。
   - `notify`：每 10 秒最多 5 条通知。
   - `clipboard_write`：单次 ≤ `64 KiB`。
-- **禁止行为**：第三方插件不得声明 `inline` 全局搜索面，不得直接访问文件系统、进程或注册表。
+- **禁止行为**：第三方插件不得参与全局 `inline` 搜索：V5 虽可解析 `[scope.<id>] inline = true`，但宿主只对随附受信首方插件（固定 bundled ID、已启用、非声明式）消费该字段，第三方声明在路由与结果接受阶段被忽略；也不得直接访问文件系统、进程或注册表。
 
 ## 任务栏 / 菜单栏快捷入口注入（`[tray.<id>]`）
 
@@ -543,6 +543,7 @@ placeholder = 输入要翻译的文本，或切换语种…
 说明：
 
 - `surfaces = suggest` 只允许写在 `[scope.<id>]`；V5 禁止在 `[command.<id>]` 写 `surfaces`。`suggest_label` 只支持 `{query}`，`suggest_priority` 为 0..=100。
+- V5 `[scope.<id>] inline = true|false`（缺省 `false`）只对随附受信首方插件参与全局 `all` 未锁定查询的防抖/缓存/有界异步内联搜索生效；它不是 `surfaces` 的取值（`surfaces = inline` 仍被拒绝）。第三方或未随附插件可解析该字段但宿主忽略；停用/缺失 `required` 设置的插件不查询也不启动 worker。插件 SDK 的 `QueryRequest` 契约不变（仍为 `scope_id` / `query` / `limit`），无需为 inline 增加额外导出或字段。
 - `required = true` 只允许用于 `string`/`secret`；缺值时宿主显示配置引导并打开插件设置页，不启动 worker。
 - `query_timeout_ms` 范围 1000..=8000，默认 2000；超过 2000 必须同时声明 `[permissions] network`。
 - 翻译插件通过静态子 scope 切换语种（示例：根 `translate` + 目标/互译对子 scope，总数 ≤16）；子 scope 不需要 `surfaces`。

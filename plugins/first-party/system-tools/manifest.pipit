@@ -1,4 +1,4 @@
-PIPIT-PLUGIN-V3
+PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.system-tools
 name = 系统工具
@@ -34,6 +34,7 @@ placeholder = 搜索进程名或 PID，回车后由宿主确认结束…
 
 [scope.settings]
 label = 系统设置
+inline = true
 parent = host:system
 keywords = settings, control panel, 系统设置, 设置, sz
 placeholder = 搜索 Windows 或 macOS 系统设置页…

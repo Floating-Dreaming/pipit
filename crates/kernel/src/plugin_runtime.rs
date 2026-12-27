@@ -166,7 +166,7 @@ impl HostActionSink for HostSink {
             }
             SystemActionKind::Settings => {
                 let uri = parameter.ok_or_else(|| "打开系统设置缺少目标 URI".to_owned())?;
-                if !crate::system_settings::is_settings_uri(uri) {
+                if !crate::kernel::effects::is_settings_uri(uri) {
                     return Err("拒绝打开无效的系统设置 URI".to_owned());
                 }
                 host.open_settings_uri(uri)
@@ -538,12 +538,24 @@ struct PendingActionData {
     argument: String,
 }
 
+/// Bounded batch of inline dynamic queries for one plugin. A batch shares
+/// one cancellation token so it runs its scopes sequentially inside the
+/// plugin's single lane while a newer normal query or batch cancels it.
+struct PendingQueryBatch {
+    token: u64,
+    requests: Vec<PendingQueryData>,
+}
+
 /// Per-plugin cancellation/suppression tokens. Bumping `latest_query` or
 /// `latest_action` cancels an in-flight call for that plugin and suppresses
-/// its stale completion event without affecting any other plugin.
+/// its stale completion event without affecting any other plugin. A non-zero
+/// `latest_batch` marks an active inline batch; normal queries store zero
+/// here and inline batches store zero in `latest_query`, so the two kinds are
+/// mutually exclusive per plugin lane.
 struct PluginTokens {
     latest_query: AtomicU64,
     latest_action: AtomicU64,
+    latest_batch: AtomicU64,
 }
 
 impl PluginTokens {
@@ -551,12 +563,14 @@ impl PluginTokens {
         Self {
             latest_query: AtomicU64::new(0),
             latest_action: AtomicU64::new(0),
+            latest_batch: AtomicU64::new(0),
         }
     }
 }
 
 struct LaneMailboxState {
     pending_query: Option<PendingQueryData>,
+    pending_batch: Option<PendingQueryBatch>,
     pending_action: Option<PendingActionData>,
     pending_unload: Option<bool>,
     unload_all: bool,
@@ -572,11 +586,13 @@ struct LaneMailbox {
 impl LaneMailbox {
     fn new(
         pending_query: Option<PendingQueryData>,
+        pending_batch: Option<PendingQueryBatch>,
         pending_action: Option<PendingActionData>,
     ) -> Self {
         Self {
             state: Mutex::new(LaneMailboxState {
                 pending_query,
+                pending_batch,
                 pending_action,
                 pending_unload: None,
                 unload_all: false,
@@ -590,6 +606,14 @@ impl LaneMailbox {
     fn set_query(&self, query: PendingQueryData) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.pending_query = Some(query);
+        state.pending_batch = None;
+        self.wake.notify_all();
+    }
+
+    fn set_batch(&self, batch: PendingQueryBatch) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.pending_query = None;
+        state.pending_batch = Some(batch);
         self.wake.notify_all();
     }
 
@@ -602,6 +626,7 @@ impl LaneMailbox {
     fn request_unload(&self, purge_storage: bool) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.pending_query = None;
+        state.pending_batch = None;
         state.pending_action = None;
         state.pending_unload = Some(state.pending_unload.unwrap_or(false) || purge_storage);
         self.wake.notify_all();
@@ -610,6 +635,7 @@ impl LaneMailbox {
     fn request_unload_all(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.pending_query = None;
+        state.pending_batch = None;
         state.pending_action = None;
         state.unload_all = true;
         self.wake.notify_all();
@@ -618,6 +644,7 @@ impl LaneMailbox {
     fn request_shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.pending_query = None;
+        state.pending_batch = None;
         state.pending_action = None;
         state.pending_unload = None;
         state.unload_all = false;
@@ -635,6 +662,7 @@ impl LaneMailbox {
 
 enum LaneWork {
     Query(PendingQueryData),
+    QueryBatch(PendingQueryBatch),
     Execute(PendingActionData),
     Unload { purge_storage: bool },
     UnloadAll,
@@ -743,6 +771,7 @@ struct QueuedEntry {
     plugin_id: String,
     tokens: Arc<PluginTokens>,
     pending_query: Option<PendingQueryData>,
+    pending_batch: Option<PendingQueryBatch>,
     pending_action: Option<PendingActionData>,
 }
 
@@ -918,6 +947,7 @@ impl PluginServiceHandle {
         }
         if let Some(lane) = state.lanes.get(&plugin_id) {
             lane.tokens.latest_query.store(request_id, Ordering::SeqCst);
+            lane.tokens.latest_batch.store(0, Ordering::SeqCst);
             lane.mailbox.set_query(data);
             return request_id;
         }
@@ -932,6 +962,8 @@ impl PluginServiceHandle {
                 .tokens
                 .latest_query
                 .store(request_id, Ordering::SeqCst);
+            entry.tokens.latest_batch.store(0, Ordering::SeqCst);
+            entry.pending_batch = None;
             entry.pending_query = Some(data);
         } else {
             if state.queue.len() >= self.shared.config.max_queued_plugins.max(1) {
@@ -943,6 +975,7 @@ impl PluginServiceHandle {
                 plugin_id,
                 tokens,
                 pending_query: Some(data),
+                pending_batch: None,
                 pending_action: None,
             });
             needs_scheduler = true;
@@ -952,6 +985,97 @@ impl PluginServiceHandle {
             self.shared.wake.notify_all();
         }
         request_id
+    }
+
+    /// Enqueues one bounded inline batch for `plugin`. All scope queries in
+    /// the batch run sequentially inside the plugin's lane, and every request
+    /// emits its own `QueryFinished` event while the batch token is current.
+    /// A newer normal query supersedes the batch, and a newer batch supersedes
+    /// both older batches and normal queries for the same plugin.
+    pub fn query_batch(
+        &self,
+        plugin: Arc<InstalledPlugin>,
+        settings_cache: PluginSettingsCache,
+        requests: Vec<(String, String)>,
+        limit: u16,
+    ) -> Vec<u64> {
+        const MAX_INLINE_BATCH_REQUESTS: usize = 16;
+        let requests = requests
+            .into_iter()
+            .take(MAX_INLINE_BATCH_REQUESTS)
+            .collect::<Vec<_>>();
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let count = requests.len() as u64;
+        let first_id = self.shared.next_query_id.fetch_add(count, Ordering::SeqCst) + 1;
+        let request_ids = (0..count)
+            .map(|offset| first_id + offset)
+            .collect::<Vec<_>>();
+        let batch_token = first_id;
+        let pending = requests
+            .into_iter()
+            .zip(request_ids.iter().copied())
+            .map(|((scope_id, query), request_id)| PendingQueryData {
+                request_id,
+                plugin: Arc::clone(&plugin),
+                settings_cache: settings_cache.clone(),
+                scope_id,
+                query,
+                limit,
+            })
+            .collect::<Vec<_>>();
+        let batch = PendingQueryBatch {
+            token: batch_token,
+            requests: pending,
+        };
+        let plugin_id = plugin.package.id.clone();
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return request_ids;
+        }
+        if let Some(lane) = state.lanes.get(&plugin_id) {
+            lane.tokens.latest_query.store(0, Ordering::SeqCst);
+            lane.tokens
+                .latest_batch
+                .store(batch_token, Ordering::SeqCst);
+            lane.mailbox.set_batch(batch);
+            return request_ids;
+        }
+        let mut needs_scheduler = false;
+        if let Some(index) = state
+            .queue
+            .iter()
+            .position(|entry| entry.plugin_id == plugin_id)
+        {
+            let entry = &mut state.queue[index];
+            entry.tokens.latest_query.store(0, Ordering::SeqCst);
+            entry
+                .tokens
+                .latest_batch
+                .store(batch_token, Ordering::SeqCst);
+            entry.pending_query = None;
+            entry.pending_batch = Some(batch);
+        } else {
+            if state.queue.len() >= self.shared.config.max_queued_plugins.max(1) {
+                state.queue.pop_front();
+            }
+            let tokens = Arc::new(PluginTokens::new());
+            tokens.latest_batch.store(batch_token, Ordering::SeqCst);
+            state.queue.push_back(QueuedEntry {
+                plugin_id,
+                tokens,
+                pending_query: None,
+                pending_batch: Some(batch),
+                pending_action: None,
+            });
+            needs_scheduler = true;
+        }
+        drop(state);
+        if needs_scheduler {
+            self.shared.wake.notify_all();
+        }
+        request_ids
     }
 
     pub fn execute(
@@ -1003,6 +1127,7 @@ impl PluginServiceHandle {
                 plugin_id,
                 tokens,
                 pending_query: None,
+                pending_batch: None,
                 pending_action: Some(data),
             });
             needs_scheduler = true;
@@ -1021,6 +1146,7 @@ impl PluginServiceHandle {
         }
         if let Some(lane) = state.lanes.get(&plugin_id) {
             lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            lane.tokens.latest_batch.store(0, Ordering::SeqCst);
             lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
             lane.mailbox.request_unload(purge_storage);
             return;
@@ -1032,6 +1158,7 @@ impl PluginServiceHandle {
         {
             let entry = state.queue.remove(index).expect("queue index is valid");
             entry.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            entry.tokens.latest_batch.store(0, Ordering::SeqCst);
             entry.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
         }
         let mut needs_scheduler = false;
@@ -1058,11 +1185,13 @@ impl PluginServiceHandle {
         }
         for lane in state.lanes.values() {
             lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            lane.tokens.latest_batch.store(0, Ordering::SeqCst);
             lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
             lane.mailbox.request_unload_all();
         }
         while let Some(entry) = state.queue.pop_front() {
             entry.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+            entry.tokens.latest_batch.store(0, Ordering::SeqCst);
             entry.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
         }
         drop(state);
@@ -1089,6 +1218,7 @@ impl PluginServiceHandle {
                 state.pending_purges.clear();
                 for lane in state.lanes.values() {
                     lane.tokens.latest_query.fetch_add(1, Ordering::SeqCst);
+                    lane.tokens.latest_batch.store(0, Ordering::SeqCst);
                     lane.tokens.latest_action.fetch_add(1, Ordering::SeqCst);
                     lane.mailbox.request_shutdown();
                 }
@@ -1149,7 +1279,11 @@ fn spawn_lane_locked(
 ) {
     let plugin_id = entry.plugin_id;
     let tokens = entry.tokens;
-    let mailbox = Arc::new(LaneMailbox::new(entry.pending_query, entry.pending_action));
+    let mailbox = Arc::new(LaneMailbox::new(
+        entry.pending_query,
+        entry.pending_batch,
+        entry.pending_action,
+    ));
     let lane_shared = Arc::clone(shared);
     let lane_plugin_id = plugin_id.clone();
     let lane_tokens = Arc::clone(&tokens);
@@ -1228,6 +1362,32 @@ fn run_plugin_lane(
                 }
                 idle_since = Instant::now();
             }
+            LaneLoopStep::Run(LaneWork::QueryBatch(batch)) => {
+                for query in batch.requests {
+                    if tokens.latest_batch.load(Ordering::SeqCst) != batch.token {
+                        break;
+                    }
+                    let result = backend.query(
+                        &query.plugin,
+                        &query.settings_cache,
+                        &query.scope_id,
+                        &query.query,
+                        query.limit,
+                        &|| tokens.latest_batch.load(Ordering::SeqCst) != batch.token,
+                    );
+                    if tokens.latest_batch.load(Ordering::SeqCst) != batch.token {
+                        break;
+                    }
+                    (shared.callback)(PluginServiceEvent::QueryFinished {
+                        request_id: query.request_id,
+                        plugin_id: query.plugin.package.id.clone(),
+                        scope_id: query.scope_id,
+                        query: query.query,
+                        result,
+                    });
+                }
+                idle_since = Instant::now();
+            }
             LaneLoopStep::Run(LaneWork::Execute(action)) => {
                 if tokens.latest_action.load(Ordering::SeqCst) == action.request_id {
                     let result = backend.execute(
@@ -1288,6 +1448,7 @@ fn lane_take_work(
         if mb.shutdown {
             mb.shutdown = false;
             mb.pending_query = None;
+            mb.pending_batch = None;
             mb.pending_action = None;
             mb.pending_unload = None;
             mb.unload_all = false;
@@ -1305,6 +1466,9 @@ fn lane_take_work(
         }
         if let Some(action) = mb.pending_action.take() {
             return LaneLoopStep::Run(LaneWork::Execute(action));
+        }
+        if let Some(batch) = mb.pending_batch.take() {
+            return LaneLoopStep::Run(LaneWork::QueryBatch(batch));
         }
         if let Some(query) = mb.pending_query.take() {
             return LaneLoopStep::Run(LaneWork::Query(query));
@@ -1353,19 +1517,24 @@ fn finish_lane_after_unload(
                 mb.reap_check = false;
                 let leftovers = if shutdown {
                     mb.pending_query = None;
+                    mb.pending_batch = None;
                     mb.pending_action = None;
                     None
                 } else {
                     let pending_query = mb.pending_query.take();
+                    let pending_batch = mb.pending_batch.take();
                     let pending_action = mb.pending_action.take();
-                    if pending_query.is_none() && pending_action.is_none() {
+                    if pending_query.is_none()
+                        && pending_batch.is_none()
+                        && pending_action.is_none()
+                    {
                         None
                     } else {
-                        Some((pending_query, pending_action))
+                        Some((pending_query, pending_batch, pending_action))
                     }
                 };
                 detach_current_lane(&mut state, plugin_id, mailbox, &shared.wake);
-                if let Some((pending_query, pending_action)) = leftovers {
+                if let Some((pending_query, pending_batch, pending_action)) = leftovers {
                     if state.queue.len() >= shared.config.max_queued_plugins.max(1) {
                         state.queue.pop_front();
                     }
@@ -1373,6 +1542,7 @@ fn finish_lane_after_unload(
                         plugin_id: plugin_id.to_owned(),
                         tokens: Arc::clone(tokens),
                         pending_query,
+                        pending_batch,
                         pending_action,
                     });
                     shared.wake.notify_all();
@@ -2035,6 +2205,7 @@ mod tests {
         let plugin = Arc::new(plugin_with_id("com.example.aaa"));
         let mailbox = LaneMailbox::new(
             Some(pending_query_for(&plugin, 1, "initial")),
+            None,
             Some(pending_action_for(&plugin, 2, "initial-action")),
         );
         {
@@ -2763,5 +2934,294 @@ mod tests {
         assert!(resolve_plugin_program("cmd\0", false).is_err());
         assert!(resolve_plugin_program("code*", false).is_err());
         assert!(resolve_plugin_program(&"a".repeat(129), false).is_err());
+    }
+
+    #[test]
+    fn inline_batch_runs_each_scope_sequentially_and_emits_per_scope_events() {
+        let (handle, log, events, storage_dir) =
+            fake_service("inline-batch-all", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.pipit.developer-tools"));
+        let requests = vec![
+            ("encode".to_owned(), "first".to_owned()),
+            ("calculate".to_owned(), "second".to_owned()),
+            ("convert".to_owned(), "third".to_owned()),
+        ];
+        let ids = handle.query_batch(Arc::clone(&plugin), HashMap::new(), requests, 20);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[1], ids[0] + 1);
+        assert_eq!(ids[2], ids[0] + 2);
+        for (index, (request_id, (scope, query))) in ids
+            .iter()
+            .zip([
+                ("encode", "first"),
+                ("calculate", "second"),
+                ("convert", "third"),
+            ])
+            .enumerate()
+        {
+            assert_eq!(*request_id, ids[index]);
+            match events.wait_for_query(*request_id) {
+                RecordedEvent::Query {
+                    request_id: got_id,
+                    plugin_id,
+                    scope_id,
+                    query: got_query,
+                    result,
+                } => {
+                    assert_eq!(got_id, *request_id);
+                    assert_eq!(plugin_id, "com.pipit.developer-tools");
+                    assert_eq!(scope_id, scope);
+                    assert_eq!(got_query, query);
+                    assert!(result.is_ok());
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        log.wait_until("three sequential batch queries", |state| {
+            state.query_started.len() >= 3
+        });
+        let started: Vec<String> = log.with(|state| {
+            state
+                .query_started
+                .iter()
+                .map(|(_, query)| query.clone())
+                .collect()
+        });
+        assert_eq!(started, ["first", "second", "third"]);
+        assert_eq!(
+            events
+                .snapshot()
+                .iter()
+                .filter(|event| matches!(event, RecordedEvent::Query { .. }))
+                .count(),
+            3
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn normal_query_supersedes_inflight_inline_batch() {
+        let (handle, log, events, storage_dir) =
+            fake_service("inline-batch-normal-wins", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.pipit.developer-tools"));
+        let batch_ids = handle.query_batch(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            vec![
+                ("encode".to_owned(), "block-until-release".to_owned()),
+                ("calculate".to_owned(), "second".to_owned()),
+            ],
+            20,
+        );
+        assert_eq!(batch_ids.len(), 2);
+        log.wait_until("inline batch request in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        let normal_id = handle.query(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            "all".to_owned(),
+            "fresh".to_owned(),
+            10,
+        );
+        match events.wait_for_query(normal_id) {
+            RecordedEvent::Query {
+                plugin_id,
+                scope_id,
+                query,
+                result,
+                ..
+            } => {
+                assert_eq!(plugin_id, "com.pipit.developer-tools");
+                assert_eq!(scope_id, "all");
+                assert_eq!(query, "fresh");
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        log.wait_until("superseded batch cancelled", |state| {
+            state
+                .query_cancelled
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        let snapshot = events.snapshot();
+        assert!(
+            snapshot.iter().all(|event| {
+                !matches!(
+                    event,
+                    RecordedEvent::Query { request_id, .. } if batch_ids.contains(request_id)
+                )
+            }),
+            "superseded batch must not emit stale events: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|event| matches!(event, RecordedEvent::Query { .. }))
+                .count(),
+            1
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn newer_inline_batch_supersedes_active_batch() {
+        let (handle, log, events, storage_dir) =
+            fake_service("inline-batch-newer-wins", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.pipit.developer-tools"));
+        let old_ids = handle.query_batch(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            vec![("encode".to_owned(), "block-until-release".to_owned())],
+            20,
+        );
+        assert_eq!(old_ids.len(), 1);
+        log.wait_until("old batch request in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        let new_ids = handle.query_batch(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            vec![
+                ("calculate".to_owned(), "new-first".to_owned()),
+                ("convert".to_owned(), "new-second".to_owned()),
+            ],
+            20,
+        );
+        assert_eq!(new_ids.len(), 2);
+        assert!(new_ids.iter().all(|id| !old_ids.contains(id)));
+        for (request_id, scope, query) in new_ids
+            .iter()
+            .zip(["calculate", "convert"])
+            .zip(["new-first", "new-second"])
+            .map(|((id, scope), query)| (*id, scope, query))
+        {
+            match events.wait_for_query(request_id) {
+                RecordedEvent::Query {
+                    scope_id,
+                    query: got_query,
+                    result,
+                    ..
+                } => {
+                    assert_eq!(scope_id, scope);
+                    assert_eq!(got_query, query);
+                    assert!(result.is_ok());
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        log.wait_until("old batch cancelled", |state| {
+            state
+                .query_cancelled
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        let snapshot = events.snapshot();
+        assert!(
+            snapshot.iter().all(|event| {
+                !matches!(
+                    event,
+                    RecordedEvent::Query { request_id, .. } if old_ids.contains(request_id)
+                )
+            }),
+            "old batch must not emit stale events: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|event| matches!(event, RecordedEvent::Query { .. }))
+                .count(),
+            2
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn unload_cancels_active_inline_batch_and_drops_pending_events() {
+        let (handle, log, events, storage_dir) =
+            fake_service("inline-batch-unload", 1, Duration::from_secs(30), 8);
+        let plugin = Arc::new(plugin_with_id("com.pipit.developer-tools"));
+        let ids = handle.query_batch(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            vec![
+                ("encode".to_owned(), "block-until-release".to_owned()),
+                ("json".to_owned(), "never-answer".to_owned()),
+            ],
+            20,
+        );
+        assert_eq!(ids.len(), 2);
+        log.wait_until("batch request in flight", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        handle.unload_plugin("com.pipit.developer-tools".to_owned(), false);
+        log.wait_until("plugin unloaded", |state| {
+            state
+                .unloaded
+                .iter()
+                .any(|id| id == "com.pipit.developer-tools")
+        });
+        log.wait_until("batch request cancelled", |state| {
+            state
+                .query_cancelled
+                .iter()
+                .any(|(_, query)| query == "block-until-release")
+        });
+        assert!(
+            events.snapshot().is_empty(),
+            "unloaded batch must not emit stale events: {:?}",
+            events.snapshot()
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn lane_mailbox_batch_and_query_are_mutually_exclusive_and_unload_clears_batch() {
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+        let batch = || PendingQueryBatch {
+            token: 9,
+            requests: vec![pending_query_for(&plugin, 9, "batch")],
+        };
+        let mailbox = LaneMailbox::new(None, Some(batch()), None);
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.pending_batch.is_some());
+        }
+        mailbox.set_query(pending_query_for(&plugin, 10, "single"));
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert_eq!(state.pending_query.as_ref().map(|q| q.request_id), Some(10));
+            assert!(state.pending_batch.is_none());
+        }
+        mailbox.set_batch(batch());
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.pending_query.is_none());
+            assert_eq!(
+                state.pending_batch.as_ref().map(|batch| batch.token),
+                Some(9)
+            );
+        }
+        mailbox.request_unload(false);
+        {
+            let state = mailbox.state.lock().unwrap();
+            assert!(state.pending_batch.is_none());
+            assert!(state.pending_query.is_none());
+            assert_eq!(state.pending_unload, Some(false));
+        }
     }
 }

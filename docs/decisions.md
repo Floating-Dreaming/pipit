@@ -1,5 +1,36 @@
 # 架构决策记录
 
+## ADR-0053：可信首方插件参与全局 inline 搜索并退役宿主内置求值/系统设置路径
+
+**状态：** 已实现（2026-12-27，分支 `feat/inline-first-party`，基于 `main` `30dc836`，尚未合入 `main`）。
+
+**背景：** ADR-0052 把计算器、单位换算、开发转换工具的纯源码归位到 `developer-tools`，把系统设置目录归位到 `system-tools`，但为避免 UX 回归仍保留宿主内置路径：`pipit-kernel` 通过 `#[path]` 直接编译两个首方插件源码并在全局搜索内联求值计算/换算/转换、注入系统设置页目录；JSON/Diff 页面由启动器直接使用同一份 `devtools` 源码。首方插件默认启用却只回答自身 scope 的查询，未参与全局 `inline` 搜索；用户选择实现选项 B，要求受信首方插件接管全局内联搜索并退役这些宿主路径，让 kernel 不再编译插件源码。
+
+**决策：**
+
+- **Manifest/protocol V5：** `[scope.<id>] inline = true|false` 可选布尔字段，默认 `false`；仅 V5 清单接受，V1–V4 出现该字段时解析拒绝并提示需要 `PIPIT-PLUGIN-V5`。`PluginScopeSpec.inline` 随 `parse`/`build` 保留；仓库没有 manifest 序列化器，原始 manifest 原样保留。`surfaces = inline` 的既有拒绝规则不变，新字段是独立的 scope 级声明。
+- **信任门控：** 仅当插件已启用、`InstalledPlugin.bundled == true`、`runtime` 非声明式且属于固定随附首方 ID（`BUNDLED_PLUGIN_IDS` / `bundled_policy_for` 的 `Some` 结果）时消费 `inline = true`。第三方、未随附用户目录、声明式插件的 `inline = true` 仍可解析/安装，但在目标选择与结果接受阶段被忽略，不能路由全局查询；`author = Pipit` 等 manifest 字段不构成信任依据。缺失 `required` 设置的插件跳过查询且不启动 worker。
+- **Kernel inline 通道：** 仅对未锁定、未命中关键词/scope 路由的全局 `all` 查询生效。同步本地结果计算后，`update_inline_query` 经既有 `DynamicQueryRequest` 防抖/缓存/请求 generation 管线为启用的受信首方插件每个 `inline = true` scope 建立槽位并调度；同一查询复用槽位与请求 ID，新查询递增 generation 并清空旧槽位。`accept_and_cache_inline_plugin_query` 仅在当前受信首方插件仍启用且仍声明 inline、槽位 generation 等于当前 inline generation、request ID/插件/raw scope/query 全匹配时接受；过期槽位、旧 generation、错误插件/scope/query 一律拒绝；插件错误清除请求且不写缓存，成功结果写入 `DynamicQueryCache`。最低层限额：最多 64 个 inline slot、每 scope 最多接受 20 条；结果以稳定 ID 生成并合并在本地结果之前（推荐分组位于首个「插件」分组标题下），scoped/关键词查询保持原路径。
+- **插件运行时批量 lane：** 为同一插件的多个 inline scope 增加 `PluginServiceHandle::query_batch`（每次至多 16 个请求，分配连续 request ID）。`PluginTokens` 让单查询 token 与 batch token 互斥（`latest_batch` / `latest_query`），`LaneMailbox`/`PendingQueryBatch` 跟踪待处理 batch；lane 按序执行批量 scope 并在每个请求前与发出结果前校验 batch token，普通查询、新 batch、卸载/卸载全部、退出取消正在进行的 batch 并丢弃过期事件；卸载转移后旧 batch 不泄漏到新 lane。
+- **退役宿主内置路径：** `crates/kernel/src/commands.rs` 移除计算器/单位换算/转换的早期求值与 `Catalog` 路径，移除 `add_system_settings_pages` 及系统设置目录注入；`crates/kernel/src/lib.rs` 删除对 `developer-tools/src/engine` 与 `system-tools/src/catalog` 的 `#[path]` 包含及重导出，kernel 不再编译插件源码。`pipit-kernel` 仍只依赖 5 个平台无关 crate。`Action::OpenUri` 的 settings URI 检测统一走 `kernel::effects::is_settings_uri`。
+- **首方清单：** `developer-tools` 与 `system-tools` 清单升为 `PIPIT-PLUGIN-V5`；`developer-tools` 的 6 个 scope（`encode`/`generate`/`calculate`/`convert`/`json`/`diff`）与 `system-tools` 的 `settings` scope 声明 `inline = true`。为让显式前缀命令进入 inline lane 而不被关键词路由剥离，移除与命令前缀冲突的 scope `keywords`（`encode` 的前缀词、`generate` 的 `color`/`timestamp`、`json` 的 `pretty`/`compact`/`validate` 等）。`evaluate_encode` 只回答显式前缀编码/解码，不再把任意裸文本自动 Base64；`scripts/validate-first-party-plugins.{ps1,sh}` 的 encode 冒烟改为 `base64 hello`。
+- **设置/UI 兼容：** `PluginSettings` 保留旧 `calculator/units/transforms/system_settings` 字段及解析/保存兼容；`kernel` 的 settings 快照与托盘可用性改为由已安装的 `com.pipit.developer-tools` / `com.pipit.system-tools` 启用状态派生，并回退旧设置值；`builtin_plugins()` 返回 10 个宿主描述符（含为设置 UI/列表兼容保留的 calculator/units/transforms 描述符），不再注入系统设置描述符，旧 `BuiltinPluginId` 变体仍可解析以兼容。设置页 Slint 将计算/换算/转换卡片切换为 `com.pipit.developer-tools` 开关，将系统工具卡片/设置子页切换为 `com.pipit.system-tools` 开关，移除已无作用的旧内部开关。
+- **JSON/Diff：** 交互页面/动作依赖启动器页面栈与效果适配，未迁入插件；保留静态命令、页面与 `Action::OpenJsonTool`/`OpenDiffTool`，由 `developer_tools_enabled`（`com.pipit.developer-tools` 启用状态，回退旧 `transforms` 设置）门控。纯引擎仅由新 `apps/launcher/src/devtools.rs` 通过 `#[path = "../../../plugins/first-party/developer-tools/src/engine/devtools.rs"]` 包含，launcher 不再通过 kernel 重导出/编译整个引擎 crate；这是本项的明确例外/遗留项。
+
+**原因：** 让全局搜索的同步热路径保持本地/宿主可控，同时允许随附受信首方插件在不加载进主进程的前提下异步补充内联结果；信任门控避免第三方声明 `inline` 绕过“普通按键不启动第三方 worker”的边界；批量 lane、防抖、缓存与多级 generation/request ID 校验避免每个按键启动多个 worker 或让过期结果污染新查询；退役 kernel 源码包含恢复 kernel 的独立 crate 边界。JSON/Diff 未强行迁入，避免为静态交互页引入额外的页面协议/动作路由改造。
+
+**后果：**
+
+- 全局未锁定查询会经防抖异步访问启用的随附首方 inline scope（先批量查询同插件多 scope）；停用/未配置 required 设置时不产生结果也不启动 worker；第三方插件仍只能走 `suggest`/`scoped` 动态查询，不因普通按键启动。
+- `encode` scope 的裸文本自动 Base64 行为移除（显式 `base64`/`b64`/`urlencode`/`hex` 等前缀仍可用）；显式前缀词不再被 scope 关键词路由剥离。公共 `QueryRequest`/RPC/SDK 契约未变。
+- JSON/Diff 仍由启动器静态路径承载，`apps/launcher/src/devtools.rs` 成为唯一残留的插件源码路径包含；若未来迁入插件需同步移除该包含与静态页面/动作门控。
+- 旧设置文件/UI 状态仍可读写；旧插件 UI 开关不再控制宿主内联路径而控制对应首方插件启停。新增/更新了协议、kernel、runtime、launcher 和首方插件测试；首方插件隔离验证脚本会在临时配置目录中 pack/validate/install/smoke/uninstall 全部 5 个包。
+
+**验收与边界：**
+
+- Windows 本机门禁（Windows GNU 工具链，rustc 1.100.1）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过；**843 passed / 0 failed / 1 ignored**（`pipit` 24 tests 中既有 `real_catalog_search_cost_probe` 被忽略，其余 23 passed；`pipit-kernel` 276 passed；共 21 个含测试 target + 13 个 doc-test 套件）。`cargo tree -p pipit-kernel --locked --depth 1` 仅 5 个平台无关 crate。
+- 首方插件隔离验证：`scripts/validate-first-party-plugins.ps1` 通过，输出 `VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`（5 个包均 pack/validate/install/smoke/uninstall；`encode` 冒烟查询 `base64 hello` 返回 `GVsbG8=`）。未在 macOS 构建/运行验证（`scripts/validate-first-party-plugins.sh` 仅同步更新 encode 冒烟参数，未执行）；未执行正式 release 分发包打包/安装器验收、真实 GUI 人工验收、性能基准（本轮新增异步首方 inline 查询，但未改同步 20k 热目录算法；性能门禁留待后续基准验证）；未 push、未创建 PR、未改版本号。
+
 ## ADR-0052：首方工具纯代码归位插件 crate，移除重复的 devtools-core / system-settings crates
 
 **状态：** 已实现（2026-12-26，分支 `refactor/first-party-sdk-only`，基于 `main` `40c7c70`，尚未合入 `main`）。

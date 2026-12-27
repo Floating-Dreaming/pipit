@@ -448,7 +448,22 @@ fn first_party_plugin_manifests_parse_and_only_answer_scoped_queries() {
     ))
     .expect("system-tools manifest must parse as a plugin package");
     assert_eq!(devtools.id, "com.pipit.developer-tools");
+    assert_eq!(devtools.manifest_version, 5);
     assert_eq!(system.id, "com.pipit.system-tools");
+    assert_eq!(system.manifest_version, 5);
+    assert!(
+        devtools.scopes.iter().all(|scope| scope.inline),
+        "developer-tools scopes opt into trusted global inline search"
+    );
+    assert_eq!(
+        system
+            .scopes
+            .iter()
+            .filter(|scope| scope.inline)
+            .map(|scope| scope.id.as_str())
+            .collect::<Vec<_>>(),
+        ["settings"]
+    );
 
     let installed = vec![
         InstalledPlugin {
@@ -476,13 +491,27 @@ fn first_party_plugin_manifests_parse_and_only_answer_scoped_queries() {
     }
 
     // Multi-token keyword routing does reach plugin scopes.
-    let routed = registry.parse_scoped_query("base64 hello", "all");
-    assert_eq!(routed.scope_id, "com.pipit.developer-tools:encode");
-    assert_eq!(routed.effective_query, "hello");
+    let routed = registry.parse_scoped_query(r#"json {"a":1}"#, "all");
+    assert_eq!(routed.scope_id, "com.pipit.developer-tools:json");
+    assert_eq!(routed.effective_query, "{\"a\":1}");
     assert!(routed.inline_triggered);
 
-    // Global single-token queries stay in `all`; the plugins do not answer
-    // inline calculator, conversion, generation or settings searches there.
+    // Prefix-form commands must reach the inline lane intact; matching them
+    // as scope keywords would strip the prefix before the plugin sees it.
+    for query in [
+        "base64 hello",
+        "color #ff8800",
+        "compact { \"a\": 1 }",
+        "validate {\"a\":1}",
+    ] {
+        let intact = registry.parse_scoped_query(query, "all");
+        assert_eq!(intact.scope_id, "all", "`{query}` must stay in all");
+        assert_eq!(intact.effective_query, query);
+        assert!(!intact.inline_triggered);
+    }
+
+    // Global single-token queries stay in `all`; the kernel inline lane
+    // queries opted-in scopes asynchronously instead of rewriting the route.
     for query in ["1+2*3", "10 km to mi", "uuid", "ts 0", "显示设置"] {
         let resolved = registry.parse_scoped_query(query, "all");
         assert_eq!(

@@ -16,7 +16,8 @@ use pipit_protocol::view::LauncherItem;
 
 use crate::commands::{Action, SearchResult};
 use crate::dynamic_query::{
-    DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, decide_dynamic_query,
+    DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, MAX_INLINE_RESULTS_PER_SCOPE,
+    decide_dynamic_query,
 };
 use crate::frecency::Frecency;
 use crate::plugin_packages;
@@ -26,12 +27,83 @@ use crate::settings::AppSettings;
 use crate::source_hints;
 use crate::{demo_data, settings};
 
-use super::navigation::dynamic_result_id;
+use super::navigation::{dynamic_result_id, inline_result_id};
 use super::plugins::{
     DynamicScopePreflight, dynamic_query_fields, dynamic_scope_preflight, guidance_result_for,
-    map_dynamic_item_action, map_dynamic_secondary_actions, submit_dynamic_plugin_query,
+    is_trusted_inline_plugin, map_dynamic_item_action, map_dynamic_secondary_actions,
+    submit_dynamic_plugin_query, update_inline_query,
 };
 use super::state::{KernelState, SearchBackend};
+
+/// Group used for trusted first-party inline provider results. It maps to the
+/// first section so inline answers stay above local results in global search.
+pub const INLINE_PLUGIN_GROUP: &str = "内联插件";
+
+fn plugin_result_for_item(
+    plugin: &plugin_packages::InstalledPlugin,
+    item: &pipit_protocol::rpc::DynamicPluginItem,
+    id: u64,
+    group: &str,
+) -> SearchResult {
+    let action = match map_dynamic_item_action(&plugin.package, item) {
+        Ok(action) => action,
+        Err(error) => Action::Unsupported(format!("插件动作不可执行：{error}")),
+    };
+    let secondary_actions = map_dynamic_secondary_actions(&plugin.package, item);
+    SearchResult {
+        item: LauncherItem {
+            id,
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            description: String::new(),
+            group: group.to_owned(),
+            icon_text: plugin
+                .package
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "W".to_owned()),
+            icon_kind: item.icon_kind.clone(),
+            accent: 4,
+            shortcut: "Enter".to_owned(),
+            is_header: false,
+            icon: None,
+        },
+        action,
+        secondary_actions,
+        plugin_id: Some(plugin.package.id.clone()),
+        telemetry_id: Some(plugin.package.id.clone()),
+    }
+}
+
+fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
+    let mut results = Vec::new();
+    for (slot_index, slot) in state.inline_query.slots.iter().enumerate() {
+        if slot.request.query != state.inline_query.query {
+            continue;
+        }
+        let Some(plugin) = state.installed_plugins.iter().find(|installed| {
+            is_trusted_inline_plugin(installed) && installed.package.id == slot.request.plugin_id
+        }) else {
+            continue;
+        };
+        for (item_index, item) in slot
+            .items
+            .iter()
+            .take(MAX_INLINE_RESULTS_PER_SCOPE)
+            .enumerate()
+        {
+            results.push(plugin_result_for_item(
+                plugin,
+                item,
+                inline_result_id(slot_index, item_index),
+                INLINE_PLUGIN_GROUP,
+            ));
+        }
+    }
+    results
+}
 
 /// 以尾随空白结尾的 `FillQuery` 表示“进入工具并等待参数”的导航 token。
 pub fn tool_prefix_label(prefix: &str) -> Option<&str> {
@@ -212,6 +284,7 @@ pub fn rows_for_results_with_home(
 
     // Group non-empty search results into Raycast-style categories with subtle section headers.
     let mut sections: Vec<(&'static str, Vec<LauncherItem>)> = vec![
+        ("插件", Vec::new()),
         ("计算与转换", Vec::new()),
         ("开发工具", Vec::new()),
         ("应用", Vec::new()),
@@ -422,19 +495,20 @@ pub fn assemble_scoped_rows(
 
 pub fn section_index_for_group(group: &str) -> usize {
     match group {
-        "计算" | "换算" | "转换" => 0,
-        "开发工具" | "工具" => 1,
-        "应用" => 2,
-        "插件" => 3,
-        "文件夹" => 4,
-        "文件" | "路径" => 5,
-        "文件内容" => 6,
-        "系统" | "系统设置" | "电源" => 7,
-        "窗口" | "窗口管理" | "进程" => 8,
-        "剪贴板" => 9,
-        "网页" | "快捷链接" => 10,
-        "Pipit" | "设置" => 11,
-        _ => 10,
+        INLINE_PLUGIN_GROUP => 0,
+        "计算" | "换算" | "转换" => 1,
+        "开发工具" | "工具" => 2,
+        "应用" => 3,
+        "插件" => 4,
+        "文件夹" => 5,
+        "文件" | "路径" => 6,
+        "文件内容" => 7,
+        "系统" | "系统设置" | "电源" => 8,
+        "窗口" | "窗口管理" | "进程" => 9,
+        "剪贴板" => 10,
+        "网页" | "快捷链接" => 11,
+        "Pipit" | "设置" => 12,
+        _ => 11,
     }
 }
 
@@ -556,8 +630,11 @@ pub fn compute_scoped_view(
         if !state.dynamic_plugin_scope_id.is_empty()
             || state.dynamic_plugin_owner.is_some()
             || state.dynamic_query_debounce.pending().is_some()
+            || state.inline_query.is_active()
         {
-            dynamic_query_fields(state).reset_snapshot();
+            let mut fields = dynamic_query_fields(state);
+            fields.reset_snapshot();
+            fields.reset_inline();
         }
         return (
             all_rows,
@@ -640,163 +717,164 @@ pub fn compute_scoped_view(
         filtered.push(res);
     }
 
-    let dynamic_owner_id = if resolved.scope_id == "all" {
-        None
+    if resolved.scope_id == "all" {
+        // Leaving a scoped dynamic snapshot cancels its pending debounce;
+        // inline slots are managed below for the global query.
+        if !state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some() {
+            dynamic_query_fields(state).reset_snapshot();
+        }
+        if state.active_tool.is_some() || resolved.effective_query.trim().is_empty() {
+            state.dynamic_query_debounce.cancel();
+            state.inline_query.reset();
+        } else {
+            update_inline_query(state, &resolved.effective_query, dynamic_query_mode);
+            let inline_results = build_inline_results(state);
+            if !inline_results.is_empty() {
+                let mut combined = inline_results;
+                combined.extend(filtered);
+                filtered = combined;
+            }
+        }
     } else {
-        state
-            .installed_plugins
-            .iter()
-            .find(|installed| {
-                installed.enabled
-                    && installed.package.runtime != plugin_packages::PluginRuntime::Declarative
-                    && installed.package.scopes.iter().any(|scope| {
-                        format!("{}:{}", installed.package.id, scope.id) == resolved.scope_id
-                    })
-            })
-            .map(|installed| installed.package.id.clone())
-    };
-    let dynamic_owner = dynamic_owner_id.and_then(|plugin_id| {
-        let snapshot_current = state
-            .dynamic_plugin_owner
-            .as_ref()
-            .is_some_and(|plugin| plugin.package.id == plugin_id);
-        if !snapshot_current {
-            state.dynamic_plugin_owner = state
+        if state.inline_query.is_active() {
+            let mut fields = dynamic_query_fields(state);
+            fields.reset_inline();
+        }
+        let dynamic_owner_id = Some(
+            state
                 .installed_plugins
                 .iter()
-                .find(|installed| installed.package.id == plugin_id)
-                .cloned()
-                .map(Arc::new);
-        }
-        state.dynamic_plugin_owner.as_ref().map(Arc::clone)
-    });
-    if let Some(plugin) = dynamic_owner {
-        let raw_scope_id = match state
-            .scope_registry
-            .get(&resolved.scope_id)
-            .map(|scope| &scope.provider)
-        {
-            Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
-            _ => resolved.scope_id.clone(),
-        };
-        let request = DynamicQueryRequest::new(
-            plugin.package.id.clone(),
-            resolved.scope_id.clone(),
-            raw_scope_id,
-            resolved.effective_query.clone(),
-        );
-        let preflight = dynamic_scope_preflight(
-            &plugin.package,
-            state.plugin_settings_cache.get(&plugin.package.id),
-        );
-        if let DynamicScopePreflight::Guidance(missing_required) = preflight {
-            // ADR-0047: required settings are missing, so the host shows a
-            // guidance row instead of querying, caching, debouncing or
-            // starting a worker.
-            let _ = dynamic_query_fields(state).cancel_pending();
-            state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-            state.dynamic_plugin_query = request.query.clone();
-            state.dynamic_plugin_items.clear();
-            state.dynamic_plugin_error = None;
-            state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-            filtered.clear();
-            filtered.push(guidance_result_for(
-                plugin.as_ref(),
-                &missing_required,
-                icon,
-            ));
-        } else {
-            let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
-                && state.dynamic_plugin_query == request.query;
-            let pending_matches = state
-                .dynamic_query_debounce
-                .pending()
-                .is_some_and(|pending| pending.request == request);
-            let cached_items = if snapshot_matches {
-                None
-            } else {
-                state
-                    .dynamic_query_cache
-                    .get(&request.cache_key(), Instant::now())
+                .find(|installed| {
+                    installed.enabled
+                        && installed.package.runtime != plugin_packages::PluginRuntime::Declarative
+                        && installed.package.scopes.iter().any(|scope| {
+                            format!("{}:{}", installed.package.id, scope.id) == resolved.scope_id
+                        })
+                })
+                .map(|installed| installed.package.id.clone())
+                .unwrap_or_default(),
+        )
+        .filter(|plugin_id| !plugin_id.is_empty());
+        let dynamic_owner = dynamic_owner_id.and_then(|plugin_id| {
+            let snapshot_current = state
+                .dynamic_plugin_owner
+                .as_ref()
+                .is_some_and(|plugin| plugin.package.id == plugin_id);
+            if !snapshot_current {
+                state.dynamic_plugin_owner = state
+                    .installed_plugins
+                    .iter()
+                    .find(|installed| installed.package.id == plugin_id)
+                    .cloned()
+                    .map(Arc::new);
+            }
+            state.dynamic_plugin_owner.as_ref().map(Arc::clone)
+        });
+        if let Some(plugin) = dynamic_owner {
+            let raw_scope_id = match state
+                .scope_registry
+                .get(&resolved.scope_id)
+                .map(|scope| &scope.provider)
+            {
+                Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
+                _ => resolved.scope_id.clone(),
             };
-            let decision = decide_dynamic_query(
-                snapshot_matches,
-                dynamic_query_mode,
-                cached_items.is_some(),
-                pending_matches,
+            let request = DynamicQueryRequest::new(
+                plugin.package.id.clone(),
+                resolved.scope_id.clone(),
+                raw_scope_id,
+                resolved.effective_query.clone(),
             );
-            match decision {
-                DynamicQueryDecision::KeepCurrent => {}
-                DynamicQueryDecision::UseCache => {
-                    let _ = dynamic_query_fields(state).cancel_pending();
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id;
-                    state.dynamic_plugin_query = request.query;
-                    state.dynamic_plugin_items = cached_items.unwrap_or_default();
-                    state.dynamic_plugin_error = None;
-                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-                }
-                DynamicQueryDecision::ScheduleDebounce => {
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                    state.dynamic_plugin_query = request.query.clone();
-                    state.dynamic_plugin_items.clear();
-                    state.dynamic_plugin_error = None;
-                    state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
-                    state.dynamic_query_debounce.schedule(request);
-                }
-                DynamicQueryDecision::SubmitNow => {
-                    let _ = dynamic_query_fields(state).cancel_pending();
-                    state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
-                    state.dynamic_plugin_query = request.query.clone();
-                    state.dynamic_plugin_items.clear();
-                    state.dynamic_plugin_error = None;
-                    submit_dynamic_plugin_query(
-                        state,
-                        &plugin,
-                        request.raw_scope_id,
-                        request.query,
-                    );
-                }
-            }
-            let icon = state.plugin_runtime.icon_for(&plugin.package.id);
-            for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
-                let action = match map_dynamic_item_action(&plugin.package, item) {
-                    Ok(action) => action,
-                    Err(error) => Action::Unsupported(format!("插件动作不可执行：{error}")),
+            let preflight = dynamic_scope_preflight(
+                &plugin.package,
+                state.plugin_settings_cache.get(&plugin.package.id),
+            );
+            if let DynamicScopePreflight::Guidance(missing_required) = preflight {
+                // ADR-0047: required settings are missing, so the host shows a
+                // guidance row instead of querying, caching, debouncing or
+                // starting a worker.
+                let _ = dynamic_query_fields(state).cancel_pending();
+                state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                state.dynamic_plugin_query = request.query.clone();
+                state.dynamic_plugin_items.clear();
+                state.dynamic_plugin_error = None;
+                state.plugin_query_generation = state.plugin_query_generation.wrapping_add(1);
+                let icon = state.plugin_runtime.icon_for(&plugin.package.id);
+                filtered.clear();
+                filtered.push(guidance_result_for(
+                    plugin.as_ref(),
+                    &missing_required,
+                    icon,
+                ));
+            } else {
+                let snapshot_matches = state.dynamic_plugin_scope_id == request.resolved_scope_id
+                    && state.dynamic_plugin_query == request.query;
+                let pending_matches = state
+                    .dynamic_query_debounce
+                    .pending()
+                    .is_some_and(|pending| pending.request == request);
+                let cached_items = if snapshot_matches {
+                    None
+                } else {
+                    state
+                        .dynamic_query_cache
+                        .get(&request.cache_key(), Instant::now())
                 };
-                let secondary_actions = map_dynamic_secondary_actions(&plugin.package, item);
-                filtered.push(SearchResult {
-                    item: LauncherItem {
-                        id: dynamic_result_id(idx),
-                        title: item.title.clone(),
-                        subtitle: item.subtitle.clone(),
-                        description: String::new(),
-                        group: "插件".to_owned(),
-                        icon_text: plugin
-                            .package
-                            .name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "W".to_owned()),
-                        icon_kind: item.icon_kind.clone(),
-                        accent: 4,
-                        shortcut: "Enter".to_owned(),
-                        is_header: false,
-                        icon: icon.clone(),
-                    },
-                    action,
-                    secondary_actions,
-                    plugin_id: Some(plugin.package.id.clone()),
-                    telemetry_id: Some(plugin.package.id.clone()),
-                });
+                let decision = decide_dynamic_query(
+                    snapshot_matches,
+                    dynamic_query_mode,
+                    cached_items.is_some(),
+                    pending_matches,
+                );
+                match decision {
+                    DynamicQueryDecision::KeepCurrent => {}
+                    DynamicQueryDecision::UseCache => {
+                        let _ = dynamic_query_fields(state).cancel_pending();
+                        state.dynamic_plugin_scope_id = request.resolved_scope_id;
+                        state.dynamic_plugin_query = request.query;
+                        state.dynamic_plugin_items = cached_items.unwrap_or_default();
+                        state.dynamic_plugin_error = None;
+                        state.plugin_query_generation =
+                            state.plugin_query_generation.wrapping_add(1);
+                    }
+                    DynamicQueryDecision::ScheduleDebounce => {
+                        state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                        state.dynamic_plugin_query = request.query.clone();
+                        state.dynamic_plugin_items.clear();
+                        state.dynamic_plugin_error = None;
+                        state.plugin_query_generation =
+                            state.plugin_query_generation.wrapping_add(1);
+                        state.dynamic_query_debounce.schedule(request);
+                    }
+                    DynamicQueryDecision::SubmitNow => {
+                        let _ = dynamic_query_fields(state).cancel_pending();
+                        state.dynamic_plugin_scope_id = request.resolved_scope_id.clone();
+                        state.dynamic_plugin_query = request.query.clone();
+                        state.dynamic_plugin_items.clear();
+                        state.dynamic_plugin_error = None;
+                        submit_dynamic_plugin_query(
+                            state,
+                            &plugin,
+                            request.raw_scope_id,
+                            request.query,
+                        );
+                    }
+                }
+                for (idx, item) in state.dynamic_plugin_items.iter().enumerate() {
+                    filtered.push(plugin_result_for_item(
+                        plugin.as_ref(),
+                        item,
+                        dynamic_result_id(idx),
+                        "插件",
+                    ));
+                }
             }
+        } else if !state.dynamic_plugin_scope_id.is_empty()
+            || state.dynamic_plugin_owner.is_some()
+            || state.dynamic_query_debounce.pending().is_some()
+        {
+            dynamic_query_fields(state).reset_snapshot();
         }
-    } else if !state.dynamic_plugin_scope_id.is_empty()
-        || state.dynamic_plugin_owner.is_some()
-        || state.dynamic_query_debounce.pending().is_some()
-    {
-        dynamic_query_fields(state).reset_snapshot();
     }
 
     // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
@@ -918,7 +996,9 @@ pub fn prepare_explicit_content_search(
     // Leaving for the content-search view must drop any pending dynamic
     // debounce and snapshot so an old timer cannot fire a stale dynamic query
     // while the content view is showing.
-    dynamic_query_fields(state).reset_snapshot();
+    let mut fields = dynamic_query_fields(state);
+    fields.reset_snapshot();
+    fields.reset_inline();
     let next_generation = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     state.content_cancel = Arc::clone(&cancel_flag);

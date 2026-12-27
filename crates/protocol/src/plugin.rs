@@ -362,6 +362,10 @@ pub struct PluginScopeSpec {
     pub surfaces: Vec<PluginSurface>,
     pub suggest_label: Option<String>,
     pub suggest_priority: u8,
+    /// V5 opt-in: allow trusted bundled first-party plugins to answer
+    /// unscoped (`all`) global queries asynchronously. Untrusted plugins may
+    /// set the flag but the kernel never routes global queries to them.
+    pub inline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2364,6 +2368,41 @@ value = hi
             );
             let error = parse_package(&old).expect_err("v1-v4 reject suggest_priority");
             assert!(error.contains("suggest_priority"), "{error}");
+            assert!(error.contains(MAGIC_HEADER_V5), "{error}");
+            assert!(error.contains("需要"), "{error}");
+        }
+    }
+
+    #[test]
+    fn v5_scope_inline_flag_defaults_false_and_rejects_legacy_headers() {
+        let manifest = |header: &str, inline: &str| {
+            format!(
+                "{header}\n[plugin]\nid = com.example.inline\nname = Inline\nversion = 1.0.0\nruntime = native\n[scope.find]\nlabel = Find\n{inline}\n"
+            )
+        };
+        let default = parse_package(&manifest(MAGIC_HEADER_V5, "")).expect("default inline");
+        assert!(!default.scopes[0].inline);
+        let enabled =
+            parse_package(&manifest(MAGIC_HEADER_V5, "inline = true")).expect("v5 inline true");
+        assert!(enabled.scopes[0].inline);
+        let disabled =
+            parse_package(&manifest(MAGIC_HEADER_V5, "inline = false")).expect("v5 inline false");
+        assert!(!disabled.scopes[0].inline);
+
+        let error = parse_package(&manifest(MAGIC_HEADER_V5, "inline = maybe"))
+            .expect_err("invalid inline bool");
+        assert!(error.contains("inline"), "{error}");
+        assert!(error.contains("true"), "{error}");
+
+        for header in [
+            MAGIC_HEADER_V1,
+            MAGIC_HEADER_V2,
+            MAGIC_HEADER_V3,
+            MAGIC_HEADER_V4,
+        ] {
+            let error =
+                parse_package(&manifest(header, "inline = true")).expect_err("v1-v4 reject inline");
+            assert!(error.contains("inline"), "{error}");
             assert!(error.contains(MAGIC_HEADER_V5), "{error}");
             assert!(error.contains("需要"), "{error}");
         }

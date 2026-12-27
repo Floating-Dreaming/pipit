@@ -64,6 +64,16 @@ pub fn dynamic_result_index(key: u64) -> Option<usize> {
     (offset < MAX_DYNAMIC_RESULTS).then_some(offset as usize)
 }
 
+/// Synthetic id range for inline trusted-provider results prepended to global
+/// results. Reserved below `DYNAMIC_RESULT_ID_BASE` and above `-100_000`.
+pub const INLINE_RESULT_ID_BASE: u64 = u64::MAX - 150_000;
+/// Per-slot id stride, larger than the maximum items returned per scope.
+pub const INLINE_RESULT_ID_STRIDE: u64 = 32;
+
+pub fn inline_result_id(slot_index: usize, item_index: usize) -> u64 {
+    INLINE_RESULT_ID_BASE - (slot_index as u64 * INLINE_RESULT_ID_STRIDE + item_index as u64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowClickedTarget {
     SourceHint(String),

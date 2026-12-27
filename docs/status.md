@@ -1,5 +1,14 @@
 # 项目状态
 
+## 可信首方插件全局 inline 与宿主内置路径退役（2026-12-27，分支 `feat/inline-first-party`）
+
+- 目标（ADR-0053，基于 `main` `30dc836`）：实现 `[scope.<id>] inline = true|false`（仅 V5 清单，默认 false；V1–V4 拒绝）与只对随附受信首方插件生效的全局 inline 通道，让 `developer-tools` / `system-tools` 接管原本由宿主内联求值/系统设置目录提供的全局能力，并移除 kernel 对插件源码的 `#[path]` 包含。
+- 实现：协议 `PluginScopeSpec.inline` 解析/校验/保留；kernel 新增受信门控（启用 + bundled + 固定首方 ID + 非声明式）与 inline 会话（64 slot、每 scope 20 条、generation/request-id/plugin/scope/query 校验、防抖/缓存复用、停用/缺失 required 设置跳过、错误不缓存、结果稳定 ID 合并在本地结果前）；plugin runtime 新增同插件多 scope 有界批量 `query_batch`、batch/query token 互斥与取消/卸载清理；`commands.rs` 移除计算器/单位换算/转换内联求值与系统设置页目录，kernel 不再编译插件源码；首方清单升 V5 并标记 inline scope，移除冲突关键词与 `encode` 裸文本自动 Base64；设置快照/托盘/UI 开关改由 `com.pipit.developer-tools` / `com.pipit.system-tools` 启用状态派生并保留旧设置兼容；JSON/Diff 交互页面保留为启动器静态路径，由新 `apps/launcher/src/devtools.rs` 仅包含 `engine/devtools.rs` 并受插件启用门控。
+- 测试：新增/更新协议 V5 inline、kernel 信任门控/全局入队/槽位复用/过期拒绝/停用或缺失设置跳过、runtime 批量取消与互斥、命令退役、launcher 设置兼容及首方清单测试；更新 `scripts/validate-first-party-plugins.{ps1,sh}` 的 encode 冒烟为 `base64 hello`。
+- 本机门禁（Windows，当前工作区）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过，**843 passed / 0 failed / 1 ignored**（`pipit` 23 passed/1 既有 ignored；`pipit-kernel` 276 passed；21 个测试 target + 13 个 doc-test 套件）。
+- 首方插件隔离验证：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/validate-first-party-plugins.ps1` 通过，输出 `VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`（`developer-tools` encode 冒烟使用 `base64 hello` 验证 `GVsbG8=`）。依赖检查：`cargo tree -p pipit-kernel --locked --depth 1` 仅 `pipit-capability-broker`、`pipit-catalog`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`。
+- 边界/未验证：JSON/Diff 未迁入插件（保留静态页面/动作与 launcher `#[path]` 包含）；未在 macOS 构建/运行（`.sh` 仅同步 encode 冒烟参数）；未跑 release 打包、真实 GUI 人工验收与性能基准（本轮新增异步首方 inline 查询，未改同步 20k 热目录算法）；未 push、未创建 PR、未改版本号。
+
 ## v0.9.0 后：首方纯代码归位插件、移除重复 crates（2026-12-26，分支 `refactor/first-party-sdk-only`）
 
 - 调查结论：`pipit-devtools-core` 与 `pipit-system-settings` 此前同时被 `pipit-kernel`、`apps/launcher` 与首方插件 `developer-tools` / `system-tools` 使用；两个首方插件均为随附 Required 包，启动时 `bundled_plugins::sync_bundled_plugins()` 自动安装/升级且默认启用（无 `state.conf` disabled 记录），但插件只在自身 scope 内回答动态查询（单 token 的 `1+2*3`、`10 km to mi`、`uuid`、`ts 0`、`显示设置` 留在宿主 `all` scope；`settings` 关键词在 `parse_scoped_query` 中先被宿主 `system` scope 命中），而宿主热路径的内联计算/换算/转换、JSON/Diff 页面与系统设置目录在全局搜索与设置页可直接触达；删除这些内置路径会造成 UX 回归或需要产品决策。

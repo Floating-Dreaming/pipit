@@ -3,6 +3,7 @@
 extern crate pipit_platform as pipit_platform_windows;
 
 mod benchmark;
+mod devtools;
 pub use pipit_kernel::{
     bundled_plugins, cli, commands, content_search, context_actions, demo_data, dynamic_query,
     file_index, kernel, perf_monitor, plugin_packages, plugin_runtime, plugins, quicklinks, scopes,
@@ -364,6 +365,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             plugin_query_generation: 0,
             dynamic_query_debounce: DynamicQueryDebounce::default(),
             dynamic_query_cache: DynamicQueryCache::new(),
+            inline_query: Default::default(),
             full_results_query: initial_query_key,
             content_hit_count: 0,
             content_hits: Vec::new(),

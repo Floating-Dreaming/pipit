@@ -13,6 +13,7 @@ pub(crate) fn on_launcher_hidden(weak_view: &LauncherHandle, state: &Rc<RefCell<
             // Hiding cancels the pending debounce; reset the snapshot so
             // the next show re-evaluates instead of staying empty.
             fields.reset_snapshot();
+            fields.reset_inline();
         }
         cancelled
     };

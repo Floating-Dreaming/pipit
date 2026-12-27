@@ -104,43 +104,62 @@ pub(crate) fn on_plugin_query_finished(
     let Some(view) = weak_view.upgrade() else {
         return;
     };
-    let accepted = {
+    let (accepted, scoped_accepted) = {
         let mut state_ref = state.borrow_mut();
-        let KernelState {
-            plugin_query_generation,
-            dynamic_plugin_owner,
-            dynamic_plugin_scope_id,
-            dynamic_plugin_query,
-            dynamic_plugin_items,
-            dynamic_plugin_error,
-            dynamic_query_cache,
-            ..
-        } = &mut state_ref.core;
-        let owner_matches = dynamic_plugin_owner
-            .as_ref()
-            .is_some_and(|plugin| plugin.package.id == plugin_id);
-        accept_and_cache_plugin_query(
-            dynamic_query_cache,
-            dynamic_plugin_query,
-            dynamic_plugin_items,
-            dynamic_plugin_error,
-            PluginQueryAcceptContext {
-                current_generation: *plugin_query_generation,
-                request_id,
-                owner_matches,
-                current_resolved_scope_id: dynamic_plugin_scope_id.as_str(),
-                event_plugin_id: &plugin_id,
-                event_raw_scope_id: &scope_id,
-                event_query: &query,
-                event_items: items,
-                event_error: error.clone(),
-            },
-            Instant::now(),
-        )
+        let scoped_accepted = {
+            let KernelState {
+                plugin_query_generation,
+                dynamic_plugin_owner,
+                dynamic_plugin_scope_id,
+                dynamic_plugin_query,
+                dynamic_plugin_items,
+                dynamic_plugin_error,
+                dynamic_query_cache,
+                ..
+            } = &mut state_ref.core;
+            let owner_matches = dynamic_plugin_owner
+                .as_ref()
+                .is_some_and(|plugin| plugin.package.id == plugin_id);
+            accept_and_cache_plugin_query(
+                dynamic_query_cache,
+                dynamic_plugin_query,
+                dynamic_plugin_items,
+                dynamic_plugin_error,
+                PluginQueryAcceptContext {
+                    current_generation: *plugin_query_generation,
+                    request_id,
+                    owner_matches,
+                    current_resolved_scope_id: dynamic_plugin_scope_id.as_str(),
+                    event_plugin_id: &plugin_id,
+                    event_raw_scope_id: &scope_id,
+                    event_query: &query,
+                    event_items: items.clone(),
+                    event_error: error.clone(),
+                },
+                Instant::now(),
+            )
+        };
+        if scoped_accepted {
+            (true, true)
+        } else {
+            let inline_accepted = accept_and_cache_inline_plugin_query(
+                &mut state_ref.core,
+                InlinePluginQueryAcceptContext {
+                    request_id,
+                    event_plugin_id: &plugin_id,
+                    event_raw_scope_id: &scope_id,
+                    event_query: &query,
+                    event_items: items,
+                    event_error: error.clone(),
+                },
+                Instant::now(),
+            );
+            (inline_accepted, false)
+        }
     };
     if accepted {
         refresh_current_view(&view, state);
-        if let Some(error) = error {
+        if scoped_accepted && let Some(error) = error {
             view.set_status(&format!("插件查询失败：{error}"));
         }
     }

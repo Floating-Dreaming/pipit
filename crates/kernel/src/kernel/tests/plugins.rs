@@ -639,6 +639,7 @@ struct DynamicQueryFixture {
     generation: u64,
     debounce: DynamicQueryDebounce,
     cache: DynamicQueryCache,
+    inline: InlineQueryState,
 }
 
 impl DynamicQueryFixture {
@@ -652,6 +653,7 @@ impl DynamicQueryFixture {
             generation: 7,
             debounce: DynamicQueryDebounce::default(),
             cache: DynamicQueryCache::new(),
+            inline: InlineQueryState::default(),
         }
     }
 
@@ -665,6 +667,7 @@ impl DynamicQueryFixture {
             generation: &mut self.generation,
             debounce: &mut self.debounce,
             cache: &mut self.cache,
+            inline: &mut self.inline,
         }
     }
 }
@@ -844,4 +847,486 @@ fn v5_dynamic_query_result_unknown_action_kind_maps_to_unsupported_action() {
         other => panic!("unknown V5 action kind must not fall back to copy: {other:?}"),
     }
     assert_eq!(results[1].action, Action::CopyText("Good".into()));
+}
+
+fn inline_state_with(installed: Vec<crate::plugin_packages::InstalledPlugin>) -> KernelState {
+    let mut state = test_kernel_state();
+    state.scope_registry = crate::scopes::ScopeRegistry::build(&installed, &AppSettings::default());
+    state.installed_plugins = installed;
+    state.backend = crate::kernel::state::SearchBackend::Commands(Box::default());
+    state
+}
+
+fn inline_bundled_plugin(
+    manifest: &str,
+    enabled: bool,
+    bundled: bool,
+) -> crate::plugin_packages::InstalledPlugin {
+    crate::plugin_packages::InstalledPlugin {
+        package: crate::plugin_packages::parse_package(manifest).expect("valid test package"),
+        enabled,
+        bundled,
+        bundled_policy: None,
+    }
+}
+
+fn compute_global(
+    state: &mut KernelState,
+    query: &str,
+    mode: DynamicQueryMode,
+) -> Vec<SearchResult> {
+    let resolved = state.scope_registry.parse_scoped_query(query, "all");
+    let (_rows, results, ..) =
+        crate::kernel::query::compute_scoped_view(state, query, &resolved, false, false, mode);
+    results
+}
+
+#[test]
+fn trusted_inline_gate_requires_enabled_bundled_first_party_plugin() {
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    const SYSTEM: &str =
+        include_str!("../../../../../plugins/first-party/system-tools/manifest.pipit");
+    let dev = inline_bundled_plugin(DEV, true, true);
+    assert!(is_trusted_inline_plugin(&dev));
+    assert!(is_trusted_inline_plugin(&inline_bundled_plugin(
+        SYSTEM, true, true
+    )));
+    assert!(!is_trusted_inline_plugin(&inline_bundled_plugin(
+        DEV, false, true
+    )));
+    assert!(!is_trusted_inline_plugin(&inline_bundled_plugin(
+        DEV, true, false
+    )));
+
+    let untrusted_id = "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.untrusted\nname = Untrusted\n\
+         version = 1.0.0\nruntime = native\n[scope.calc]\nlabel = Calc\ninline = true\n";
+    assert!(!is_trusted_inline_plugin(&inline_bundled_plugin(
+        untrusted_id,
+        true,
+        true
+    )));
+
+    let declarative = "PIPIT-PLUGIN-V5\n[plugin]\nid = com.pipit.translate\nname = 翻译\n\
+         version = 0.1.0\n[scope.fy]\nlabel = 翻译\ninline = true\n";
+    assert!(!is_trusted_inline_plugin(&inline_bundled_plugin(
+        declarative,
+        true,
+        true
+    )));
+
+    let native_optional = "PIPIT-PLUGIN-V5\n[plugin]\nid = com.pipit.translate\nname = 翻译\n\
+         version = 0.1.0\nruntime = native\n[scope.fy]\nlabel = 翻译\ninline = true\n";
+    assert!(is_trusted_inline_plugin(&inline_bundled_plugin(
+        native_optional,
+        true,
+        true
+    )));
+}
+
+#[test]
+fn global_query_debounces_then_batches_trusted_inline_scopes() {
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let mut state = inline_state_with(vec![inline_bundled_plugin(DEV, true, true)]);
+    let results = compute_global(&mut state, "1+2", DynamicQueryMode::Debounced);
+    assert!(
+        results
+            .iter()
+            .all(|result| result.item.group != crate::kernel::query::INLINE_PLUGIN_GROUP),
+        "debounced inline query has no results before its timer fires"
+    );
+    assert_eq!(state.inline_query.query, "1+2");
+    let scopes: Vec<String> = state
+        .inline_query
+        .slots
+        .iter()
+        .map(|slot| slot.request.raw_scope_id.clone())
+        .collect();
+    assert_eq!(
+        scopes,
+        ["encode", "generate", "calculate", "convert", "json", "diff"]
+    );
+    assert!(
+        state
+            .inline_query
+            .slots
+            .iter()
+            .all(|slot| !slot.complete && slot.request_id.is_none())
+    );
+    assert!(state.inline_query.slots.len() <= MAX_INLINE_QUERY_SLOTS);
+    let debounce_token = state
+        .dynamic_query_debounce
+        .pending_token()
+        .expect("debounced global query schedules one inline batch");
+    fire_dynamic_query_debounce(&mut state, debounce_token);
+    assert!(state.dynamic_query_debounce.pending_token().is_none());
+    let request_ids: Vec<u64> = state
+        .inline_query
+        .slots
+        .iter()
+        .map(|slot| slot.request_id.expect("batch assigns request ids"))
+        .collect();
+    assert!(request_ids.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Re-evaluating the same global query explicitly reuses in-flight ids.
+    compute_global(&mut state, "1+2", DynamicQueryMode::Immediate);
+    let same_ids: Vec<u64> = state
+        .inline_query
+        .slots
+        .iter()
+        .map(|slot| slot.request_id.expect("in-flight request id kept"))
+        .collect();
+    assert_eq!(same_ids, request_ids);
+
+    // A new query invalidates the previous slots and allocates newer ids.
+    compute_global(&mut state, "2+3", DynamicQueryMode::Immediate);
+    assert_eq!(state.inline_query.query, "2+3");
+    let newer_ids: Vec<u64> = state
+        .inline_query
+        .slots
+        .iter()
+        .map(|slot| slot.request_id.expect("new batch request ids"))
+        .collect();
+    assert!(
+        newer_ids
+            .iter()
+            .all(|id| request_ids.iter().all(|old| id != old)),
+        "new query must not reuse stale request ids"
+    );
+}
+
+#[test]
+fn inline_results_render_before_local_results_and_cache_reuses_slots() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let mut state = inline_state_with(vec![inline_bundled_plugin(DEV, true, true)]);
+    let now = std::time::Instant::now();
+    compute_global(&mut state, "2+3", DynamicQueryMode::Immediate);
+    let calc_index = state
+        .inline_query
+        .slots
+        .iter()
+        .position(|slot| slot.request.raw_scope_id == "calculate")
+        .unwrap();
+    let calc_request = state.inline_query.slots[calc_index]
+        .request_id
+        .expect("calculate request submitted");
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: calc_request,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "2+3",
+            event_items: vec![dynamic_item("calc", "= 5")],
+            event_error: None,
+        },
+        now,
+    ));
+    assert!(state.inline_query.slots[calc_index].complete);
+    assert_eq!(state.inline_query.slots[calc_index].items.len(), 1);
+    assert_eq!(state.dynamic_query_cache.len(), 1);
+
+    let results = compute_global(&mut state, "2+3", DynamicQueryMode::Immediate);
+    assert_eq!(
+        results[0].item.group,
+        crate::kernel::query::INLINE_PLUGIN_GROUP
+    );
+    assert_eq!(results[0].item.title, "= 5");
+    let inline_index = results
+        .iter()
+        .position(|result| result.item.title == "= 5")
+        .unwrap();
+    let local_index = results
+        .iter()
+        .position(|result| result.item.group == "网页")
+        .unwrap();
+    assert!(inline_index < local_index);
+    let resolved = state.scope_registry.parse_scoped_query("2+3", "all");
+    let (rows, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "2+3",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(rows[0].title, "插件");
+    assert!(rows[0].is_header);
+    assert_eq!(rows[1].title, "= 5");
+    assert_eq!(rows[1].group, crate::kernel::query::INLINE_PLUGIN_GROUP);
+
+    // Switching away and back repopulates the cached scope immediately and
+    // only debounces the remaining incomplete scopes.
+    compute_global(&mut state, "9+9", DynamicQueryMode::Immediate);
+    assert_eq!(state.inline_query.slots.len(), 6);
+    assert!(state.inline_query.slots.iter().all(|slot| !slot.complete));
+    let results = compute_global(&mut state, "2+3", DynamicQueryMode::Debounced);
+    assert_eq!(results[0].item.title, "= 5");
+    let cached = &state.inline_query.slots[calc_index];
+    assert!(cached.complete);
+    assert_eq!(cached.request_id, None);
+    assert_eq!(cached.items.len(), 1);
+    let pending = state
+        .dynamic_query_debounce
+        .pending_token()
+        .expect("remaining scopes are debounced");
+    let token = state
+        .dynamic_query_debounce
+        .pending()
+        .expect("pending inline request")
+        .request
+        .clone();
+    assert_eq!(token.query, "2+3");
+    fire_dynamic_query_debounce(&mut state, pending);
+    assert_eq!(state.inline_query.slots[calc_index].request_id, None);
+    assert!(
+        state
+            .inline_query
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != calc_index)
+            .all(|(_, slot)| slot.request_id.is_some()),
+        "only incomplete uncached scopes are batched"
+    );
+}
+
+#[test]
+fn inline_acceptance_rejects_stale_generation_and_errors_do_not_cache() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let mut state = inline_state_with(vec![inline_bundled_plugin(DEV, true, true)]);
+    let now = std::time::Instant::now();
+    compute_global(&mut state, "1+2", DynamicQueryMode::Immediate);
+    let old_id = state
+        .inline_query
+        .slots
+        .iter()
+        .find(|slot| slot.request.raw_scope_id == "calculate")
+        .and_then(|slot| slot.request_id)
+        .unwrap();
+    compute_global(&mut state, "2+3", DynamicQueryMode::Immediate);
+    let current_id = state
+        .inline_query
+        .slots
+        .iter()
+        .find(|slot| slot.request.raw_scope_id == "calculate")
+        .and_then(|slot| slot.request_id)
+        .unwrap();
+    assert_ne!(old_id, current_id);
+
+    assert!(!accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: old_id,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "1+2",
+            event_items: vec![dynamic_item("stale", "= 3")],
+            event_error: None,
+        },
+        now,
+    ));
+    assert_eq!(state.dynamic_query_cache.len(), 0);
+    assert!(
+        state
+            .inline_query
+            .slots
+            .iter()
+            .all(|slot| slot.items.is_empty())
+    );
+
+    // A slot tagged with an older inline generation is rejected too.
+    let current_generation = state.inline_query.generation;
+    let calc_pos = state
+        .inline_query
+        .slots
+        .iter()
+        .position(|slot| slot.request.raw_scope_id == "calculate")
+        .unwrap();
+    state.inline_query.slots[calc_pos].generation = current_generation.wrapping_sub(1);
+    assert!(!accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: current_id,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "2+3",
+            event_items: vec![dynamic_item("stale-gen", "= 5")],
+            event_error: None,
+        },
+        now,
+    ));
+    state.inline_query.slots[calc_pos].generation = current_generation;
+
+    // Matching request ids still need the current query, plugin and scope.
+    for (plugin_id, scope, query) in [
+        ("com.pipit.developer-tools", "calculate", "1+2"),
+        ("com.pipit.developer-tools", "convert", "2+3"),
+        ("com.example.other", "calculate", "2+3"),
+    ] {
+        assert!(!accept_and_cache_inline_plugin_query(
+            &mut state,
+            InlinePluginQueryAcceptContext {
+                request_id: current_id,
+                event_plugin_id: plugin_id,
+                event_raw_scope_id: scope,
+                event_query: query,
+                event_items: vec![dynamic_item("bad", "bad")],
+                event_error: None,
+            },
+            now,
+        ));
+    }
+    assert_eq!(state.dynamic_query_cache.len(), 0);
+
+    // Error responses mark the slot complete with no items and never cache.
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: current_id,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "2+3",
+            event_items: vec![dynamic_item("ignored", "= 5")],
+            event_error: Some("evaluation failed".into()),
+        },
+        now,
+    ));
+    let calc = state
+        .inline_query
+        .slots
+        .iter()
+        .find(|slot| slot.request.raw_scope_id == "calculate")
+        .unwrap();
+    assert!(calc.complete);
+    assert!(calc.items.is_empty());
+    assert_eq!(state.dynamic_query_cache.len(), 0);
+
+    // A successful current response is accepted and cached, then a newer
+    // query makes the same response stale.
+    compute_global(&mut state, "4+5", DynamicQueryMode::Immediate);
+    let success_id = state
+        .inline_query
+        .slots
+        .iter()
+        .find(|slot| slot.request.raw_scope_id == "calculate")
+        .and_then(|slot| slot.request_id)
+        .unwrap();
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: success_id,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "4+5",
+            event_items: vec![dynamic_item("ok", "= 9")],
+            event_error: None,
+        },
+        now,
+    ));
+    assert_eq!(state.dynamic_query_cache.len(), 1);
+    compute_global(&mut state, "5+6", DynamicQueryMode::Immediate);
+    assert!(!accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: success_id,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "4+5",
+            event_items: vec![dynamic_item("late", "= 9")],
+            event_error: None,
+        },
+        now,
+    ));
+    assert_eq!(state.dynamic_query_cache.len(), 1);
+    assert!(
+        state
+            .inline_query
+            .slots
+            .iter()
+            .all(|slot| slot.items.is_empty())
+    );
+}
+
+#[test]
+fn inline_routing_skips_untrusted_disabled_and_missing_settings_plugins() {
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+
+    let untrusted_manifest = "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.untrusted\nname = Untrusted\n\
+         version = 1.0.0\nruntime = native\n[scope.calc]\nlabel = Calc\ninline = true\n";
+    let mut untrusted =
+        inline_state_with(vec![inline_bundled_plugin(untrusted_manifest, true, true)]);
+    let results = compute_global(&mut untrusted, "1+2", DynamicQueryMode::Immediate);
+    assert!(untrusted.inline_query.slots.is_empty());
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+
+    let mut disabled = inline_state_with(vec![inline_bundled_plugin(DEV, false, true)]);
+    let results = compute_global(&mut disabled, "1+2", DynamicQueryMode::Immediate);
+    assert!(disabled.inline_query.slots.is_empty());
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+
+    let required_setting = "PIPIT-PLUGIN-V5\n[plugin]\nid = com.pipit.developer-tools\n\
+         name = Dev\nversion = 0.1.0\nruntime = native\n[setting.token]\nlabel = Token\n\
+         type = string\nrequired = true\n[scope.calc]\nlabel = Calc\ninline = true\n";
+    let mut missing = inline_state_with(vec![inline_bundled_plugin(required_setting, true, true)]);
+    let results = compute_global(&mut missing, "1+2", DynamicQueryMode::Immediate);
+    assert!(
+        missing.inline_query.slots.is_empty(),
+        "missing required settings must not schedule inline queries"
+    );
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+    missing.plugin_settings_cache.insert(
+        "com.pipit.developer-tools".into(),
+        HashMap::from([("token".to_owned(), "configured".to_owned())]),
+    );
+    compute_global(&mut missing, "1+2", DynamicQueryMode::Immediate);
+    assert_eq!(missing.inline_query.slots.len(), 1);
+    assert_eq!(missing.inline_query.slots[0].request.raw_scope_id, "calc");
+
+    // Acceptance also rejects forged events for a non-trusted plugin.
+    let mut forged = inline_state_with(vec![inline_bundled_plugin(untrusted_manifest, true, true)]);
+    forged.inline_query = InlineQueryState {
+        query: "1+2".into(),
+        generation: 0,
+        slots: vec![InlineQuerySlot {
+            request: DynamicQueryRequest::new(
+                "com.example.untrusted",
+                "com.example.untrusted:calc",
+                "calc",
+                "1+2",
+            ),
+            generation: 0,
+            request_id: Some(7),
+            items: Vec::new(),
+            complete: false,
+        }],
+    };
+    assert!(
+        !crate::kernel::plugins::accept_and_cache_inline_plugin_query(
+            &mut forged,
+            crate::kernel::plugins::InlinePluginQueryAcceptContext {
+                request_id: 7,
+                event_plugin_id: "com.example.untrusted",
+                event_raw_scope_id: "calc",
+                event_query: "1+2",
+                event_items: vec![dynamic_item("forged", "forged")],
+                event_error: None,
+            },
+            std::time::Instant::now(),
+        )
+    );
+    assert_eq!(forged.inline_query.slots[0].request_id, Some(7));
+    assert!(forged.inline_query.slots[0].items.is_empty());
+    assert_eq!(forged.dynamic_query_cache.len(), 0);
 }

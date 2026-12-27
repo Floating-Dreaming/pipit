@@ -20,7 +20,7 @@ use pipit_protocol::view::UiAction;
 
 use crate::commands::{Catalog, ClipboardEntry, SearchResult};
 use crate::context_actions::{ContextActionSnapshot, HostContextTarget};
-use crate::dynamic_query::{DynamicQueryCache, DynamicQueryDebounce};
+use crate::dynamic_query::{DynamicQueryCache, DynamicQueryDebounce, InlineQueryState};
 use crate::frecency::Frecency;
 use crate::perf_monitor;
 use crate::plugin_packages;
@@ -75,6 +75,7 @@ pub struct KernelState {
     pub plugin_query_generation: u64,
     pub dynamic_query_debounce: DynamicQueryDebounce,
     pub dynamic_query_cache: DynamicQueryCache,
+    pub inline_query: InlineQueryState,
     pub full_results_query: String,
     pub content_hit_count: usize,
     pub content_hits: Vec<SearchResult>,

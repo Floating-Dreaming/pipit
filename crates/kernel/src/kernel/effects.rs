@@ -16,6 +16,16 @@ use super::history;
 use super::launch::{launch_policy_for_path, launch_policy_for_program};
 use super::state::{KernelState, SearchBackend};
 
+/// True when a URI belongs to a known operating-system settings scheme.
+/// Host-owned validation shared by action routing and plugin system actions.
+pub(crate) fn is_settings_uri(uri: &str) -> bool {
+    let starts = |prefix: &str| {
+        uri.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    starts("ms-settings:") || starts("x-apple.systempreferences:")
+}
+
 /// Effect boundary implemented by the shell adapter.
 ///
 /// View feedback methods (`hide`, `set_status`, `request_redraw`,
@@ -303,7 +313,7 @@ pub fn execute_effect_action(
         Action::OpenUri(uri) => {
             history::record_successful_action(state, key);
             effects.hide();
-            if crate::system_settings::is_settings_uri(&uri) {
+            if is_settings_uri(&uri) {
                 effects.open_settings_uri(&uri);
             } else {
                 effects.open_uri(&uri);

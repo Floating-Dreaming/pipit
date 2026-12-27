@@ -2,6 +2,8 @@
 
 > 2026-12-20 增补：原生 `runtime = native`、受信 capability、`plugin_command` 与 `host:<scope>` 父级以本文末尾“原生 worker 与协议 v3 增补”为准；下方旧表中仍出现 `wasm_command` 和仅 WASM 运行时的描述已被该增补取代。2026-12-23 增补：`PIPIT-PLUGIN-V4` 清单头、静态 `[context_action.<id>]` 与 `ContextActionArgument` 契约以文末“V4 清单与上下文动作增补”为准。2026-12-26 增补：`PIPIT-PLUGIN-V5` 清单头、scope 级 `suggest`、`required` 设置、`query_timeout_ms`、动态详情/动态动作、RPC v4/SDK v4 与五首方 Optional 生命周期以文末“V5 清单增补（2026-12-26）”为准。
 
+> 2026-12-27 增补：V5 `[scope.<id>] inline = true|false` 字段只对随附受信首方插件参与全局 inline 搜索生效，第三方声明会被解析但在路由/接受阶段忽略；见文末“V5 清单增补（2026-12-26）”的 `[scope.<id>] inline` 小节。
+
 Pipit 插件完全独立于主仓库源码，使用 **`.pipitpkg`** 插件包格式分发与安装（完整向后兼容 `PIPIT-PLUGIN-V1`、`PIPIT-PLUGIN-V2`、`PIPIT-PLUGIN-V3` 与 `PIPIT-PLUGIN-V4`，当前清单头为 **`PIPIT-PLUGIN-V5`**，同时支持**单文件文本包**与 **ZIP 归档包**）。开发者无需修改 Pipit 源码，只需生成 `.pipitpkg` 文件并执行：
 
 ```powershell
@@ -92,7 +94,8 @@ pipit plugin install path\to\my-plugin.pipitpkg
 
 - 最多 16 个作用域，注册到宿主统一 `ScopeRegistry`；**严格禁止循环 `parent` 引用与超过 2 层的嵌套**。
 - 支持用户在 `settings.conf` 中通过 `scope.keywords.<scope_id>=kw1,kw2` 覆写触发词，冲突会在「设置 → 搜索」顶部横幅自动提示。
-- V5 允许 scope 级 `surfaces = suggest`、`suggest_label`、`suggest_priority` 声明宿主来源提示；scope 级仅接受 `suggest`，`inline` 永远拒绝，详见下文 V5 增补。
+- V5 允许 scope 级 `surfaces = suggest`、`suggest_label`、`suggest_priority` 声明宿主来源提示；scope 级仅接受 `suggest`，`surfaces` 中的 `inline` 永远拒绝，详见下文 V5 增补。
+- V5 允许 scope 级 `inline = true|false`（缺省 `false`）声明全局内联搜索范围；仅随附受信首方插件生效，第三方声明会被忽略，详见下文 V5 增补 `[scope.<id>] inline`。
 
 ## 示例插件包
 
@@ -268,7 +271,7 @@ SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](
 
 - 当前清单头为 `PIPIT-PLUGIN-V5`；解析器继续接受 `PIPIT-PLUGIN-V1`～`PIPIT-PLUGIN-V4`，文本包与 ZIP 包使用同一解析规则。
 - 下列 V5 字段在 V1–V4 清单中出现时明确拒绝并提示需要 `PIPIT-PLUGIN-V5`：
-  - `[scope.<id>] surfaces`、`suggest_label`、`suggest_priority`；
+  - `[scope.<id>] surfaces`、`suggest_label`、`suggest_priority`、`inline`；
   - `[setting.<key>] required`；
   - `[plugin] query_timeout_ms`。
 - V5 **拒绝 command 级 `[command.<id>] surfaces`** 并提示迁移到 `[scope.<id>]`；V1–V4 继续接受旧 command `surfaces`（如 v3 示例包），但宿主不会据此生成来源提示。
@@ -305,6 +308,18 @@ SDK 侧对应 `pipit_plugin_sdk::context` 模块，详见 [plugin-sdk-guide.md](
 - 默认选中：本地结果为空时默认选中首条来源提示（Enter 直接进入对应 scope）；存在本地结果时提示行不自动选中，需用 `↓` 选中或使用作用域关键词/tab（例如 `fy 你好`/翻译 tab）。
 - 交互：Enter 或点击提示行后锁定目标 scope、保留当前输入与光标并立即发起该 scope 的动态查询；`Esc`/清空作用域仍按现有规则返回全局搜索。
 - 设置：`search.source_hints=true` 默认开启；关闭后不生成任何来源提示，其他行为不变。
+
+### `[scope.<id>] inline`（V5，仅随附受信首方插件）
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `inline` | 否 | 严格 `true` / `false`，缺省 `false`；仅 V5 清单接受，V1–V4 出现时解析拒绝并提示需要 `PIPIT-PLUGIN-V5`。 |
+
+- `inline` 与 `surfaces` 独立：`surfaces` 仍只接受 `suggest`，`surfaces = inline` 永远拒绝；scope 级布尔 `inline` 是本轮新增的可信首方全局内联声明。
+- **信任门控：** 宿主只在插件已启用、`InstalledPlugin.bundled == true` 且属于随附固定首方 ID（`BUNDLED_PLUGIN_IDS`，`runtime` 非 `declarative`）时消费 `inline = true`；判定依据是随附目录校验与 bundled policy，不是 `author = Pipit` 或 manifest 字段。第三方、用户目录未随附、声明式插件声明 `inline = true` 可通过 V5 解析/安装，但在路由和目标选择阶段被忽略，不能进入全局查询，也不启动 worker。
+- **全局查询语义：** 仅对未锁定、未命中关键词/scope 路由的全局 `all` query 生效（锁定 scope、显式内容搜索等保持既有语义）。宿主先同步计算本地热目录结果，随后经既有 `DynamicQueryRequest` 管线（300 ms 防抖、8 项/256 KiB/60 s 缓存、请求 generation）向每个启用的受信首方插件的每个 `inline = true` scope 异步查询；缺失 `required` 设置值的插件跳过且不启动 worker；停用/卸载插件不产生结果；第三方 worker 不会因普通按键启动。
+- **请求与接受：** 同一插件的多个 inline scope 合并为至多 16 项的有界批量查询；请求携带 generation、request ID、插件 ID、raw scope ID 与 query。宿主仅接受 generation、request ID、插件、scope、query 完全匹配且插件仍为启用受信首方并仍声明该 inline scope 的结果；过期/不匹配结果丢弃。单 scope 成功结果写缓存；插件返回错误时清除该请求且不写缓存。inline 会话最多 64 个 slot、每 scope 最多接受 20 条结果，结果以稳定 ID 合并在本地结果之前（首组显示为「插件」分组）；scoped 查询继续保持原有动态结果路径。
+- **首方清单：** `plugins/first-party/developer-tools/manifest.pipit`（V5）为 `encode`/`generate`/`calculate`/`convert`/`json`/`diff` 六个 scope 声明 `inline = true`；`plugins/first-party/system-tools/manifest.pipit`（V5）为 `settings` scope 声明 `inline = true`，其余 scope 不参与全局 inline。`encode` scope 只回答显式 `base64`/`b64`/`urlencode`/`hex` 等前缀命令，不再对任意裸文本自动 Base64；其前缀词及 `generate`/`json` 的 `color`/`timestamp`/`pretty`/`compact`/`validate` 等前缀词不作为 scope `keywords`，避免全局显式前缀被关键词路由剥离。JSON/Diff 交互页面仍保留为启动器静态命令/页面并受 `com.pipit.developer-tools` 启用状态门控（未迁入插件）。
 
 ### 动态结果、`secondary_actions` 与 `detail`（V5）
 

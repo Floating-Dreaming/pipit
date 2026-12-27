@@ -66,6 +66,7 @@ pub fn test_kernel_state() -> crate::kernel::state::KernelState {
         plugin_query_generation: 0,
         dynamic_query_debounce: Default::default(),
         dynamic_query_cache: crate::dynamic_query::DynamicQueryCache::new(),
+        inline_query: Default::default(),
         full_results_query: String::new(),
         content_hit_count: 0,
         content_hits: Vec::new(),

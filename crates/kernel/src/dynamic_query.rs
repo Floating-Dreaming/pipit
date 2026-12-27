@@ -309,6 +309,49 @@ pub struct PendingDynamicQuery {
     pub request: DynamicQueryRequest,
 }
 
+/// Maximum bounded inline-query slot count across all trusted providers.
+pub const MAX_INLINE_QUERY_SLOTS: usize = 64;
+/// Maximum results accepted per inline scope request.
+pub const MAX_INLINE_RESULTS_PER_SCOPE: usize = 20;
+
+/// One inline scope target of the current unscoped global query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineQuerySlot {
+    pub request: DynamicQueryRequest,
+    /// Inline session generation that created this slot; results for a slot
+    /// from an older generation are rejected.
+    pub generation: u64,
+    /// Allocated plugin-service request id while this slot's query is in
+    /// flight; cleared when the result/error is accepted or the query changes.
+    pub request_id: Option<u64>,
+    /// Results accepted from the plugin or restored from the session cache.
+    pub items: Vec<DynamicPluginItem>,
+    /// True once a cached result or a fresh plugin response was applied.
+    pub complete: bool,
+}
+
+/// Session state for trusted first-party inline providers answering the
+/// current unscoped global query asynchronously. Reset increments `generation`
+/// and drops all slots/request ids so stale responses cannot be accepted.
+#[derive(Debug, Default)]
+pub struct InlineQueryState {
+    pub query: String,
+    pub generation: u64,
+    pub slots: Vec<InlineQuerySlot>,
+}
+
+impl InlineQueryState {
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.query.clear();
+        self.slots.clear();
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.query.is_empty() || !self.slots.is_empty()
+    }
+}
+
 /// Tracks the single pending debounced dynamic query. Each schedule issues a
 /// fresh token and replaces the previous pending request, so a stale timer
 /// callback cannot submit an outdated query.

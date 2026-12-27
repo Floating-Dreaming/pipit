@@ -14,7 +14,8 @@ use pipit_protocol::view::{
 
 use crate::commands::{Action, SearchResult};
 use crate::dynamic_query::{
-    DynamicQueryCache, DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryRequest,
+    DynamicQueryCache, DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryMode,
+    DynamicQueryRequest, InlineQuerySlot, InlineQueryState, MAX_INLINE_QUERY_SLOTS,
     PendingDynamicQuery,
 };
 use crate::plugin_packages;
@@ -110,6 +111,7 @@ pub struct DynamicQueryFieldsMut<'a> {
     pub generation: &'a mut u64,
     pub debounce: &'a mut DynamicQueryDebounce,
     pub cache: &'a mut DynamicQueryCache,
+    pub inline: &'a mut InlineQueryState,
 }
 
 pub fn dynamic_query_fields(state: &mut KernelState) -> DynamicQueryFieldsMut<'_> {
@@ -122,6 +124,7 @@ pub fn dynamic_query_fields(state: &mut KernelState) -> DynamicQueryFieldsMut<'_
         generation: &mut state.plugin_query_generation,
         debounce: &mut state.dynamic_query_debounce,
         cache: &mut state.dynamic_query_cache,
+        inline: &mut state.inline_query,
     }
 }
 
@@ -145,10 +148,17 @@ impl DynamicQueryFieldsMut<'_> {
         *self.error = None;
     }
 
+    /// Clears the inline-query slots and cancels any pending debounce.
+    pub fn reset_inline(&mut self) {
+        self.debounce.cancel();
+        self.inline.reset();
+    }
+
     /// Clears the dynamic snapshot, pending debounce and session cache.
     pub fn clear_session(&mut self) {
         self.cache.clear();
         self.reset_snapshot();
+        self.inline.reset();
     }
 
     /// Prepares an explicit retry for `request`: removes the cached entry so
@@ -188,26 +198,305 @@ pub fn fire_dynamic_query_debounce(state: &mut KernelState, token: u64) {
     let Some(pending) = state.dynamic_query_debounce.pending().cloned() else {
         return;
     };
-    if state.dynamic_plugin_scope_id != pending.request.resolved_scope_id
-        || state.dynamic_plugin_query != pending.request.query
-    {
+    let scoped_matches = state.dynamic_plugin_scope_id == pending.request.resolved_scope_id
+        && state.dynamic_plugin_query == pending.request.query;
+    if scoped_matches {
+        let Some(request) = state
+            .dynamic_query_debounce
+            .take_if_current(token, &pending.request)
+        else {
+            return;
+        };
+        let Some(plugin) = state
+            .dynamic_plugin_owner
+            .as_ref()
+            .filter(|plugin| plugin.package.id == request.plugin_id)
+            .map(Arc::clone)
+        else {
+            return;
+        };
+        submit_dynamic_plugin_query(state, &plugin, request.raw_scope_id, request.query);
         return;
     }
-    let Some(request) = state
-        .dynamic_query_debounce
-        .take_if_current(token, &pending.request)
-    else {
+    let inline_matches = state.inline_query.query == pending.request.query
+        && state.inline_query.slots.iter().any(|slot| {
+            slot.request == pending.request && !slot.complete && slot.request_id.is_none()
+        });
+    if inline_matches
+        && state
+            .dynamic_query_debounce
+            .take_if_current(token, &pending.request)
+            .is_some()
+    {
+        submit_inline_pending(state);
+    }
+}
+
+/// True only for enabled bundled first-party packages whose id is listed in
+/// the host trust table. The manifest V5 `inline` flag is ignored for every
+/// other plugin, including unbundled packages that reuse a trusted id.
+pub fn is_trusted_inline_plugin(installed: &plugin_packages::InstalledPlugin) -> bool {
+    installed.enabled
+        && installed.bundled
+        && installed.package.runtime != plugin_packages::PluginRuntime::Declarative
+        && crate::bundled_plugins::bundled_policy_for(&installed.package.id).is_some()
+}
+
+fn inline_query_targets(state: &KernelState, query: &str) -> Vec<DynamicQueryRequest> {
+    let mut targets = Vec::new();
+    for installed in &state.installed_plugins {
+        if !is_trusted_inline_plugin(installed) {
+            continue;
+        }
+        if !matches!(
+            dynamic_scope_preflight(
+                &installed.package,
+                state.plugin_settings_cache.get(&installed.package.id),
+            ),
+            DynamicScopePreflight::Query
+        ) {
+            continue;
+        }
+        for scope in installed.package.scopes.iter().filter(|scope| scope.inline) {
+            if targets.len() >= MAX_INLINE_QUERY_SLOTS {
+                return targets;
+            }
+            targets.push(DynamicQueryRequest::new(
+                installed.package.id.clone(),
+                format!("{}:{}", installed.package.id, scope.id),
+                scope.id.clone(),
+                query.to_owned(),
+            ));
+        }
+    }
+    targets
+}
+
+fn submit_inline_pending(state: &mut KernelState) {
+    let query = state.inline_query.query.clone();
+    if query.is_empty() {
         return;
-    };
-    let Some(plugin) = state
-        .dynamic_plugin_owner
-        .as_ref()
-        .filter(|plugin| plugin.package.id == request.plugin_id)
-        .map(Arc::clone)
-    else {
+    }
+    struct InlineBatchGroup {
+        plugin_id: String,
+        pairs: Vec<(String, String)>,
+        slot_indices: Vec<usize>,
+    }
+    let mut groups: Vec<InlineBatchGroup> = Vec::new();
+    for (index, slot) in state.inline_query.slots.iter().enumerate() {
+        if slot.complete || slot.request_id.is_some() {
+            continue;
+        }
+        if slot.request.query != query {
+            continue;
+        }
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.plugin_id == slot.request.plugin_id)
+        {
+            group
+                .pairs
+                .push((slot.request.raw_scope_id.clone(), query.clone()));
+            group.slot_indices.push(index);
+        } else {
+            groups.push(InlineBatchGroup {
+                plugin_id: slot.request.plugin_id.clone(),
+                pairs: vec![(slot.request.raw_scope_id.clone(), query.clone())],
+                slot_indices: vec![index],
+            });
+        }
+    }
+    for group in groups {
+        let Some(plugin) = state
+            .installed_plugins
+            .iter()
+            .find(|installed| {
+                installed.package.id == group.plugin_id && is_trusted_inline_plugin(installed)
+            })
+            .cloned()
+        else {
+            for index in group.slot_indices {
+                if let Some(slot) = state.inline_query.slots.get_mut(index) {
+                    slot.complete = true;
+                }
+            }
+            continue;
+        };
+        let request_ids = state.plugin_service.query_batch(
+            Arc::new(plugin),
+            state.plugin_settings_cache.clone(),
+            group.pairs,
+            20,
+        );
+        for (index, request_id) in group.slot_indices.into_iter().zip(request_ids) {
+            if let Some(slot) = state.inline_query.slots.get_mut(index) {
+                slot.request_id = Some(request_id);
+            }
+        }
+    }
+}
+
+/// Updates the inline global-query session for an unscoped `all` query. The
+/// first evaluation of a query fills cached slots immediately and schedules
+/// (Debounced) or submits (Immediate/Retry) the remaining slots as bounded
+/// per-plugin batches; repeated evaluations for the same query keep the
+/// existing slots and in-flight request ids.
+pub fn update_inline_query(state: &mut KernelState, query: &str, mode: DynamicQueryMode) {
+    let query = query.trim();
+    if query.is_empty() {
+        state.dynamic_query_debounce.cancel();
+        state.inline_query.reset();
         return;
+    }
+    let targets = inline_query_targets(state, query);
+    let same_slots = state.inline_query.query == query
+        && state.inline_query.slots.len() == targets.len()
+        && state
+            .inline_query
+            .slots
+            .iter()
+            .zip(targets.iter())
+            .all(|(slot, request)| &slot.request == request);
+    if same_slots {
+        let has_unsubmitted = state
+            .inline_query
+            .slots
+            .iter()
+            .any(|slot| !slot.complete && slot.request_id.is_none());
+        match mode {
+            DynamicQueryMode::Immediate | DynamicQueryMode::Retry => {
+                if has_unsubmitted {
+                    state.dynamic_query_debounce.cancel();
+                    submit_inline_pending(state);
+                }
+            }
+            DynamicQueryMode::Debounced => {
+                if has_unsubmitted {
+                    let pending_matches =
+                        state
+                            .dynamic_query_debounce
+                            .pending()
+                            .is_some_and(|pending| {
+                                state.inline_query.slots.iter().any(|slot| {
+                                    !slot.complete
+                                        && slot.request_id.is_none()
+                                        && slot.request == pending.request
+                                })
+                            });
+                    if !pending_matches {
+                        state.dynamic_query_debounce.cancel();
+                        if let Some(slot) = state
+                            .inline_query
+                            .slots
+                            .iter()
+                            .find(|slot| !slot.complete && slot.request_id.is_none())
+                        {
+                            state.dynamic_query_debounce.schedule(slot.request.clone());
+                        }
+                    }
+                } else {
+                    state.dynamic_query_debounce.cancel();
+                }
+            }
+        }
+        return;
+    }
+
+    state.dynamic_query_debounce.cancel();
+    state.inline_query.reset();
+    state.inline_query.query = query.to_owned();
+    let now = Instant::now();
+    let mut first_pending: Option<DynamicQueryRequest> = None;
+    for request in targets {
+        let cached = state.dynamic_query_cache.get(&request.cache_key(), now);
+        let (items, complete) = match cached {
+            Some(items) => (items, true),
+            None => {
+                if first_pending.is_none() {
+                    first_pending = Some(request.clone());
+                }
+                (Vec::new(), false)
+            }
+        };
+        state.inline_query.slots.push(InlineQuerySlot {
+            request,
+            generation: state.inline_query.generation,
+            request_id: None,
+            items,
+            complete,
+        });
+    }
+    match mode {
+        DynamicQueryMode::Debounced => {
+            if let Some(request) = first_pending {
+                state.dynamic_query_debounce.schedule(request);
+            }
+        }
+        DynamicQueryMode::Immediate | DynamicQueryMode::Retry => {
+            submit_inline_pending(state);
+        }
+    }
+}
+
+pub struct InlinePluginQueryAcceptContext<'a> {
+    pub request_id: u64,
+    pub event_plugin_id: &'a str,
+    pub event_raw_scope_id: &'a str,
+    pub event_query: &'a str,
+    pub event_items: Vec<DynamicPluginItem>,
+    pub event_error: Option<String>,
+}
+
+/// Accepts one inline `PluginQueryFinished` event only when it still matches
+/// a current trusted slot, request id, scope and query. Successful results are
+/// cached under the plugin/raw-scope/query key; errors clear the slot without
+/// caching so stale or failed responses never overwrite the current query.
+pub fn accept_and_cache_inline_plugin_query(
+    state: &mut KernelState,
+    context: InlinePluginQueryAcceptContext<'_>,
+    now: Instant,
+) -> bool {
+    let expected_scope_id = format!("{}:{}", context.event_plugin_id, context.event_raw_scope_id);
+    let trusted_target = state.installed_plugins.iter().any(|installed| {
+        is_trusted_inline_plugin(installed)
+            && installed.package.id == context.event_plugin_id
+            && installed
+                .package
+                .scopes
+                .iter()
+                .any(|scope| scope.inline && scope.id == context.event_raw_scope_id)
+    });
+    if !trusted_target {
+        return false;
+    }
+    let current_generation = state.inline_query.generation;
+    let Some(slot) = state.inline_query.slots.iter_mut().find(|slot| {
+        slot.generation == current_generation
+            && slot.request.plugin_id == context.event_plugin_id
+            && slot.request.raw_scope_id == context.event_raw_scope_id
+            && slot.request.resolved_scope_id == expected_scope_id
+            && slot.request.query == context.event_query
+            && slot.request_id == Some(context.request_id)
+    }) else {
+        return false;
     };
-    submit_dynamic_plugin_query(state, &plugin, request.raw_scope_id, request.query);
+    slot.request_id = None;
+    slot.complete = true;
+    if context.event_error.is_some() {
+        slot.items.clear();
+        return true;
+    }
+    slot.items = context.event_items;
+    state.dynamic_query_cache.insert(
+        DynamicQueryCacheKey::new(
+            context.event_plugin_id.to_owned(),
+            context.event_raw_scope_id.to_owned(),
+            context.event_query.to_owned(),
+        ),
+        slot.items.clone(),
+        now,
+    );
+    true
 }
 
 /// Maps one validated dynamic action spec onto a host `Action`, enforcing the

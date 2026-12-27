@@ -1,7 +1,7 @@
 //! Shell adapters: view/platform-facing functions moved out of main.rs.
 //! They hold Slint/platform handles and delegate domain logic to `kernel/`.
 
-use pipit_kernel::devtools;
+use crate::devtools;
 
 use std::{
     cell::RefCell,
@@ -74,6 +74,14 @@ pub(crate) fn arm_dynamic_query_debounce(state: &mut AppState, owner: &Rc<RefCel
             fire_dynamic_query_debounce(&mut state_ref, token);
         }
     });
+}
+
+pub(crate) fn developer_tools_enabled(state: &AppState) -> bool {
+    state
+        .installed_plugins
+        .iter()
+        .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+        .map_or(state.settings.plugins.transforms, |plugin| plugin.enabled)
 }
 
 pub(crate) fn apply_plain_query(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, query: &str) {
@@ -873,7 +881,7 @@ pub(crate) fn handle_json_page_action(
     state: &Rc<RefCell<AppState>>,
     key: &str,
 ) {
-    if !state.borrow().settings.plugins.transforms {
+    if !developer_tools_enabled(&state.borrow()) {
         close_active_page(view, state);
         return;
     }
@@ -999,7 +1007,7 @@ pub(crate) fn handle_diff_page_action(
     state: &Rc<RefCell<AppState>>,
     key: &str,
 ) {
-    if !state.borrow().settings.plugins.transforms {
+    if !developer_tools_enabled(&state.borrow()) {
         close_active_page(view, state);
         return;
     }
@@ -1691,7 +1699,7 @@ pub(crate) fn handle_page_row_secondary_activated(
 }
 
 pub(crate) fn open_json_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
-    if !state.borrow().settings.plugins.transforms {
+    if !developer_tools_enabled(&state.borrow()) {
         show_action_error(view, "开发转换工具插件已停用，请先在设置中开启".to_owned());
         return;
     }
@@ -1706,7 +1714,7 @@ pub(crate) fn open_json_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>
 }
 
 pub(crate) fn open_diff_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
-    if !state.borrow().settings.plugins.transforms {
+    if !developer_tools_enabled(&state.borrow()) {
         show_action_error(view, "开发转换工具插件已停用，请先在设置中开启".to_owned());
         return;
     }
