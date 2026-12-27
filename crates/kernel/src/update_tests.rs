@@ -956,11 +956,22 @@ fn apply_staged_rejects_unusable_staging_directories() {
     assert!(apply_staged(&not_a_dir, &install_dir).is_err());
     assert!(apply_staged(&root.join("staging"), &root.join("missing-install")).is_err());
 
-    // A staging directory without the metadata manifest is refused.
+    // An empty staging directory has no payload files: nothing to apply, and
+    // the directory is removed best-effort.
     let empty = root.join("empty-staging");
     std::fs::create_dir_all(&empty).unwrap();
-    let error = apply_staged(&empty, &install_dir).unwrap_err();
-    assert!(error.contains("暂存清单"), "{error}");
+    let report = apply_staged(&empty, &install_dir).unwrap();
+    assert!(report.files.is_empty());
+    assert!(!empty.exists());
+
+    // A manifest-only leftover (payload files already moved) is also harmless.
+    let manifest_only = root.join("0.11.0");
+    std::fs::create_dir_all(&manifest_only).unwrap();
+    write_staging_manifest(&manifest_only, "0.11.0", &[("pipit.exe", b"new-exe")]);
+    let report = apply_staged(&manifest_only, &install_dir).unwrap();
+    assert!(report.files.is_empty());
+    assert!(!manifest_only.exists());
+    assert!(!install_dir.join("pipit.exe").exists());
 
     // Metadata whose version disagrees with a version-named staging directory
     // is refused.
@@ -1133,36 +1144,102 @@ fn startup_ignores_missing_same_or_older_staged_updates() {
 }
 
 #[test]
-fn startup_refuses_tampered_or_mismatched_staged_update() {
+fn startup_discards_tampered_or_mismatched_staged_update() {
     let (root, host, _manifest) = update_fixture("startup-tamper", &[("pipit.exe", b"new-exe")]);
+    let install_dir = root.join("install");
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let update_root = root.join("data").join("update");
+
+    // Tamper a staged file (same size, different bytes).
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    write_file(&staging, "pipit.exe", b"new-EXE");
+    assert_eq!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap(),
+        None,
+        "corrupt staging must not fail startup"
+    );
+    assert!(!staging.exists(), "corrupt staging directory is deleted");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+
+    // Stage a fresh update, then make the staging directory name disagree with
+    // the saved manifest version.
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    let renamed = update_root.join("0.12.0");
+    std::fs::rename(&staging, &renamed).unwrap();
+    assert_eq!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap(),
+        None
+    );
+    assert!(!renamed.exists(), "mismatched staging directory is deleted");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert_eq!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap(),
+        None,
+        "no corrupt leftovers remain for later startups"
+    );
+}
+
+#[test]
+fn startup_discards_corrupt_highest_candidate_and_tries_lower() {
+    let (root, host, _manifest) = update_fixture("startup-lower", &[("pipit.exe", b"new-exe")]);
     let install_dir = root.join("install");
     write_file(&install_dir, "pipit.exe", b"old-exe");
     let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
     let update_root = root.join("data").join("update");
     let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    assert_eq!(staging.file_name().unwrap(), "0.11.0");
 
-    // Tamper a staged file (same size, different bytes).
-    write_file(&staging, "pipit.exe", b"new-EXE");
-    let error = apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap_err();
-    assert!(error.contains("SHA-256"), "{error}");
+    // A higher-version directory with a payload but no metadata fails
+    // verification and is removed; the verified 0.11.0 candidate then applies.
+    let corrupt = update_root.join("0.12.0");
+    write_file(&corrupt, "pipit.exe", b"corrupt-exe");
+    let applied = apply_pending_staged_update("0.10.0", &update_root, &install_dir)
+        .unwrap()
+        .expect("lower verified staging applies");
+    assert_eq!(
+        applied,
+        StartupApply {
+            version: "0.11.0".to_owned(),
+            files: 1,
+        }
+    );
+    assert!(!corrupt.exists(), "corrupt higher candidate is deleted");
+    assert!(!staging.exists(), "applied lower candidate is removed");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"new-exe"
+    );
+}
+
+#[test]
+fn startup_ignores_manifest_only_staging_directory() {
+    let root = temp_root("startup-manifest-only");
+    let install_dir = root.join("install");
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let update_root = root.join("data").join("update");
+    let staging = update_root.join("0.11.0");
+    std::fs::create_dir_all(&staging).unwrap();
+    write_staging_manifest(&staging, "0.11.0", &[("pipit.exe", b"new-exe")]);
+
+    assert_eq!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap(),
+        None
+    );
+    assert!(
+        !staging.exists(),
+        "manifest-only staging directory is removed"
+    );
     assert_eq!(
         std::fs::read(install_dir.join("pipit.exe")).unwrap(),
         b"old-exe"
     );
-    assert!(staging.exists());
-
-    // Restore the file, then make the staging directory name disagree with the
-    // saved manifest version.
-    write_file(&staging, "pipit.exe", b"new-exe");
-    let renamed = update_root.join("0.12.0");
-    std::fs::rename(&staging, &renamed).unwrap();
-    let error = apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap_err();
-    assert!(error.contains("不一致"), "{error}");
-    assert_eq!(
-        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
-        b"old-exe"
-    );
-    assert!(renamed.exists());
 }
 
 #[test]

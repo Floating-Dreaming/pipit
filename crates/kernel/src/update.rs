@@ -999,9 +999,8 @@ fn read_staging_manifest(staging_dir: &Path) -> Result<UpdateManifest, String> {
 fn verify_staged_files(
     staging_dir: &Path,
     manifest: &UpdateManifest,
+    mut staged: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    let mut staged = Vec::new();
-    collect_staged_files(staging_dir, "", 0, &mut staged)?;
     staged.sort();
     if let Some(extra) = staged.iter().find(|path| manifest.file(path).is_none()) {
         return Err(format!("暂存目录包含清单之外的文件：{extra}"));
@@ -1037,25 +1036,27 @@ fn verify_staged_files(
     Ok(files)
 }
 
-/// Applies the files staged in `staging_dir` into `install_dir`.
-///
-/// Before touching the installation, the staging directory is re-verified
-/// against the metadata manifest saved by [`download_and_stage`]: only listed
-/// files are moved, and extra, missing, or mismatched files are refused.
-/// Existing targets are then renamed to `<name>.old` (Windows cannot overwrite
-/// the running `pipit.exe`) and the staged file is moved into place. On any
-/// failure every applied entry is rolled back from its `.old` backup.
-/// Successful backups and the staging directory are removed on a best-effort
-/// basis; backups that are still locked (the running executable) are removed by
-/// [`cleanup_stale_backups`] on the next check or start.
-pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyReport, String> {
-    if !install_dir.is_dir() {
-        return Err(format!("安装目录不存在：{}", install_dir.display()));
-    }
-    match std::fs::metadata(staging_dir) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(format!("暂存路径不是目录：{}", staging_dir.display())),
-        Err(error) => return Err(format!("暂存目录不可用：{error}")),
+enum VerifiedStaging {
+    /// No payload files remain in the staging directory (for example only the
+    /// metadata manifest is left after a previous apply moved every file).
+    Empty,
+    /// Verified metadata manifest and sorted manifest-listed paths.
+    Ready {
+        manifest: UpdateManifest,
+        files: Vec<String>,
+    },
+}
+
+/// Validates a staging directory without modifying the installation. A
+/// metadata-only or empty directory is harmless and reported as
+/// [`VerifiedStaging::Empty`]; anything else must have a readable metadata
+/// manifest, a matching version (when the directory is version-named), and
+/// exactly the listed files with matching sizes and SHA-256 digests.
+fn verify_staged_directory(staging_dir: &Path) -> Result<VerifiedStaging, String> {
+    let mut staged = Vec::new();
+    collect_staged_files(staging_dir, "", 0, &mut staged)?;
+    if staged.is_empty() {
+        return Ok(VerifiedStaging::Empty);
     }
     let manifest = read_staging_manifest(staging_dir)?;
     if let Some(dir_name) = staging_dir.file_name().and_then(|name| name.to_str())
@@ -1067,11 +1068,26 @@ pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyRepor
             manifest.version, dir_name
         ));
     }
-    let files = verify_staged_files(staging_dir, &manifest)?;
+    let files = verify_staged_files(staging_dir, &manifest, staged)?;
+    Ok(VerifiedStaging::Ready { manifest, files })
+}
+
+/// Applies already-verified manifest-listed files from `staging_dir` into
+/// `install_dir`. Existing targets are renamed to `<name>.old` (Windows cannot
+/// overwrite the running `pipit.exe`) and the staged file is moved into place.
+/// On any failure every applied entry is rolled back from its `.old` backup.
+/// Successful backups and the staging directory are removed on a best-effort
+/// basis; backups that are still locked (the running executable) are removed by
+/// [`cleanup_stale_backups`] on the next check or start.
+fn apply_verified_staged(
+    staging_dir: &Path,
+    install_dir: &Path,
+    files: &[String],
+) -> Result<ApplyReport, String> {
     cleanup_stale_backups(install_dir);
 
     let mut applied: Vec<AppliedEntry> = Vec::with_capacity(files.len());
-    for relative in &files {
+    for relative in files {
         let source = resolve_relative_path(staging_dir, relative);
         let target = resolve_relative_path(install_dir, relative);
         let backup = if target.exists() {
@@ -1112,7 +1128,41 @@ pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyRepor
         }
     }
     let _ = std::fs::remove_dir_all(staging_dir);
-    Ok(ApplyReport { files })
+    Ok(ApplyReport {
+        files: files.to_vec(),
+    })
+}
+
+/// Applies the files staged in `staging_dir` into `install_dir`.
+///
+/// Before touching the installation, the staging directory is re-verified
+/// against the metadata manifest saved by [`download_and_stage`]: only listed
+/// files are moved, and extra, missing, or mismatched files are refused.
+/// Existing targets are then renamed to `<name>.old` (Windows cannot overwrite
+/// the running `pipit.exe`) and the staged file is moved into place. On any
+/// failure every applied entry is rolled back from its `.old` backup.
+/// Successful backups and the staging directory are removed on a best-effort
+/// basis; backups that are still locked (the running executable) are removed by
+/// [`cleanup_stale_backups`] on the next check or start. A staging directory
+/// with no payload files (empty or manifest-only) is treated as nothing to
+/// apply and removed best-effort.
+pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyReport, String> {
+    if !install_dir.is_dir() {
+        return Err(format!("安装目录不存在：{}", install_dir.display()));
+    }
+    match std::fs::metadata(staging_dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(format!("暂存路径不是目录：{}", staging_dir.display())),
+        Err(error) => return Err(format!("暂存目录不可用：{error}")),
+    }
+    let files = match verify_staged_directory(staging_dir)? {
+        VerifiedStaging::Empty => {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            return Ok(ApplyReport { files: Vec::new() });
+        }
+        VerifiedStaging::Ready { files, .. } => files,
+    };
+    apply_verified_staged(staging_dir, install_dir, &files)
 }
 
 fn is_known_top_level_backup(name: &str) -> bool {
@@ -1181,13 +1231,16 @@ pub struct StartupApply {
     pub files: usize,
 }
 
-/// Applies the newest staged update newer than `current_version`.
+/// Applies the newest usable staged update newer than `current_version`.
 ///
-/// Startup looks through `<update_root>/<version>/` (bounded), requires the
-/// saved staging manifest version to match the staging directory name, and
-/// then calls [`apply_staged`] which re-verifies every staged file's size and
-/// SHA-256 before changing the installation. Returns `Ok(None)` when nothing
-/// newer is staged or the update root does not exist.
+/// Startup looks through `<update_root>/<version>/` (bounded), newest first,
+/// requires the saved staging manifest version to match the staging directory
+/// name, and re-verifies every staged file's size and SHA-256 before changing
+/// the installation. A staging directory that fails verification is removed
+/// on a best-effort basis and the next lower candidate is tried, so a corrupt
+/// leftover can never make every startup fail. Metadata-only leftovers are
+/// removed and skipped. Returns `Ok(None)` when nothing newer is staged or the
+/// update root does not exist.
 pub fn apply_pending_staged_update(
     current_version: &str,
     update_root: &Path,
@@ -1233,30 +1286,31 @@ pub fn apply_pending_staged_update(
     }
     candidates
         .sort_by(|(left, _), (right, _)| compare_versions(right, left).unwrap_or(Ordering::Equal));
-    let Some((version, staging)) = candidates.into_iter().next() else {
-        return Ok(None);
-    };
-    let manifest = read_staging_manifest(&staging)?;
-    if manifest.version != version {
-        return Err(format!(
-            "暂存清单版本 {} 与暂存目录 {} 不一致",
-            manifest.version, version
-        ));
+    for (version, staging) in candidates {
+        match verify_staged_directory(&staging) {
+            Ok(VerifiedStaging::Empty) => {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            Ok(VerifiedStaging::Ready { manifest, files }) => {
+                if manifest.version != version {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    continue;
+                }
+                let report = apply_verified_staged(&staging, install_dir, &files)?;
+                return Ok(Some(StartupApply {
+                    version: manifest.version,
+                    files: report.files.len(),
+                }));
+            }
+            Err(_error) => {
+                // Verification failed: delete the unusable staging directory
+                // (best effort) and try the next lower candidate instead of
+                // reporting the same error on every startup.
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
     }
-    let Some(ordering) = compare_versions(&manifest.version, current_version) else {
-        return Err(format!(
-            "无法比较版本：当前 {current_version}，暂存 {}",
-            manifest.version
-        ));
-    };
-    if ordering != Ordering::Greater {
-        return Ok(None);
-    }
-    let report = apply_staged(&staging, install_dir)?;
-    Ok(Some(StartupApply {
-        version: manifest.version,
-        files: report.files.len(),
-    }))
+    Ok(None)
 }
 
 /// Outcome of a `pipit update ...` CLI command.

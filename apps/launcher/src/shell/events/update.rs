@@ -32,8 +32,12 @@ pub(crate) fn cleanup_startup_backups() {
 
 /// Applies a verified staged update newer than the running version at startup,
 /// before the UI is created. Returns `Ok(Some(_))` when files were installed
-/// and the caller should relaunch the replaced executable.
+/// and the caller should relaunch the replaced executable. Platforms without
+/// an update transport never apply staged updates.
 pub(crate) fn apply_startup_update() -> Result<Option<StartupApply>, String> {
+    if !platform_supported() {
+        return Ok(None);
+    }
     let install_dir = install_dir()?;
     let data_dir = data_dir()?;
     apply_pending_staged_update(
