@@ -1,5 +1,28 @@
 # 架构决策记录
 
+## ADR-0056：基于 GitHub Releases 的文件级增量自动更新（预计 v0.11.0 首次随版本提供）
+
+**状态：** 已接受（2026-12-27；发布流水线 `update-manifest.txt` 与本文档在分支 `ci/update-manifest`，更新器核心在并行分支 `feat/auto-update`，均基于 `main` `c1734dc`，尚未合入 `main`）。
+
+**背景：** Pipit v0.10.0 及更早版本没有更新通道：用户只能手工下载新版本压缩包或 `pipit.exe` 覆盖安装。项目没有自有服务器（本地优先、无账号、无遥测、无市场后端），因此需要一种不引入远程依赖、不新增服务端组件的更新方式，同时尽量减小下载量并避免在 Windows 上替换正在运行的可执行文件时损坏安装。Windows 11 x64 是首要目标；macOS 尚无原生 HTTP 实现（网络能力只在 Windows 侧提供），本阶段不支持自动更新。
+
+**决策：**
+
+- **更新来源：** GitHub Releases 是唯一更新来源。发布流水线 `.github/workflows/release.yml` 的 `windows-x64` 作业在打包阶段于 `dist/` 生成新资产 `update-manifest.txt`（与 `SHA256SUMS.txt` 同处），并通过现有上传 artifact / 发布作业发布；`publish-release` 的必需资产校验、期望资产列表与 `gh release upload` 均包含该文件。macOS 作业不改动，不发布 macOS 清单。
+- **清单格式（v1）：** UTF-8、LF、无 BOM，首行头 `pipit-update-manifest v1`，随后 `version=<不带前导 v 的 tag>`、`tag=<v 前缀 tag>`，以及每个文件一行 `file=<安装内相对路径> sha256=<小写十六进制> size=<字节数> asset=<GitHub Release 资产名>`。当前包含 `pipit.exe`、`pipit-plugin-host.exe` 与 `plugin-packages/com.pipit.{agent-sessions,developer-tools,ide-projects,system-tools,translate}.pipitpkg` 共 7 个文件；`asset=` 为扁平的发布资产文件名（插件包不带 `plugin-packages/` 前缀）。清单内容直接取自打包后、实际上传的那份文件（同一 `dist/` 路径）的 SHA-256 与大小，不在发布作业中二次计算。
+- **获取地址：** 更新器请求 `https://github.com/<owner>/<repo>/releases/latest/download/update-manifest.txt` 发现最新正式版本（GitHub 的 `latest` 不包含草稿与 prerelease）；各文件从 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` 下载。HTTP 重定向仅允许跟随 `https` 且主机为 `github.com` 或 `*.githubusercontent.com` 的目标，最多 5 次；其他协议、主机或超限重定向视为失败。版本比较基于清单 `version` 与当前程序版本，只有更新版本才会下载文件。
+- **完整性校验：** 每个下载文件必须同时匹配清单中的 SHA-256 与 `size`（字节数），不匹配或截断即视为失败并中止本次更新，不安装未通过校验的文件。清单本身依赖 HTTPS 与 GitHub 的证书身份，当前不对清单或文件做独立签名。
+- **文件级增量更新（非二进制 diff）：** 比较清单中每个文件与本地同名文件的 SHA-256，仅下载本地缺失或哈希不同的文件；哈希一致的文件复用本地文件。这是文件粒度增量，不实现二进制 delta / bsdiff 补丁；未改变的文件（例如版本号未变的插件包）不会重新下载。
+- **暂存与重启应用：** 下载并校验通过的文件先暂存在应用数据目录下的暂存区（staging），不在运行中直接覆盖安装目录；更新在重启时应用：把正在运行的 `pipit.exe` 重命名为 `.old`，替换为新文件，再按清单放置 `pipit-plugin-host.exe` 与插件包；任一步骤失败时回滚已替换项并恢复 `.old`，不留下半更新状态。
+- **信任边界：** 信任链仅由「GitHub + HTTPS」构成，当前没有任何代码签名（Windows 未 Authenticode 签名，macOS 为 ad hoc 且不参与自动更新）。因此 GitHub 账号或仓库写权限被攻破时仍可向用户分发任意可执行文件；这是已记录的局限，后续引入代码签名后再把签名验证纳入更新校验。
+- **本地优先与开关：** 启动时自动检查更新是用户设置，可关闭；关闭时不发起更新请求。核心功能离线可用，不依赖更新服务（local-first 保持不变）。
+- **平台范围：** 仅 Windows x64；macOS 在拥有原生 HTTP 实现前不支持自动更新。
+- **版本起点：** v0.10.0 及更早的 Release 没有 `update-manifest.txt` 资产；首个包含更新器的版本（v0.11.0）无法从 v0.10.0 自动更新，需要一次手工安装，之后版本之间通过上述清单更新。
+
+**原因：** 复用现有 GitHub Releases 发布流程即可在不新增服务端组件的前提下分发更新；清单与发布资产同源生成可避免清单与实际上传文件不一致；按文件哈希增量可在仅宿主二进制变化时跳过未变的首方插件包；在重启时替换并保留 `.old` 回滚可避免 Windows 上替换运行中可执行文件的失败与半更新状态。
+
+**后果：** 发布工作流每次 Windows 发布都会多出一个 `update-manifest.txt` 资产（`SHA256SUMS.txt` 仍保留，二者并不互替：前者供更新器，后者供人工校验）；v0.10.0 用户升级到 v0.11.0 需要一次手工安装；在引入代码签名前，信任完全依赖 GitHub 与 HTTPS；macOS 用户在实现原生 HTTP 前维持手工更新；发布工作流的清单生成只有在下一次通过 tag 触发的 `Release package` 运行中才会被真正执行验证（本分支未在本地运行工作流）。
+
 ## ADR-0055：修订 ADR-0053/0054 的第二批评审发现（随附升级、迁移时机、inline 门限、设置只读保护）
 
 **状态：** 已实现（2026-12-27，分支 `fix/review-findings-2`，基于 `main` `09ba1d2`，尚未合入 `main`）。
