@@ -54,7 +54,7 @@ impl SearchText {
                 word_start = true;
                 previous_was_lowercase = false;
             } else {
-                let lower = character.to_lowercase().next().unwrap_or(character);
+                let lower = fold_char(character);
                 full.push(lower);
                 syllable_ends.push(full.len() as u32);
                 initials.push(lower);
@@ -211,6 +211,7 @@ impl SearchText {
 
     /// Like [`SearchText::matches_term`], but `term` must already be lowercase.
     pub fn matches_term_lower(&self, term: &str) -> bool {
+        debug_assert_folded(term);
         self.match_score_lower(term).is_some()
     }
 
@@ -227,6 +228,7 @@ impl SearchText {
 
     /// Like [`SearchText::match_score`], but `term` must already be lowercase.
     pub fn match_score_lower(&self, term: &str) -> Option<i32> {
+        debug_assert_folded(term);
         if term.is_empty() {
             return None;
         }
@@ -319,6 +321,7 @@ impl SearchText {
     /// Like [`SearchText::matches_short_latin_word_fragment`], but `term` must
     /// already be lowercase.
     pub fn matches_short_latin_word_fragment_lower(&self, term: &str) -> bool {
+        debug_assert_folded(term);
         if !is_short_latin_term(term) {
             return false;
         }
@@ -331,6 +334,7 @@ impl SearchText {
     /// term. Avoids computing the best match score when only the match/no-match
     /// decision is needed (e.g. the keyword priority rule).
     pub fn matches_short_latin_term_lower(&self, term: &str) -> bool {
+        debug_assert_folded(term);
         if !is_short_latin_term(term) {
             return false;
         }
@@ -353,12 +357,35 @@ impl SearchText {
     }
 }
 
+/// Per-character lowercase fold shared by indexed text and query terms. It
+/// matches the legacy `char::to_lowercase().next()` folding used by
+/// [`SearchText::from_text`], so query `İstanbul` (two-char lowercase expansion
+/// in `str::to_lowercase`) still equals the indexed `istanbul`.
+fn fold_char(character: char) -> char {
+    character.to_lowercase().next().unwrap_or(character)
+}
+
 fn lowercase_cow(term: &str) -> Cow<'_, str> {
-    if term.chars().eq(term.chars().flat_map(char::to_lowercase)) {
+    if term
+        .chars()
+        .all(|character| fold_char(character) == character)
+    {
         Cow::Borrowed(term)
     } else {
-        Cow::Owned(term.to_lowercase())
+        Cow::Owned(term.chars().map(fold_char).collect())
     }
+}
+
+fn debug_assert_folded(term: &str) {
+    debug_assert!(
+        term.chars()
+            .all(|character| fold_char(character) == character),
+        "term must already be lowercase/folded: {term:?}"
+    );
+}
+
+fn fold_text_lowercase(text: &str) -> String {
+    text.chars().map(fold_char).collect()
 }
 
 pub fn is_short_latin_term(term: &str) -> bool {
@@ -393,7 +420,7 @@ pub fn contains_latin_term(haystack: &str, term: &str) -> bool {
 pub fn short_latin_word_edge_matches(text: &str, term: &str) -> bool {
     let term = lowercase_cow(term);
     if !is_short_latin_term(&term) {
-        return text.to_lowercase().contains(term.as_ref());
+        return fold_text_lowercase(text).contains(term.as_ref());
     }
     short_latin_word_matches_in_text(text, &term, ShortLatinMatchMode::Edge)
 }
@@ -406,8 +433,9 @@ pub fn short_latin_whole_word_matches(text: &str, term: &str) -> bool {
 /// Like [`short_latin_whole_word_matches`], but `term` must already be
 /// lowercase.
 pub fn short_latin_whole_word_matches_lower(text: &str, term: &str) -> bool {
+    debug_assert_folded(term);
     if !is_short_latin_term(term) {
-        return text.to_lowercase().contains(term);
+        return fold_text_lowercase(text).contains(term);
     }
     short_latin_word_matches_in_text(text, term, ShortLatinMatchMode::Whole)
 }
@@ -694,6 +722,172 @@ mod tests {
         let mixed = SearchText::from_text("Visual Studio 微信");
         assert_eq!(mixed.word_initials(), "vswx");
         assert!(mixed.matches_term("vswx"));
+    }
+
+    #[test]
+    fn pinyin_match_detail_agrees_with_full_starts_with_and_contains() {
+        let texts = [
+            "",
+            "A",
+            "微信",
+            "视频",
+            "图片视频备份",
+            "系统设置",
+            "Visual Studio 微信",
+            "PowerToys 设置",
+        ];
+        let terms = [
+            "",
+            "w",
+            "we",
+            "wei",
+            "weix",
+            "weixin",
+            "weixin2",
+            "wx",
+            "xin",
+            "in",
+            "pi",
+            "shi",
+            "ship",
+            "shipin",
+            "sp",
+            "tupian",
+            "tupianshipin",
+            "xtsz",
+            "vswx",
+            "qq",
+            "shezhi",
+            "视频",
+            "SETTINGS",
+            "settings",
+            "pt",
+        ];
+        for text in texts {
+            let indexed = SearchText::from_text(text);
+            for term in terms {
+                let expected = if term.is_empty() {
+                    None
+                } else if indexed.pinyin_full() == term {
+                    Some(100)
+                } else if indexed.pinyin_starts_with(term) {
+                    Some(80)
+                } else if indexed.pinyin_contains(term) {
+                    Some(60)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    indexed.pinyin_match_detail(term),
+                    expected,
+                    "text={text:?} term={term:?} full={:?}",
+                    indexed.pinyin_full()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_folding_matches_queries_for_turkish_greek_and_sharp_s() {
+        let istanbul = SearchText::from_text("İstanbul");
+        assert_eq!(istanbul.full(), "istanbul");
+        assert!(istanbul.matches_term("İstanbul"));
+        assert!(istanbul.matches_term("istanbul"));
+        assert!(istanbul.matches_term("ISTANBUL"));
+        assert_eq!(istanbul.match_score("İstanbul"), Some(108));
+
+        let sharp_s = SearchText::from_text("STRAẞE");
+        assert_eq!(sharp_s.full(), "straße");
+        assert!(sharp_s.matches_term("STRAẞE"));
+        assert!(sharp_s.matches_term("Straße"));
+        assert!(sharp_s.matches_term("straße"));
+        assert!(!sharp_s.matches_term("STRASSE"));
+
+        let greek = SearchText::from_text("ΣΟΦΙΑ");
+        assert_eq!(greek.full(), "σοφια");
+        assert!(greek.matches_term("ΣΟΦΙΑ"));
+        assert!(greek.matches_term("σοφια"));
+        assert!(greek.matches_term("Σοφια"));
+        assert_eq!(greek.match_score("ΣΟΦΙΑ"), Some(108));
+
+        // Combining marks are kept as distinct characters; no NFC/NFD
+        // normalization happens in the hot path.
+        let decomposed = SearchText::from_text("cafe\u{307}");
+        assert_eq!(decomposed.full(), "cafe\u{307}");
+        assert!(decomposed.matches_term("cafe\u{307}"));
+        assert!(decomposed.matches_term("CAFE\u{307}"));
+        assert!(!decomposed.matches_term("café"));
+        let precomposed = SearchText::from_text("café");
+        assert!(precomposed.matches_term("café"));
+        assert!(!precomposed.matches_term("cafe\u{307}"));
+
+        // Public and `*_lower` entry points agree for folded Unicode terms.
+        let samples = [
+            "İstanbul",
+            "ẞtraße",
+            "ΣΟΦΙΑ",
+            "cafe\u{307}",
+            "café",
+            "straße",
+        ];
+        for text in samples {
+            let indexed = SearchText::from_text(text);
+            for raw in samples {
+                let folded = raw.chars().map(super::fold_char).collect::<String>();
+                assert_eq!(
+                    indexed.match_score(raw),
+                    indexed.match_score_lower(&folded),
+                    "text={text:?} term={raw:?}"
+                );
+                assert_eq!(
+                    indexed.matches_term(raw),
+                    indexed.matches_term_lower(&folded)
+                );
+                assert_eq!(
+                    indexed.matches_short_latin_word_fragment(raw),
+                    indexed.matches_short_latin_word_fragment_lower(&folded)
+                );
+                assert_eq!(
+                    super::short_latin_word_edge_matches(text, raw),
+                    super::short_latin_word_edge_matches(text, &folded)
+                );
+                assert_eq!(
+                    super::short_latin_whole_word_matches(text, raw),
+                    super::short_latin_whole_word_matches_lower(text, &folded)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contains_latin_term_matches_str_contains_for_two_byte_and_unicode_needles() {
+        let haystacks = [
+            "",
+            "a",
+            "ß",
+            "straße",
+            "STRASSE",
+            "é",
+            "café",
+            "cafe\u{307}",
+            "İstanbul",
+            "ΣΟΦΙΑ",
+            "σοφια",
+            "aßéΣ",
+            "微信 ß 视频",
+        ];
+        let needles = [
+            "ß", "é", "İ", "Σ", "σ", "ς", "\u{307}", "e\u{307}", "ab", "a", "s", "aa", "İs", "σο",
+        ];
+        for haystack in haystacks {
+            for needle in needles {
+                assert_eq!(
+                    super::contains_latin_term(haystack, needle),
+                    haystack.contains(needle),
+                    "haystack={haystack:?} needle={needle:?}"
+                );
+            }
+        }
     }
 
     #[test]
