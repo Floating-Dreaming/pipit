@@ -1,5 +1,14 @@
 # 项目状态
 
+## 修复 ADR-0053 inline 评审发现 F1–F4（2026-12-27，分支 `fix/inline-review-findings`）
+
+- F1 随附来源绑定：`trusted_bundled_packages_in`/`trusted_bundled_packages` 提供随附包 ID → 原始字节；`plugin_packages::load_installed_from` 仅在已安装包字节与随附包逐字节一致时标记 `bundled`/`bundled_policy`，同 ID 伪造安装（含 `pipit plugin install` 从随附目录之外安装的更高版本）按用户插件处理且不进入 inline 路由；`uninstall_plugin_with_bundled_policy` 同步按字节一致判定随附来源。新增测试 `spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing`（kernel `tests/plugins.rs`）并更新受影响的 bundled/CLI 测试。
+- F2 inline 刷新复用基线：`apps/launcher/src/shell/events/pages.rs` 对仅 inline 接受的结果调用 `refresh_current_view_cached(..., true)`，`compute_scoped_view` 允许非空查询零本地命中时复用 `full_results`；新增 `cached_base_refresh_keeps_inline_rows_and_skips_catalog_research` 验证不重搜、顺序与本地哨兵保留。
+- F3 旧开关一次性迁移：`bundled_plugins::migrate_legacy_plugin_opt_outs_in` 在启动同步后、加载插件前把旧 `transforms`/`calculator`/`units`/`system_settings=false` 写入对应首方插件的 disabled 状态，并在 `state.conf` 记录 `# legacy_opt_outs_migrated`；新增 `legacy_builtin_opt_outs_migrate_once_into_bundled_plugin_state` 验证一次迁移与手动重新启用不被覆盖。
+- F4 分组标题去重：inline 分组标题改为「内联结果」，scoped/动态插件保持「插件」；新增 `inline_and_scoped_plugin_sections_use_distinct_headers`，更新既有断言与文档（ADR-0054、architecture、plugin-package-spec）。
+- 本机门禁（Windows，`CARGO_TARGET_DIR=C:/pipit-inline-fixes-target`，因 D: 盘写满）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过，**851 passed / 0 failed / 1 ignored**（`pipit` 23 passed/1 既有 ignored；`pipit-kernel` 283 passed；21 个测试 target + 13 个 doc-test 套件）。
+- 未验证：未在 macOS 构建/运行；未运行 `scripts/validate-first-party-plugins.ps1`（未改首方插件源码与包，且 D: 盘无空间构建 release 产物）；未做真实 GUI 人工验收与性能基准；未 push、未创建 PR、未改版本号。
+
 ## 可信首方插件全局 inline 与宿主内置路径退役（2026-12-27，分支 `feat/inline-first-party`）
 
 - 目标（ADR-0053，基于 `main` `30dc836`）：实现 `[scope.<id>] inline = true|false`（仅 V5 清单，默认 false；V1–V4 拒绝）与只对随附受信首方插件生效的全局 inline 通道，让 `developer-tools` / `system-tools` 接管原本由宿主内联求值/系统设置目录提供的全局能力，并移除 kernel 对插件源码的 `#[path]` 包含。

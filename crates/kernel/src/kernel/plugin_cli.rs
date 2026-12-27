@@ -166,13 +166,13 @@ pub fn run_plugin_cli_with_paths(
             Ok(())
         }
         PluginSubcommand::Uninstall(id) => {
-            let bundled_ids = bundled_plugins::trusted_bundled_ids_in(bundled_dir);
+            let trusted_bundled = bundled_plugins::trusted_bundled_packages_in(bundled_dir);
             bundled_plugins::uninstall_plugin_with_bundled_policy(
                 &id,
                 installed_dir,
                 worker_dir,
                 data_dir,
-                &bundled_ids,
+                &trusted_bundled,
             )?;
             println!("UNINSTALLED {id}");
             Ok(())

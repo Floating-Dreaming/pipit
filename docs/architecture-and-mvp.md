@@ -82,7 +82,7 @@ sdk/rust -> 无外部依赖
 - `pipit_kernel::kernel::effects::ActionEffects`：kernel 决定动作对应的 effect、参数、确认文案、启动策略与记录，shell 的 `ShellActionEffects` 执行 Slint 视图反馈与平台 OS 调用；视图/页面/导航/状态变更分支仍在 shell。
 - 插件运行时：`plugin_runtime` 管理懒启动的进程外 worker；每个激活插件一个 worker（WASM 为 `pipit-plugin-host`，native 为释放后的独立可执行文件），经 stdin/stdout 长度前缀二进制帧通信（RPC 帧上限 512 KiB、Init 帧 2 MiB）。最多 4 个活跃 lane（每 lane 独立线程 + 有界邮箱）、全局排队上限 64、空闲 30 秒回收；连续 3 次失败/30 秒熔断；查询超时默认 2 秒（V5 `query_timeout_ms` 1000..=8000，>2000 需声明 `network`）。WASM 实例内存上限 16 MiB、燃料预算 50,000,000、单次调用最多 32 次宿主能力；动态 scope 输入防抖 250–300 ms（`DYNAMIC_QUERY_DEBOUNCE = 300 ms`），会话缓存仅内存（8 项、总字节 ≤256 KiB、TTL 60 秒）。
 - 动态导航/查询：manifest 的 scope 树构成静态入口；进入动态 scope 后才提交 query；generation/request ID/插件/scope/query 校验丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。
-- 可信首方 inline 通道：仅当 V5 `[scope.<id>] inline = true` 属于已启用、随附且校验通过的固定首方插件（`InstalledPlugin.bundled` + bundled policy，非声明式）时才生效；第三方同名声明在解析/安装后于路由与接受阶段被忽略。全局未锁定 `all` query 先同步计算本地结果，再按防抖/缓存/有界批量向启用的首方 inline scope 异步提交 `DynamicQueryRequest`（同一插件多 scope 批量至多 16 项，单次会话最多 64 slot、每 scope 20 条）；缺失 `required` 设置或停用插件跳过且不启动 worker；结果必须匹配 generation/request ID/plugin/scope/query 才接受，过期丢弃、错误不入缓存，成功结果合并在本地结果之前。
+- 可信首方 inline 通道：仅当 V5 `[scope.<id>] inline = true` 属于已启用、随附且校验通过的固定首方插件（`InstalledPlugin.bundled` + bundled policy，非声明式；`bundled` 要求已安装包字节与随附包逐字节一致，同 ID 伪造安装不获得信任）时才生效；第三方同名声明在解析/安装后于路由与接受阶段被忽略。全局未锁定 `all` query 先同步计算本地结果，再按防抖/缓存/有界批量向启用的首方 inline scope 异步提交 `DynamicQueryRequest`（同一插件多 scope 批量至多 16 项，单次会话最多 64 slot、每 scope 20 条）；缺失 `required` 设置或停用插件跳过且不启动 worker；结果必须匹配 generation/request ID/plugin/scope/query 才接受，过期丢弃、错误不入缓存，成功结果合并在本地结果之前。
 - 动态结果限制：每条结果最多 6 个次要动作；内嵌详情 `DynamicDetail { title, subtitle, blocks ≤24, actions ≤6 }` ≤16 KiB，纯文本块类型 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`；每查询最多 16 条带详情结果、总详情字节 ≤64 KiB；动态动作白名单为 `copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/插件设置引导/`plugin_command`。查询结果最多 256 项。
 
 ### 0.4 存储格式（当前，替代目标 SQLite/对象存储）
@@ -231,7 +231,7 @@ ProviderDescriptor
 |---|---|---|
 | `suggest` | 全局结果下方显示「在 X 中搜索当前文本」入口 | 所有动态搜索源 |
 | `scoped` | 输入关键词直接进入，如 `clip A`、`f report` | 所有搜索源 |
-| `inline` | 动态结果经防抖/缓存/有界异步查询并入全局结果流 | 仅随附受信首方插件（`InstalledPlugin.bundled` 固定 ID + V5 scope `inline = true`）；第三方声明被忽略 |
+| `inline` | 动态结果经防抖/缓存/有界异步查询并入全局结果流 | 仅随附受信首方插件（`InstalledPlugin.bundled` 随附包字节一致 + 固定 ID + V5 scope `inline = true`）；第三方声明被忽略 |
 
 这些入口不是互斥枚举。例如 Provider 可以同时提供 `suggest` 和 `scoped`。`inline` 是额外的受信任能力，不阻塞即时结果：Kernel 先同步提交本地热结果，然后经防抖/缓存/有界批量异步查询随附受信首方插件的 `inline = true` scope，完成后按 `generation`/request ID/插件/scope/query 校验并合并在本地结果之前；停用、缺失 `required` 设置或第三方已声明 `inline` 的插件不参与。
 
@@ -660,7 +660,7 @@ Agent 会话插件是这条链路的首个完整样例：宿主只提供有界�
 
 ### 内置 Optional 随附插件
 
-随附插件分两类：`Required`（现有四个首方：Agent 会话、开发者工具、IDE 项目、系统工具）与 `Optional`（白名单仅 `com.pipit.translate`，当前仅 Windows 随附）。两类都满足 `bundled=true`，可信身份仍只来自随附目录中通过校验的固定 ID。`Optional` 可停用、可卸载；卸载写入 `state.conf` 的 `<id>=uninstalled` 墓碑并删除包、worker、设置、密钥与 KV 存储，启动/CLI 同步遇到墓碑跳过自动安装/升级；设置页「恢复内置插件」或显式安装随附包可恢复，恢复后默认启用且需重新配置密钥。macOS 构建、安装器与发布资产继续只有四个随附包，不注册翻译 scope/来源提示；待 `platform-macos` 原生 HTTP 实现后再放开。`plugin list` 新增 `bundled=required|optional|none` 列，末列保持 `source=bundled|user`。
+随附插件分两类：`Required`（现有四个首方：Agent 会话、开发者工具、IDE 项目、系统工具）与 `Optional`（白名单仅 `com.pipit.translate`，当前仅 Windows 随附）。两类在已安装包字节与随附包逐字节一致时满足 `bundled=true`，可信身份仍只来自随附目录中通过校验的固定 ID（同 ID 但来源不同的安装按用户插件处理）。`Optional` 可停用、可卸载；卸载写入 `state.conf` 的 `<id>=uninstalled` 墓碑并删除包、worker、设置、密钥与 KV 存储，启动/CLI 同步遇到墓碑跳过自动安装/升级；设置页「恢复内置插件」或显式安装随附包可恢复，恢复后默认启用且需重新配置密钥。macOS 构建、安装器与发布资产继续只有四个随附包，不注册翻译 scope/来源提示；待 `platform-macos` 原生 HTTP 实现后再放开。`plugin list` 新增 `bundled=required|optional|none` 列，末列保持 `source=bundled|user`。
 
 ### 清单 V5、来源提示与动态详情
 

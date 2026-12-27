@@ -2,7 +2,7 @@
 //! the application executable.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -302,6 +302,49 @@ pub fn trusted_bundled_ids() -> HashSet<String> {
     trusted_bundled_ids_in(bundled_dir.as_deref())
 }
 
+/// Bundled packages keyed by id with the exact bytes shipped beside the
+/// executable. Trust for bundled identity/policy/inline routing is bound to
+/// these bytes, not to the package id or manifest fields.
+pub fn trusted_bundled_packages_in(bundled_dir: Option<&Path>) -> HashMap<String, Vec<u8>> {
+    discover_bundled_packages(bundled_dir)
+        .packages
+        .into_iter()
+        .map(|package| (package.id, package.bytes))
+        .collect()
+}
+
+pub fn trusted_bundled_packages() -> HashMap<String, Vec<u8>> {
+    let bundled_dir = crate::host::host().bundled_plugins_dir();
+    trusted_bundled_packages_in(bundled_dir.as_deref())
+}
+
+/// One-time migration of legacy built-in opt-out settings
+/// (`plugin.builtin.transforms/calculator/units/system_settings=false`) into
+/// persisted disabled state for the bundled first-party plugins that now own
+/// those features. The marker in `state.conf` makes the migration run once, so
+/// a later manual re-enable in the plugin center is never overwritten.
+pub fn migrate_legacy_plugin_opt_outs_in(
+    installed_dir: &Path,
+    settings: &crate::settings::AppSettings,
+) -> Result<plugin_packages::PluginState, String> {
+    let mut state = plugin_packages::load_plugin_state_in(installed_dir);
+    if state.legacy_opt_outs_migrated {
+        return Ok(state);
+    }
+    let plugins = &settings.plugins;
+    if !plugins.transforms || !plugins.calculator || !plugins.units {
+        state
+            .disabled
+            .insert("com.pipit.developer-tools".to_owned());
+    }
+    if !plugins.system_settings {
+        state.disabled.insert("com.pipit.system-tools".to_owned());
+    }
+    state.legacy_opt_outs_migrated = true;
+    plugin_packages::save_plugin_state_in(installed_dir, &state)?;
+    Ok(state)
+}
+
 pub fn sync_bundled_plugins() -> BundledSyncReport {
     let Some(installed_dir) = plugin_packages::installed_plugins_dir() else {
         return BundledSyncReport {
@@ -507,8 +550,8 @@ pub fn load_installed_with_bundled_dir(
     installed_dir: &Path,
     worker_dir: &Path,
 ) -> Vec<InstalledPlugin> {
-    let trusted_ids = trusted_bundled_ids_in(bundled_dir);
-    plugin_packages::load_installed_from(installed_dir, worker_dir, &trusted_ids)
+    let trusted_bundled = trusted_bundled_packages_in(bundled_dir);
+    plugin_packages::load_installed_from(installed_dir, worker_dir, &trusted_bundled)
 }
 
 pub fn uninstall_plugin_with_bundled_policy(
@@ -516,9 +559,12 @@ pub fn uninstall_plugin_with_bundled_policy(
     installed_dir: &Path,
     worker_dir: &Path,
     data_dir: Option<&Path>,
-    bundled_ids: &HashSet<String>,
+    trusted_bundled: &HashMap<String, Vec<u8>>,
 ) -> Result<(), String> {
-    if bundled_ids.contains(id) {
+    let bundled_provenance = trusted_bundled.get(id).is_some_and(|bundled_bytes| {
+        plugin_packages::installed_package_matches_bundled_in(installed_dir, id, bundled_bytes)
+    });
+    if bundled_provenance {
         match bundled_policy_for(id) {
             Some(BundledPolicy::Required) => {
                 return Err(format!(
@@ -687,13 +733,13 @@ pub fn install_package_for_current_profile(path: &Path) -> Result<PluginPackage,
 
 pub fn uninstall_plugin_for_current_profile(id: &str) -> Result<(), String> {
     let (installed_dir, worker_dir, data_dir) = current_storage_paths()?;
-    let bundled_ids = trusted_bundled_ids();
+    let trusted_bundled = trusted_bundled_packages();
     uninstall_plugin_with_bundled_policy(
         id,
         &installed_dir,
         &worker_dir,
         data_dir.as_deref(),
-        &bundled_ids,
+        &trusted_bundled,
     )
 }
 
@@ -709,7 +755,7 @@ mod tests {
         BUNDLED_PLUGIN_IDS, BundledPolicy, OPTIONAL_BUNDLED_PLUGIN_IDS, bundled_policy_for,
         compare_versions, install_package_with_bundled_policy, load_installed_with_bundled_dir,
         restorable_optional_packages_in, restore_optional_plugin_in, sync_bundled_plugins_in,
-        sync_bundled_plugins_in_with_data, trusted_bundled_ids_in,
+        sync_bundled_plugins_in_with_data, trusted_bundled_ids_in, trusted_bundled_packages_in,
         uninstall_plugin_with_bundled_policy,
     };
     use crate::plugin_packages::{self, create_stored_zip};
@@ -945,7 +991,15 @@ mod tests {
         let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
         assert_eq!(plugins.len(), 4);
         for plugin in &plugins {
-            assert!(plugin.bundled, "trusted first-party ID must be bundled");
+            let expected_bundled = matches!(
+                plugin.package.id.as_str(),
+                "com.pipit.ide-projects" | "com.pipit.system-tools"
+            );
+            assert_eq!(
+                plugin.bundled, expected_bundled,
+                "only byte-identical bundled packages are trusted: {}",
+                plugin.package.id
+            );
             let expected_enabled = plugin.package.id == "com.pipit.agent-sessions";
             assert_eq!(plugin.enabled, expected_enabled, "{}", plugin.package.id);
         }
@@ -1143,13 +1197,14 @@ mod tests {
             .map(|entry| entry.path())
             .collect();
         assert!(!worker_files.is_empty());
-        let trusted = trusted_bundled_ids_in(Some(&bundled));
+        let trusted_packages = trusted_bundled_packages_in(Some(&bundled));
+        let trusted_ids = trusted_bundled_ids_in(Some(&bundled));
         let error = super::uninstall_plugin_with_bundled_policy(
             id,
             &installed,
             &workers,
             Some(&data),
-            &trusted,
+            &trusted_packages,
         )
         .unwrap_err();
         assert!(error.contains("不能卸载"));
@@ -1169,7 +1224,7 @@ mod tests {
         let user_bytes = host_package_bytes(user_id, "1.0.0", 5);
         let user_path = root.path().join("user.pipitpkg");
         fs::write(&user_path, &user_bytes).unwrap();
-        super::install_package_with_bundled_policy(&user_path, &installed, &workers, &trusted)
+        super::install_package_with_bundled_policy(&user_path, &installed, &workers, &trusted_ids)
             .unwrap();
         let user_worker = plugin_packages::materialize_native_worker_in(
             &workers,
@@ -1185,7 +1240,7 @@ mod tests {
             &installed,
             &workers,
             Some(&data),
-            &trusted,
+            &trusted_packages,
         )
         .unwrap();
         assert!(!installed.join(format!("{user_id}.pipitpkg")).exists());
@@ -1448,7 +1503,7 @@ mod tests {
         write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
         sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
         write_plugin_artifacts(&data, OPTIONAL_ID);
-        let trusted = trusted_bundled_ids_in(Some(&bundled));
+        let trusted = trusted_bundled_packages_in(Some(&bundled));
         assert!(!worker_files_for(&workers, OPTIONAL_ID).is_empty());
 
         uninstall_plugin_with_bundled_policy(
@@ -1510,9 +1565,10 @@ mod tests {
         let workers = root.path().join("workers");
         write_package(&bundled, OPTIONAL_ID, "0.1.0", 1);
         let package_path = bundled.join(format!("{OPTIONAL_ID}.pipitpkg"));
-        let empty_trusted = HashSet::new();
+        let empty_ids = HashSet::new();
+        let empty_packages = std::collections::HashMap::new();
 
-        install_package_with_bundled_policy(&package_path, &installed, &workers, &empty_trusted)
+        install_package_with_bundled_policy(&package_path, &installed, &workers, &empty_ids)
             .unwrap();
         let loaded = load_installed_with_bundled_dir(None, &installed, &workers);
         assert_eq!(loaded.len(), 1);
@@ -1524,7 +1580,7 @@ mod tests {
             &installed,
             &workers,
             None,
-            &empty_trusted,
+            &empty_packages,
         )
         .unwrap();
         assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
@@ -1542,6 +1598,7 @@ mod tests {
         write_package(&bundled, OPTIONAL_ID, "0.2.0", 1);
         let bundled_path = bundled.join(format!("{OPTIONAL_ID}.pipitpkg"));
         let trusted = trusted_bundled_ids_in(Some(&bundled));
+        let trusted_packages = trusted_bundled_packages_in(Some(&bundled));
         sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
 
         uninstall_plugin_with_bundled_policy(
@@ -1549,7 +1606,7 @@ mod tests {
             &installed,
             &workers,
             Some(&data),
-            &trusted,
+            &trusted_packages,
         )
         .unwrap();
         install_package_with_bundled_policy(&bundled_path, &installed, &workers, &trusted).unwrap();
@@ -1571,12 +1628,13 @@ mod tests {
         );
 
         // Uninstalling while disabled writes only the tombstone; restoring re-enables.
+        install_package_with_bundled_policy(&bundled_path, &installed, &workers, &trusted).unwrap();
         uninstall_plugin_with_bundled_policy(
             OPTIONAL_ID,
             &installed,
             &workers,
             Some(&data),
-            &trusted,
+            &trusted_packages,
         )
         .unwrap();
         let state = super::plugin_packages::load_plugin_state_in(&installed);
@@ -1587,12 +1645,13 @@ mod tests {
         assert!(loaded[0].enabled);
 
         // Explicit restore entry point clears the tombstone and enables the plugin.
+        install_package_with_bundled_policy(&bundled_path, &installed, &workers, &trusted).unwrap();
         uninstall_plugin_with_bundled_policy(
             OPTIONAL_ID,
             &installed,
             &workers,
             Some(&data),
-            &trusted,
+            &trusted_packages,
         )
         .unwrap();
         restore_optional_plugin_in(OPTIONAL_ID, Some(&bundled), &installed, &workers).unwrap();
@@ -1692,5 +1751,85 @@ mod tests {
                 .iter()
                 .any(|package| package.id == OPTIONAL_ID)
         );
+    }
+
+    #[test]
+    fn legacy_builtin_opt_outs_migrate_once_into_bundled_plugin_state() {
+        let root = TempRoot::new("legacy-opt-out");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, "com.pipit.developer-tools", "0.1.0", 1);
+        write_package(&bundled, "com.pipit.system-tools", "0.1.0", 2);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+
+        let mut settings = crate::settings::AppSettings::default();
+        settings.plugins.calculator = false;
+        settings.plugins.units = false;
+        settings.plugins.transforms = false;
+        settings.plugins.system_settings = false;
+        let migrated = super::migrate_legacy_plugin_opt_outs_in(&installed, &settings).unwrap();
+        assert!(migrated.legacy_opt_outs_migrated);
+        assert!(migrated.disabled.contains("com.pipit.developer-tools"));
+        assert!(migrated.disabled.contains("com.pipit.system-tools"));
+        let state_text = fs::read_to_string(installed.join("state.conf")).unwrap();
+        assert!(state_text.contains("# legacy_opt_outs_migrated"));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().all(|plugin| !plugin.enabled));
+
+        // Re-enabling in the plugin center must survive later starts with the
+        // same legacy settings file (migration is one-time).
+        plugin_packages::set_plugin_enabled_in(&installed, "com.pipit.developer-tools", true)
+            .unwrap();
+        let again = super::migrate_legacy_plugin_opt_outs_in(&installed, &settings).unwrap();
+        assert!(!again.disabled.contains("com.pipit.developer-tools"));
+        assert!(again.disabled.contains("com.pipit.system-tools"));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        let developer = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+            .unwrap();
+        assert!(developer.enabled, "one-time migration must not re-disable");
+        let state = plugin_packages::load_plugin_state_in(&installed);
+        assert!(state.legacy_opt_outs_migrated);
+
+        // Only system_settings=false disables system-tools and leaves
+        // developer-tools enabled.
+        let root = TempRoot::new("legacy-opt-out-system");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, "com.pipit.developer-tools", "0.1.0", 1);
+        write_package(&bundled, "com.pipit.system-tools", "0.1.0", 2);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        let mut settings = crate::settings::AppSettings::default();
+        settings.plugins.system_settings = false;
+        let migrated = super::migrate_legacy_plugin_opt_outs_in(&installed, &settings).unwrap();
+        assert!(!migrated.disabled.contains("com.pipit.developer-tools"));
+        assert!(migrated.disabled.contains("com.pipit.system-tools"));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        let developer = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+            .unwrap();
+        let system = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == "com.pipit.system-tools")
+            .unwrap();
+        assert!(developer.enabled);
+        assert!(!system.enabled);
+
+        // Default (all-enabled) settings still record the one-time marker.
+        let root = TempRoot::new("legacy-opt-out-default");
+        let installed = root.path().join("installed");
+        let migrated = super::migrate_legacy_plugin_opt_outs_in(
+            &installed,
+            &crate::settings::AppSettings::default(),
+        )
+        .unwrap();
+        assert!(migrated.disabled.is_empty());
+        assert!(migrated.legacy_opt_outs_migrated);
+        assert!(plugin_packages::load_plugin_state_in(&installed).legacy_opt_outs_migrated);
     }
 }

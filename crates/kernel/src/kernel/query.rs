@@ -284,7 +284,7 @@ pub fn rows_for_results_with_home(
 
     // Group non-empty search results into Raycast-style categories with subtle section headers.
     let mut sections: Vec<(&'static str, Vec<LauncherItem>)> = vec![
-        ("插件", Vec::new()),
+        ("内联结果", Vec::new()),
         ("计算与转换", Vec::new()),
         ("开发工具", Vec::new()),
         ("应用", Vec::new()),
@@ -651,9 +651,11 @@ pub fn compute_scoped_view(
     } else {
         raw_query
     };
+    // A non-empty query with zero local hits is still a valid cached base;
+    // otherwise inline completions would re-run the catalog search each time.
     let can_reuse = reuse_cached_base
         && state.full_results_query == base_query
-        && !state.full_results.is_empty();
+        && (!base_query.is_empty() || !state.full_results.is_empty());
     let base_results = if can_reuse {
         state.full_results.clone()
     } else {
