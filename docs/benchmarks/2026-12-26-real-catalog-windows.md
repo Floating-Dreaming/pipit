@@ -191,3 +191,119 @@ cargo test --release -p pipit --locked real_catalog_search_cost_probe -- --ignor
 
 - 原始数据：[`2026-12-26-real-catalog-windows/raw-run1/`](2026-12-26-real-catalog-windows/raw-run1/) 与 [`raw-run2/`](2026-12-26-real-catalog-windows/raw-run2/)，各含 `run-info.txt`、`dataset.txt`、`query-schedule.csv`、`queries.csv`、`startup.csv`、`memory.csv`。
 - 本次工作树改动：`apps/launcher/src/benchmark.rs`（真实目录数据集构建、查询集、recorder 新增 `dataset.txt`/`query-schedule.csv` 与探针测试）、`apps/launcher/src/main.rs`（`--real-catalog-benchmark` 接线）、`crates/kernel/src/cli.rs`（新增开关与校验）。
+
+## 9. 后续优化：20k 搜索热路径（`perf/search-hot-path`）
+
+分支 `perf/search-hot-path`（基于 `main` 的 `b4962a6`）在**不改变匹配规则、分数和结果顺序**的前提下优化 `Catalog::search_with_settings` 及其依赖的 `SearchText`。本节记录同一台机器、同一 20k 数据集、同一协议下的前后对比。
+
+### 9.1 改了什么
+
+- `crates/catalog/src/search_text.rs`：把 `SearchText` 的音节和拉丁词从 `Vec<String>` 扁平化为单个 `String` + 结束偏移 `Vec<u32>`，减少约 2.5 万个字符串小分配；新增不分配的小写 term 辅助接口（`match_score_lower`、`matches_term_lower`、`matches_short_latin_word_fragment_lower`、`matches_short_latin_term_lower`、`short_latin_whole_word_matches_lower`）与按字节判断的 `is_short_latin_term`、`contains_latin_term`；全拼规则新增单次扫描的 `pinyin_match_detail`（与依次调用 `pinyin_full() == term` / `pinyin_starts_with` / `pinyin_contains` 语义一致）；`short_latin_match_score` 命中整词时提前返回。`SearchText` 既有公开接口行为保持不变。
+- `crates/catalog/src/frecency.rs`：新增 `Frecency::is_empty()`，空 frecency 时跳过每条的 `search_boost` 查询。
+- `crates/kernel/src/commands.rs`：
+  - 建表/加载时预计算每条 `Command` 的 `group_kind`、`title_length_score`、首页标记（`home_curated` / `low_value_home`），以及合并小写字段 `match_haystack`（前半段为高优先级规则字段，后半段为低优先级规则字段）；文件/进程覆盖 `title_search` 后同步刷新。
+  - 非空查询先按高/低优先级半段做 `contains` 预过滤（高优先级半段没有查询项时跳过 `Exact..WordInitials` 规则；只在需要时扫描低优先级半段），再按规则顺序评分；规则评分复用查询 term，不再逐条 `to_lowercase`。
+  - 用容量 `MAX_RESULTS = 200` 的有界最大堆保留第一段排序（分数降序、id 升序、原始顺序）的前 200 项；堆满后按规则层级上界计算 `prune_from`（每条规则分差 100,000 远大于 detail 振幅），跳过不可能进入 Top-K 的规则/条目；只对最终保留的 200 项克隆 `SearchResult`，不再克隆、排序全部命中项。
+  - `awaiting_fill_query` 从逐条 filter 中提出（原实现为 O(n²)）；空查询首页路径只收集 `(score, &Command)` 引用后排序再克隆；`browse_with_settings`、`window_process_prefix_search_with_settings`、`home_suggestions_with_settings` 同样只克隆保留项；`window_process_prefix_search_with_settings` 改用预计算小写字段；`direct_target_result` 的 URL 前缀判断改为不分配的 `eq_ignore_ascii_case`；`is_home_app`/`is_low_value_home_app` 增加 ASCII 快速路径。
+- 新增测试：`crates/kernel/src/commands.rs` 3 个（Top-K 截断/同分 id 顺序、混合规则层级剪枝、文件名与显示名不同时的短拉丁 stem 预过滤回归）、`crates/catalog/src/search_text.rs` 1 个（小写辅助接口与既有公开方法/`contains_latin_term`/短拉丁判定一致性）。既有测试未改动且全部通过。
+
+### 9.2 总体前后对比（`callback_to_model_commit_us`，360 样本/run，微秒）
+
+| 指标 | run | P50 | P95 | P99 | 最大 | 平均 |
+|---|---|---:|---:|---:|---:|---:|
+| 优化前 `raw-run1` | run1 | 13,370 | 42,032 | 47,985 | 52,298 | 18,758 |
+| 优化前 `raw-run2` | run2 | 14,884 | 47,884 | 55,916 | 72,209 | 21,118 |
+| 优化后 `after-run1` | run1 | **3,675** | **5,856** | **6,163** | 7,880 | 3,733 |
+| 优化后 `after-run2` | run2 | **3,691** | **5,732** | **6,472** | 7,060 | 3,731 |
+
+- 相对优化前：P50 降低约 72–75%，P95 降低约 86–88%，P99 降低约 87–88%；`after-run1` / `after-run2` 的 P95 相差约 2%，两次结论一致。
+- `injection_to_model_commit_us`（优化后）：run1 P50 3,678 / P95 5,865 / P99 6,168；run2 P50 3,696 / P95 5,739 / P99 6,484。`keystroke -> model commit` P95 约 5.7–5.9 ms，低于产品 `keystroke -> next frame` P95 ≤ 16 ms 目标（仍不含 OS 输入队列、软件渲染绘制和上屏，见第 7 节）。
+- 18 个查询的 `matched_rows` 与优化前完全一致（10, 10, 6, 6, 6, 8, 8, 12, 13, 7, 6, 6, 4, 6, 6, 8, 8, 2），没有出现结果集可见变化。
+
+### 9.3 按查询类型（`callback_to_model_commit_us`，每查询每 run 20 样本）
+
+| index | 查询 | 优化前 run1 P50 / P95 | 优化后 run1 P50 / P95 | 优化后 run2 P50 / P95 | `matched_rows` |
+|---:|---|---:|---:|---:|---:|
+| 0 | 空（首页） | 1,095 / 1,256 | 164 / 220 | 175 / 228 | 10 |
+| 1 | `s` | 41,458 / 45,186 | 5,544 / 6,016 | 5,372 / 6,532 | 10 |
+| 2 | `系统` | 12,718 / 14,072 | 3,090 / 3,673 | 3,135 / 3,764 | 6 |
+| 3 | `xitong` | 12,989 / 14,664 | 2,996 / 3,571 | 3,066 / 3,910 | 6 |
+| 4 | `xt` | 31,789 / 34,335 | 4,108 / 4,536 | 4,084 / 4,672 | 6 |
+| 5 | `wenjian` | 11,093 / 12,310 | 3,230 / 3,773 | 3,200 / 3,894 | 8 |
+| 6 | `wj` | 42,632 / 49,649 | 6,030 / 6,358 | 6,039 / 6,492 | 8 |
+| 7 | `xiangmu` | 12,090 / 15,140 | 3,915 / 4,614 | 3,838 / 4,417 | 12 |
+| 8 | `bg` | 30,926 / 34,608 | 5,012 / 5,792 | 5,280 / 5,533 | 13 |
+| 9 | `报告` | 13,428 / 16,207 | 4,288 / 4,590 | 4,039 / 4,850 | 7 |
+| 10 | `报告 docx` | 13,000 / 15,212 | 4,238 / 4,706 | 4,430 / 4,930 | 6 |
+| 11 | `code` | 14,771 / 17,783 | 3,309 / 3,828 | 3,518 / 3,970 | 6 |
+| 12 | `main` | 13,936 / 16,110 | 2,890 / 4,346 | 2,952 / 3,322 | 4 |
+| 13 | `vs` | 31,076 / 33,605 | 4,449 / 5,115 | 4,505 / 5,255 | 6 |
+| 14 | `terminal` | 11,291 / 12,136 | 3,298 / 3,806 | 3,054 / 3,649 | 6 |
+| 15 | `系统 设置` | 13,434 / 15,222 | 3,574 / 4,114 | 3,700 / 4,272 | 8 |
+| 16 | `xitong pro` | 12,411 / 13,184 | 3,028 / 4,099 | 2,848 / 3,510 | 8 |
+| 17 | `zzz-no-match` | 10,333 / 11,414 | 2,946 / 3,297 | 3,067 / 3,491 | 2 |
+
+优化前 `raw-run2` 的同查询明细保留在第 5.2 节；其余查询在 `after-run1` / `after-run2` 的 `queries.csv` 中均可在 2.3–6.5 ms 内完成。耗时不再与命中数量强相关：`wj`（200 条内部结果）从 42.6 ms 降到约 6.0 ms，`zzz-no-match`（2 条结果）从 10.3 ms 降到约 3.0 ms；剩余约 2–3 ms 为 `compute_scoped_view`、`RowStore`/Slint 模型提交和状态更新的固定 UI 路径成本。
+
+### 9.4 内核搜索入口探针（补充证据）
+
+同一 release 构建上重新运行 `real_catalog_search_cost_probe`（best of 5；运行时同机有其它 worktree 编译负载）：
+
+| 查询 | 优化前 (µs) | 优化后 (µs) | 结果数 |
+|---|---:|---:|---:|
+| （空） | 4,706 | 2,332 | 4,122 |
+| `s` | 37,645 | 2,677 | 200 |
+| `系统` | 12,405 | 1,038 | 200 |
+| `xitong` | 12,073 | 729 | 200 |
+| `xt` | 30,565 | 1,426 | 200 |
+| `wenjian` | 10,935 | 859 | 172 |
+| `wj` | 40,533 | 4,348 | 200 |
+| `xiangmu` | 10,662 | 868 | 200 |
+| `bg` | 29,878 | 1,479 | 200 |
+| `报告` | 12,250 | 1,930 | 200 |
+| `报告 docx` | 11,354 | 1,189 | 160 |
+| `code` | 12,763 | 659 | 200 |
+| `main` | 12,591 | 828 | 4 |
+| `vs` | 29,709 | 1,924 | 177 |
+| `terminal` | 10,415 | 994 | 166 |
+| `系统 设置` | 11,766 | 981 | 200 |
+| `xitong pro` | 11,045 | 861 | 44 |
+| `zzz-no-match` | 10,043 | 843 | 2 |
+
+- 各查询结果数与优化前完全一致。17/18 个查询的纯 `Catalog::search_with_settings` 耗时 ≤ 2.7 ms；最慢的 `wj` 约 4.3 ms（同一构建另一次运行在更高并发负载下为 4.0–4.5 ms，`s`/`bg`/`xt` 等在此前空载运行中为 1.4–3.4 ms）。
+- 因此，20,000 条热目录匹配 P95 ≤ 4 ms 的目标已大幅接近但尚未对所有查询严格达标：`wj` 仍略高于 4 ms（best of 5，单查询）；后续若要把 `wj` 稳定压到 4 ms 以下，需要为短拉丁查询项预建更紧凑的每命令匹配签名/倒排摘要，而不是继续优化通用规则循环。
+
+### 9.5 内存变化（`memory.csv`，私有工作集）
+
+| 阶段 | 优化前 raw-run1 / raw-run2 | 优化后 after-run1 / after-run2 |
+|---|---:|---:|
+| `after_model_loaded` | 94.86 / 94.76 MiB | 70.24 / 70.22 MiB |
+| `visible_warm` | 100.02 / 100.08 MiB | 75.68 / 75.60 MiB |
+| `after_query_sweep` | 105.78 / 105.62 MiB | 76.54 / 76.41 MiB |
+
+`SearchText` 扁平化使 20k 目录加载后的私有工作集减少约 24.5 MiB（约 26%）。但在 20k 全量压力场景下仍高于隐藏 ≤ 35 MB / 可见 ≤ 65 MB 内存门；产品默认文件索引上限为 6,000，本数据不能直接等同发布默认配置内存。
+
+### 9.6 复现与验证
+
+```powershell
+cargo fmt --all
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+cargo build --release -p pipit --locked
+target\release\pipit.exe --real-catalog-benchmark `
+  --benchmark-dir docs\benchmarks\2026-12-26-real-catalog-windows\after-run1 `
+  --samples 360 --idle-ms 1000
+target\release\pipit.exe --real-catalog-benchmark `
+  --benchmark-dir docs\benchmarks\2026-12-26-real-catalog-windows\after-run2 `
+  --samples 360 --idle-ms 1000
+
+cargo test --release -p pipit --locked real_catalog_search_cost_probe -- --ignored --nocapture
+```
+
+验证结果：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` 通过（21 个测试二进制 + 12 个 doc-test 目标，共 871 passed / 0 failed / 1 ignored；其中 `pipit` 16、`pipit-catalog` 18、`pipit-kernel` 311、其余 crate 526；ignored 为手动探针 `real_catalog_search_cost_probe`）；两次 `--real-catalog-benchmark` 运行退出码均为 0。
+
+### 9.7 产物
+
+- 优化后原始数据：[`2026-12-26-real-catalog-windows/after-run1/`](2026-12-26-real-catalog-windows/after-run1/) 与 [`after-run2/`](2026-12-26-real-catalog-windows/after-run2/)，各含 `run-info.txt`、`dataset.txt`、`query-schedule.csv`、`queries.csv`、`startup.csv`、`memory.csv`。
+- 本次工作树改动：`crates/catalog/src/search_text.rs`、`crates/catalog/src/frecency.rs`、`crates/kernel/src/commands.rs` 及上述新增测试；未改动 `apps/launcher` 或 UI 代码。

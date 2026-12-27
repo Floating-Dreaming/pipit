@@ -93,6 +93,10 @@ impl Frecency {
         self.entries.contains_key(&id)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.dirty = true;
