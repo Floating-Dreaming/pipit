@@ -158,6 +158,29 @@ jobs:
           )
           Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Value $sums -Encoding ascii
 
+          $exeSize = (Get-Item -LiteralPath (Join-Path $dist "pipit.exe")).Length
+          $hostSize = (Get-Item -LiteralPath (Join-Path $dist "pipit-plugin-host.exe")).Length
+          $agentSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.agent-sessions.pipitpkg")).Length
+          $devtoolsSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg")).Length
+          $ideProjectsSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg")).Length
+          $systemSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg")).Length
+          $translateSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.translate.pipitpkg")).Length
+          $manifestVersion = $tag -replace '^v', ''
+          $manifestLines = @(
+            "pipit-update-manifest v1",
+            "version=$manifestVersion",
+            "tag=$tag",
+            "file=pipit.exe sha256=$exeHash size=$exeSize asset=pipit.exe",
+            "file=pipit-plugin-host.exe sha256=$hostHash size=$hostSize asset=pipit-plugin-host.exe",
+            "file=plugin-packages/com.pipit.agent-sessions.pipitpkg sha256=$agentHash size=$agentSize asset=com.pipit.agent-sessions.pipitpkg",
+            "file=plugin-packages/com.pipit.developer-tools.pipitpkg sha256=$devtoolsHash size=$devtoolsSize asset=com.pipit.developer-tools.pipitpkg",
+            "file=plugin-packages/com.pipit.ide-projects.pipitpkg sha256=$ideProjectsHash size=$ideProjectsSize asset=com.pipit.ide-projects.pipitpkg",
+            "file=plugin-packages/com.pipit.system-tools.pipitpkg sha256=$systemHash size=$systemSize asset=com.pipit.system-tools.pipitpkg",
+            "file=plugin-packages/com.pipit.translate.pipitpkg sha256=$translateHash size=$translateSize asset=com.pipit.translate.pipitpkg"
+          )
+          $manifestPath = Join-Path $dist "update-manifest.txt"
+          [System.IO.File]::WriteAllText($manifestPath, ($manifestLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
           "EXE_SHA256=$exeHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PLUGIN_HOST_SHA256=$hostHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -317,6 +340,7 @@ jobs:
             dist/pipit-plugin-host.exe
             dist/plugin-packages/*.pipitpkg
             dist/SHA256SUMS.txt
+            dist/update-manifest.txt
           if-no-files-found: error
 
   macos-arm64:
@@ -379,6 +403,7 @@ jobs:
             "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
             "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
             "release-windows/SHA256SUMS.txt" \
+            "release-windows/update-manifest.txt" \
             "$macos_zip" \
             "release-macos/SHA256SUMS-macOS-arm64.txt"; do
             if [[ ! -f "$required" ]]; then
@@ -437,6 +462,7 @@ jobs:
             "com.pipit.system-tools.pipitpkg"
             "com.pipit.translate.pipitpkg"
             "SHA256SUMS.txt"
+            "update-manifest.txt"
             "Pipit-${tag}-macOS-arm64.zip"
             "SHA256SUMS-macOS-arm64.txt"
           )
@@ -452,6 +478,7 @@ jobs:
               "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
               "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
               "release-windows/SHA256SUMS.txt" \
+              "release-windows/update-manifest.txt" \
               "$macos_zip" \
               "release-macos/SHA256SUMS-macOS-arm64.txt"
           }

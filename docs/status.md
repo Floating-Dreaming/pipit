@@ -1,5 +1,12 @@
 # 项目状态
 
+## 自动更新发布流水线：`update-manifest.txt` 与 ADR-0056（2026-12-27，分支 `ci/update-manifest`）
+
+- 范围：仅发布流水线与文档，不改 Rust 代码、不改版本号、不 push；更新器核心在并行分支 `feat/auto-update`（另由他人实现，本文档不记录其实现状态）。
+- `.github/workflows/release.yml`（`windows-x64` 作业 `Package release assets` 步骤）：在写入 `SHA256SUMS.txt` 之后，用已计算的 SHA-256 与 `dist/` 中实际上传文件的字节数生成 `dist/update-manifest.txt`（首行 `pipit-update-manifest v1`、`version=<tag 去掉前导 v>`、`tag=<tag>`、7 行 `file=... sha256=... size=... asset=...`，UTF-8 无 BOM、LF 换行，经 `[System.IO.File]::WriteAllText` + `UTF8Encoding($false)` 写出）。插件包 `file=` 为 `plugin-packages/com.pipit.*.pipitpkg`，`asset=` 为扁平发布资产名。上传 artifact 路径加入 `dist/update-manifest.txt`；`publish-release` 作业的必需资产循环、`expected_asset_names` 与 `upload_assets` 均加入 `update-manifest.txt` / `release-windows/update-manifest.txt`。`macos-package.yml` 未改动。
+- 文档：`docs/decisions.md` 顶部新增 ADR-0056（GitHub Releases 作为唯一更新来源、清单格式与地址、重定向仅 https + `github.com`/`*.githubusercontent.com` 最多 5 次、SHA-256 + size 校验、文件级增量而非二进制 delta/bsdiff、应用数据目录暂存后重启应用并在失败时回滚 `.old`、信任边界仅 GitHub + HTTPS 且暂无代码签名、启动自动检查为用户设置且离线可用、macOS 在原生 HTTP 实现前不支持、v0.11.0 为首个带更新器的版本且无法从 v0.10.0 自动更新）。
+- 验证边界：工作流未在本地执行（GitHub Actions 需 tag 推送触发，按范围不 push）；用 PowerShell 7.7.1 解析器对 `Package release assets` 步骤整段做语法解析 0 错误；将该步骤新增的清单生成片段在临时目录以 7 个占位文件（2000/500/3000/400/2500/600/700 字节）实际执行，输出为无 BOM UTF-8、无 `\r`、以 `\n` 结尾，10 行内容与规定格式逐行一致（`version=0.12.3`、`tag=v0.12.3`，哈希为占位文件真实 SHA-256）；`publish-release` 的 bash 步骤用 `bash -n` 语法检查通过；本机无 YAML 解析器（Python 无 PyYAML、Node 无 `yaml` 模块），未做独立 YAML 解析校验。`cargo fmt --all -- --check`（无 Rust 改动，确认干净）与 `git diff --check` 通过。
+
 ## v0.10.0 发布准备（2026-12-27，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.9.0 → 0.10.0`；`Cargo.lock` 同步 14 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-kernel`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-ui`）的版本行 `0.9.0 → 0.10.0`，无第三方依赖版本或校验和变化；五个首方插件版本为 `com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0（第二批评审修复把 `developer-tools`/`system-tools` 升至 0.2.0，`Cargo.lock` 对应两行同步为 0.2.0），其中 `developer-tools` 与 `system-tools` 清单为 `PIPIT-PLUGIN-V5` 并声明 `inline = true`；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.9.0 → Pipit v0.10.0`。
