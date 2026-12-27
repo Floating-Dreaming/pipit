@@ -240,8 +240,7 @@ pub(crate) fn on_settings_restart_to_update(
     let exe = std::env::current_exe();
     // Release the single-instance mutex before launching the replacement so
     // the new process becomes the primary instance instead of waking this one.
-    let guard = state.borrow_mut().instance_guard.take();
-    drop(guard);
+    state.borrow_mut().instance_guard = None;
     let launch_error = match exe {
         Ok(exe) => std::process::Command::new(&exe)
             .spawn()

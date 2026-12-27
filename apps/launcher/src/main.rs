@@ -218,7 +218,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 // The staged files are installed. Relaunch the replaced
                 // executable after releasing the guard so the new version
                 // becomes the primary instance.
-                drop(instance_guard.take());
+                instance_guard = None;
                 match shell::events::update::relaunch_current_exe() {
                     Ok(()) => return Ok(()),
                     Err(error) => {
