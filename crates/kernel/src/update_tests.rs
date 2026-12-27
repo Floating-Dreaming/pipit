@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pipit_protocol::archive::create_stored_zip;
+use pipit_protocol::archive::{create_deflated_zip, create_stored_zip};
 use pipit_protocol::rpc::WindowControlAction;
 
 use super::*;
@@ -1098,6 +1098,18 @@ fn download_and_stage_rejects_missing_mismatched_and_unsafe_zip_entries() {
         "{error}"
     );
 
+    // A case-variant entry name is not the manifest-listed path: it is
+    // ignored and the planned file is reported missing.
+    let upper_exe_entry = format!("{prefix}PIPIT.EXE");
+    let upper_case_zip = create_stored_zip(&[(upper_exe_entry.as_str(), new_exe.as_slice())]);
+    let error = run(
+        "zip-case",
+        upper_case_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("安装包缺少更新文件：pipit.exe"), "{error}");
+
     // A bundle entry whose SHA-256 disagrees with the manifest is rejected.
     let wrong_hash_zip = create_stored_zip(&[(exe_entry.as_str(), b"new-EXE".as_slice())]);
     let error = run(
@@ -1160,6 +1172,124 @@ fn download_and_stage_rejects_missing_mismatched_and_unsafe_zip_entries() {
         &[("pipit.exe", b"old-exe")],
     );
     assert!(error.contains("顶层目录不一致"), "{error}");
+}
+
+#[test]
+fn download_and_stage_accepts_a_deflated_bundle_and_applies_it() {
+    let new_exe = b"new-exe-deflated-payload";
+    let new_plugin = b"new-plugin-deflated-payload";
+    let prefix = bundle_prefix("0.11.0");
+    let exe_entry = format!("{prefix}pipit.exe");
+    let plugin_entry = format!("{prefix}plugin-packages/com.pipit.agent-sessions.pipitpkg");
+    let readme_entry = format!("{prefix}README.md");
+    let zip = create_deflated_zip(&[
+        (exe_entry.as_str(), new_exe.as_slice()),
+        (plugin_entry.as_str(), new_plugin.as_slice()),
+        (readme_entry.as_str(), b"readme-deflated".as_slice()),
+    ]);
+    let manifest = manifest_for_zip(
+        "0.11.0",
+        &zip,
+        &[
+            ("pipit.exe", new_exe.as_slice()),
+            (
+                "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+                new_plugin.as_slice(),
+            ),
+        ],
+    );
+    let host = FakeHost::new()
+        .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+        .respond(&manifest.bundle_url().unwrap(), 200, zip);
+    let root = temp_root("download-deflate");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    write_file(
+        &install_dir,
+        "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+        b"old-plugin",
+    );
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    assert_eq!(check.files.len(), 2);
+    let update_root = root.join("data").join("update");
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    assert_eq!(
+        std::fs::read(staging.join("pipit.exe")).unwrap(),
+        new_exe.as_slice()
+    );
+    assert_eq!(
+        std::fs::read(staging.join("plugin-packages/com.pipit.agent-sessions.pipitpkg")).unwrap(),
+        new_plugin.as_slice()
+    );
+    assert!(!staging.join("README.md").exists());
+    let report = apply_staged(&staging, &install_dir).unwrap();
+    assert_eq!(report.files.len(), 2);
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        new_exe.as_slice()
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("plugin-packages/com.pipit.agent-sessions.pipitpkg"))
+            .unwrap(),
+        new_plugin.as_slice()
+    );
+    assert!(!staging.exists());
+}
+
+#[test]
+fn download_and_stage_enforces_bundle_entry_limit() {
+    let version = "0.11.0";
+    let prefix = bundle_prefix(version);
+    let new_exe = b"new-exe";
+    let run = |label: &str, extra_entries: usize| -> (PathBuf, Result<PathBuf, String>) {
+        let exe_entry = format!("{prefix}pipit.exe");
+        let extra_names: Vec<String> = (0..extra_entries)
+            .map(|index| format!("{prefix}extra{index}.txt"))
+            .collect();
+        let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(extra_entries + 1);
+        entries.push((exe_entry.as_str(), new_exe.as_slice()));
+        for name in &extra_names {
+            entries.push((name.as_str(), b"x".as_slice()));
+        }
+        let zip = create_stored_zip(&entries);
+        let manifest = manifest_for_zip(version, &zip, &[("pipit.exe", new_exe)]);
+        let host = FakeHost::new()
+            .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+            .respond(&manifest.bundle_url().unwrap(), 200, zip);
+        let root = temp_root(label);
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        write_file(&install_dir, "pipit.exe", b"old-exe");
+        let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+        let update_root = root.join("data").join("update");
+        let staging_path = update_root.join(version);
+        let result = download_and_stage_with_host(&host, &check, &update_root);
+        (staging_path, result)
+    };
+
+    // 128 entries total (1 listed + 127 unlisted) is accepted.
+    let (staging_path, result) = run("zip-entries-128", MAX_BUNDLE_ENTRIES - 1);
+    assert_eq!(
+        result.expect("128 entries accepted"),
+        staging_path,
+        "staging directory returned"
+    );
+    assert!(staging_path.join(STAGING_MANIFEST_FILE).is_file());
+    assert_eq!(
+        std::fs::read(staging_path.join("pipit.exe")).unwrap(),
+        new_exe.as_slice()
+    );
+    assert!(!staging_path.join("extra0.txt").exists());
+
+    // One more entry crosses MAX_BUNDLE_ENTRIES and is rejected.
+    let (staging_path, result) = run("zip-entries-129", MAX_BUNDLE_ENTRIES);
+    let error = result.expect_err("129 entries rejected");
+    assert!(error.contains("条目过多"), "{error}");
+    assert!(
+        !staging_path.exists(),
+        "failed staging directory is removed"
+    );
 }
 
 #[test]
@@ -1489,7 +1619,7 @@ fn startup_applies_verified_newer_staged_update() {
 }
 
 #[test]
-fn startup_ignores_missing_same_or_older_staged_updates() {
+fn startup_ignores_and_removes_missing_same_or_older_staged_updates() {
     let root = temp_root("startup-ignore");
     let install_dir = root.join("install");
     std::fs::create_dir_all(&install_dir).unwrap();
@@ -1511,20 +1641,38 @@ fn startup_ignores_missing_same_or_older_staged_updates() {
     write_file(&staged_root, "notes.txt", b"ignore-file");
     write_file(&staged_root, "not-a-version/keep.txt", b"keep");
 
-    // Same or older running version does not consume the staging directory.
+    // Same running version: not applied, and the stale version directory is
+    // removed without touching unrelated entries or the installation.
     assert_eq!(
         apply_pending_staged_update("0.11.0", &staged_root, &fixture_install).unwrap(),
         None
     );
-    assert_eq!(
-        apply_pending_staged_update("0.12.0", &staged_root, &fixture_install).unwrap(),
-        None
+    assert!(
+        !staging.exists(),
+        "same-version staging directory is removed"
     );
-    assert!(staging.exists());
     assert_eq!(
         std::fs::read(fixture_install.join("pipit.exe")).unwrap(),
         b"old-exe"
     );
+    assert!(staged_root.join("notes.txt").is_file());
+    assert!(staged_root.join("not-a-version/keep.txt").is_file());
+
+    // Older running version: the staging directory is stale and removed too.
+    let staging = download_and_stage_with_host(&host, &check, &staged_root).unwrap();
+    assert_eq!(
+        apply_pending_staged_update("0.12.0", &staged_root, &fixture_install).unwrap(),
+        None
+    );
+    assert!(
+        !staging.exists(),
+        "older-version staging directory is removed"
+    );
+    assert_eq!(
+        std::fs::read(fixture_install.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert!(staged_root.join("notes.txt").is_file());
     assert!(staged_root.join("not-a-version/keep.txt").is_file());
 }
 

@@ -416,7 +416,7 @@ fn normalize_zip_entry_name(raw: &str, max_bytes: usize) -> Result<String, Strin
         return Err(format!("ZIP 条目路径非法: `{raw}`"));
     }
     let normalized = raw.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.as_bytes().get(1) == Some(&b':') {
+    if normalized.starts_with('/') || normalized.contains(':') {
         return Err(format!("ZIP 条目路径非法: `{raw}`"));
     }
     Ok(normalized)
@@ -434,40 +434,55 @@ fn validate_normalized_components(normalized: &str, raw: &str) -> Result<(), Str
 
 /// Builds a minimal Stored (Method 0) ZIP archive for tests and packaging.
 pub fn create_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    create_zip_entries(entries, METHOD_STORED)
+}
+
+/// Builds a minimal Deflate (Method 8) ZIP archive for tests.
+pub fn create_deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    create_zip_entries(entries, METHOD_DEFLATE)
+}
+
+fn create_zip_entries(entries: &[(&str, &[u8])], method: u16) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
 
     for &(name, data) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32_ieee(data);
+        let payload = if method == METHOD_DEFLATE {
+            miniz_oxide::deflate::compress_to_vec(data, 6)
+        } else {
+            data.to_vec()
+        };
         let size = data.len() as u32;
+        let compressed_size = payload.len() as u32;
         let local_offset = out.len() as u32;
 
         // Local file header (30 bytes)
         out.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&METHOD_STORED.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&compressed_size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        out.extend_from_slice(&payload);
 
         // Central directory header (46 bytes)
         central.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&METHOD_STORED.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&compressed_size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
@@ -878,6 +893,14 @@ mod tests {
     }
 
     #[test]
+    fn deflated_zip_helper_round_trips_through_generic_reader() {
+        let payload = b"deflated bundle payload repeated repeated repeated";
+        let zip = create_deflated_zip(&[("Top/pipit.exe", payload)]);
+        let entries = collect_zip(&zip, bundle_limits()).expect("deflated zip accepted");
+        assert_eq!(entries, vec![("pipit.exe".to_owned(), payload.to_vec())]);
+    }
+
+    #[test]
     fn generic_reader_rejects_unsafe_and_inconsistent_entry_names() {
         let prefix = "Pipit-v0.12.0-windows-x64";
         let cases = vec![
@@ -886,6 +909,8 @@ mod tests {
             ("/absolute/file".to_owned(), "路径非法"),
             ("C:/drive/file".to_owned(), "路径非法"),
             ("C:\\drive\\file".to_owned(), "路径非法"),
+            (format!("{prefix}/C:/evil"), "路径非法"),
+            (format!("{prefix}/a/b:c"), "路径非法"),
             (format!("{prefix}/a//b"), "路径非法"),
             (format!("{prefix}/./a"), "路径非法"),
             ("README.md".to_owned(), "缺少顶层目录"),

@@ -49,8 +49,9 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound for the total uncompressed size of the bundle archive.
 pub const MAX_BUNDLE_UNCOMPRESSED: usize = 128 * 1024 * 1024;
-/// Upper bound for the number of entries in the bundle archive.
-pub const MAX_BUNDLE_ENTRIES: usize = 64;
+/// Upper bound for the number of entries in the bundle archive (directory
+/// placeholders count too).
+pub const MAX_BUNDLE_ENTRIES: usize = 128;
 /// Extra bytes allowed beyond the declared bundle size so a truncated or
 /// oversized response is detected by the size check instead of being cut off.
 pub const DOWNLOAD_SLACK_BYTES: u64 = 1024;
@@ -865,6 +866,7 @@ pub fn download_and_stage_with_host(
 
     let download_result = (|| -> Result<(), String> {
         let mut planned: HashMap<String, &PlannedFile> = HashMap::with_capacity(check.files.len());
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(check.files.len());
         for file in &check.files {
             validate_relative_path(&file.path)?;
             if file.path.eq_ignore_ascii_case(STAGING_MANIFEST_FILE) {
@@ -874,12 +876,10 @@ pub fn download_and_stage_with_host(
             if file.size == 0 || file.size > MAX_FILE_BYTES {
                 return Err(format!("文件 {} 大小超出允许范围", file.path));
             }
-            if planned
-                .insert(file.path.to_ascii_lowercase(), file)
-                .is_some()
-            {
+            if !seen_paths.insert(file.path.to_ascii_lowercase()) {
                 return Err(format!("更新文件路径重复：{}", file.path));
             }
+            planned.insert(file.path.clone(), file);
         }
 
         let url = asset_download_url(&check.tag, &check.bundle.asset)?;
@@ -921,8 +921,9 @@ pub fn download_and_stage_with_host(
         };
         let mut extracted: HashSet<String> = HashSet::with_capacity(check.files.len());
         read_zip_entries(&body, limits, |name, data| {
-            let key = name.to_ascii_lowercase();
-            let Some(file) = planned.get(key.as_str()) else {
+            // Exact case-sensitive match: only the manifest-listed path is
+            // accepted; differently-cased entries are non-listed and ignored.
+            let Some(file) = planned.get(name) else {
                 return Ok(());
             };
             if data.len() as u64 != file.size {
@@ -943,13 +944,13 @@ pub fn download_and_stage_with_host(
             }
             std::fs::write(&destination, data)
                 .map_err(|error| format!("无法写入暂存文件 {}：{error}", file.path))?;
-            extracted.insert(key);
+            extracted.insert(file.path.clone());
             Ok(())
         })?;
         if let Some(missing) = check
             .files
             .iter()
-            .find(|file| !extracted.contains(&file.path.to_ascii_lowercase()))
+            .find(|file| !extracted.contains(&file.path))
         {
             return Err(format!("安装包缺少更新文件：{}", missing.path));
         }
@@ -1369,9 +1370,10 @@ pub struct StartupApply {
 /// name, and re-verifies every staged file's size and SHA-256 before changing
 /// the installation. A staging directory that fails verification is removed
 /// on a best-effort basis and the next lower candidate is tried, so a corrupt
-/// leftover can never make every startup fail. Metadata-only leftovers are
-/// removed and skipped. Returns `Ok(None)` when nothing newer is staged or the
-/// update root does not exist.
+/// leftover can never make every startup fail. Stale staging directories whose
+/// version is not newer than `current_version` are removed best-effort.
+/// Metadata-only leftovers are removed and skipped. Returns `Ok(None)` when
+/// nothing newer is staged or the update root does not exist.
 pub fn apply_pending_staged_update(
     current_version: &str,
     update_root: &Path,
@@ -1413,6 +1415,10 @@ pub fn apply_pending_staged_update(
         };
         if ordering == Ordering::Greater {
             candidates.push((version, entry.path()));
+        } else {
+            // Stale staging directory for the already-installed (or an older)
+            // version: remove it best-effort so leftovers do not accumulate.
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     candidates
