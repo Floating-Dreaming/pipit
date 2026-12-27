@@ -2732,13 +2732,9 @@ export component PipitSettings inherits Rectangle {
                             tag-label: "内置";
                             icon-kind: "convert"; icon-accent: 5;
                             configurable: true;
-                            checked: root.transforms-enabled || root.calculator-enabled || root.units-enabled;
+                            checked: root.transforms-enabled;
                             configure => { root.open-extension("devtools"); }
-                            toggled(v) => {
-                                root.toggle-plugin("builtin.transforms", v);
-                                root.toggle-plugin("builtin.calculator", v);
-                                root.toggle-plugin("builtin.units", v);
-                            }
+                            toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); }
                         }
                         if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-clipboard : PluginCard {
                             title: "剪贴板历史";
@@ -2761,8 +2757,8 @@ export component PipitSettings inherits Rectangle {
                             toggled(v) => {
                                 root.toggle-plugin("builtin.windows", v);
                                 root.toggle-plugin("builtin.processes", v);
-                                root.toggle-plugin(root.system-settings-plugin-id, v);
                                 root.toggle-plugin("builtin.system", v);
+                                root.toggle-third-party-plugin("com.pipit.system-tools", v);
                             }
                         }
 
@@ -2890,9 +2886,7 @@ export component PipitSettings inherits Rectangle {
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 8px; alignment: start;
                         HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "开发者工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
-                        SettingToggleRow { title: "启用即时计算器"; subtitle: "本地安全求值，按回车直接复制结果"; icon-kind: "calc"; icon-accent: 0; checked: root.calculator-enabled; toggled(v) => { root.toggle-plugin("builtin.calculator", v); } }
-                        SettingToggleRow { title: "启用单位与汇率换算"; subtitle: "支持长度、质量、温度、数据、速度、时间、体积，以及离线 ECB 参考汇率"; icon-kind: "unit"; icon-accent: 2; checked: root.units-enabled; toggled(v) => { root.toggle-plugin("builtin.units", v); } }
-                        SettingToggleRow { title: "启用开发转换与页面工具"; subtitle: "全部在本地完成，不发送网络请求；可直接搜索 kfgj 或工具名唤起"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-plugin("builtin.transforms", v); } }
+                        SettingToggleRow { title: "启用开发者工具插件"; subtitle: "由随附 com.pipit.developer-tools 插件提供计算、换算、编解码、生成与 JSON/Diff 的全局内联搜索与页面工具"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); } }
                         Rectangle { height: 2px; background: transparent; }
                         ToolDocCard { title: "四则与括号运算"; trigger: "(12+8)*3"; desc: "支持 + - * / ^ %、sqrt()、abs()、round()"; }
                         ToolDocCard { title: "单位换算示例"; trigger: "10 km to mi"; desc: "也支持中文：20C 转 华氏、1024 MB to GB"; }
@@ -2918,7 +2912,7 @@ export component PipitSettings inherits Rectangle {
                         HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "系统工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
                         SettingToggleRow { title: "启用窗口管理"; subtitle: "切换已打开窗口，并通过操作面板或窗口页面进行分屏布局（builtin.windows）"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
                         SettingToggleRow { title: "启用进程管理"; subtitle: "结束进程前强制弹出原生确认框，拒绝结束系统关键进程（builtin.processes）"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
-                        SettingToggleRow { title: "启用系统设置搜索"; subtitle: "按当前操作系统注入对应设置目录，不加载其它平台条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-plugin(root.system-settings-plugin-id, v); } }
+                        SettingToggleRow { title: "启用系统设置搜索"; subtitle: "由随附 com.pipit.system-tools 插件提供当前平台的系统设置页搜索，不加载其它平台条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.system-tools", v); } }
                         SettingToggleRow { title: "启用系统与电源动作"; subtitle: "包含锁屏、回收站、睡眠、重启、关机与注销（builtin.system）"; icon-kind: "system"; icon-accent: 1; checked: root.system-enabled; toggled(v) => { root.toggle-plugin("builtin.system", v); } }
                         Rectangle { height: 2px; background: transparent; }
                         ToolDocCard { title: "窗口管理与分屏"; trigger: "窗口管理 / win"; desc: "进入下方窗口页面选择窗口；也可在操作面板（Ctrl+K）使用最大化、左右半屏、四分屏与居中。"; }

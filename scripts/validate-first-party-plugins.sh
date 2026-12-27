@@ -115,7 +115,7 @@ assert_contains "$agent_sessions" "Refactor scope registry"
 assert_contains "$agent_sessions" "Inspect native workers"
 assert_contains "$agent_sessions" "Large session remains searchable"
 
-developer_tools=$(smoke com.pipit.developer-tools encode "hello")
+developer_tools=$(smoke com.pipit.developer-tools encode "base64 hello")
 assert_contains "$developer_tools" "GVsbG8="
 layout_tools=$(smoke com.pipit.system-tools layouts "left")
 assert_contains "$layout_tools" "layout:left"

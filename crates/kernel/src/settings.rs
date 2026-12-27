@@ -298,6 +298,21 @@ impl Default for WebSearchSettings {
     }
 }
 
+fn legacy_system_settings_plugin_id() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        Some("builtin.system_settings.windows")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("builtin.system_settings.macos")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     schema_version: u32,
@@ -985,11 +1000,8 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
             settings.plugins.is_enabled(BuiltinPluginId::System)
         ),
     ]);
-    if let Some(spec) = crate::system_settings::active() {
-        lines.push(format!(
-            "plugin.{}={}",
-            spec.id, settings.plugins.system_settings
-        ));
+    if let Some(id) = legacy_system_settings_plugin_id() {
+        lines.push(format!("plugin.{id}={}", settings.plugins.system_settings));
     }
     let mut pinned_keys: Vec<&String> = settings.pinned_scopes.keys().collect();
     pinned_keys.sort();
@@ -1259,8 +1271,8 @@ mod tests {
     }
 
     #[test]
-    fn persists_the_injected_system_settings_plugin_switch() {
-        let Some(spec) = crate::system_settings::active() else {
+    fn persists_legacy_system_settings_plugin_switch() {
+        let Some(id) = legacy_system_settings_plugin_id() else {
             return;
         };
         let mut settings = AppSettings::default();
@@ -1269,8 +1281,8 @@ mod tests {
         assert!(
             encoded
                 .lines()
-                .any(|line| line == format!("plugin.{}=false", spec.id)),
-            "serialized settings must contain the injected plugin key: {encoded}"
+                .any(|line| line == format!("plugin.{id}=false")),
+            "serialized settings must keep the legacy plugin key: {encoded}"
         );
         let decoded = parse(&encoded);
         assert!(!decoded.plugins.system_settings);

@@ -73,6 +73,9 @@ fn evaluate(scope_id: &str, query: &str) -> Option<ToolResult> {
 }
 
 fn evaluate_encode(query: &str) -> Option<ToolResult> {
+    // The `encode` scope also runs as a global inline provider, so it must
+    // only answer explicit encode/decode prefixes instead of base64-encoding
+    // every unrelated global query.
     let lower = query.to_ascii_lowercase();
     if lower.starts_with("base64")
         || lower.starts_with("b64")
@@ -89,12 +92,7 @@ fn evaluate_encode(query: &str) -> Option<ToolResult> {
             detail,
         });
     }
-    let encoded = transform_tools::evaluate(&format!("base64 {query}"))?;
-    Some(ToolResult {
-        id: "encoded",
-        output: encoded.0,
-        detail: encoded.1,
-    })
+    None
 }
 
 fn evaluate_json(query: &str) -> Option<ToolResult> {
@@ -185,7 +183,10 @@ mod tests {
 
     #[test]
     fn scopes_evaluate_without_host_capabilities() {
-        assert_eq!(evaluate("encode", "hello").unwrap().output, "aGVsbG8=");
+        assert_eq!(
+            evaluate("encode", "base64 hello").unwrap().output,
+            "aGVsbG8="
+        );
         assert_eq!(evaluate("calculate", "1+2*3").unwrap().output, "7");
         assert!(
             evaluate("convert", "10 km to mi")
@@ -223,7 +224,6 @@ mod tests {
         let manifest = include_str!("../manifest.pipit");
         let mut plugin = DeveloperToolsPlugin;
         let cases: &[(&str, &str, &str)] = &[
-            ("encode", "hello", "aGVsbG8="),
             ("encode", "base64 hello", "aGVsbG8="),
             ("encode", "b64d aGVsbG8=", "hello"),
             ("encode", "urlencode a b", "a%20b"),

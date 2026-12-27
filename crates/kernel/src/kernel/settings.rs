@@ -21,7 +21,6 @@ use crate::file_index;
 use crate::plugin_packages;
 use crate::plugins::builtin_plugins;
 use crate::settings::{DisplayMode, LaunchBehavior};
-use crate::system_settings;
 use crate::theme;
 use crate::tray_menu;
 
@@ -99,6 +98,27 @@ pub fn build_settings_snapshot_for(
         })
         .collect();
     let raw_installed = state.installed_plugins.clone();
+    let developer_tools_enabled = state
+        .installed_plugins
+        .iter()
+        .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+        .map_or(state.settings.plugins.transforms, |plugin| plugin.enabled);
+    let system_tools_installed = state
+        .installed_plugins
+        .iter()
+        .any(|plugin| plugin.package.id == "com.pipit.system-tools");
+    let system_tools_enabled = state
+        .installed_plugins
+        .iter()
+        .find(|plugin| plugin.package.id == "com.pipit.system-tools")
+        .map_or(state.settings.plugins.system_settings, |plugin| {
+            plugin.enabled
+        });
+    let system_tools_plugin_id = if system_tools_installed {
+        "com.pipit.system-tools".to_owned()
+    } else {
+        String::new()
+    };
     let mut themes: Vec<SettingsThemeItem> = theme::builtin_themes()
         .iter()
         .map(|t| SettingsThemeItem {
@@ -325,15 +345,14 @@ pub fn build_settings_snapshot_for(
             clipboard_enabled: host.clipboard_enabled,
             clipboard_persist: state.clipboard_persist,
             clipboard_page: state.settings.plugins.clipboard_page,
-            transforms_enabled: state.settings.plugins.transforms,
-            calculator_enabled: state.settings.plugins.calculator,
-            units_enabled: state.settings.plugins.units,
+            transforms_enabled: developer_tools_enabled,
+            calculator_enabled: developer_tools_enabled,
+            units_enabled: developer_tools_enabled,
             windows_enabled: state.settings.plugins.windows,
             processes_enabled: state.settings.plugins.processes,
             system_enabled: state.settings.plugins.system,
-            system_settings_enabled: state.settings.plugins.system_settings,
-            system_settings_plugin_id: system_settings::active()
-                .map_or_else(String::new, |spec| spec.id.to_owned()),
+            system_settings_enabled: system_tools_enabled,
+            system_settings_plugin_id: system_tools_plugin_id,
             folders: file_index::list_custom_folders(),
             hide_empty_tabs: state.settings.hide_empty_tabs,
             source_hints: state.settings.source_hints,

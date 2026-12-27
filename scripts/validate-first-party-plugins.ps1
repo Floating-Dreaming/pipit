@@ -275,7 +275,7 @@ try {
         }
         Invoke-Smoke $pipit "com.pipit.agent-sessions" "codex" "修复插件" 5 "修复插件" | Out-Null
 
-        Invoke-Smoke $pipit "com.pipit.developer-tools" "encode" "hello" 5 "GVsbG8=" | Out-Null
+        Invoke-Smoke $pipit "com.pipit.developer-tools" "encode" "base64 hello" 5 "GVsbG8=" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "calculate" "1+2*3" 5 "7" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "json" 'compact { "a": 1 }' 5 "a" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "diff" "old || new" 5 "Diff" | Out-Null

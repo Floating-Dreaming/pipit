@@ -139,6 +139,7 @@ struct RawScope {
     surfaces: Vec<PluginSurface>,
     suggest_label: Option<String>,
     suggest_priority: Option<u8>,
+    inline: bool,
 }
 
 struct RawPage {
@@ -493,6 +494,7 @@ impl<'a> ManifestState<'a> {
             surfaces: Vec::new(),
             suggest_label: None,
             suggest_priority: None,
+            inline: false,
         });
         Ok(())
     }
@@ -1145,6 +1147,15 @@ fn apply_scope_field(
         "suggest_priority" => {
             return Err(format!(
                 "第 {line_no} 行: `suggest_priority` 需要 `{MAGIC_HEADER_V5}` 清单头"
+            ));
+        }
+        "inline" if manifest_version >= 5 => {
+            sc.inline = parse_bool_strict(val)
+                .ok_or_else(|| format!("第 {line_no} 行: `inline` 需为 true 或 false"))?;
+        }
+        "inline" => {
+            return Err(format!(
+                "第 {line_no} 行: `inline` 需要 `{MAGIC_HEADER_V5}` 清单头"
             ));
         }
         other => {
@@ -1846,6 +1857,7 @@ fn build_scopes(
             surfaces: raw.surfaces,
             suggest_label: raw.suggest_label,
             suggest_priority,
+            inline: raw.inline,
         });
     }
     Ok(scopes)

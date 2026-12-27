@@ -13,20 +13,19 @@ pub fn build_tray_quick_items(
 ) -> Vec<TrayQuickItem> {
     let mut items = Vec::new();
 
+    let developer_tools_enabled = installed
+        .iter()
+        .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+        .map_or(settings.plugins.transforms, |plugin| plugin.enabled);
+    let system_tools_enabled = installed
+        .iter()
+        .find(|plugin| plugin.package.id == "com.pipit.system-tools")
+        .map_or(settings.plugins.system_settings, |plugin| plugin.enabled);
+
     let builtins = [
         ("builtin.clipboard", "剪贴板历史", true, true),
-        (
-            "builtin.json",
-            "JSON 工具",
-            settings.plugins.transforms,
-            true,
-        ),
-        (
-            "builtin.diff",
-            "文本 Diff",
-            settings.plugins.transforms,
-            true,
-        ),
+        ("builtin.json", "JSON 工具", developer_tools_enabled, true),
+        ("builtin.diff", "文本 Diff", developer_tools_enabled, true),
         (
             "builtin.windows",
             "窗口管理",
@@ -36,7 +35,7 @@ pub fn build_tray_quick_items(
         (
             "builtin.settings",
             "系统设置搜索",
-            settings.plugins.system_settings,
+            system_tools_enabled,
             false,
         ),
     ];

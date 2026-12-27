@@ -177,26 +177,11 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
     },
 ];
 
-/// Built-in plugins for the current build: the shared registry plus the one
-/// system settings plugin injected for the target operating system.
+/// Host built-in plugins. Developer tools and system settings are first-party
+/// `.pipitpkg` plugins now; the legacy `SystemSettings*` identifiers remain
+/// parseable only for settings-file compatibility.
 pub fn builtin_plugins() -> Vec<PluginDescriptor> {
-    let mut plugins = BUILTIN_PLUGINS.to_vec();
-    if let Some(spec) = crate::system_settings::active()
-        && let Some(id) = BuiltinPluginId::parse(spec.id)
-    {
-        plugins.push(PluginDescriptor {
-            id,
-            name: spec.name,
-            description: spec.description,
-            runtime_label: spec.runtime_label,
-            keywords_label: spec.keywords_label,
-            default_enabled: spec.default_enabled,
-            icon_kind: "settings",
-            icon_text: "设",
-            accent: 1,
-        });
-    }
-    plugins
+    BUILTIN_PLUGINS.to_vec()
 }
 
 #[cfg(test)]
@@ -206,10 +191,7 @@ mod tests {
     #[test]
     fn plugin_ids_round_trip_and_clipboard_defaults_off() {
         let plugins = builtin_plugins();
-        assert_eq!(
-            plugins.len(),
-            10 + usize::from(crate::system_settings::active().is_some())
-        );
+        assert_eq!(plugins.len(), 10);
         for descriptor in &plugins {
             assert_eq!(
                 BuiltinPluginId::parse(descriptor.id.as_str()),
@@ -221,13 +203,12 @@ mod tests {
                 assert!(descriptor.default_enabled);
             }
         }
-        let has_windows = plugins
-            .iter()
-            .any(|descriptor| descriptor.id == BuiltinPluginId::SystemSettingsWindows);
-        let has_macos = plugins
-            .iter()
-            .any(|descriptor| descriptor.id == BuiltinPluginId::SystemSettingsMacos);
-        assert_eq!(has_windows, cfg!(target_os = "windows"));
-        assert_eq!(has_macos, cfg!(target_os = "macos"));
+        assert!(
+            plugins.iter().all(|descriptor| !matches!(
+                descriptor.id,
+                BuiltinPluginId::SystemSettingsWindows | BuiltinPluginId::SystemSettingsMacos
+            )),
+            "system settings descriptors are contributed by the first-party plugin"
+        );
     }
 }

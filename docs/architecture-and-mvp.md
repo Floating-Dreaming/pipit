@@ -4,10 +4,10 @@
 状态：可进入技术验证和原型开发  
 产品名：Pipit
 
-> **实现状态说明（2026-12-26，`main`，v0.9.0 + `pipit-kernel`）**
-> §1–§14 保留 v1.0 目标设计与验收门槛，不删除目标愿景。当前仓库的真实 crate 划分、依赖方向、kernel 端口、插件运行时与存储格式见 §0；各节中的差异以 **【实现状态】** 注记标明。最新实测与决策见 `docs/status.md` 与 `docs/decisions.md`（尤其 ADR-0029、ADR-0046–ADR-0051）。
+> **实现状态说明（2026-12-27，分支 `feat/inline-first-party`，v0.9.0 + `pipit-kernel`）**
+> §1–§14 保留 v1.0 目标设计与验收门槛，不删除目标愿景。当前仓库的真实 crate 划分、依赖方向、kernel 端口、插件运行时与存储格式见 §0；各节中的差异以 **【实现状态】** 注记标明。最新实测与决策见 `docs/status.md` 与 `docs/decisions.md`（尤其 ADR-0029、ADR-0046–ADR-0053）。
 
-## 0. 实现状态（2026-12-26，对照当前 `main`）
+## 0. 实现状态（2026-12-27，对照 `feat/inline-first-party`）
 
 ### 0.1 目标与当前实现对照
 
@@ -17,7 +17,7 @@
 | Kernel 边界 | 独立于 UI 与平台的内核 | 独立 crate `crates/kernel`（`pipit-kernel`）；通过 `host::KernelHost` 与 `kernel::effects::ActionEffects` 两个编译器强制端口连接宿主；`apps/launcher/src/shell/` 实现端口；`main.rs` 仅启动/接线/事件循环（815 行） | 已实现 |
 | 第三方插件运行时 | Rust SDK + WIT/WebAssembly Component Model + Wasmtime | 原始二进制 ABI v3/v4（guest 可选导出 `pipit_abi_version()` 探测，v4 为当前）；`wasmi 2.0.6`，独立 `workers/plugin-host`（`pipit-plugin-host`）；`wit/pipit-plugin.wit` 仅为契约文档，不参与构建；SDK v4 位于 `sdk/rust`；宿主↔native worker 按清单版本协商 RPC v3（V1–V4）或 v4（V5） | 部分实现，技术选型不同 |
 | 原生 worker | 受信原生 Provider 独立 Rust Worker | `runtime = native` 首方插件作为独立进程运行（`serve_native` + RPC v3/v4）；原生可执行文件从已校验包释放到 `plugin-workers/<id>.<digest>[.exe]`；不是安全沙箱，权限由宿主 API 检查 | 已实现（首方） |
-| 内置插件 | `plugins/builtin/*` 以 `builtin.*` 打包并走注册流程 | 无 `plugins/builtin/*`；应用/文件/计算/单位/转换/网页/剪贴板/窗口/进程/系统/系统设置等是宿主内置模块（`crates/kernel/src/plugins.rs` 的 `BuiltinPluginId`）；随附首方插件在 `plugins/first-party/*`，为独立 `.pipitpkg` 原生 worker | 不同，已用宿主内置模块 + 首方包实现 |
+| 内置插件 | `plugins/builtin/*` 以 `builtin.*` 打包并走注册流程 | 无 `plugins/builtin/*`；应用/文件/网页/剪贴板/窗口/进程/系统等仍是宿主内置模块（`crates/kernel/src/plugins.rs` 的 `BuiltinPluginId`）；计算/换算/转换与系统设置的内联求值/目录路径已按 ADR-0053 退役，纯求值器归 `plugins/first-party/*` 的独立 `.pipitpkg` 原生 worker；随附受信首方插件通过 V5 scope `inline` 参与全局异步内联搜索；JSON/Diff 交互页面保留为启动器静态页面 | 不同，宿主内置模块 + 首方包 + 受信 inline |
 | 剪贴板 | 独立 `workers/builtin-clipboard` 原生 Worker | 宿主内置：平台事件驱动 `ClipboardWatcher` + kernel 有界条目（内存默认 100 条 / 512 KiB）+ 可选 DPAPI/Keychain `clipboard.dat` 加密保存；默认关闭，不写日志 | 不同，功能已实现 |
 | 存储 | SQLite WAL `metadata.db` + `crates/storage` + 内容寻址对象存储 | 无 `crates/storage`，无宿主 SQLite 数据库；持久化为配置文件/TSV/二进制（见 §0.4）；`rusqlite` 仅链接进 `agent-sessions`、`ide-projects` 首方 worker 以只读上游会话/IDE 数据库 | 目标未实现（按文件存储替代） |
 | 插件包签名 | 发布者密钥签名、普通/开发模式区别 | `.pipitpkg` 校验容器/清单/目标/大小与哈希，但**未实现签名与发布者密钥校验**，也无开发模式警告 | 目标未实现 |
@@ -25,7 +25,7 @@
 | 能力权限 | `storage`/`http`/`clipboard.write`/`open`/`notify`/`secrets`/`ui`/`scheduler` 等 | 实际权限字段：`network`、`storage`、`secrets`、`clipboard_write`、`open`、`notify`、`filesystem_read`、`process_spawn`、`window_control`、`process_control`、`system_actions`；`ui`/`scheduler`/结构化存储未实现 | 部分实现并扩展（native 信任边界见 §6.5） |
 | 构建/打包工具 | `tools/xtask` | `tools/*.ps1`/`.sh`/`.swift` 脚本 + `crates/kernel/src/cli.rs`（`pipit plugin pack/validate/install/smoke/uninstall`）；无 `xtask` crate | 不同 |
 
-### 0.2 真实 crate map 与依赖方向（21 个 workspace 成员）
+### 0.2 真实 crate map 与依赖方向（19 个 workspace 成员）
 
 ```text
 apps/launcher（pipit）             启动、接线、事件循环（main.rs 815 行）、benchmark、IME 日志、
@@ -44,25 +44,26 @@ crates/platform（pipit-platform）  目标选择的宿主服务门面（显式�
 crates/platform-windows            Windows 热键/窗口/剪贴板/应用枚举/图标/DPAPI/HTTP/通知/自启/单实例
 crates/platform-macos              macOS AppKit/Accessibility/Keychain/热键/剪贴板/图标/自启/通知（实验性）
 crates/processes                   进程枚举、搜索与受保护进程终止规则
-crates/system-settings             平台注入的系统设置页数据（Windows/macOS）
-crates/devtools-core               共享计算器/单位换算/转换工具求值器
 workers/plugin-host（pipit-plugin-host）  wasmi 2.0.6，每进程一个激活的 WASM 插件实例，
                                    原始 ABI v3/v4，燃料/内存/宿主调用限额
 sdk/rust（pipit-plugin-sdk）       插件作者 SDK（零宿主/运行时内部依赖）：PipitPlugin、QueryItem、
                                    detail、context、native::serve_native、host 能力调用
 plugins/first-party/*              5 个原生首方插件包：agent-sessions 0.2.1、developer-tools 0.1.0、
                                    ide-projects 0.4.0、system-tools 0.1.0（Required）、translate 0.1.0
-                                   （Optional，仅 Windows 随附）；macOS 随附 4 个、不含 translate
+                                   （Optional，仅 Windows 随附）；macOS 随附 4 个、不含 translate；
+                                   developer-tools 的纯求值器（engine/）与 system-tools 的系统设置
+                                   目录（catalog/）由各自插件拥有，kernel 不再用 #[path] 包含；
+                                   launcher 仅通过 apps/launcher/src/devtools.rs 包含 JSON/Diff 引擎
 plugins/examples/                  声明式 .pipitpkg 示例与 wasm-hello WASM 示例（V3）
 ```
 
 依赖方向（当前）：
 
 ```text
-apps/launcher -> pipit-kernel, pipit-ui, pipit-platform, pipit-protocol, pipit-processes,
-                 pipit-system-settings, pipit-devtools-core（以及 slint、arboard、pinyin、qrcode）
+apps/launcher -> pipit-kernel, pipit-ui, pipit-platform, pipit-protocol, pipit-processes
+                 （以及 slint、arboard、pinyin、qrcode）
 pipit-kernel -> pipit-protocol, pipit-catalog, pipit-capability-broker, pipit-plugin-supervisor,
-                pipit-processes, pipit-system-settings, pipit-devtools-core
+                pipit-processes
 pipit-ui -> pipit-protocol, pipit-platform, slint, raw-window-handle
 pipit-platform -> pipit-platform-api, pipit-protocol
   cfg(windows) -> pipit-platform-windows；cfg(macos) -> pipit-platform-macos；其余 -> 显式未支持回退
@@ -73,14 +74,15 @@ plugins/first-party/agent-sessions、ide-projects 另依赖 rusqlite（只读上
 sdk/rust -> 无外部依赖
 ```
 
-约束现状：`pipit-kernel` 不依赖 `slint`、`pipit-ui`、任何 `pipit-platform*` 或 `apps/launcher`；`pipit-protocol` 仅依赖 `miniz_oxide`；Slint 类型只出现在 `crates/ui` 与 `apps/launcher`。当前没有 `crates/storage`、`workers/builtin-*`、`plugins/builtin/*` 或 `tools/xtask`。
+约束现状：`pipit-kernel` 不依赖 `slint`、`pipit-ui`、任何 `pipit-platform*` 或 `apps/launcher`，也不依赖/源码包含已删除的 `pipit-devtools-core`、`pipit-system-settings`（§0.2 依赖列表即全部直接依赖）；`pipit-protocol` 仅依赖 `miniz_oxide`；Slint 类型只出现在 `crates/ui` 与 `apps/launcher`。当前没有 `crates/storage`、`crates/devtools-core`、`crates/system-settings`、`workers/builtin-*`、`plugins/builtin/*` 或 `tools/xtask`。
 
 ### 0.3 Kernel 端口与插件运行时（当前）
 
 - `pipit_kernel::host::KernelHost`：kernel 访问 OS 服务的唯一出口——路径解析、密钥保护（Windows DPAPI / macOS Keychain）、图标提取/解码、进程指标采样、HTTP、通知、剪贴板写入、进程/终端启动、窗口/进程枚举与控制、确认框、系统动作、系统设置 URI，以及原子文件替换/可执行权限。启动器在 `run()` 起始安装 `ShellHost`；未安装时使用纯 std 且 OS 能力 fail-closed 的 `DefaultHost`（单元测试/嵌入调用）。
 - `pipit_kernel::kernel::effects::ActionEffects`：kernel 决定动作对应的 effect、参数、确认文案、启动策略与记录，shell 的 `ShellActionEffects` 执行 Slint 视图反馈与平台 OS 调用；视图/页面/导航/状态变更分支仍在 shell。
 - 插件运行时：`plugin_runtime` 管理懒启动的进程外 worker；每个激活插件一个 worker（WASM 为 `pipit-plugin-host`，native 为释放后的独立可执行文件），经 stdin/stdout 长度前缀二进制帧通信（RPC 帧上限 512 KiB、Init 帧 2 MiB）。最多 4 个活跃 lane（每 lane 独立线程 + 有界邮箱）、全局排队上限 64、空闲 30 秒回收；连续 3 次失败/30 秒熔断；查询超时默认 2 秒（V5 `query_timeout_ms` 1000..=8000，>2000 需声明 `network`）。WASM 实例内存上限 16 MiB、燃料预算 50,000,000、单次调用最多 32 次宿主能力；动态 scope 输入防抖 250–300 ms（`DYNAMIC_QUERY_DEBOUNCE = 300 ms`），会话缓存仅内存（8 项、总字节 ≤256 KiB、TTL 60 秒）。
-- 动态导航/查询：manifest 的 scope 树构成静态入口；进入动态 scope 后才提交 query；generation/request ID 丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。
+- 动态导航/查询：manifest 的 scope 树构成静态入口；进入动态 scope 后才提交 query；generation/request ID/插件/scope/query 校验丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。
+- 可信首方 inline 通道：仅当 V5 `[scope.<id>] inline = true` 属于已启用、随附且校验通过的固定首方插件（`InstalledPlugin.bundled` + bundled policy，非声明式）时才生效；第三方同名声明在解析/安装后于路由与接受阶段被忽略。全局未锁定 `all` query 先同步计算本地结果，再按防抖/缓存/有界批量向启用的首方 inline scope 异步提交 `DynamicQueryRequest`（同一插件多 scope 批量至多 16 项，单次会话最多 64 slot、每 scope 20 条）；缺失 `required` 设置或停用插件跳过且不启动 worker；结果必须匹配 generation/request ID/plugin/scope/query 才接受，过期丢弃、错误不入缓存，成功结果合并在本地结果之前。
 - 动态结果限制：每条结果最多 6 个次要动作；内嵌详情 `DynamicDetail { title, subtitle, blocks ≤24, actions ≤6 }` ≤16 KiB，纯文本块类型 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`；每查询最多 16 条带详情结果、总详情字节 ≤64 KiB；动态动作白名单为 `copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/插件设置引导/`plugin_command`。查询结果最多 256 项。
 
 ### 0.4 存储格式（当前，替代目标 SQLite/对象存储）
@@ -202,7 +204,7 @@ UI 框架由 `crates/ui` 完全封装。M0 必须确认 Slint 许可证、中文
 
 内置应用、计算器、剪贴板和网页搜索都注册为 `builtin.*` 插件，不写进 Kernel 业务分支。Kernel 只知道 Provider 接口、热目录记录和结果模型。
 
-**【实现状态】** 上表是目标形态。当前：`Declarative`（manifest 驱动命令/scope/page/theme）与 `Native Worker`/`WASM Worker` 已实现；`Native In-Process` 的“首方热能力”实际上就是宿主内置模块（`crates/kernel`、`crates/devtools-core` 等），使用 `BuiltinPluginId` 描述符（`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`、`builtin.system_settings.*`），不是 `.pipitpkg` 包；随附首方插件是 `plugins/first-party/*` 的 `runtime = native` 独立 worker（必需：agent-sessions、developer-tools、ide-projects、system-tools；Windows 可选：translate）。剪贴板是宿主内置 + 平台事件监听，不是独立 `builtin-clipboard` worker。WASM 首方插件不在随附包中，示例为 `plugins/examples/wasm-hello`（V3）。
+**【实现状态】** 上表是目标形态。当前：`Declarative`（manifest 驱动命令/scope/page/theme）与 `Native Worker`/`WASM Worker` 已实现；`Native In-Process` 的“首方热能力”实际上就是宿主内置模块（`crates/kernel` 等），使用 `BuiltinPluginId` 描述符（`builtin_plugins()` 当前返回 10 个：`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`；其中 calculator/units/transforms 描述符及 `builtin.system_settings.*` 枚举变体仅保留设置/解析兼容，宿主内联求值与系统设置页目录路径已退役），不是 `.pipitpkg` 包；随附首方插件是 `plugins/first-party/*` 的 `runtime = native` 独立 worker（必需：agent-sessions、developer-tools、ide-projects、system-tools；Windows 可选：translate）。计算/换算/转换/JSON/Diff/系统设置由随附首方插件拥有并可通过 V5 scope `inline` 参与全局异步内联搜索（JSON/Diff 交互页面仍由启动器静态命令/页面承载）；`pipit-kernel` 不再 `#[path]` 编译插件引擎或目录源码。剪贴板是宿主内置 + 平台事件监听，不是独立 `builtin-clipboard` worker。WASM 首方插件不在随附包中，示例为 `plugins/examples/wasm-hello`（V3）。
 
 ### 5.1 Provider 描述
 
@@ -229,16 +231,16 @@ ProviderDescriptor
 |---|---|---|
 | `suggest` | 全局结果下方显示「在 X 中搜索当前文本」入口 | 所有动态搜索源 |
 | `scoped` | 输入关键词直接进入，如 `clip A`、`f report` | 所有搜索源 |
-| `inline` | 动态结果直接并入全局结果流 | 仅首方原生 Provider 或用户明确授权来源 |
+| `inline` | 动态结果经防抖/缓存/有界异步查询并入全局结果流 | 仅随附受信首方插件（`InstalledPlugin.bundled` 固定 ID + V5 scope `inline = true`）；第三方声明被忽略 |
 
-这些入口不是互斥枚举。例如 Provider 可以同时提供 `suggest` 和 `scoped`。`inline` 是额外的受信任能力，不阻塞即时结果：Kernel 立即提交热结果，然后在后台启动有配额和截止时间的 Provider，完成后按 `generation` 合并。
+这些入口不是互斥枚举。例如 Provider 可以同时提供 `suggest` 和 `scoped`。`inline` 是额外的受信任能力，不阻塞即时结果：Kernel 先同步提交本地热结果，然后经防抖/缓存/有界批量异步查询随附受信首方插件的 `inline = true` scope，完成后按 `generation`/request ID/插件/scope/query 校验并合并在本地结果之前；停用、缺失 `required` 设置或第三方已声明 `inline` 的插件不参与。
 
 ### 5.3 全局查询流程
 
 1. 热键显示已预热面板，提交空查询初始 Frame。
 2. 输入变化进入 `QuerySession`，先规范化 Unicode、大小写和搜索字段。
 3. Scope Router 匹配关键词、别名和显式前缀。
-4. 全局模式同步查询热目录，得到应用、静态对象、命令和内置即时求值结果。
+4. 全局模式同步查询热目录，得到应用、静态对象、命令和宿主本地结果；未锁定 `all` query 随后经防抖/缓存/有界批量向已启用随附受信首方插件的 `inline = true` scope 异步发起查询（缺失 `required` 设置或停用插件跳过），成功结果校验 generation/request ID/插件/scope/query 后合并在本地结果之前。
 5. Kernel 根据启用状态、固定状态、最近使用和来源提示生成一至三个轻量「在其他来源中搜索」入口。
 6. 用户选择提示后进入 Provider 作用域，输入文本继续保留。
 7. Supervisor 启动或复用该 Provider 的 Worker，异步返回结果批次。
@@ -436,7 +438,7 @@ v0.1 默认值，后续通过基准调整：
 
 ## 9. 仓库结构
 
-**【实现状态】** 下面的目录树是 v1.0 目标结构，其中 `crates/storage`、`workers/builtin-clipboard`、`plugins/builtin/*`、`tools/xtask`、`docs/wit` 当前**均不存在**；真实结构见 §0.2（21 个 workspace 成员：`apps/launcher`、13 个 `crates/*`、`workers/plugin-host`、`sdk/rust`、`plugins/first-party` 下 5 套原生插件；`plugins/examples` 为示例包；`tools/` 仅脚本；`wit/` 为契约文档）。
+**【实现状态】** 下面的目录树是 v1.0 目标结构，其中 `crates/storage`、`workers/builtin-clipboard`、`plugins/builtin/*`、`tools/xtask`、`docs/wit` 当前**均不存在**；真实结构见 §0.2（19 个 workspace 成员：`apps/launcher`、11 个 `crates/*`、`workers/plugin-host`、`sdk/rust`、`plugins/first-party` 下 5 套原生插件；`plugins/examples` 为示例包；`tools/` 仅脚本；`wit/` 为契约文档）。
 
 ```text
 apps/
@@ -506,9 +508,9 @@ tools/
 剪贴板 v0.1 只记录文本。图片、文件列表、富文本和 OCR 放到后续版本，避免首版存储、加密和缩略图复杂度拖慢主线。
 
 **【实现状态】** 上表是 v0.1 目标清单，当前实现已扩展并部分调整形态：
-- 宿主内置模块（`BuiltinPluginId`）：`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`，以及按平台注入的 `builtin.system_settings.windows`/`builtin.system_settings.macos`。应用/计算器/网页/剪贴板/系统动作均为宿主实现；剪贴板不是 `builtin.clipboard` 独立 worker；**DevKit（`builtin.devkit`）未作为内置模块或随附包实现**。
+- 宿主内置模块描述符（`builtin_plugins()` 共 10 个）：`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`；其中 calculator/units/transforms 描述符仅为既有设置 UI/列表兼容保留，宿主内联求值与系统设置页目录路径已退役（ADR-0053），`BuiltinPluginId::SystemSettings*` 枚举变体仍可解析但不再由 `builtin_plugins()` 返回。剪贴板不是 `builtin.clipboard` 独立 worker；**DevKit（`builtin.devkit`）未作为内置模块或随附包实现**。
 - 插件中心（原 `builtin.plugins`）以设置页「插件」呈现（安装/启停/卸载 Optional/权限/顺序/恢复内置），不是 `BuiltinPluginId` 或独立包。
-- 随附首方插件包（`plugins/first-party/*`，全部 `runtime = native`）：Required `agent-sessions` 0.2.1、`developer-tools` 0.1.0、`ide-projects` 0.4.0、`system-tools` 0.1.0；Optional `translate` 0.1.0（仅 Windows 随附）。macOS 随附 4 个 Required、不含 translate。
+- 随附首方插件包（`plugins/first-party/*`，全部 `runtime = native`）：Required `agent-sessions` 0.2.1、`developer-tools` 0.1.0（V5，6 个 scope `inline = true`）、`ide-projects` 0.4.0、`system-tools` 0.1.0（V5，`settings` scope `inline = true`）；Optional `translate` 0.1.0（仅 Windows 随附）。macOS 随附 4 个 Required、不含 translate。
 - 示例：`plugins/examples/` 下声明式 `.pipitpkg`（dev-workbench、hello-tools 与 6 套主题）和 `wasm-hello`（V3 WASM 示例）。WASM 动态插件示例未随应用发布为必需首方包。
 - 文件搜索是常用目录 + `folders.txt` 的有界快照（非完整 NTFS 索引）；OCR、完整文件索引 worker、图片剪贴板等仍为目标/后续项。
 

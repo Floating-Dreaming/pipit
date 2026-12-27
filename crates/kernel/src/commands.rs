@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use pipit_protocol::{IconImage, LauncherItem};
 
-use crate::calculator;
 use crate::context_actions::{
     HOST_SOURCE_FILES, HOST_SOURCE_PATH, HostContextKind, HostContextTarget,
 };
@@ -14,8 +13,6 @@ use crate::plugin_packages::{
 use crate::quicklinks::{self, LinkCommand, QuickLink, QuickLinks};
 use crate::search_text::{SearchText, is_short_latin_term, short_latin_whole_word_matches};
 use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
-use crate::transform_tools;
-use crate::units;
 
 const MAX_RESULTS: usize = 200;
 const RULE_TIER: i32 = 100_000;
@@ -244,6 +241,10 @@ pub struct Catalog {
     clipboard_entries: Vec<ClipboardEntry>,
     pinned_clipboard: Vec<u64>,
     quicklinks: QuickLinks,
+    /// Mirrors the bundled first-party `developer-tools` plugin's enabled
+    /// state for the remaining static host tool commands/pages. Defaults to
+    /// true for kernel fixtures without a loaded plugin list.
+    developer_tools_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1017,7 +1018,6 @@ impl Catalog {
             ],
             50,
         );
-        add_system_settings_pages(&mut commands);
         Self {
             commands,
             apps: Vec::new(),
@@ -1033,6 +1033,7 @@ impl Catalog {
             clipboard_entries: Vec::new(),
             pinned_clipboard: Vec::new(),
             quicklinks: QuickLinks::load(),
+            developer_tools_enabled: true,
         }
     }
 
@@ -1151,6 +1152,10 @@ impl Catalog {
         plugins: Vec<InstalledPlugin>,
         cache: &PluginSettingsCache,
     ) {
+        self.developer_tools_enabled = plugins
+            .iter()
+            .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
+            .is_some_and(|plugin| plugin.enabled);
         self.plugin_commands.clear();
         self.plugin_prefixes.clear();
         self.plugin_settings_cache.clear();
@@ -1707,80 +1712,6 @@ impl Catalog {
         if let Some(result) = direct_target_result(query) {
             return vec![result];
         }
-        if settings.plugins.transforms
-            && let Some((output, detail, kind)) = transform_tools::evaluate(query)
-        {
-            return vec![SearchResult {
-                item: LauncherItem {
-                    id: u64::MAX - 50,
-                    title: output.clone(),
-                    subtitle: format!("{detail} · Enter 复制"),
-                    description: format!("本地{kind}结果，不发送网络请求。"),
-                    group: "转换".to_owned(),
-                    icon_text: "换".to_owned(),
-                    icon_kind: "convert".to_owned(),
-                    accent: 5,
-                    shortcut: "复制".to_owned(),
-                    icon: None,
-                    is_header: false,
-                },
-                action: Action::CopyText(output),
-                plugin_id: None,
-                telemetry_id: Some("builtin.transforms".to_owned()),
-                secondary_actions: Vec::new(),
-            }];
-        }
-        if settings.plugins.calculator
-            && let Some(calculation) = calculator::evaluate(query)
-        {
-            return vec![SearchResult {
-                item: LauncherItem {
-                    id: u64::MAX - 1,
-                    title: format!("= {}", calculation.value),
-                    subtitle: format!("{} · 按 Enter 复制结果", calculation.expression),
-                    description: "由 Pipit 本地计算器安全求值。不会访问网络，也不会保存输入内容。"
-                        .to_owned(),
-                    group: "计算".to_owned(),
-                    icon_text: "=".to_owned(),
-                    icon_kind: "calc".to_owned(),
-                    accent: 0,
-                    shortcut: "复制".to_owned(),
-                    icon: None,
-                    is_header: false,
-                },
-                action: Action::CopyText(calculation.value),
-                plugin_id: None,
-                telemetry_id: Some("builtin.calculator".to_owned()),
-                secondary_actions: Vec::new(),
-            }];
-        }
-        if settings.plugins.units
-            && let Some(conversion) = units::convert(query)
-        {
-            return vec![SearchResult {
-                item: LauncherItem {
-                    id: u64::MAX - 3,
-                    title: conversion.output.clone(),
-                    subtitle: format!("{} · 按 Enter 复制结果", conversion.detail),
-                    description: format!(
-                        "{} → {}。由 Pipit 本地单位换算完成，不会访问网络或保存输入。",
-                        conversion.input, conversion.output
-                    ),
-                    group: "换算".to_owned(),
-                    icon_text: "换".to_owned(),
-                    icon_kind: "unit".to_owned(),
-                    accent: 2,
-                    shortcut: "复制".to_owned(),
-                    icon: None,
-                    is_header: false,
-                },
-                action: Action::CopyText(conversion.output),
-                plugin_id: None,
-                telemetry_id: Some("builtin.units".to_owned()),
-                secondary_actions: Vec::new(),
-            }];
-        }
-
         if let Some(results) = self.plugin_prefix_search(query) {
             return results;
         }
@@ -2133,9 +2064,8 @@ impl Catalog {
         match command.item.group.as_str() {
             "应用" => settings.plugins.apps,
             "系统" | "电源" | "文件夹" => settings.plugins.system,
-            "系统设置" => settings.plugins.system_settings,
             "快捷链接" => settings.plugins.web_search,
-            "开发工具" => settings.plugins.transforms,
+            "开发工具" => self.developer_tools_enabled,
             "窗口" | "窗口管理" => settings.plugins.windows,
             _ => true,
         }
@@ -3180,50 +3110,6 @@ fn percent_encode(input: &str) -> String {
     encoded
 }
 
-const SYSTEM_SETTINGS_ID_BASE: u64 = u64::MAX - 30_000;
-
-/// Injects the searchable settings catalog of the plugin for this operating
-/// system. All platform selection happens in `crate::system_settings::active()`.
-fn add_system_settings_pages(commands: &mut Vec<Command>) {
-    let Some(plugin) = crate::system_settings::active() else {
-        return;
-    };
-    for (index, page) in plugin.settings.iter().enumerate() {
-        let action = Action::OpenUri(page.uri.to_owned());
-        let icon_kind = semantic_icon_for_command("系统设置", &action).to_owned();
-        let icon_text = page
-            .title
-            .chars()
-            .next()
-            .map(|character| character.to_uppercase().collect::<String>())
-            .unwrap_or_else(|| "设".to_owned());
-        commands.push(Command::new(
-            LauncherItem {
-                id: SYSTEM_SETTINGS_ID_BASE - index as u64,
-                title: page.title.to_owned(),
-                subtitle: page.subtitle.to_owned(),
-                description: format!(
-                    "打开{}中的“{}”页面。所有设置都在本机系统完成。",
-                    plugin.platform_label, page.title
-                ),
-                group: "系统设置".to_owned(),
-                icon_text,
-                icon_kind,
-                accent: (index % 6) as u8,
-                shortcut: String::new(),
-                icon: None,
-                is_header: false,
-            },
-            action,
-            page.keywords
-                .iter()
-                .map(|keyword| (*keyword).to_owned())
-                .collect(),
-            page.priority,
-        ));
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn add(
     commands: &mut Vec<Command>,
@@ -3461,13 +3347,14 @@ mod tests {
         let catalog = Catalog::new();
 
         assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
-        let (display, network) = if cfg!(target_os = "macos") {
-            ("显示器", "网络")
-        } else {
-            ("显示设置", "网络和 Internet")
-        };
-        assert_eq!(catalog.search(display)[0].item.title, display);
-        assert_eq!(catalog.search("wifi")[0].item.title, network);
+        assert_eq!(catalog.search("记事本")[0].item.title, "打开记事本");
+        assert!(
+            catalog
+                .search("显示设置")
+                .iter()
+                .all(|result| result.item.group != "系统设置"),
+            "platform settings pages moved to the first-party system-tools plugin"
+        );
     }
 
     #[test]
@@ -3665,12 +3552,8 @@ mod tests {
             catalog
                 .search("系统 蓝牙")
                 .iter()
-                .any(|result| result.item.title
-                    == if cfg!(target_os = "macos") {
-                        "蓝牙"
-                    } else {
-                        "蓝牙和设备"
-                    })
+                .all(|result| result.item.group != "系统设置"),
+            "system settings pages are no longer host catalog entries"
         );
         let fallback = catalog.search("蓝牙 记事本");
         assert!(!fallback.is_empty());
@@ -3678,13 +3561,17 @@ mod tests {
     }
 
     #[test]
-    fn calculator_result_is_first_and_uses_copy_action() {
+    fn calculator_is_not_evaluated_by_the_host_catalog() {
         let catalog = Catalog::new();
         let results = catalog.search("(12 + 8) * 3");
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].item.title, "= 60");
-        assert_eq!(results[0].action, Action::CopyText("60".into()));
+        assert!(
+            results.iter().all(|result| {
+                result.item.group != "计算" && result.action != Action::CopyText("60".into())
+            }),
+            "host inline calculator was retired; first-party developer-tools answers through the inline plugin lane: {results:?}"
+        );
+        assert!(results.iter().all(|result| result.item.group == "网页"));
     }
 
     #[test]
@@ -3807,12 +3694,16 @@ mod tests {
     }
 
     #[test]
-    fn unit_conversion_is_available_without_a_network() {
+    fn unit_conversion_is_not_evaluated_by_the_host_catalog() {
         let catalog = Catalog::new();
         let results = catalog.search("10 km to mi");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].item.group, "换算");
-        assert!(matches!(results[0].action, Action::CopyText(_)));
+        assert!(
+            results.iter().all(|result| {
+                result.item.group != "换算" && !matches!(result.action, Action::CopyText(_))
+            }),
+            "host inline unit conversion was retired: {results:?}"
+        );
+        assert!(results.iter().all(|result| result.item.group == "网页"));
     }
 
     #[test]
@@ -3897,54 +3788,23 @@ mod tests {
     }
 
     #[test]
-    fn platform_system_settings_plugin_is_searchable_and_gated() {
+    fn system_settings_pages_are_owned_by_the_plugin_not_the_host_catalog() {
         let catalog = Catalog::new();
-        let plugin = crate::system_settings::active().expect("system settings plugin");
-        let first = &plugin.settings[0];
-        let results = catalog.search(first.title);
         assert!(
-            results.iter().any(|result| {
-                result.item.group == "系统设置"
-                    && result.item.title == first.title
-                    && result.action == Action::OpenUri(first.uri.to_owned())
-            }),
-            "the active platform settings catalog must be searchable: {results:?}"
+            catalog
+                .search("蓝牙和设备")
+                .iter()
+                .all(|result| result.item.group != "系统设置"),
+            "host catalog must not inject platform system settings pages"
         );
-
         let mut disabled = AppSettings::default();
         disabled.plugins.system_settings = false;
-        let hidden = catalog.search_with_settings(first.title, &Frecency::default(), &disabled);
         assert!(
-            hidden.iter().all(|result| result.item.group != "系统设置"),
-            "disabling the settings plugin must hide its pages: {hidden:?}"
+            catalog
+                .search_with_settings("蓝牙和设备", &Frecency::default(), &disabled)
+                .iter()
+                .all(|result| result.item.group != "系统设置")
         );
-
-        let mut system_off = AppSettings::default();
-        system_off.plugins.system = false;
-        let still = catalog.search_with_settings(first.title, &Frecency::default(), &system_off);
-        assert!(
-            still.iter().any(|result| result.item.group == "系统设置"),
-            "builtin.system does not gate the settings plugin: {still:?}"
-        );
-    }
-
-    #[test]
-    fn every_injected_system_setting_is_searchable_by_title() {
-        let catalog = Catalog::new();
-        let plugin = crate::system_settings::active().expect("system settings plugin");
-        for page in plugin.settings {
-            let results = catalog.search(page.title);
-            assert!(
-                results.iter().any(|result| {
-                    result.item.group == "系统设置"
-                        && result.item.title == page.title
-                        && result.action == Action::OpenUri(page.uri.to_owned())
-                }),
-                "settings page {} ({}) should be searchable by its title",
-                page.title,
-                page.id
-            );
-        }
     }
 
     #[test]
@@ -4314,14 +4174,20 @@ mod tests {
             );
         }
 
-        // 带上参数后应当直接得到转换结果，而不是工具项。
+        // 带上参数后不再出现工具项；编解码结果由 developer-tools 插件异步提供。
         let with_arg = catalog.search("base64 hello");
-        assert_eq!(with_arg[0].action, Action::CopyText("aGVsbG8=".into()));
         assert!(
             !with_arg
                 .iter()
                 .any(|r| matches!(r.action, Action::FillQuery(_)))
         );
+        assert!(
+            !with_arg
+                .iter()
+                .any(|r| matches!(r.action, Action::CopyText(_))),
+            "host must not evaluate encode inline anymore: {with_arg:?}"
+        );
+        assert!(with_arg.iter().all(|r| r.item.group == "网页"));
     }
 
     #[test]
