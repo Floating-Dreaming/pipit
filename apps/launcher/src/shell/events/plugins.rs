@@ -120,14 +120,16 @@ pub(crate) fn on_settings_uninstall_third_party_plugin(
         }
         match bundled_plugins::uninstall_plugin_for_current_profile(&id) {
             Ok(()) => {
-                {
+                let theme_save_error = {
                     let mut state_ref = state.borrow_mut();
                     state_ref.plugin_service.unload_plugin(id.clone(), true);
                     if state_ref.settings.active_theme == id {
                         state_ref.settings.active_theme = "builtin.default".to_owned();
-                        let _ = state_ref.settings.save();
+                        state_ref.settings.save().err()
+                    } else {
+                        None
                     }
-                }
+                };
                 reload_installed_plugins(&view, state);
                 sync_tray_items(&view, state);
                 let scope_warnings = rebuild_scopes_and_hotkeys(state, true);
@@ -140,10 +142,15 @@ pub(crate) fn on_settings_uninstall_third_party_plugin(
                     }
                     None => "插件已卸载".to_owned(),
                 };
-                let (feedback, is_error) = match scope_hotkey_warnings_suffix(&scope_warnings) {
-                    Some(warning) => (format!("{base_feedback}；{warning}"), true),
-                    None => (base_feedback, false),
-                };
+                let (mut feedback, mut is_error) =
+                    match scope_hotkey_warnings_suffix(&scope_warnings) {
+                        Some(warning) => (format!("{base_feedback}；{warning}"), true),
+                        None => (base_feedback, false),
+                    };
+                if let Some(error) = theme_save_error {
+                    feedback = format!("{feedback}；主题已重置但设置未能保存：{error}");
+                    is_error = true;
+                }
                 view.set_settings_feedback(&feedback, is_error);
             }
             Err(error) => view.set_settings_feedback(&error, true),

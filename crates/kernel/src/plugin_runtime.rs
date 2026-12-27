@@ -1139,6 +1139,35 @@ impl PluginServiceHandle {
         request_id
     }
 
+    /// Cancels pending/in-flight inline query batches for `plugin_ids`
+    /// without affecting normal single queries or actions. The lane loop and
+    /// worker cancellation closure compare against `latest_batch`, so storing
+    /// zero stops the current batch at the next boundary and aborts the
+    /// running query when the backend polls its cancel callback.
+    pub fn cancel_inline_batches(&self, plugin_ids: &[String]) {
+        if plugin_ids.is_empty() {
+            return;
+        }
+        let mut state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return;
+        }
+        for plugin_id in plugin_ids {
+            if let Some(lane) = state.lanes.get(plugin_id) {
+                lane.tokens.latest_batch.store(0, Ordering::SeqCst);
+            }
+            if let Some(index) = state
+                .queue
+                .iter()
+                .position(|entry| &entry.plugin_id == plugin_id)
+            {
+                let entry = &mut state.queue[index];
+                entry.tokens.latest_batch.store(0, Ordering::SeqCst);
+                entry.pending_batch = None;
+            }
+        }
+    }
+
     pub fn unload_plugin(&self, plugin_id: String, purge_storage: bool) {
         let mut state = lock_scheduler(&self.shared.state);
         if !state.accepting {

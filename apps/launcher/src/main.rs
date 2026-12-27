@@ -159,7 +159,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     let bundled_warning = if demo_mode {
         None
     } else {
-        let report = bundled_plugins::sync_bundled_plugins();
+        let report = bundled_plugins::sync_bundled_plugins_with_settings(&settings);
         let warning = report.warning_message();
         if let Some(warning) = &warning {
             eprintln!("pipit: {warning}");
@@ -169,12 +169,6 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     let installed_plugins = if demo_mode {
         Vec::new()
     } else {
-        if let Some(installed_dir) = plugin_packages::installed_plugins_dir()
-            && let Err(error) =
-                bundled_plugins::migrate_legacy_plugin_opt_outs_in(&installed_dir, &settings)
-        {
-            eprintln!("pipit: unable to migrate legacy plugin opt-outs: {error}");
-        }
         plugin_packages::load_installed()
     };
     view.set_single_click_open(settings.single_click_open);

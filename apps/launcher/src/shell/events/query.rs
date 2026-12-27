@@ -514,7 +514,7 @@ pub(crate) fn on_files_ready(
             state.selected_key = None;
         }
     }
-    refresh_current_view(&view, state);
+    refresh_current_view_debounced(&view, state);
 }
 
 pub(crate) fn on_files_appended(
@@ -540,7 +540,7 @@ pub(crate) fn on_files_appended(
         catalog.append_files(files);
     }
     if view.is_visible() {
-        refresh_current_view(&view, state);
+        refresh_current_view_debounced(&view, state);
     }
 }
 
@@ -583,7 +583,7 @@ pub(crate) fn on_windows_ready(
         if page_open {
             refresh_page_dynamic(&view, state);
         } else {
-            refresh_current_view(&view, state);
+            refresh_current_view_debounced(&view, state);
         }
     }
 }
@@ -613,7 +613,7 @@ pub(crate) fn on_processes_ready(
         }
     }
     if view.is_visible() {
-        refresh_current_view(&view, state);
+        refresh_current_view_debounced(&view, state);
     }
 }
 

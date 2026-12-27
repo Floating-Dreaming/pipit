@@ -29,9 +29,10 @@ use crate::{demo_data, settings};
 
 use super::navigation::{dynamic_result_id, inline_result_id};
 use super::plugins::{
-    DynamicScopePreflight, dynamic_query_fields, dynamic_scope_preflight, guidance_result_for,
-    is_trusted_inline_plugin, map_dynamic_item_action, map_dynamic_secondary_actions,
-    submit_dynamic_plugin_query, update_inline_query,
+    DynamicScopePreflight, cancel_inline_batches_for_state, dynamic_query_fields,
+    dynamic_scope_preflight, guidance_result_for, is_trusted_inline_plugin,
+    map_dynamic_item_action, map_dynamic_secondary_actions, submit_dynamic_plugin_query,
+    update_inline_query,
 };
 use super::state::{KernelState, SearchBackend};
 
@@ -727,6 +728,7 @@ pub fn compute_scoped_view(
         }
         if state.active_tool.is_some() || resolved.effective_query.trim().is_empty() {
             state.dynamic_query_debounce.cancel();
+            cancel_inline_batches_for_state(state);
             state.inline_query.reset();
         } else {
             update_inline_query(state, &resolved.effective_query, dynamic_query_mode);

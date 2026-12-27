@@ -5,8 +5,8 @@
 //! is the single place that decides which plugin is injected; the launcher,
 //! search ranking and settings UI stay platform-neutral.
 //!
-//! This module is owned by the first-party `system-tools` plugin and is also
-//! included by the host kernel through `#[path]`, so it must stay
+//! This module is owned exclusively by the first-party `system-tools` plugin
+//! (the host kernel no longer includes it via `#[path]`) and must stay
 //! dependency-free (standard library only).
 
 /// One searchable operating-system settings page.

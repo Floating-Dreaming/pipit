@@ -350,6 +350,10 @@ pub struct AppSettings {
     /// understands. Such settings load as defaults in memory and are never
     /// written back, so the newer file survives untouched.
     future_schema_version: Option<u32>,
+    /// Set when the on-disk file exceeds [`MAX_SETTINGS_BYTES`]. It loads as
+    /// defaults in memory and is treated as read-only so saving never
+    /// silently replaces a file this build refused to parse.
+    oversized_on_disk: bool,
     path: Option<PathBuf>,
 }
 
@@ -391,6 +395,7 @@ impl Default for AppSettings {
             scope_hotkeys_persisted: HashSet::new(),
             scope_hotkeys_legacy: HashMap::new(),
             future_schema_version: None,
+            oversized_on_disk: false,
             path: None,
         }
     }
@@ -474,6 +479,11 @@ impl AppSettings {
                 "设置文件由更新版本的 Pipit 创建（schema_version={version}），已保留原文件未覆盖"
             ));
         }
+        if self.oversized_on_disk {
+            return Err(format!(
+                "设置文件超过 {MAX_SETTINGS_BYTES} 字节上限，已保留原文件未覆盖"
+            ));
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("无法创建设置目录：{error}"))?;
         }
@@ -492,15 +502,51 @@ pub fn parse(text: &str) -> AppSettings {
     parse_for(current_hotkey_platform(), text)
 }
 
+/// Scans the whole text (not only the bounded parse window) for a numeric
+/// `schema_version=` line. Schema detection must happen before size limits or
+/// line caps so a newer or oversized file is still protected from overwrite.
+fn scan_declared_schema_version(text: &str) -> Option<u32> {
+    let mut declared = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "schema_version"
+            && let Ok(version) = value.trim().parse::<u32>()
+        {
+            declared = Some(version);
+        }
+    }
+    declared
+}
+
 pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
+    let declared_version = scan_declared_schema_version(text);
+    if let Some(version) = declared_version
+        && version > SETTINGS_SCHEMA_VERSION
+    {
+        // Detect newer schemas before any size/line limits so an oversized or
+        // long newer file is still marked read-only instead of being replaced
+        // by defaults on the next save.
+        return AppSettings {
+            hotkey: HotkeySpec::default_for(platform),
+            future_schema_version: Some(version),
+            ..AppSettings::default()
+        };
+    }
     if text.len() > MAX_SETTINGS_BYTES {
-        return AppSettings::default();
+        return AppSettings {
+            hotkey: HotkeySpec::default_for(platform),
+            oversized_on_disk: true,
+            ..AppSettings::default()
+        };
     }
     let mut settings = AppSettings {
         hotkey: HotkeySpec::default_for(platform),
         ..AppSettings::default()
     };
-    let mut declared_schema_version: Option<u32> = None;
     let mut platform_hotkey = None;
     let mut legacy_hotkey: Option<String> = None;
     let mut legacy_hotkey_spec = None;
@@ -556,11 +602,7 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
             continue;
         }
         match key {
-            "schema_version" => {
-                if let Ok(version) = value.parse::<u32>() {
-                    declared_schema_version = Some(version);
-                }
-            }
+            "schema_version" => {}
             "ui.display_mode" => {
                 if let Some(mode) = DisplayMode::parse(value) {
                     settings.display_mode = mode;
@@ -821,18 +863,7 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
             settings.scope_hotkeys.insert(scope_id, spec);
         }
     }
-    let declared_version = declared_schema_version.unwrap_or(0);
-    if declared_version > SETTINGS_SCHEMA_VERSION {
-        // A newer Pipit wrote this file; load defaults in memory rather than
-        // guessing at semantics we do not know, and mark the state so `save`
-        // refuses to overwrite the newer file.
-        return AppSettings {
-            hotkey: HotkeySpec::default_for(platform),
-            future_schema_version: Some(declared_version),
-            ..AppSettings::default()
-        };
-    }
-    migrate_settings(&mut settings, declared_version);
+    migrate_settings(&mut settings, declared_version.unwrap_or(0));
     settings
 }
 
@@ -1401,6 +1432,70 @@ mod tests {
             "saving from an older build must leave the newer settings file untouched"
         );
         assert!(!path.with_extension("tmp").exists());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn future_schema_version_beyond_parse_window_stays_read_only() {
+        let mut text = String::new();
+        for index in 0..300 {
+            text.push_str(&format!("# padding line {index}\n"));
+        }
+        text.push_str("schema_version=2\nui.display_mode=compact\n");
+        assert!(text.len() <= MAX_SETTINGS_BYTES);
+        let settings = parse_for(HotkeyPlatform::Windows, &text);
+        assert_eq!(settings.future_schema_version(), Some(2));
+        assert_eq!(settings.display_mode, DisplayMode::Expanded);
+
+        let path = std::env::temp_dir().join(format!(
+            "pipit-settings-future-window-{}.conf",
+            std::process::id()
+        ));
+        fs::write(&path, &text).unwrap();
+        let mut loaded = AppSettings::load_from(Some(path.clone()));
+        loaded.display_mode = DisplayMode::Compact;
+        let error = loaded.save().unwrap_err();
+        assert!(error.contains("schema_version=2"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oversized_settings_and_future_files_are_not_overwritten() {
+        let mut future = String::from("schema_version=2\nfuture_only_key=keep-me\n");
+        while future.len() <= MAX_SETTINGS_BYTES {
+            future.push_str("# padding line to exceed the settings size limit\n");
+        }
+        let parsed_future = parse_for(HotkeyPlatform::Windows, &future);
+        assert_eq!(parsed_future.future_schema_version(), Some(2));
+
+        let mut oversized = String::from("schema_version=1\nui.display_mode=compact\n");
+        while oversized.len() <= MAX_SETTINGS_BYTES {
+            oversized.push_str("# padding line to exceed the settings size limit\n");
+        }
+        let parsed = parse_for(HotkeyPlatform::Windows, &oversized);
+        assert_eq!(parsed.future_schema_version(), None);
+        assert_eq!(
+            parsed.display_mode,
+            DisplayMode::Expanded,
+            "oversized files fall back to defaults in memory"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "pipit-settings-oversized-{}.conf",
+            std::process::id()
+        ));
+        fs::write(&path, &oversized).unwrap();
+        let mut loaded = AppSettings::load_from(Some(path.clone()));
+        loaded.display_mode = DisplayMode::Compact;
+        let error = loaded.save().unwrap_err();
+        assert!(error.contains("超过"), "{error}");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            oversized,
+            "an oversized settings file must survive untouched"
+        );
         let _ = fs::remove_file(&path);
     }
 }

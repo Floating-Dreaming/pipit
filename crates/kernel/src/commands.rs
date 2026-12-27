@@ -5136,6 +5136,306 @@ title = Main Page
     }
 
     #[test]
+    fn bounded_top_k_search_matches_naive_full_scan_reference() {
+        use pipit_protocol::view::LauncherItem;
+
+        fn item(id: u64, title: &str, group: &str) -> LauncherItem {
+            LauncherItem {
+                id,
+                title: title.to_owned(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: group.to_owned(),
+                icon_text: "T".to_owned(),
+                icon_kind: "text".to_owned(),
+                accent: 0,
+                shortcut: String::new(),
+                icon: None,
+                is_header: false,
+            }
+        }
+
+        fn command(
+            id: u64,
+            title: &str,
+            group: &str,
+            action: Action,
+            keywords: &[&str],
+            priority: u8,
+        ) -> super::Command {
+            super::Command::new(
+                item(id, title, group),
+                action,
+                keywords.iter().map(|value| (*value).to_owned()).collect(),
+                priority,
+            )
+        }
+
+        fn reference_ids(
+            catalog: &Catalog,
+            query: &str,
+            frecency: &Frecency,
+            settings: &AppSettings,
+        ) -> Vec<u64> {
+            let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+            let has_frecency = !frecency.is_empty();
+            let priority = &settings.match_priority;
+            let rule_count = priority.len() as i32;
+            let mut matched: Vec<(i32, u32, &super::Command)> = Vec::new();
+            let mut order = 0u32;
+            for candidate in catalog
+                .commands
+                .iter()
+                .filter(|command| catalog.command_allowed_in_search(command, settings))
+                .chain(catalog.apps.iter().filter(|_| settings.plugins.apps))
+                .chain(catalog.plugin_commands.iter())
+                .chain(catalog.files.iter().filter(|_| settings.plugins.files))
+                .chain(catalog.windows.iter().filter(|_| settings.plugins.windows))
+                .chain(
+                    catalog
+                        .processes
+                        .iter()
+                        .filter(|_| settings.plugins.processes),
+                )
+            {
+                let candidate_order = order;
+                order = order.wrapping_add(1);
+                if !catalog.command_visible(candidate) {
+                    continue;
+                }
+                let mut score = i32::from(candidate.priority)
+                    + if has_frecency {
+                        frecency.search_boost(candidate.item.id)
+                    } else {
+                        0
+                    };
+                let mut all_terms = true;
+                for term_text in &terms {
+                    let term = super::QueryTerm::new(term_text.as_str());
+                    let mut term_matched = false;
+                    for (position, rule) in priority.iter().enumerate() {
+                        if let Some(detail) = super::match_rule_detail(candidate, *rule, &term) {
+                            score += (rule_count - position as i32)
+                                .saturating_mul(super::RULE_TIER)
+                                .saturating_add(detail);
+                            term_matched = true;
+                            break;
+                        }
+                    }
+                    if !term_matched {
+                        all_terms = false;
+                        break;
+                    }
+                }
+                if !all_terms {
+                    continue;
+                }
+                if matches!(candidate.action, Action::FocusWindow(_)) {
+                    score -= super::WINDOW_DEMOTION;
+                } else if matches!(candidate.action, Action::TerminateProcess { .. }) {
+                    score -= super::PROCESS_DEMOTION;
+                }
+                matched.push((score, candidate_order, candidate));
+            }
+            matched.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then(left.2.item.id.cmp(&right.2.item.id))
+                    .then(left.1.cmp(&right.1))
+            });
+            matched.truncate(super::MAX_RESULTS);
+            let mut adjusted: Vec<(i64, &super::Command)> = matched
+                .into_iter()
+                .map(|(score, _, candidate)| {
+                    (
+                        i64::from(score)
+                            + super::rank_adjust(candidate)
+                            + super::quality_bonus(candidate),
+                        candidate,
+                    )
+                })
+                .collect();
+            adjusted.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then(left.1.item.id.cmp(&right.1.item.id))
+            });
+            adjusted
+                .into_iter()
+                .map(|(_, candidate)| candidate.item.id)
+                .collect()
+        }
+
+        let mut catalog = Catalog::new();
+        catalog.commands.clear();
+        catalog.apps.clear();
+        catalog.files.clear();
+        catalog.windows.clear();
+        catalog.processes.clear();
+        catalog.plugin_commands.clear();
+
+        // 300 equal-score ties at the 200-item cutoff (descending ids so the
+        // bounded heap must replace entries).
+        for index in 0..300u64 {
+            catalog.apps.push(command(
+                50_000 - index,
+                &format!("Benchmark App {index:03}"),
+                "应用",
+                Action::OpenPath(PathBuf::from(format!(r"C:\Apps\bench-{index}.exe"))),
+                &[],
+                35,
+            ));
+        }
+        // Multi-term and mixed keyword/pinyin candidates, including
+        // demoted windows/processes near the cutoff.
+        for index in 0..240u64 {
+            catalog.commands.push(command(
+                70_000 + index,
+                &format!("alpha beta {index:03}"),
+                "工具",
+                Action::CopyText("x".into()),
+                &["json", "tool"],
+                (index % 10) as u8,
+            ));
+            catalog.commands.push(command(
+                71_000 + index,
+                &format!("beta alpha {index:03}"),
+                "工具",
+                Action::OpenJsonTool,
+                &["json"],
+                (index % 7) as u8,
+            ));
+            catalog.windows.push(command(
+                72_000 + index,
+                &format!("Window alpha {index:03}"),
+                "窗口",
+                Action::FocusWindow(index as isize + 1),
+                &["window"],
+                28,
+            ));
+            catalog.processes.push(command(
+                73_000 + index,
+                &format!("Process alpha {index:03}"),
+                "进程",
+                Action::TerminateProcess {
+                    pid: index as u32 + 1,
+                    name: format!("alpha-{index}"),
+                },
+                &["process", "alpha"],
+                30,
+            ));
+        }
+        catalog.commands.push(command(
+            80_001,
+            "微信 开发者",
+            "工具",
+            Action::CopyText("wx".into()),
+            &["weixin", "dev"],
+            40,
+        ));
+        catalog.commands.push(command(
+            80_002,
+            "开发 微信",
+            "系统",
+            Action::OpenUri("https://example.invalid".into()),
+            &[],
+            20,
+        ));
+        catalog.commands.push(command(
+            80_003,
+            "ΣΟΦΙΑ",
+            "工具",
+            Action::CopyText("s".into()),
+            &[],
+            10,
+        ));
+        catalog.commands.push(command(
+            80_004,
+            "İstanbul",
+            "工具",
+            Action::CopyText("i".into()),
+            &[],
+            10,
+        ));
+        catalog.commands.push(command(
+            80_005,
+            "Straße",
+            "应用",
+            Action::OpenPath(PathBuf::from(r"C:\Apps\strasse.exe")),
+            &[],
+            15,
+        ));
+        catalog.commands.push(command(
+            80_006,
+            "Pipit",
+            "系统",
+            Action::OpenSettings,
+            &[],
+            25,
+        ));
+        catalog.commands.push(command(
+            80_007,
+            "Settings",
+            "工具",
+            Action::OpenMonitor,
+            &[],
+            25,
+        ));
+        catalog.commands.push(command(
+            80_008,
+            "Launch Alpha",
+            "工具",
+            Action::Launch("alpha"),
+            &["alpha"],
+            12,
+        ));
+        catalog.commands.push(command(
+            80_009,
+            "Json Alpha",
+            "工具",
+            Action::OpenJsonTool,
+            &["alpha"],
+            10,
+        ));
+
+        let mut frecency = Frecency::default();
+        for id in [50_250, 70_005, 71_007, 80_002, 80_005, 80_007] {
+            frecency.record(id);
+            frecency.record(id);
+        }
+        let mut settings = AppSettings::default();
+        settings.plugins.web_search = false;
+
+        for query in [
+            "benchmark",
+            "alpha beta",
+            "wx 开发",
+            "开发 wx",
+            "pi",
+            "json",
+            "alpha",
+            "window alpha",
+            "proc alpha",
+            "ΣΟΦΙΑ",
+            "σοφια",
+            "İstanbul",
+            "istanbul",
+            "straße",
+            "settings",
+        ] {
+            let expected = reference_ids(&catalog, query, &frecency, &settings);
+            let actual: Vec<u64> = catalog
+                .search_with_settings(query, &frecency, &settings)
+                .into_iter()
+                .map(|result| result.item.id)
+                .collect();
+            assert_eq!(actual, expected, "bounded top-k diverged for {query:?}");
+        }
+    }
+
+    #[test]
     fn short_latin_queries_match_file_stem_even_when_display_name_differs() {
         let mut catalog = Catalog::new();
         catalog.set_files(vec![FileEntry {

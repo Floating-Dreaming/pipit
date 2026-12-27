@@ -48,8 +48,8 @@ workers/plugin-host（pipit-plugin-host）  wasmi 2.0.6，每进程一个激活�
                                    原始 ABI v3/v4，燃料/内存/宿主调用限额
 sdk/rust（pipit-plugin-sdk）       插件作者 SDK（零宿主/运行时内部依赖）：PipitPlugin、QueryItem、
                                    detail、context、native::serve_native、host 能力调用
-plugins/first-party/*              5 个原生首方插件包：agent-sessions 0.2.1、developer-tools 0.1.0、
-                                   ide-projects 0.4.0、system-tools 0.1.0（Required）、translate 0.1.0
+plugins/first-party/*              5 个原生首方插件包：agent-sessions 0.2.1、developer-tools 0.2.0、
+                                   ide-projects 0.4.0、system-tools 0.2.0（Required）、translate 0.1.0
                                    （Optional，仅 Windows 随附）；macOS 随附 4 个、不含 translate；
                                    developer-tools 的纯求值器（engine/）与 system-tools 的系统设置
                                    目录（catalog/）由各自插件拥有，kernel 不再用 #[path] 包含；
@@ -510,7 +510,7 @@ tools/
 **【实现状态】** 上表是 v0.1 目标清单，当前实现已扩展并部分调整形态：
 - 宿主内置模块描述符（`builtin_plugins()` 共 10 个）：`builtin.apps`、`builtin.files`、`builtin.calculator`、`builtin.units`、`builtin.transforms`、`builtin.web`、`builtin.clipboard`、`builtin.windows`、`builtin.processes`、`builtin.system`；其中 calculator/units/transforms 描述符仅为既有设置 UI/列表兼容保留，宿主内联求值与系统设置页目录路径已退役（ADR-0053），`BuiltinPluginId::SystemSettings*` 枚举变体仍可解析但不再由 `builtin_plugins()` 返回。剪贴板不是 `builtin.clipboard` 独立 worker；**DevKit（`builtin.devkit`）未作为内置模块或随附包实现**。
 - 插件中心（原 `builtin.plugins`）以设置页「插件」呈现（安装/启停/卸载 Optional/权限/顺序/恢复内置），不是 `BuiltinPluginId` 或独立包。
-- 随附首方插件包（`plugins/first-party/*`，全部 `runtime = native`）：Required `agent-sessions` 0.2.1、`developer-tools` 0.1.0（V5，6 个 scope `inline = true`）、`ide-projects` 0.4.0、`system-tools` 0.1.0（V5，`settings` scope `inline = true`）；Optional `translate` 0.1.0（仅 Windows 随附）。macOS 随附 4 个 Required、不含 translate。
+- 随附首方插件包（`plugins/first-party/*`，全部 `runtime = native`）：Required `agent-sessions` 0.2.1、`developer-tools` 0.2.0（V5，6 个 scope `inline = true`）、`ide-projects` 0.4.0、`system-tools` 0.2.0（V5，`settings` scope `inline = true`）；Optional `translate` 0.1.0（仅 Windows 随附）。macOS 随附 4 个 Required、不含 translate。
 - 示例：`plugins/examples/` 下声明式 `.pipitpkg`（dev-workbench、hello-tools 与 6 套主题）和 `wasm-hello`（V3 WASM 示例）。WASM 动态插件示例未随应用发布为必需首方包。
 - 文件搜索是常用目录 + `folders.txt` 的有界快照（非完整 NTFS 索引）；OCR、完整文件索引 worker、图片剪贴板等仍为目标/后续项。
 

@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.developer-tools
 name = 开发者工具
-version = 0.1.0
+version = 0.2.0
 author = Pipit
 description = 独立打包的本地开发者计算、转换、JSON 与 Diff 工具，不联网也不执行 Shell。
 icon = code

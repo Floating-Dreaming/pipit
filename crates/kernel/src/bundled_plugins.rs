@@ -322,7 +322,10 @@ pub fn trusted_bundled_packages() -> HashMap<String, Vec<u8>> {
 /// (`plugin.builtin.transforms/calculator/units/system_settings=false`) into
 /// persisted disabled state for the bundled first-party plugins that now own
 /// those features. The marker in `state.conf` makes the migration run once, so
-/// a later manual re-enable in the plugin center is never overwritten.
+/// a later manual re-enable (including via `pipit plugin enable`) is never
+/// overwritten. Opt-outs whose target plugin is not installed yet are deferred
+/// without writing the marker, so a later run can still apply them once the
+/// bundled package is installed.
 pub fn migrate_legacy_plugin_opt_outs_in(
     installed_dir: &Path,
     settings: &crate::settings::AppSettings,
@@ -332,12 +335,20 @@ pub fn migrate_legacy_plugin_opt_outs_in(
         return Ok(state);
     }
     let plugins = &settings.plugins;
-    if !plugins.transforms || !plugins.calculator || !plugins.units {
+    let developer_opt_out = !plugins.transforms || !plugins.calculator || !plugins.units;
+    let system_opt_out = !plugins.system_settings;
+    let developer_installed =
+        installed_package_is_valid_in(installed_dir, "com.pipit.developer-tools");
+    let system_installed = installed_package_is_valid_in(installed_dir, "com.pipit.system-tools");
+    if (developer_opt_out && !developer_installed) || (system_opt_out && !system_installed) {
+        return Ok(state);
+    }
+    if developer_opt_out {
         state
             .disabled
             .insert("com.pipit.developer-tools".to_owned());
     }
-    if !plugins.system_settings {
+    if system_opt_out {
         state.disabled.insert("com.pipit.system-tools".to_owned());
     }
     state.legacy_opt_outs_migrated = true;
@@ -346,6 +357,12 @@ pub fn migrate_legacy_plugin_opt_outs_in(
 }
 
 pub fn sync_bundled_plugins() -> BundledSyncReport {
+    sync_bundled_plugins_with_settings(&crate::settings::AppSettings::load())
+}
+
+pub fn sync_bundled_plugins_with_settings(
+    settings: &crate::settings::AppSettings,
+) -> BundledSyncReport {
     let Some(installed_dir) = plugin_packages::installed_plugins_dir() else {
         return BundledSyncReport {
             failed: vec![bounded_failure("bundled-dir", "找不到 Pipit 插件目录")],
@@ -363,11 +380,12 @@ pub fn sync_bundled_plugins() -> BundledSyncReport {
     };
     let bundled_dir = crate::host::host().bundled_plugins_dir();
     let data_dir = crate::host::host().plugin_data_dir();
-    sync_bundled_plugins_in_with_data(
+    sync_bundled_plugins_in_with_data_and_settings(
         bundled_dir.as_deref(),
         &installed_dir,
         &worker_dir,
         data_dir.as_deref(),
+        Some(settings),
     )
 }
 
@@ -385,6 +403,27 @@ pub fn sync_bundled_plugins_in_with_data(
     installed_dir: &Path,
     worker_dir: &Path,
     data_dir: Option<&Path>,
+) -> BundledSyncReport {
+    sync_bundled_plugins_in_with_data_and_settings(
+        bundled_dir,
+        installed_dir,
+        worker_dir,
+        data_dir,
+        None,
+    )
+}
+
+/// Shared sync implementation. When `settings` is provided, the one-time
+/// legacy opt-out migration runs right after package installation/upgrade
+/// (GUI startup and the plugin CLI both go through this path), so a CLI
+/// re-enable before the first GUI launch is not clobbered by a later
+/// migration.
+pub fn sync_bundled_plugins_in_with_data_and_settings(
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+    settings: Option<&crate::settings::AppSettings>,
 ) -> BundledSyncReport {
     let discovery = discover_bundled_packages(bundled_dir);
     let mut report = BundledSyncReport {
@@ -433,7 +472,7 @@ pub fn sync_bundled_plugins_in_with_data(
         let existing = match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 match plugin_packages::validate_package_file(&target) {
-                    Ok((package, _)) if package.id == bundled.id => Some(package),
+                    Ok((package, bytes)) if package.id == bundled.id => Some((package, bytes)),
                     _ => None,
                 }
             }
@@ -441,13 +480,20 @@ pub fn sync_bundled_plugins_in_with_data(
         };
         let upgrade = match existing.as_ref() {
             None => false,
-            Some(existing) => match compare_versions(&existing.version, &bundled.package.version) {
-                Some(Ordering::Less) => true,
-                Some(Ordering::Equal) | Some(Ordering::Greater) | None => {
-                    report.kept.push(bundled.id);
-                    continue;
+            Some((existing_package, existing_bytes)) => {
+                match compare_versions(&existing_package.version, &bundled.package.version) {
+                    Some(Ordering::Less) => true,
+                    // Same version but different bytes (for example an older
+                    // manifest-format build still stamped with the same
+                    // version) is stale for an allowlisted bundled id and must
+                    // be replaced so byte-provenance trust is restored.
+                    Some(Ordering::Equal) if existing_bytes != &bundled.bytes => true,
+                    Some(Ordering::Equal) | Some(Ordering::Greater) | None => {
+                        report.kept.push(bundled.id);
+                        continue;
+                    }
                 }
-            },
+            }
         };
         let worker = if bundled.package.runtime == PluginRuntime::Native {
             match plugin_packages::materialize_native_worker_in(worker_dir, &bundled.package) {
@@ -481,6 +527,11 @@ pub fn sync_bundled_plugins_in_with_data(
         } else {
             report.installed.push(bundled.id);
         }
+    }
+    if let Some(settings) = settings
+        && let Err(error) = migrate_legacy_plugin_opt_outs_in(installed_dir, settings)
+    {
+        report.failed.push(bounded_failure("state.conf", error));
     }
     report
 }
@@ -949,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_matrix_preserves_higher_equal_disabled_and_upgrades_lower() {
+    fn sync_matrix_preserves_higher_and_replaces_stale_equal_or_lower_bytes() {
         let root = TempRoot::new("matrix");
         let bundled = root.path().join("bundled");
         let installed = root.path().join("installed");
@@ -962,7 +1013,7 @@ mod tests {
         let lower = write_package(&installed, "com.pipit.ide-projects", "0.9.0", 23);
         let higher_before = fs::read(&higher).unwrap();
         let equal_before = fs::read(&equal).unwrap();
-        let _ = &lower;
+        let lower_before = fs::read(&lower).unwrap();
         write_state(
             &installed,
             &[
@@ -973,28 +1024,29 @@ mod tests {
         );
 
         let report = sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert_eq!(report.kept, ["com.pipit.agent-sessions"]);
         assert_eq!(
-            report.kept,
-            ["com.pipit.agent-sessions", "com.pipit.developer-tools"]
+            report.upgraded,
+            ["com.pipit.developer-tools", "com.pipit.ide-projects"]
         );
-        assert_eq!(report.upgraded, ["com.pipit.ide-projects"]);
         assert_eq!(report.installed, ["com.pipit.system-tools"]);
         assert!(report.failed.is_empty());
         assert_eq!(fs::read(&higher).unwrap(), higher_before);
-        assert_eq!(fs::read(&equal).unwrap(), equal_before);
-        assert_eq!(
-            fs::read(installed.join("com.pipit.ide-projects.pipitpkg")).unwrap(),
-            fs::read(bundled.join("com.pipit.ide-projects.pipitpkg")).unwrap()
-        );
+        assert_ne!(fs::read(&equal).unwrap(), equal_before);
+        assert_ne!(fs::read(&lower).unwrap(), lower_before);
+        for id in ["com.pipit.developer-tools", "com.pipit.ide-projects"] {
+            assert_eq!(
+                fs::read(installed.join(format!("{id}.pipitpkg"))).unwrap(),
+                fs::read(bundled.join(format!("{id}.pipitpkg"))).unwrap()
+            );
+        }
         assert!(installed.join("com.pipit.system-tools.pipitpkg").exists());
 
         let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
         assert_eq!(plugins.len(), 4);
         for plugin in &plugins {
-            let expected_bundled = matches!(
-                plugin.package.id.as_str(),
-                "com.pipit.ide-projects" | "com.pipit.system-tools"
-            );
+            let expected_bundled =
+                !matches!(plugin.package.id.as_str(), "com.pipit.agent-sessions");
             assert_eq!(
                 plugin.bundled, expected_bundled,
                 "only byte-identical bundled packages are trusted: {}",
@@ -1003,6 +1055,43 @@ mod tests {
             let expected_enabled = plugin.package.id == "com.pipit.agent-sessions";
             assert_eq!(plugin.enabled, expected_enabled, "{}", plugin.package.id);
         }
+    }
+
+    #[test]
+    fn sync_keeps_identical_equal_version_and_replaces_different_equal_version_bytes() {
+        let root = TempRoot::new("equal-bytes");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, "com.pipit.developer-tools", "1.0.0", 1);
+        write_package(&bundled, "com.pipit.system-tools", "1.0.0", 2);
+        // First sync installs byte-identical copies; a second sync must keep
+        // both without rewriting them.
+        let first = sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert_eq!(first.installed.len(), 2);
+        assert!(first.upgraded.is_empty());
+        let second = sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert_eq!(
+            second.kept,
+            ["com.pipit.developer-tools", "com.pipit.system-tools"]
+        );
+        assert!(second.installed.is_empty());
+        assert!(second.upgraded.is_empty());
+
+        // Replace one installed package with stale equal-version bytes while
+        // keeping the other identical; only the stale one is upgraded.
+        write_package(&installed, "com.pipit.developer-tools", "1.0.0", 9);
+        let stale = fs::read(installed.join("com.pipit.developer-tools.pipitpkg")).unwrap();
+        let third = sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        assert_eq!(third.kept, ["com.pipit.system-tools"]);
+        assert_eq!(third.upgraded, ["com.pipit.developer-tools"]);
+        assert!(third.installed.is_empty());
+        assert_ne!(
+            fs::read(installed.join("com.pipit.developer-tools.pipitpkg")).unwrap(),
+            stale
+        );
+        let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert!(plugins.iter().all(|plugin| plugin.bundled));
     }
 
     #[test]
@@ -1831,5 +1920,39 @@ mod tests {
         assert!(migrated.disabled.is_empty());
         assert!(migrated.legacy_opt_outs_migrated);
         assert!(plugin_packages::load_plugin_state_in(&installed).legacy_opt_outs_migrated);
+    }
+
+    #[test]
+    fn legacy_opt_out_migration_defers_until_target_plugin_is_installed() {
+        let root = TempRoot::new("legacy-opt-out-deferred");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        write_package(&bundled, "com.pipit.developer-tools", "0.2.0", 1);
+        let mut settings = crate::settings::AppSettings::default();
+        settings.plugins.transforms = false;
+        // Target package is absent: opt-out intent must not be lost and the
+        // one-time marker must not be written yet.
+        let deferred = super::migrate_legacy_plugin_opt_outs_in(&installed, &settings).unwrap();
+        assert!(!deferred.legacy_opt_outs_migrated);
+        assert!(deferred.disabled.is_empty());
+        assert!(!installed.join("state.conf").exists());
+
+        // Once bundled sync installs the package, the same sync applies the
+        // deferred opt-out and records the marker.
+        let report = super::sync_bundled_plugins_in_with_data_and_settings(
+            Some(&bundled),
+            &installed,
+            &workers,
+            None,
+            Some(&settings),
+        );
+        assert!(report.failed.is_empty());
+        let state = plugin_packages::load_plugin_state_in(&installed);
+        assert!(state.legacy_opt_outs_migrated);
+        assert!(state.disabled.contains("com.pipit.developer-tools"));
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].enabled);
     }
 }

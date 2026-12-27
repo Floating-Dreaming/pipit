@@ -11,6 +11,10 @@ use pipit_protocol::rpc::DynamicPluginItem;
 
 /// Single-shot debounce delay for dynamic queries triggered by keyboard edits.
 pub const DYNAMIC_QUERY_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Minimum trimmed query length (in Unicode scalar values) before an unscoped
+/// global query targets trusted inline providers. Mirrors the scoped dynamic
+/// content-search threshold so a single keystroke never starts plugin workers.
+pub const MIN_INLINE_QUERY_CHARS: usize = 2;
 /// Maximum number of cached dynamic query results.
 pub const DYNAMIC_QUERY_CACHE_MAX_ENTRIES: usize = 8;
 /// Maximum total estimated size of all cached dynamic query results (256 KiB).

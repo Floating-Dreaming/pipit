@@ -16,9 +16,10 @@ use crate::commands::{Action, SearchResult};
 use crate::dynamic_query::{
     DynamicQueryCache, DynamicQueryCacheKey, DynamicQueryDebounce, DynamicQueryMode,
     DynamicQueryRequest, InlineQuerySlot, InlineQueryState, MAX_INLINE_QUERY_SLOTS,
-    PendingDynamicQuery,
+    MIN_INLINE_QUERY_CHARS, PendingDynamicQuery,
 };
 use crate::plugin_packages;
+use crate::plugin_runtime;
 use crate::scopes;
 
 use super::navigation::GUIDANCE_RESULT_ID;
@@ -112,6 +113,7 @@ pub struct DynamicQueryFieldsMut<'a> {
     pub debounce: &'a mut DynamicQueryDebounce,
     pub cache: &'a mut DynamicQueryCache,
     pub inline: &'a mut InlineQueryState,
+    pub plugin_service: &'a plugin_runtime::PluginServiceHandle,
 }
 
 pub fn dynamic_query_fields(state: &mut KernelState) -> DynamicQueryFieldsMut<'_> {
@@ -125,7 +127,34 @@ pub fn dynamic_query_fields(state: &mut KernelState) -> DynamicQueryFieldsMut<'_
         debounce: &mut state.dynamic_query_debounce,
         cache: &mut state.dynamic_query_cache,
         inline: &mut state.inline_query,
+        plugin_service: &state.plugin_service,
     }
+}
+
+/// Cancels any in-flight inline lane batches whose slots still carry a
+/// request id, so resetting or superseding the inline session does not leave
+/// workers running queries nobody will accept.
+fn cancel_inline_batch_requests(
+    inline: &InlineQueryState,
+    service: &plugin_runtime::PluginServiceHandle,
+) {
+    let mut plugin_ids: Vec<String> = inline
+        .slots
+        .iter()
+        .filter(|slot| slot.request_id.is_some())
+        .map(|slot| slot.request.plugin_id.clone())
+        .collect();
+    plugin_ids.sort();
+    plugin_ids.dedup();
+    if !plugin_ids.is_empty() {
+        service.cancel_inline_batches(&plugin_ids);
+    }
+}
+
+/// Cancels in-flight inline batches for the current kernel inline session.
+/// Used by direct `inline_query.reset()` call sites outside the fields view.
+pub(crate) fn cancel_inline_batches_for_state(state: &mut KernelState) {
+    cancel_inline_batch_requests(&state.inline_query, &state.plugin_service);
 }
 
 impl DynamicQueryFieldsMut<'_> {
@@ -148,9 +177,11 @@ impl DynamicQueryFieldsMut<'_> {
         *self.error = None;
     }
 
-    /// Clears the inline-query slots and cancels any pending debounce.
+    /// Clears the inline-query slots, cancels any pending debounce and cancels
+    /// in-flight inline lane batches for those slots.
     pub fn reset_inline(&mut self) {
         self.debounce.cancel();
+        cancel_inline_batch_requests(self.inline, self.plugin_service);
         self.inline.reset();
     }
 
@@ -158,7 +189,7 @@ impl DynamicQueryFieldsMut<'_> {
     pub fn clear_session(&mut self) {
         self.cache.clear();
         self.reset_snapshot();
-        self.inline.reset();
+        self.reset_inline();
     }
 
     /// Prepares an explicit retry for `request`: removes the cached entry so
@@ -343,8 +374,9 @@ fn submit_inline_pending(state: &mut KernelState) {
 /// existing slots and in-flight request ids.
 pub fn update_inline_query(state: &mut KernelState, query: &str, mode: DynamicQueryMode) {
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() || query.chars().count() < MIN_INLINE_QUERY_CHARS {
         state.dynamic_query_debounce.cancel();
+        cancel_inline_batch_requests(&state.inline_query, &state.plugin_service);
         state.inline_query.reset();
         return;
     }
@@ -403,6 +435,7 @@ pub fn update_inline_query(state: &mut KernelState, query: &str, mode: DynamicQu
     }
 
     state.dynamic_query_debounce.cancel();
+    cancel_inline_batch_requests(&state.inline_query, &state.plugin_service);
     state.inline_query.reset();
     state.inline_query.query = query.to_owned();
     let now = Instant::now();

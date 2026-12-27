@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::cli::PluginSubcommand;
+use crate::settings::AppSettings;
 use crate::{bundled_plugins, plugin_packages, plugin_runtime};
 
 pub fn plugin_subcommand_triggers_sync(subcmd: &PluginSubcommand) -> bool {
@@ -55,12 +56,36 @@ pub fn run_plugin_cli_with_paths(
     worker_dir: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(), String> {
+    run_plugin_cli_with_paths_and_settings(
+        subcmd,
+        bundled_dir,
+        installed_dir,
+        worker_dir,
+        data_dir,
+        None,
+    )
+}
+
+/// Same as [`run_plugin_cli_with_paths`], but runs the shared bundled sync
+/// with the current settings so the one-time legacy opt-out migration also
+/// happens for CLI invocations (before the first GUI launch processes the
+/// subcommand). An explicit `pipit plugin enable` after the migration keeps
+/// its state because the marker is already persisted.
+pub fn run_plugin_cli_with_paths_and_settings(
+    subcmd: PluginSubcommand,
+    bundled_dir: Option<&Path>,
+    installed_dir: &Path,
+    worker_dir: &Path,
+    data_dir: Option<&Path>,
+    settings: Option<&AppSettings>,
+) -> Result<(), String> {
     if plugin_subcommand_triggers_sync(&subcmd) {
-        let report = bundled_plugins::sync_bundled_plugins_in_with_data(
+        let report = bundled_plugins::sync_bundled_plugins_in_with_data_and_settings(
             bundled_dir,
             installed_dir,
             worker_dir,
             data_dir,
+            settings,
         );
         warn_bundled_sync(&report);
     }

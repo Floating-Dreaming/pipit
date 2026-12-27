@@ -98,11 +98,14 @@ pub fn build_settings_snapshot_for(
         })
         .collect();
     let raw_installed = state.installed_plugins.clone();
+    // Retired host built-ins are owned solely by the bundled first-party
+    // plugins; when a package is absent it is disabled everywhere (settings,
+    // tray, catalog), never re-enabled through legacy settings flags.
     let developer_tools_enabled = state
         .installed_plugins
         .iter()
         .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
-        .map_or(state.settings.plugins.transforms, |plugin| plugin.enabled);
+        .is_some_and(|plugin| plugin.enabled);
     let system_tools_installed = state
         .installed_plugins
         .iter()
@@ -111,9 +114,7 @@ pub fn build_settings_snapshot_for(
         .installed_plugins
         .iter()
         .find(|plugin| plugin.package.id == "com.pipit.system-tools")
-        .map_or(state.settings.plugins.system_settings, |plugin| {
-            plugin.enabled
-        });
+        .is_some_and(|plugin| plugin.enabled);
     let system_tools_plugin_id = if system_tools_installed {
         "com.pipit.system-tools".to_owned()
     } else {
