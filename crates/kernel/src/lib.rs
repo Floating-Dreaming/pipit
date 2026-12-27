@@ -37,3 +37,4 @@ pub mod settings;
 pub mod source_hints;
 pub mod theme;
 pub mod tray_menu;
+pub mod update;

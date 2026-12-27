@@ -7,7 +7,7 @@ mod devtools;
 pub use pipit_kernel::{
     bundled_plugins, cli, commands, content_search, context_actions, demo_data, dynamic_query,
     file_index, kernel, perf_monitor, plugin_packages, plugin_runtime, plugins, quicklinks, scopes,
-    search_history, settings, source_hints, theme, tray_menu,
+    search_history, settings, source_hints, theme, tray_menu, update,
 };
 pub use pipit_kernel::{frecency, search_text};
 mod ime_log;
@@ -32,7 +32,7 @@ use std::{
 };
 
 use benchmark::Recorder;
-use cli::{Cli, ParseOutcome};
+use cli::{Cli, ParseOutcome, UpdateSubcommand};
 use commands::Catalog;
 use dynamic_query::{DynamicQueryCache, DynamicQueryDebounce};
 use frecency::Frecency;
@@ -102,6 +102,9 @@ fn main() -> ExitCode {
     match run(main_started_at) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(code) = update_cli_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
             eprintln!("pipit: {error}");
             ExitCode::FAILURE
         }
@@ -124,6 +127,9 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
         ParseOutcome::Plugin(subcmd) => {
             return run_plugin_cli(subcmd).map_err(|msg| invalid_input(msg).into());
+        }
+        ParseOutcome::Update(subcmd) => {
+            return run_update_cli(subcmd);
         }
         ParseOutcome::Run(cli) => cli,
     };
@@ -612,6 +618,38 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     run_result.map_err(|error| error.into())
 }
 
+/// Marker error used by `pipit update check` to exit with code 2 when a newer
+/// release is available. It prints no extra message.
+#[derive(Debug)]
+struct UpdateAvailableExit;
+
+impl std::fmt::Display for UpdateAvailableExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("update available")
+    }
+}
+
+impl Error for UpdateAvailableExit {}
+
+/// `pipit update check` signals "update available" with exit code 2 without
+/// printing an error line; all other errors keep exit code 1.
+fn update_cli_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
+    error.downcast_ref::<UpdateAvailableExit>().map(|_| 2)
+}
+
+fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
+    let install_dir = env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf))
+        .ok_or_else(|| invalid_input("无法确定 Pipit 安装目录".to_owned()))?;
+    match update::run_update_cli(subcmd, &install_dir, env!("CARGO_PKG_VERSION"))
+        .map_err(invalid_input)?
+    {
+        update::UpdateCommandOutcome::UpdateAvailable => Err(Box::new(UpdateAvailableExit)),
+        update::UpdateCommandOutcome::UpToDate | update::UpdateCommandOutcome::Installed => Ok(()),
+    }
+}
+
 fn create_recorder(cli: &Cli) -> Result<Option<Rc<RefCell<Recorder>>>, Box<dyn Error>> {
     cli.benchmark_dir
         .as_deref()
@@ -844,4 +882,18 @@ fn start_query_sweep(
 
 fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, event: UiEvent) {
     shell::events::handle_ui_event(weak_view, state, event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UpdateAvailableExit, update_cli_exit_code};
+    use crate::kernel::helpers::invalid_input;
+
+    #[test]
+    fn update_check_exit_code_is_isolated_from_regular_errors() {
+        let available: Box<dyn std::error::Error> = Box::new(UpdateAvailableExit);
+        assert_eq!(update_cli_exit_code(available.as_ref()), Some(2));
+        let other: Box<dyn std::error::Error> = Box::new(invalid_input("bad".to_owned()));
+        assert_eq!(update_cli_exit_code(other.as_ref()), None);
+    }
 }

@@ -6,6 +6,12 @@ Pipit M0-01 launcher prototype
 USAGE:
     pipit [OPTIONS]
     pipit plugin <SUBCOMMAND> [ARG]
+    pipit update <SUBCOMMAND>
+
+UPDATE SUBCOMMANDS:
+    update check            Check GitHub Releases for a newer version
+                            (exit codes: 0 up to date, 2 update available, 1 error)
+    update install          Download, verify, stage and apply the latest update
 
 PLUGIN SUBCOMMANDS:
     plugin validate <PATH>  Validate a .pipitpkg plugin package file
@@ -93,10 +99,21 @@ pub enum PluginSubcommand {
     Uninstall(String),
 }
 
+/// `pipit update <SUBCOMMAND>`. `pipit update check` exits with 0 when up to
+/// date, 2 when a newer release is available, and 1 on any error; `pipit
+/// update install` exits with 0 on success (including already up to date) and
+/// 1 on error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSubcommand {
+    Check,
+    Install,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseOutcome {
     Run(Cli),
     Plugin(PluginSubcommand),
+    Update(UpdateSubcommand),
     Help,
     Version,
 }
@@ -112,6 +129,10 @@ where
     if arguments.peek().map(String::as_str) == Some("plugin") {
         let _ = arguments.next();
         return parse_plugin_subcommand(&mut arguments).map(ParseOutcome::Plugin);
+    }
+    if arguments.peek().map(String::as_str) == Some("update") {
+        let _ = arguments.next();
+        return parse_update_subcommand(&mut arguments).map(ParseOutcome::Update);
     }
 
     while let Some(argument) = arguments.next() {
@@ -293,6 +314,28 @@ where
     Ok(cmd)
 }
 
+fn parse_update_subcommand<I>(
+    arguments: &mut std::iter::Peekable<I>,
+) -> Result<UpdateSubcommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let sub = arguments
+        .next()
+        .ok_or_else(|| "missing update subcommand (expected check/install)".to_owned())?;
+    let cmd = match sub.as_str() {
+        "check" => UpdateSubcommand::Check,
+        "install" => UpdateSubcommand::Install,
+        other => return Err(format!("unknown update subcommand: `{other}`")),
+    };
+    if let Some(extra) = arguments.next() {
+        return Err(format!(
+            "unexpected extra argument for `update {sub}`: `{extra}`"
+        ));
+    }
+    Ok(cmd)
+}
+
 fn take_value<I>(arguments: &mut std::iter::Peekable<I>, option: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -411,6 +454,32 @@ mod tests {
         assert!(parse(["--items"]).is_err());
         assert!(parse(["--benchmark-dir", "--items", "2"]).is_err());
         assert!(parse(["unexpected"]).is_err());
+    }
+
+    #[test]
+    fn parses_update_subcommands() {
+        use super::UpdateSubcommand;
+        assert_eq!(
+            parse(["update", "check"]),
+            Ok(ParseOutcome::Update(UpdateSubcommand::Check))
+        );
+        assert_eq!(
+            parse(["update", "install"]),
+            Ok(ParseOutcome::Update(UpdateSubcommand::Install))
+        );
+        assert!(parse(["update"]).is_err());
+        assert!(parse(["update", "check", "extra"]).is_err());
+        assert!(parse(["update", "install", "--force"]).is_err());
+        assert!(parse(["update", "open-dir"]).is_err());
+    }
+
+    #[test]
+    fn help_documents_update_commands_and_exit_codes() {
+        let help = super::HELP;
+        assert!(help.contains("pipit update <SUBCOMMAND>"));
+        assert!(help.contains("update check"));
+        assert!(help.contains("update install"));
+        assert!(help.contains("exit codes: 0 up to date, 2 update available, 1 error"));
     }
 
     #[test]
