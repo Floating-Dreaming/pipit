@@ -283,14 +283,18 @@ component PageTextEdit inherits Rectangle {
 component AboutButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     width: max(76px, button-text.preferred-width + 28px);
     height: 30px;
     border-radius: 8px;
-    background: button-touch.has-hover
-        ? (root.primary ? #2563eb : #e3e5ea)
-        : (root.primary ? #3b82f6 : #eef0f4);
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: !root.enabled
+        ? #e5e7eb
+        : (button-touch.has-hover
+            ? (root.primary ? #2563eb : #e3e5ea)
+            : (root.primary ? #3b82f6 : #eef0f4));
 
     button-text := Text {
         x: 0;
@@ -307,7 +311,8 @@ component AboutButton inherits Rectangle {
     }
 
     button-touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
@@ -319,6 +324,7 @@ component PipitAbout inherits Rectangle {
 
     in property <string> app-version: "";
     in property <string> update-status: "";
+    in property <bool> update-supported: true;
     in property <bool> update-busy: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -425,18 +431,21 @@ component PipitAbout inherits Rectangle {
                     if !root.update-busy && !root.update-staged : AboutButton {
                         label: "检查更新";
                         primary: !root.update-available;
+                        enabled: root.update-supported;
                         clicked => { root.check-update-requested(); }
                     }
 
                     if root.update-available && !root.update-busy && !root.update-staged : AboutButton {
                         label: "下载并安装";
                         primary: true;
+                        enabled: root.update-supported;
                         clicked => { root.install-update-requested(); }
                     }
 
                     if root.update-staged : AboutButton {
                         label: "重启以更新";
                         primary: true;
+                        enabled: root.update-supported;
                         clicked => { root.restart-to-update-requested(); }
                     }
 
@@ -496,6 +505,7 @@ export component LauncherUi inherits Window {
     in property <int> app-page: 0;
     in property <string> app-version: "";
     in property <string> update-status: "";
+    in property <bool> update-supported: true;
     in property <bool> update-busy: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -3496,6 +3506,7 @@ export component LauncherUi inherits Window {
         height: 100%;
         app-version: root.app-version;
         update-status: root.update-status;
+        update-supported: root.update-supported;
         update-busy: root.update-busy;
         update-available: root.update-available;
         update-downloading: root.update-downloading;

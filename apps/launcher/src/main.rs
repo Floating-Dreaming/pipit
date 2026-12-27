@@ -25,7 +25,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -99,6 +99,34 @@ impl std::ops::DerefMut for AppState {
     }
 }
 
+/// Holds the activation handle once the UI exists. A second-instance wake
+/// signal that arrives before the handle is stored is remembered as a pending
+/// show request and delivered as soon as the handle becomes available.
+struct ActivationSlot {
+    handle: Option<LauncherActivationHandle>,
+    pending_show: bool,
+}
+
+type SharedActivationSlot = Arc<Mutex<ActivationSlot>>;
+
+fn acquire_primary_instance(
+    activation_slot: &SharedActivationSlot,
+) -> Result<pipit_platform_windows::InstanceAcquisition, String> {
+    let slot = Arc::clone(activation_slot);
+    pipit_platform_windows::acquire_single_instance(move || {
+        let mut slot = match slot.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(activation) = slot.handle.clone() {
+            drop(slot);
+            activation.show();
+        } else {
+            slot.pending_show = true;
+        }
+    })
+}
+
 fn main() -> ExitCode {
     let main_started_at = Instant::now();
     match run(main_started_at) {
@@ -144,6 +172,85 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         recorder.borrow_mut().set_query_schedule(queries);
     }
     let demo_mode = cli.items > 0 || cli.benchmark_dir.is_some();
+
+    // Acquire the single-instance guard before creating the UI so a staged
+    // update can be applied and relaunched without racing a running instance.
+    let wants_single_instance =
+        !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none();
+    let activation_slot: SharedActivationSlot = Arc::new(Mutex::new(ActivationSlot {
+        handle: None,
+        pending_show: false,
+    }));
+    let mut instance_guard = if wants_single_instance {
+        match acquire_primary_instance(&activation_slot) {
+            Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
+            Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
+                if let Err(error) = pipit_platform_windows::signal_existing_instance() {
+                    eprintln!("pipit: unable to wake existing instance: {error}");
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!("pipit: single-instance guard unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if !demo_mode {
+        quicklinks::QuickLinks::load().ensure_file_exists();
+        let _ = file_index::ensure_folders_file();
+        shell::events::update::cleanup_startup_backups();
+    }
+
+    if instance_guard.is_some()
+        && !demo_mode
+        && recorder.is_none()
+        && cli.auto_close_ms.is_none()
+        && cli.initial_query.is_none()
+        && !cli.real_catalog_benchmark
+    {
+        match shell::events::update::apply_startup_update() {
+            Ok(Some(_)) => {
+                // The staged files are installed. Relaunch the replaced
+                // executable after releasing the guard so the new version
+                // becomes the primary instance.
+                drop(instance_guard.take());
+                match shell::events::update::relaunch_current_exe() {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        // The update is installed on disk; keep starting this
+                        // process if the replacement cannot be launched.
+                        match acquire_primary_instance(&activation_slot) {
+                            Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => {
+                                instance_guard = Some(guard);
+                            }
+                            Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
+                                if let Err(error) =
+                                    pipit_platform_windows::signal_existing_instance()
+                                {
+                                    eprintln!("pipit: unable to wake existing instance: {error}");
+                                }
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                eprintln!("pipit: single-instance guard unavailable: {error}");
+                            }
+                        }
+                        eprintln!("pipit: update installed but relaunch failed: {error}");
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("pipit: unable to apply staged update: {error}");
+            }
+        }
+    }
+
+    let initial_update_phase = update::UpdatePhase::initial();
     let frecency = Frecency::load_from(
         pipit_platform_windows::paths::current().map(|paths| paths.frecency_file()),
     );
@@ -153,11 +260,6 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         AppSettings::load()
     };
-    if !demo_mode {
-        quicklinks::QuickLinks::load().ensure_file_exists();
-        let _ = file_index::ensure_folders_file();
-        shell::events::update::cleanup_startup_backups();
-    }
     record_memory(&recorder, "before_backend")?;
 
     let view = if demo_mode {
@@ -165,8 +267,21 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         LauncherWindow::new_product()?
     };
+    {
+        let activation = view.activation_handle();
+        let mut slot = match activation_slot.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.handle = Some(activation.clone());
+        if slot.pending_show {
+            slot.pending_show = false;
+            drop(slot);
+            activation.show();
+        }
+    }
     view.set_app_version(env!("CARGO_PKG_VERSION"));
-    view.apply_update_state(&update::UpdatePhase::Idle.ui_snapshot());
+    view.apply_update_state(&initial_update_phase.ui_snapshot());
     let bundled_warning = if demo_mode {
         None
     } else {
@@ -335,7 +450,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         dynamic_query_timer: None,
         last_theme_key: String::new(),
         idle_reap_timer: None,
-        update_phase: update::UpdatePhase::Idle,
+        update_phase: initial_update_phase,
         instance_guard: None,
         core: KernelState {
             backend,
@@ -395,25 +510,6 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     });
     ensure_idle_reap_timer(&state);
 
-    let instance_guard = if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none()
-    {
-        let activation = view.activation_handle();
-        match pipit_platform_windows::acquire_single_instance(move || activation.show()) {
-            Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
-            Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
-                if let Err(error) = pipit_platform_windows::signal_existing_instance() {
-                    eprintln!("pipit: unable to wake existing instance: {error}");
-                }
-                return Ok(());
-            }
-            Err(error) => {
-                eprintln!("pipit: single-instance guard unavailable: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     state.borrow_mut().instance_guard = instance_guard;
 
     if !demo_mode {
@@ -579,6 +675,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         && cli.auto_close_ms.is_none()
         && cli.initial_query.is_none()
         && !cli.real_catalog_benchmark
+        && update::platform_supported()
     {
         shell::events::update::maybe_start_auto_check(&view.downgrade(), &state);
     }
@@ -654,11 +751,41 @@ fn update_cli_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
     error.downcast_ref::<UpdateAvailableExit>().map(|_| 2)
 }
 
+const UPDATE_INSTALL_BUSY_MESSAGE: &str =
+    "检测到 Pipit 正在运行，请先退出 Pipit 后再执行 `pipit update install`。";
+
+fn update_install_guard_from_acquisition(
+    result: Result<pipit_platform_windows::InstanceAcquisition, String>,
+) -> Result<pipit_platform_windows::PrimaryInstance, String> {
+    match result {
+        Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Ok(guard),
+        Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
+            Err(UPDATE_INSTALL_BUSY_MESSAGE.to_owned())
+        }
+        Err(error) => Err(format!(
+            "无法确认 Pipit 是否正在运行（{error}），请先退出 Pipit 后再执行 `pipit update install`。"
+        )),
+    }
+}
+
+/// `pipit update install` replaces the running executables on disk, so it must
+/// not run while the GUI owns the single-instance guard.
+fn acquire_update_install_guard() -> Result<pipit_platform_windows::PrimaryInstance, String> {
+    update_install_guard_from_acquisition(pipit_platform_windows::acquire_single_instance(|| {}))
+}
+
 fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
     let install_dir = env::current_exe()
         .ok()
         .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf))
         .ok_or_else(|| invalid_input("无法确定 Pipit 安装目录".to_owned()))?;
+    // Hold the single-instance guard for the whole install so a GUI cannot
+    // start concurrently, and refuse when a GUI instance already exists.
+    let _instance_guard = if matches!(subcmd, UpdateSubcommand::Install) {
+        Some(acquire_update_install_guard().map_err(invalid_input)?)
+    } else {
+        None
+    };
     match update::run_update_cli(subcmd, &install_dir, env!("CARGO_PKG_VERSION"))
         .map_err(invalid_input)?
     {
@@ -903,7 +1030,7 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
 
 #[cfg(test)]
 mod tests {
-    use super::{UpdateAvailableExit, update_cli_exit_code};
+    use super::{UpdateAvailableExit, update_cli_exit_code, update_install_guard_from_acquisition};
     use crate::kernel::helpers::invalid_input;
 
     #[test]
@@ -912,5 +1039,25 @@ mod tests {
         assert_eq!(update_cli_exit_code(available.as_ref()), Some(2));
         let other: Box<dyn std::error::Error> = Box::new(invalid_input("bad".to_owned()));
         assert_eq!(update_cli_exit_code(other.as_ref()), None);
+    }
+
+    #[test]
+    fn update_install_refuses_when_an_instance_is_running() {
+        let error = match update_install_guard_from_acquisition(Ok(
+            pipit_platform_windows::InstanceAcquisition::AlreadyRunning,
+        )) {
+            Ok(_) => panic!("install must be refused while a GUI instance is running"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("正在运行") && error.contains("退出 Pipit"),
+            "{error}"
+        );
+
+        let error = match update_install_guard_from_acquisition(Err("mutex".to_owned())) {
+            Ok(_) => panic!("install must be refused when the guard cannot be acquired"),
+            Err(error) => error,
+        };
+        assert!(error.contains("退出 Pipit"), "{error}");
     }
 }

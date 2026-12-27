@@ -9,6 +9,11 @@
 //! SHA-256, staged under `<data_dir>/update/<version>/`, and applied in place
 //! with `.old` backups that roll back on failure and are cleaned up on the
 //! next check.
+//!
+//! The expected file hashes/sizes of a staged update are persisted inside the
+//! staging directory at download time. Both the explicit "restart to update"
+//! action and a normal startup re-verify the staging tree against that saved
+//! manifest before moving only the listed files into the installation.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -46,6 +51,20 @@ const MAX_VERSION_BYTES: usize = 32;
 const MAX_TAG_BYTES: usize = 64;
 const MAX_ASSET_BYTES: usize = 128;
 const MAX_STAGING_DEPTH: usize = 4;
+/// Maximum number of directory entries inspected when looking for a staged
+/// update at startup.
+const MAX_STAGED_ENTRIES: usize = 64;
+/// Reserved metadata file stored at the root of every staging directory. It
+/// uses the manifest wire format for the files that were actually staged and
+/// is rejected as a manifest file path so it can never collide with payload.
+const STAGING_MANIFEST_FILE: &str = ".pipit-update-staging";
+
+/// True when the host platform has an update download transport. macOS and
+/// Linux currently return "unsupported" from the HTTP adapter, so the UI and
+/// startup auto-check gate on this instead of surfacing a guaranteed failure.
+pub fn platform_supported() -> bool {
+    cfg!(target_os = "windows")
+}
 
 /// One installed file entry from the update manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,10 +227,33 @@ fn parse_tokens(line: &str, line_number: usize) -> Result<Vec<(&str, &str)>, Str
 }
 
 impl UpdateManifest {
-    /// Parses and validates a manifest. Every token order within a line is
-    /// accepted; `version`/`tag` lines may appear in any order after the
-    /// header.
+    /// Parses and validates a release manifest. Every token order within a
+    /// line is accepted; `version`/`tag` lines may appear in any order after
+    /// the header. A release manifest must list at least one file and include
+    /// `pipit.exe`.
     pub fn parse(text: &str) -> Result<Self, String> {
+        let manifest = Self::parse_inner(text)?;
+        if manifest.files.is_empty() {
+            return Err(manifest_error("清单不包含任何文件"));
+        }
+        if manifest.file("pipit.exe").is_none() {
+            return Err(manifest_error("清单缺少 pipit.exe"));
+        }
+        Ok(manifest)
+    }
+
+    /// Parses the metadata manifest saved inside a staging directory. It lists
+    /// only the files that were downloaded for the update, so it must contain
+    /// at least one file but need not include `pipit.exe`.
+    fn parse_staged(text: &str) -> Result<Self, String> {
+        let manifest = Self::parse_inner(text)?;
+        if manifest.files.is_empty() {
+            return Err(manifest_error("暂存清单不包含任何文件"));
+        }
+        Ok(manifest)
+    }
+
+    fn parse_inner(text: &str) -> Result<Self, String> {
         if text.len() > MAX_MANIFEST_BYTES {
             return Err(manifest_error("清单超过大小上限"));
         }
@@ -270,6 +312,9 @@ impl UpdateManifest {
                 let size = size.ok_or_else(|| invalid("缺少 size 字段".to_owned()))?;
                 let asset = asset.ok_or_else(|| invalid("缺少 asset 字段".to_owned()))?;
                 validate_relative_path(path).map_err(invalid)?;
+                if path.eq_ignore_ascii_case(STAGING_MANIFEST_FILE) {
+                    return Err(invalid("文件路径使用了保留名称".to_owned()));
+                }
                 validate_sha256(sha256).map_err(invalid)?;
                 validate_asset(asset).map_err(invalid)?;
                 if size.is_empty() || !size.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -448,6 +493,8 @@ pub enum UpdatePhase {
     Staged { version: String, files: usize },
     /// The last operation failed; the string is the user-facing message.
     Failed(String),
+    /// The current platform has no update transport; controls are disabled.
+    Unsupported,
 }
 
 /// Formats a byte count for the About page (B / KB / MB).
@@ -465,6 +512,17 @@ pub fn format_update_size(bytes: u64) -> String {
 }
 
 impl UpdatePhase {
+    /// Initial phase for the running host. Unsupported platforms start in
+    /// [`UpdatePhase::Unsupported`] so the About page explains why controls
+    /// are disabled instead of showing a failed check.
+    pub fn initial() -> Self {
+        if platform_supported() {
+            Self::Idle
+        } else {
+            Self::Unsupported
+        }
+    }
+
     /// Maps a fresh check result to the next phase.
     pub fn from_check(check: &UpdateCheck) -> Self {
         let summary = check.summary();
@@ -482,6 +540,20 @@ impl UpdatePhase {
             Ok(summary) => Self::UpToDate(summary),
             Err(error) => Self::check_failed(&error),
         }
+    }
+
+    /// Applies a background check result on top of `self`. A stale check
+    /// result must not erase an update that is already staged for the same
+    /// release (or a check failure while a verified update is ready).
+    pub fn after_check_result(self, result: Result<UpdateCheckSummary, String>) -> Self {
+        if let Self::Staged { version, .. } = &self {
+            match &result {
+                Ok(summary) if summary.latest_version == *version => return self,
+                Err(_) => return self,
+                _ => {}
+            }
+        }
+        Self::from_check_result(result)
     }
 
     /// Maps a background install (download + verify + stage) result.
@@ -522,6 +594,7 @@ impl UpdatePhase {
     pub fn ui_snapshot(&self) -> UpdateUiSnapshot {
         let mut snapshot = UpdateUiSnapshot {
             status: String::new(),
+            supported: true,
             busy: false,
             available: false,
             downloading: false,
@@ -564,6 +637,10 @@ impl UpdatePhase {
             Self::Failed(message) => {
                 snapshot.status = message.clone();
                 snapshot.error = true;
+            }
+            Self::Unsupported => {
+                snapshot.status = "当前平台暂不支持自动更新".to_owned();
+                snapshot.supported = false;
             }
         }
         snapshot
@@ -692,6 +769,9 @@ pub fn download_and_stage_with_host(
     if check.files.len() > MAX_MANIFEST_FILES {
         return Err("更新文件数量超过上限".to_owned());
     }
+    if check.files.is_empty() {
+        return Err("更新不包含需要下载的文件".to_owned());
+    }
     let staging = staging_dir_for(update_root, &check.latest_version);
     if staging.exists() {
         std::fs::remove_dir_all(&staging)
@@ -702,6 +782,9 @@ pub fn download_and_stage_with_host(
     let download_result = (|| -> Result<(), String> {
         for file in &check.files {
             validate_relative_path(&file.path)?;
+            if file.path.eq_ignore_ascii_case(STAGING_MANIFEST_FILE) {
+                return Err(format!("文件路径使用了保留名称：{}", file.path));
+            }
             validate_sha256(&file.sha256)?;
             validate_asset(&file.asset)?;
             if file.size == 0 || file.size > MAX_FILE_BYTES {
@@ -741,6 +824,28 @@ pub fn download_and_stage_with_host(
             std::fs::write(&destination, &body)
                 .map_err(|error| format!("无法写入暂存文件 {}：{error}", file.path))?;
         }
+        // Persist the exact expected staged file list (hashes and sizes) so
+        // apply time -- both the restart button and the next startup -- can
+        // re-verify the staging directory without network access.
+        let staged_manifest = UpdateManifest {
+            version: check.latest_version.clone(),
+            tag: check.tag.clone(),
+            files: check
+                .files
+                .iter()
+                .map(|file| ManifestFile {
+                    path: file.path.clone(),
+                    sha256: file.sha256.clone(),
+                    size: file.size,
+                    asset: file.asset.clone(),
+                })
+                .collect(),
+        };
+        let manifest_text = staged_manifest.format();
+        UpdateManifest::parse_staged(&manifest_text)
+            .map_err(|error| format!("暂存清单无效：{error}"))?;
+        std::fs::write(staging.join(STAGING_MANIFEST_FILE), manifest_text)
+            .map_err(|error| format!("无法写入暂存清单：{error}"))?;
         Ok(())
     })();
 
@@ -787,6 +892,9 @@ fn collect_staged_files(
             .file_name()
             .into_string()
             .map_err(|_| "暂存文件名不是有效的 UTF-8".to_owned())?;
+        if prefix.is_empty() && name == STAGING_MANIFEST_FILE {
+            continue;
+        }
         let relative = if prefix.is_empty() {
             name
         } else {
@@ -869,14 +977,77 @@ fn rollback_entries(applied: &[AppliedEntry]) -> Option<String> {
     first_error
 }
 
+/// Reads and parses the metadata manifest saved inside a staging directory.
+fn read_staging_manifest(staging_dir: &Path) -> Result<UpdateManifest, String> {
+    let path = staging_dir.join(STAGING_MANIFEST_FILE);
+    let metadata =
+        std::fs::metadata(&path).map_err(|error| format!("无法读取暂存清单：{error}"))?;
+    if !metadata.is_file() {
+        return Err("暂存清单不是常规文件".to_owned());
+    }
+    if metadata.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err("暂存清单超过大小上限".to_owned());
+    }
+    let text =
+        std::fs::read_to_string(&path).map_err(|error| format!("无法读取暂存清单：{error}"))?;
+    UpdateManifest::parse_staged(&text)
+}
+
+/// Re-verifies the staging directory against its saved manifest. Refuses
+/// extra files, missing files, and size/SHA-256 mismatches. Returns the
+/// manifest-listed paths in sorted apply order.
+fn verify_staged_files(
+    staging_dir: &Path,
+    manifest: &UpdateManifest,
+) -> Result<Vec<String>, String> {
+    let mut staged = Vec::new();
+    collect_staged_files(staging_dir, "", 0, &mut staged)?;
+    staged.sort();
+    if let Some(extra) = staged.iter().find(|path| manifest.file(path).is_none()) {
+        return Err(format!("暂存目录包含清单之外的文件：{extra}"));
+    }
+    for file in &manifest.files {
+        if !staged.iter().any(|path| path == &file.path) {
+            return Err(format!("暂存目录缺少清单中的文件：{}", file.path));
+        }
+        let source = resolve_relative_path(staging_dir, &file.path);
+        let metadata = std::fs::metadata(&source)
+            .map_err(|error| format!("无法读取暂存文件 {}：{error}", file.path))?;
+        if !metadata.is_file() {
+            return Err(format!("暂存文件 {} 不是常规文件", file.path));
+        }
+        if metadata.len() != file.size {
+            return Err(format!(
+                "暂存文件 {} 大小不匹配（期望 {} 字节，实际 {} 字节）",
+                file.path,
+                file.size,
+                metadata.len()
+            ));
+        }
+        if sha256_file_hex(&source)? != file.sha256 {
+            return Err(format!("暂存文件 {} 校验失败：SHA-256 不匹配", file.path));
+        }
+    }
+    let mut files: Vec<String> = manifest
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 /// Applies the files staged in `staging_dir` into `install_dir`.
 ///
-/// Existing targets are first renamed to `<name>.old` (Windows cannot
-/// overwrite the running `pipit.exe`), then the staged file is moved into
-/// place. On any failure every applied entry is rolled back from its `.old`
-/// backup. Successful backups and the staging directory are removed on a
-/// best-effort basis; backups that are still locked (the running executable)
-/// are removed by [`cleanup_stale_backups`] on the next check or start.
+/// Before touching the installation, the staging directory is re-verified
+/// against the metadata manifest saved by [`download_and_stage`]: only listed
+/// files are moved, and extra, missing, or mismatched files are refused.
+/// Existing targets are then renamed to `<name>.old` (Windows cannot overwrite
+/// the running `pipit.exe`) and the staged file is moved into place. On any
+/// failure every applied entry is rolled back from its `.old` backup.
+/// Successful backups and the staging directory are removed on a best-effort
+/// basis; backups that are still locked (the running executable) are removed by
+/// [`cleanup_stale_backups`] on the next check or start.
 pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyReport, String> {
     if !install_dir.is_dir() {
         return Err(format!("安装目录不存在：{}", install_dir.display()));
@@ -886,11 +1057,18 @@ pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyRepor
         Ok(_) => return Err(format!("暂存路径不是目录：{}", staging_dir.display())),
         Err(error) => return Err(format!("暂存目录不可用：{error}")),
     }
+    let manifest = read_staging_manifest(staging_dir)?;
+    if let Some(dir_name) = staging_dir.file_name().and_then(|name| name.to_str())
+        && validate_version(dir_name).is_ok()
+        && manifest.version != dir_name
+    {
+        return Err(format!(
+            "暂存清单版本 {} 与暂存目录 {} 不一致",
+            manifest.version, dir_name
+        ));
+    }
+    let files = verify_staged_files(staging_dir, &manifest)?;
     cleanup_stale_backups(install_dir);
-
-    let mut files = Vec::new();
-    collect_staged_files(staging_dir, "", 0, &mut files)?;
-    files.sort();
 
     let mut applied: Vec<AppliedEntry> = Vec::with_capacity(files.len());
     for relative in &files {
@@ -937,35 +1115,148 @@ pub fn apply_staged(staging_dir: &Path, install_dir: &Path) -> Result<ApplyRepor
     Ok(ApplyReport { files })
 }
 
-/// Removes leftover `.old` / `.new` staging artifacts beside the installed
-/// executables and inside `plugin-packages`. Only those two locations are
-/// scanned, so a portable executable placed in an arbitrary directory cannot
-/// touch unrelated files. Failures (for example a still-locked running
-/// executable) are ignored.
-pub fn cleanup_stale_backups(install_dir: &Path) {
-    let directories = [
-        install_dir.to_path_buf(),
-        install_dir.join("plugin-packages"),
-    ];
-    for directory in directories {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
+fn is_known_top_level_backup(name: &str) -> bool {
+    matches!(
+        name,
+        "pipit.exe.old"
+            | "pipit.exe.new"
+            | "pipit-plugin-host.exe.old"
+            | "pipit-plugin-host.exe.new"
+    )
+}
+
+fn is_known_plugin_package_backup(name: &str) -> bool {
+    let Some(base) = name
+        .strip_suffix(".old")
+        .or_else(|| name.strip_suffix(".new"))
+    else {
+        return false;
+    };
+    let Some(stem) = base.strip_suffix(".pipitpkg") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    validate_relative_path(&format!("plugin-packages/{base}")).is_ok()
+}
+
+fn remove_matching_backups(directory: &Path, is_known: fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_known(&name) {
             continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !(name.ends_with(".old") || name.ends_with(".new")) {
-                continue;
-            }
-            let is_file = entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false);
-            if is_file {
-                let _ = std::fs::remove_file(entry.path());
-            }
+        }
+        let is_file = entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false);
+        if is_file {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Removes leftover `.old` / `.new` staging artifacts created by this updater:
+/// `pipit.exe` / `pipit-plugin-host.exe` backups beside the executable and
+/// `<name>.pipitpkg.old` / `.new` backups inside `plugin-packages`. Unrelated
+/// files with `.old` / `.new` suffixes are never touched. Failures (for
+/// example a still-locked running executable) are ignored.
+pub fn cleanup_stale_backups(install_dir: &Path) {
+    remove_matching_backups(install_dir, is_known_top_level_backup);
+    remove_matching_backups(
+        &install_dir.join("plugin-packages"),
+        is_known_plugin_package_backup,
+    );
+}
+
+/// Summary of a staged update applied during startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupApply {
+    pub version: String,
+    pub files: usize,
+}
+
+/// Applies the newest staged update newer than `current_version`.
+///
+/// Startup looks through `<update_root>/<version>/` (bounded), requires the
+/// saved staging manifest version to match the staging directory name, and
+/// then calls [`apply_staged`] which re-verifies every staged file's size and
+/// SHA-256 before changing the installation. Returns `Ok(None)` when nothing
+/// newer is staged or the update root does not exist.
+pub fn apply_pending_staged_update(
+    current_version: &str,
+    update_root: &Path,
+    install_dir: &Path,
+) -> Result<Option<StartupApply>, String> {
+    if !install_dir.is_dir() {
+        return Err(format!("安装目录不存在：{}", install_dir.display()));
+    }
+    if compare_versions(current_version, current_version).is_none() {
+        return Err(format!("当前版本号无效：{current_version}"));
+    }
+    let entries = match std::fs::read_dir(update_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取更新暂存目录：{error}")),
+    };
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_STAGED_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Ok(version) = entry.file_name().into_string() else {
+            continue;
+        };
+        if validate_version(&version).is_err() {
+            continue;
+        }
+        let Some(ordering) = compare_versions(&version, current_version) else {
+            continue;
+        };
+        if ordering == Ordering::Greater {
+            candidates.push((version, entry.path()));
+        }
+    }
+    candidates
+        .sort_by(|(left, _), (right, _)| compare_versions(right, left).unwrap_or(Ordering::Equal));
+    let Some((version, staging)) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    let manifest = read_staging_manifest(&staging)?;
+    if manifest.version != version {
+        return Err(format!(
+            "暂存清单版本 {} 与暂存目录 {} 不一致",
+            manifest.version, version
+        ));
+    }
+    let Some(ordering) = compare_versions(&manifest.version, current_version) else {
+        return Err(format!(
+            "无法比较版本：当前 {current_version}，暂存 {}",
+            manifest.version
+        ));
+    };
+    if ordering != Ordering::Greater {
+        return Ok(None);
+    }
+    let report = apply_staged(&staging, install_dir)?;
+    Ok(Some(StartupApply {
+        version: manifest.version,
+        files: report.files.len(),
+    }))
 }
 
 /// Outcome of a `pipit update ...` CLI command.

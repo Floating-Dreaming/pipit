@@ -468,6 +468,8 @@ pub struct UpdateInstallSummary {
 pub struct UpdateUiSnapshot {
     /// Status/progress/error line shown above the update buttons.
     pub status: String,
+    /// True when this platform has an update transport and controls are usable.
+    pub supported: bool,
     /// True while a check or download runs on a background thread.
     pub busy: bool,
     /// True when a newer version was found and can be downloaded.

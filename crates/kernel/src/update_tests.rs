@@ -381,7 +381,19 @@ fn manifest_round_trips_and_is_order_tolerant() {
         tag: "v0.11.0".to_owned(),
         files: Vec::new(),
     };
-    assert_eq!(UpdateManifest::parse(&empty.format()).unwrap(), empty);
+    assert!(UpdateManifest::parse(&empty.format()).is_err());
+    // Staging metadata may list only the downloaded subset, but still needs
+    // at least one file.
+    assert!(UpdateManifest::parse_staged(&empty.format()).is_err());
+    let staged_subset = make_manifest(
+        "0.11.0",
+        &[("plugin-packages/com.pipit.agent-sessions.pipitpkg", b"only")],
+    );
+    assert_eq!(
+        UpdateManifest::parse_staged(&staged_subset.format()).unwrap(),
+        staged_subset
+    );
+    assert!(UpdateManifest::parse(&staged_subset.format()).is_err());
 }
 
 #[test]
@@ -409,6 +421,13 @@ fn manifest_rejects_malformed_input() {
         "\n".to_owned(),
         format!("pipit-update-manifest v2\n{meta}"),
         meta.to_owned(),
+        // A release manifest must list at least one file and include pipit.exe.
+        format!("{header}{meta}"),
+        format!(
+            "{header}{meta}file=plugin-packages/a.pipitpkg sha256={sha} size=3 asset=a.pipitpkg\n"
+        ),
+        format!("{header}{meta}file=PIPIT.EXE sha256={sha} size=3 asset=pipit.exe\n"),
+        format!("{header}{meta}file={STAGING_MANIFEST_FILE} sha256={sha} size=3 asset=staging\n"),
         format!("{header}tag=v0.11.0\n"),
         format!("{header}version=0.11.0\n"),
         format!("{header}{meta}version=0.12.0\n"),
@@ -639,27 +658,46 @@ fn check_cleans_stale_old_and_new_leftovers() {
 
     write_file(&install_dir, "pipit.exe", b"exe");
     write_file(&install_dir, "pipit.exe.old", b"old");
+    write_file(&install_dir, "pipit.exe.new", b"new");
+    write_file(&install_dir, "pipit-plugin-host.exe.old", b"old");
     write_file(&install_dir, "pipit-plugin-host.exe.new", b"new");
     write_file(&install_dir, "notes.txt", b"keep");
+    write_file(&install_dir, "notes.txt.old", b"unrelated-old");
+    write_file(&install_dir, "unrelated.new", b"unrelated-new");
     write_file(&install_dir, "plugin-packages/a.pipitpkg.old", b"old");
     write_file(&install_dir, "plugin-packages/b.pipitpkg.new", b"new");
     write_file(&install_dir, "plugin-packages/c.pipitpkg", b"keep");
+    write_file(&install_dir, "plugin-packages/other.old", b"unrelated-old");
+    write_file(&install_dir, "plugin-packages/readme.new", b"unrelated-new");
+    write_file(
+        &install_dir,
+        "plugin-packages/notes.pipitpkg.bak",
+        b"unrelated-bak",
+    );
 
     let _ = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
 
     assert!(install_dir.join("pipit.exe").is_file());
     assert!(!install_dir.join("pipit.exe.old").exists());
+    assert!(!install_dir.join("pipit.exe.new").exists());
+    assert!(!install_dir.join("pipit-plugin-host.exe.old").exists());
     assert!(!install_dir.join("pipit-plugin-host.exe.new").exists());
     assert!(!install_dir.join("plugin-packages/a.pipitpkg.old").exists());
     assert!(!install_dir.join("plugin-packages/b.pipitpkg.new").exists());
-    assert_eq!(
-        std::fs::read(install_dir.join("notes.txt")).unwrap(),
-        b"keep"
-    );
-    assert_eq!(
-        std::fs::read(install_dir.join("plugin-packages/c.pipitpkg")).unwrap(),
-        b"keep"
-    );
+    for kept in [
+        "notes.txt",
+        "notes.txt.old",
+        "unrelated.new",
+        "plugin-packages/c.pipitpkg",
+        "plugin-packages/other.old",
+        "plugin-packages/readme.new",
+        "plugin-packages/notes.pipitpkg.bak",
+    ] {
+        assert!(
+            install_dir.join(kept).is_file(),
+            "unrelated file must not be deleted: {kept}"
+        );
+    }
 }
 
 #[test]
@@ -710,6 +748,24 @@ fn download_and_stage_fetches_only_planned_files_and_verifies() {
         new_plugin
     );
     assert!(!staging.join("pipit-plugin-host.exe").exists());
+    let staged_manifest = read_staging_manifest(&staging).unwrap();
+    assert_eq!(staged_manifest.version, "0.11.0");
+    assert_eq!(staged_manifest.tag, "v0.11.0");
+    assert_eq!(
+        staged_manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pipit.exe",
+            "plugin-packages/com.pipit.agent-sessions.pipitpkg"
+        ]
+    );
+    assert_eq!(
+        staged_manifest.file("pipit.exe").unwrap().sha256,
+        sha256_hex(new_exe)
+    );
 
     let requests = host.requests();
     assert_eq!(requests.len(), 3, "manifest + two changed assets only");
@@ -782,6 +838,16 @@ fn file_url(manifest: &UpdateManifest, file: &ManifestFile) -> String {
     manifest.asset_url(&file.asset).unwrap()
 }
 
+fn write_staging_manifest(
+    staging: &Path,
+    version: &str,
+    entries: &[(&str, &[u8])],
+) -> UpdateManifest {
+    let manifest = make_manifest(version, entries);
+    std::fs::write(staging.join(STAGING_MANIFEST_FILE), manifest.format()).unwrap();
+    manifest
+}
+
 #[test]
 fn apply_staged_replaces_files_and_removes_backups() {
     let root = temp_root("apply");
@@ -797,6 +863,15 @@ fn apply_staged_replaces_files_and_removes_backups() {
     write_file(&staging, "pipit.exe", b"new-exe");
     write_file(&staging, "plugin-packages/a.pipitpkg", b"new-a");
     write_file(&staging, "plugin-packages/new.pipitpkg", b"new-plugin");
+    write_staging_manifest(
+        &staging,
+        "0.11.0",
+        &[
+            ("pipit.exe", b"new-exe"),
+            ("plugin-packages/a.pipitpkg", b"new-a"),
+            ("plugin-packages/new.pipitpkg", b"new-plugin"),
+        ],
+    );
 
     let report = apply_staged(&staging, &install_dir).unwrap();
     assert_eq!(
@@ -845,6 +920,14 @@ fn apply_staged_rolls_back_on_failure() {
     std::fs::write(install_dir.join("plugin-packages"), b"not-a-directory").unwrap();
     write_file(&staging, "pipit.exe", b"new-exe");
     write_file(&staging, "plugin-packages/a.pipitpkg", b"new-a");
+    write_staging_manifest(
+        &staging,
+        "0.11.0",
+        &[
+            ("pipit.exe", b"new-exe"),
+            ("plugin-packages/a.pipitpkg", b"new-a"),
+        ],
+    );
 
     let error = apply_staged(&staging, &install_dir).unwrap_err();
     assert!(error.contains("plugin-packages/a.pipitpkg"), "{error}");
@@ -873,10 +956,213 @@ fn apply_staged_rejects_unusable_staging_directories() {
     assert!(apply_staged(&not_a_dir, &install_dir).is_err());
     assert!(apply_staged(&root.join("staging"), &root.join("missing-install")).is_err());
 
+    // A staging directory without the metadata manifest is refused.
     let empty = root.join("empty-staging");
     std::fs::create_dir_all(&empty).unwrap();
-    let report = apply_staged(&empty, &install_dir).unwrap();
-    assert!(report.files.is_empty());
+    let error = apply_staged(&empty, &install_dir).unwrap_err();
+    assert!(error.contains("暂存清单"), "{error}");
+
+    // Metadata whose version disagrees with a version-named staging directory
+    // is refused.
+    let mismatched = root.join("0.12.0");
+    write_file(&mismatched, "pipit.exe", b"new-exe");
+    write_staging_manifest(&mismatched, "0.11.0", &[("pipit.exe", b"new-exe")]);
+    let error = apply_staged(&mismatched, &install_dir).unwrap_err();
+    assert!(error.contains("不一致"), "{error}");
+    assert!(!install_dir.join("pipit.exe").exists());
+}
+
+#[test]
+fn apply_staged_refuses_extra_missing_and_tampered_files() {
+    let old_install = |label: &str| {
+        let root = temp_root(label);
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        write_file(&install_dir, "pipit.exe", b"old-exe");
+        (root, install_dir)
+    };
+
+    // Extra file not listed in the saved manifest.
+    let (root, install_dir) = old_install("apply-extra");
+    let staging = root.join("0.11.0");
+    write_file(&staging, "pipit.exe", b"new-exe");
+    write_file(&staging, "extra.txt", b"not-listed");
+    write_staging_manifest(&staging, "0.11.0", &[("pipit.exe", b"new-exe")]);
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("清单之外"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert!(staging.exists());
+
+    // Listed file missing from staging.
+    let (root, install_dir) = old_install("apply-missing");
+    let staging = root.join("0.11.0");
+    write_file(&staging, "pipit.exe", b"new-exe");
+    write_staging_manifest(
+        &staging,
+        "0.11.0",
+        &[
+            ("pipit.exe", b"new-exe"),
+            ("plugin-packages/a.pipitpkg", b"new-a"),
+        ],
+    );
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("缺少清单中的文件"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+
+    // Same-size file with different content fails SHA-256 verification.
+    let (root, install_dir) = old_install("apply-hash");
+    let staging = root.join("0.11.0");
+    write_file(&staging, "pipit.exe", b"new-EXE");
+    write_staging_manifest(&staging, "0.11.0", &[("pipit.exe", b"new-exe")]);
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+
+    // Size mismatch fails size verification.
+    let (root, install_dir) = old_install("apply-size");
+    let staging = root.join("0.11.0");
+    write_file(&staging, "pipit.exe", b"new-exe-longer");
+    write_staging_manifest(&staging, "0.11.0", &[("pipit.exe", b"new-exe")]);
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("大小不匹配"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+}
+
+#[test]
+fn startup_applies_verified_newer_staged_update() {
+    let (root, host, _manifest) = update_fixture(
+        "startup-apply",
+        &[
+            ("pipit.exe", b"new-exe"),
+            (
+                "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+                b"new-plugin",
+            ),
+        ],
+    );
+    let install_dir = root.join("install");
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    let update_root = root.join("data").join("update");
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    assert!(staging.is_dir());
+
+    let applied = apply_pending_staged_update("0.10.0", &update_root, &install_dir)
+        .unwrap()
+        .expect("staged newer update applies at startup");
+    assert_eq!(
+        applied,
+        StartupApply {
+            version: "0.11.0".to_owned(),
+            files: 2,
+        }
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"new-exe"
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("plugin-packages/com.pipit.agent-sessions.pipitpkg"))
+            .unwrap(),
+        b"new-plugin"
+    );
+    assert!(!staging.exists());
+
+    // A second startup sees no staged update.
+    assert_eq!(
+        apply_pending_staged_update("0.11.0", &update_root, &install_dir).unwrap(),
+        None
+    );
+    assert!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn startup_ignores_missing_same_or_older_staged_updates() {
+    let root = temp_root("startup-ignore");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let update_root = root.join("data").join("update");
+
+    assert_eq!(
+        apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap(),
+        None
+    );
+
+    let (fixture_root, host, _manifest) =
+        update_fixture("startup-ignore-stage", &[("pipit.exe", b"new-exe")]);
+    let fixture_install = fixture_root.join("install");
+    write_file(&fixture_install, "pipit.exe", b"old-exe");
+    let check = check_for_update_with_host(&host, &fixture_install, "0.10.0").unwrap();
+    let staged_root = fixture_root.join("data").join("update");
+    let staging = download_and_stage_with_host(&host, &check, &staged_root).unwrap();
+    write_file(&staged_root, "notes.txt", b"ignore-file");
+    write_file(&staged_root, "not-a-version/keep.txt", b"keep");
+
+    // Same or older running version does not consume the staging directory.
+    assert_eq!(
+        apply_pending_staged_update("0.11.0", &staged_root, &fixture_install).unwrap(),
+        None
+    );
+    assert_eq!(
+        apply_pending_staged_update("0.12.0", &staged_root, &fixture_install).unwrap(),
+        None
+    );
+    assert!(staging.exists());
+    assert_eq!(
+        std::fs::read(fixture_install.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert!(staged_root.join("not-a-version/keep.txt").is_file());
+}
+
+#[test]
+fn startup_refuses_tampered_or_mismatched_staged_update() {
+    let (root, host, _manifest) = update_fixture("startup-tamper", &[("pipit.exe", b"new-exe")]);
+    let install_dir = root.join("install");
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    let update_root = root.join("data").join("update");
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+
+    // Tamper a staged file (same size, different bytes).
+    write_file(&staging, "pipit.exe", b"new-EXE");
+    let error = apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert!(staging.exists());
+
+    // Restore the file, then make the staging directory name disagree with the
+    // saved manifest version.
+    write_file(&staging, "pipit.exe", b"new-exe");
+    let renamed = update_root.join("0.12.0");
+    std::fs::rename(&staging, &renamed).unwrap();
+    let error = apply_pending_staged_update("0.10.0", &update_root, &install_dir).unwrap_err();
+    assert!(error.contains("不一致"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+    assert!(renamed.exists());
 }
 
 #[test]
@@ -988,9 +1274,32 @@ fn update_phase_maps_to_about_page_ui_states() {
         Path::new("data/update/0.11.0")
     );
 
+    assert_eq!(platform_supported(), cfg!(target_os = "windows"));
+    assert_eq!(
+        UpdatePhase::initial(),
+        if platform_supported() {
+            UpdatePhase::Idle
+        } else {
+            UpdatePhase::Unsupported
+        }
+    );
+
     let idle = UpdatePhase::Idle.ui_snapshot();
     assert_eq!(idle.status, "尚未检查更新");
+    assert!(idle.supported);
     assert!(!idle.busy && !idle.available && !idle.downloading && !idle.staged && !idle.error);
+
+    let unsupported = UpdatePhase::Unsupported.ui_snapshot();
+    assert_eq!(unsupported.status, "当前平台暂不支持自动更新");
+    assert!(!unsupported.supported);
+    assert!(
+        !unsupported.busy
+            && !unsupported.available
+            && !unsupported.downloading
+            && !unsupported.staged
+            && !unsupported.error
+    );
+    assert!(!UpdatePhase::Unsupported.is_busy());
 
     let checking = UpdatePhase::Checking.ui_snapshot();
     assert!(checking.busy);
@@ -1071,7 +1380,7 @@ fn update_phase_maps_to_about_page_ui_states() {
     };
     assert_eq!(
         UpdatePhase::from_check_result(Ok(available_summary.clone())),
-        UpdatePhase::Available(available_summary)
+        UpdatePhase::Available(available_summary.clone())
     );
     assert_eq!(
         UpdatePhase::from_check_result(Ok(up_to_date_summary.clone())),
@@ -1081,15 +1390,53 @@ fn update_phase_maps_to_about_page_ui_states() {
         UpdatePhase::from_check_result(Err("离线".to_owned())),
         UpdatePhase::check_failed("离线")
     );
+    let staged_phase = UpdatePhase::Staged {
+        version: "0.11.0".to_owned(),
+        files: 2,
+    };
+    // A stale check result for the same release must keep Staged.
+    assert_eq!(
+        staged_phase
+            .clone()
+            .after_check_result(Ok(available_summary.clone())),
+        staged_phase
+    );
+    assert_eq!(
+        staged_phase
+            .clone()
+            .after_check_result(Err("离线".to_owned())),
+        staged_phase
+    );
+    assert_eq!(
+        staged_phase
+            .clone()
+            .after_check_result(Ok(UpdateCheckSummary {
+                current_version: "0.10.0".to_owned(),
+                latest_version: "0.12.0".to_owned(),
+                tag: "v0.12.0".to_owned(),
+                available: true,
+                file_count: 1,
+                total_bytes: 1,
+            })),
+        UpdatePhase::Available(UpdateCheckSummary {
+            current_version: "0.10.0".to_owned(),
+            latest_version: "0.12.0".to_owned(),
+            tag: "v0.12.0".to_owned(),
+            available: true,
+            file_count: 1,
+            total_bytes: 1,
+        })
+    );
+    assert_eq!(
+        UpdatePhase::Idle.after_check_result(Ok(available_summary.clone())),
+        UpdatePhase::Available(available_summary.clone())
+    );
     assert_eq!(
         UpdatePhase::from_install_result(Ok(UpdateInstallSummary {
             version: "0.11.0".to_owned(),
             files: 2,
         })),
-        UpdatePhase::Staged {
-            version: "0.11.0".to_owned(),
-            files: 2,
-        }
+        staged_phase
     );
     assert_eq!(
         UpdatePhase::from_install_result(Err("HTTP 403".to_owned())),
