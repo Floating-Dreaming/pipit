@@ -2,35 +2,31 @@
 
 **轻快一步，即刻抵达。**
 
-Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `Option + Space` 作为全局唤起快捷键：搜索已安装应用、常用目录文件、系统命令与网页，支持即时计算和可选的剪贴板历史。主程序、界面和后台服务均使用 Rust，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持（ad hoc 临时签名、未公证，可能触发 Gatekeeper 提示）。
+Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `Option + Space` 作为全局唤起快捷键：搜索已安装应用、常用目录文件、窗口与进程、系统命令与网页，支持中文拼音匹配、个人快捷链接、即时计算与单位换算，以及可选的剪贴板历史。主程序、界面和后台服务均使用 Rust 与 Slint，不依赖 Node、WebView 或 Chromium。Windows 11 x64 为一等支持，macOS Apple Silicon 为实验性支持（ad hoc 临时签名、未公证，可能触发 Gatekeeper 提示）。
 
-## 当前版本
+## 目录
 
-当前是 **v0.11.0**（2026-12-27），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.11.0 新增基于 GitHub Releases 的文件级增量自动更新（仅 Windows）：发布流水线在原有资产之外生成并发布 `update-manifest.txt`（头 `pipit-update-manifest v1`，UTF-8 无 BOM、LF，列出 `pipit.exe`、`pipit-plugin-host.exe` 与五个首方插件包的 SHA-256、字节数和发布资产名）；更新器通过 `https://github.com/Floating-Dreaming/pipit/releases/latest/download/update-manifest.txt` 发现正式新版本，比较本地文件 SHA-256 后只下载缺失或已变化的文件，下载时校验字节数与 SHA-256，先暂存在 `%LOCALAPPDATA%\Pipit\update\<version>\`，重启时应用并为旧文件保留 `.old` 备份（失败回滚，下次检查清理）；启动时也会校验并应用已暂存的较新更新。「关于 Pipit」页面提供「检查更新」/「下载并安装」/「重启以更新」并展示当前版本，设置页新增 `update.auto_check`（兼容旧别名 `update_auto_check`，默认开启；开启时启动后在后台检查，只在关于页提示，不会自动安装），CLI 提供 `pipit update check`（退出码 0 已是最新 / 2 可更新 / 1 错误）与 `pipit update install`（下载、校验、暂存并应用，不自动重启，GUI 运行时拒绝）。自动更新仅支持 Windows x64，macOS 在拥有原生 HTTP 实现前显示「当前平台暂不支持自动更新」并禁用按钮（ADR-0056）。**v0.10.0 及更早版本的 Release 没有 `update-manifest.txt`，因此 v0.10.0 用户需要先手工安装一次 v0.11.0；从 v0.11.0 起，后续带清单的版本可在 Windows 上自动更新。** 插件清单 V5（兼容 V1–V4）、RPC v3/v4、SDK/ABI v4 兼容性、五个首方插件版本（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）均与 v0.10.0 相同；macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。v0.10.0 的 kernel 独立 crate 与端口、20k 搜索热路径优化、受信首方 inline 搜索通道及第二批评审修复详见 v0.10.0 发布说明。界面采用紧凑的 Raycast 式单列命令面板：
+- [Pipit 解决什么问题](#pipit-解决什么问题)
+- [已实现能力](#已实现能力)
+- [与 uTools 的对比](#与-utools-的对比)
+- [性能数据](#性能数据)
+- [当前版本](#当前版本)
+- [安装](#安装)
+- [从源码构建](#从源码构建)
+- [隐私与安全边界](#隐私与安全边界)
+- [当前边界](#当前边界)
+- [许可证](#许可证)
 
-- 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
-- `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
-- `Ctrl + K` 打开动作面板：打开、在资源管理器中显示、复制路径/名称、终端打开、管理员运行、移到回收站、结束进程与窗口布局等。
-- 中文拼音与首字母搜索：`wx` 匹配“微信”，`jsb` 匹配“打开记事本”；应用与系统命令优先于同名缓存文件。
-- 搜索匹配顺序可在设置中调整（完全匹配、精确关键词、拼音、前缀、分词首字母、包含、关键词、分类说明）；文件细分文件夹 / 名称 / 内容，超出预览条数时显示“查看全部”，方向键可在输入框、分类栏与结果区之间往返，`←`/`→` 在当前所在分类层级切换。
-- 设置页按“常规 / 外观 / 搜索 / 插件 / 性能监控”分区，并在常规与搜索页提供页内 Tab；液态玻璃、磨砂与动态高光会跟随主题，关闭动效后保持静态可读层次。
-- **自动更新（Windows，ADR-0056）**：发布流水线在原有资产之外生成 `update-manifest.txt`；「关于 Pipit」展示当前版本并提供「检查更新」/「下载并安装」/「重启以更新」，设置页可开关 `update.auto_check`（默认开启，仅在启动时后台检查并在关于页提示，不自动安装）；`pipit update check|install` 提供同等 CLI。更新只下载缺失或 SHA-256 变化的文件，校验字节数与 SHA-256 后暂存，重启或下次启动时应用，失败回滚 `.old` 备份；macOS 显示「当前平台暂不支持自动更新」。
-- 图标缓存按格式版本隔离并自动迁移旧缓存，容量满时淘汰旧项；升级后不再因旧格式占满配额而反复调用 Shell 提取图标，隐藏驻留内存显著降低。
-- `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由 Spotlight 占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
-- 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
-- 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
-- 支持声明式、WASM 与受信原生插件：`.pipitpkg` v5（兼容 v1–v4）、Rust SDK v4（含 `pipit_plugin_sdk::context` 固定 JSON 上下文动作参数与严格解码、`pipit_plugin_sdk::detail` 动态详情类型、动态次要动作与 `http_post_form`/`http_request_with_content_type`）、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。V4 静态上下文动作仅 `native`/`wasm` 可声明，每插件最多 16 个，不启动 worker。V5 新增 scope 级 `inline = true|false`、`surfaces = suggest`、`[setting] required` 与 `[plugin] query_timeout_ms`；动态结果可带应用内详情（6 种纯文本块）与最多 6 个动态辅助动作（`copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/配置引导/`plugin_command`）；V5 拒绝 command 级 `surfaces`；V1–V4 清单出现 `inline` 字段会被拒绝。
-- **随附首方插件**：Windows 随附五个首方插件包（4 个 Required：Agent 会话、开发者工具、IDE 项目、系统工具；1 个 Optional：翻译 `com.pipit.translate`），macOS `Pipit.app/Contents/Resources/plugin-packages/` 保持四个 Required 包且不含翻译；Windows 安装目录 `plugin-packages/` 下的随附包在首次启动或运行 `pipit plugin list/smoke/install/uninstall` 等命令时自动同步到用户插件目录并默认启用，无需手工 `pipit plugin install`。插件中心区分“随附首方（必需）”与“随附可选（可卸载）”；Required 可停用但不可卸载；Optional 可停用/卸载，卸载写 `state.conf` 的 `uninstalled` 墓碑并清除包、worker、设置、密钥与缓存，重启或升级不自动重装，可在设置页「已卸载的内置插件」区域恢复或从随附目录显式 `pipit plugin install` 恢复。用户停用状态跨升级保留；已有更高本地版本保留；对随附首方插件，同版本但字节不同的已安装包会被随附包替换（字节相同的同版本保留），因此旧清单格式的 0.1.0 包会自动升级；`plugin list` 在 `source=bundled|user` 前新增 `bundled=required|optional|none` 列，显式 `plugin install` 对 Required 仅接受严格更高版本、对 Optional 接受任意有效版本并清除墓碑。裸开发 exe 不自动加载随附包、不写墓碑。
-- **翻译插件（Windows 随附可选）**：`com.pipit.translate` 0.1.0 使用有道智云官方文本翻译 API（`openapi.youdao.com`，`signType=v3`），AppKey/AppSecret 由用户在插件设置中填写并以 `secret` 设置 + DPAPI 保存；提供 13 个 scope（根 `translate`、6 个自动目标、6 个固定互译对）。输入任意文字后结果下方「在其他来源」出现翻译入口，进入后 `Enter` 翻译、再 `Enter` 复制译文、单击打开应用内详情并可切换语种；未配置密钥时显示配置引导、不启动 worker、不联网；只有显式进入翻译 scope 才联网请求当前文本，不落盘译文/历史（仅内存缓存 16 条、TTL 5 分钟）。有道官方文本翻译 API 的 `basic`/`web` 词典字段已于 2024-04-22 下线，详情只展示原文、译文、语种与可复制块，不含音标、释义或例句。macOS 不随附该插件（macOS 原生 HTTP 未实现）。
-- **来源提示与动态插件**：`search.source_hints` 默认开启，本地结果之后追加「在其他来源」分组（每插件最多 1 条、总上限 3 条）；本地结果优先，本地无结果时默认选中首条提示，`Enter`/点击进入目标 scope 并保留当前 query；有本地结果时需 `↓` 或 `fy 你好`/翻译 tab 进入。动态结果可带应用内详情与辅助动作：单击带详情结果打开详情页、`Enter` 执行默认动作（`single_click_open=false` 时单击选中、双击打开详情）；`required` 设置为空时显示配置引导行并打开插件设置页。
-- **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
-- **IDE 项目插件**：`com.pipit.ide-projects` 0.4.0 独立原生 worker 覆盖 VS Code、VS Code Insiders、VSCodium、IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine、Zed（稳定版）与 Sublime Text 共 15 个 IDE，提供 `ide-projects`、`vscode`、`idea`、`jetbrains`、`zed`、`sublime` 6 个 scope；支持本地最近项目搜索与 15 个静态文件夹上下文动作，优先聚焦唯一匹配的已打开窗口，否则按 provider 候选启动结构化 CLI；按 scope 仅加载对应来源（每来源独立 5 秒缓存），只返回本地仍存在的项目。`vscode_program=auto` 默认按产品选择命令，`idea_program` 只影响 IntelliJ IDEA。
-- **文件/文件夹上下文动作**：动作面板固定按“宿主动作 → 插件上下文动作 → 辅助动作”排序，动作按优先级/插件/ID 排列；超过 9 项时分页（每页 8 项并带更多/返回），弹层列表可滚动且标题固定。执行前重新校验选中结果、目标、插件版本/名称/权限与动作声明快照，失效时提示“目标或插件已变化，请重试”；宿主只向受信文件/文件夹目标提供参数，目标路径 ≤2048 字节（协议字段上限 4096 字节）。
-- **macOS Apple Silicon 实验性支持**：平台适配器包含 AppKit / Accessibility / Keychain / Carbon 热键与 `LaunchAgents` 开机自启，`tools/build-macos.sh` 可构建并打包 `Pipit.app`；发布包为 ad hoc 临时签名且未公证，首次打开可能触发 Gatekeeper 提示。插件 `process_spawn` 支持常见可执行目录与已知 `.app`（以 Launch Services 文档方式打开项目，终端模式经 Terminal 安全执行命令）；真实 Mac 上的 GUI/IDE 聚焦与启动仍待人工验收。
-- 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；宿主内置计算/换算/转换与系统设置目录已退役，改由随附受信首方插件通过清单 V5 `inline = true` 的全局 inline 通道提供（仅对与随附包字节一致且已启用的首方插件生效，结果显示在「内联结果」分组），JSON/Diff 静态页面由 `com.pipit.developer-tools` 启用状态门控。
-- 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
-- 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
-- 提供 `cargo run -p pipit-ui --example render_preview -- <out.png>` 离屏渲染工具，便于无桌面时检查界面像素。
+## Pipit 解决什么问题
+
+| 问题 | Pipit 的做法 |
+|---|---|
+| 启动应用、找文件、切窗口/结束进程、打开系统设置或网页要在多个入口间来回切换 | 一个全局热键唤起单列命令面板，主进程同步匹配应用、文件、窗口、进程、系统命令与网页模板；支持中文拼音与首字母（`wx` → 微信，`jsb` → 打开记事本），匹配顺序可在设置中调整 |
+| 计算、换算、查系统设置适合「即输即得」，但为它们启动插件进程会拖慢按键响应 | 随附的受信首方插件（`developer-tools`、`system-tools`）通过清单 V5 的 scope `inline = true` 在全局搜索中异步返回结果（「内联结果」分组）；本地结果仍由主进程同步计算，普通按键不会启动第三方 worker |
+| 启动器需要扩展，但 Electron/Node/WebView 类运行时会同时增加主进程与每个插件的常驻开销和攻击面 | 主程序、UI、worker 与插件 SDK 全部用 Rust，界面用 Slint；插件始终在进程外运行：WASM 在独立 `pipit-plugin-host.exe`（wasmi 2.0.6）中受能力沙箱约束，受信原生 Rust worker 也是独立进程，声明式/主题插件不含代码；插件按需懒启动，空闲 30 秒回收 |
+| 插件死循环、内存炸弹或崩溃不应拖垮主搜索框 | 第三方插件查询异步、可取消、有界：每插件独立有界 lane、超时强杀、燃料/内存限额、连续失败熔断；generation / request ID / 插件 / scope / query 校验保证过期结果不覆盖新查询；主进程不等待插件 RPC |
+| 输入法、剪贴板、搜索习惯属于个人隐私 | 本地优先：不要求账号，无云同步、无遥测上传、无在线市场后端、无远程核心依赖，核心功能离线可用；剪贴板历史默认关闭，可选择 DPAPI/Keychain 加密保存，不写日志 |
+| 每次升级都要重新下载完整安装包 | v0.11.0 起（仅 Windows x64）提供基于 GitHub Releases 清单的文件级增量自动更新：比较本地文件 SHA-256，只下载缺失或变化的文件，校验后暂存、重启时应用，失败回滚 |
 
 ## 已实现能力
 
@@ -45,11 +41,26 @@ Pipit 是一个桌面键盘启动器，默认以 Windows `Alt + Space` / macOS `
 | 窗口与进程 | `win 名称` 切换窗口；`最大化窗口` 等调整当前/所选窗口；`kill 名称` 经确认后结束进程 |
 | 个人快捷链接 | `link add 关键词 URL模板`、`link remove 关键词`、`link edit`；保存在本地 `quicklinks.tsv` |
 | 系统与文件夹 | Windows 设置各页、记事本、计算器、资源管理器、PowerShell、任务管理器、控制面板、下载/文档/桌面；清空回收站、睡眠、重启、关机、注销 |
+| 主题与外观 | 内置主题与主题覆写，液态玻璃、磨砂与动态高光跟随主题；关闭动效后保持静态可读层次；设置页按「常规 / 外观 / 搜索 / 插件 / 性能监控」分区 |
+| 热键 | 平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或自定义录制；注册冲突时保留原热键并说明原因 |
 | 常用度 | 只保存条目标识、次数和时间到 `%LOCALAPPDATA%\Pipit\frecency.tsv`，不保存查询文本；连续使用时的写盘最多每 5 秒合并一次，退出/清空时立即刷新 |
 | 托盘与单实例 | Windows：隐藏后保持热键监听；托盘可显示或退出；再次启动只唤醒已有窗口。macOS 尚未实现单实例唤醒 |
 | 插件与主题 | 声明式/主题/混合 `.pipitpkg`（v1–v4 兼容、v5），支持类型化配置（含 DPAPI 加密密钥与 `required` 配置引导）、多动作、宿主渲染页面、作用域、主题覆写、V4 静态上下文动作与严格 JSON 参数契约、V5 动态详情/动态动作、`query_timeout_ms` 与 scope `inline` 字段；统一插件中心管理内置与第三方插件 |
 | WASM 动态插件 | 独立 `pipit-plugin-host.exe` + wasmi 运行时（原始二进制 ABI v3/v4，非 Component Model）；权限代理限制网络白名单、KV 存储、通知与剪贴板写入；燃料/内存限额、超时强杀、空闲 30 秒回收与熔断；插件实例在 worker 生命周期内保持状态，guest 调用缓冲区每次复用（单次上限 2 MiB），宿主能力调用受查询剩余预算约束；Rust SDK 位于 `sdk/rust`，`wit/pipit-plugin.wit` 仅为契约文档、不参与构建 |
+| 自动更新（Windows，v0.11.0） | 发布流水线生成并上传 `update-manifest.txt`；「关于 Pipit」展示当前版本并提供「检查更新」/「下载并安装」/「重启以更新」，设置页可开关 `update.auto_check`（默认开启，仅后台检查并在关于页提示，不自动安装）；`pipit update check\|install` 提供同等 CLI；只下载缺失或 SHA-256 变化的文件，校验字节数与 SHA-256 后暂存，重启/下次启动应用，失败回滚 `.old`；macOS 显示「当前平台暂不支持自动更新」 |
 | 系统集成 | 当前用户开机自启（Windows `HKCU\...\Run`，macOS `LaunchAgents`）、可配置任务栏托盘/菜单栏快捷入口（插件可注入）与 Windows 通知 |
+
+### 首方插件
+
+首方插件是随附的独立原生 worker，与外部插件使用同一安装、scope、动作和权限契约（清单 V5）：
+
+| 插件 | 版本 | 随附范围 | 能力 |
+|---|---|---|---|
+| `com.pipit.agent-sessions` | 0.2.1 | Windows / macOS 必需 | 搜索 Codex / Claude Code / OpenCode 真实会话，按 Agent 配置终端恢复、IDE 打开或启动桌面端 |
+| `com.pipit.developer-tools` | 0.2.0 | Windows / macOS 必需 | 即时计算、单位换算、文本/编解码转换、JSON/Diff 等；声明 `inline = true` 参与全局搜索 |
+| `com.pipit.ide-projects` | 0.4.0 | Windows / macOS 必需 | 15 个 IDE 的本地最近项目搜索与 15 个静态文件夹上下文动作；6 个 scope |
+| `com.pipit.system-tools` | 0.2.0 | Windows / macOS 必需 | 系统设置各页目录；声明 `inline = true` 参与全局搜索 |
+| `com.pipit.translate` | 0.1.0 | 仅 Windows 可选（可停用/卸载，macOS 不随附） | 有道智云官方文本翻译 API，需用户自备 AppKey/AppSecret，仅显式进入翻译 scope 时联网 |
 
 ### 快捷入口
 
@@ -71,6 +82,122 @@ link remove docs
 ```
 
 普通查询会同时匹配内置命令、已安装应用、已索引文件和已开启的剪贴板历史；输入明确算式时只显示计算结果。开启来源提示（默认开启，`search.source_hints`）时，本地结果之后会追加「在其他来源」分组。
+
+## 与 uTools 的对比
+
+Pipit 的出发点写在 `docs/product-brief.md` §1–§2：uTools 与 Raycast 证明了「全局快捷键 + 搜索 + 插件」入口模式，但 uTools 插件基于 Electron 渲染层、DOM 与 Node.js preload，Pipit 希望从架构上避免主进程和每个插件各自携带浏览器或解释器，同时保留统一的搜索体验和插件扩展能力。下表只写本仓库有据可查的事实或明确的差距，不复制也不诋毁 uTools。
+
+| 维度 | Pipit（本仓库事实） | uTools |
+|---|---|---|
+| 技术栈 | Rust + Slint；主程序、UI、worker、插件 SDK 全部 Rust；v0.1 记录中发布二进制只导入 Windows 系统 DLL，无 Node、WebView2、V8 或 Chromium | 插件基于 Electron 渲染层、DOM 与 Node.js preload（`docs/product-brief.md` §1） |
+| 插件运行方式 | 始终进程外：WASM 在独立 `pipit-plugin-host.exe` 中运行，受能力沙箱（网络白名单 + SSRF 阻断、KV、通知、剪贴板写入经 Capability Broker）与燃料/内存/时间限额约束；受信原生 Rust worker 为独立进程（非安全沙箱）；声明式/主题插件无代码 | 插件运行在 Electron 渲染层，依赖浏览器运行时（`docs/product-brief.md` §1） |
+| 插件生态与市场 | **尚无在线插件市场**；插件从本地 `.pipitpkg` 安装；第三方 WASM 插件暂不支持自定义页面；`.pipitpkg` 尚未实现发布者签名；仓库内只有 `plugins/examples/` 示例插件与 5 个随附首方插件 | **明显领先**：成熟的插件市场与庞大的插件生态、更多现成插件、更长的运营和用户积累 |
+| 体积与常驻 | v0.11.0：`pipit.exe` 17.23 MiB、`pipit-plugin-host.exe` 1.42 MiB、5 个首方插件包共 6.26 MiB，安装 7 个文件合计 24.91 MiB，Windows ZIP 12.35 MiB；v0.4.0 安装版隐藏常驻私有工作集实测 7.25 MB（无活跃 worker） | 本仓库未记录 uTools 的同机基线，**不做定量比较**；「隐藏常驻内存比同配置 uTools 低一个数量级」是产品目标，按 `docs/architecture-and-mvp.md` §11.3 须同机、同配置、含完整进程树实测后才能宣称，目前尚未测量 |
+| 本地优先 | 无账号、无云同步、无遥测上传、无在线市场后端、无远程核心依赖；核心功能离线可用；剪贴板历史默认关闭，加密保存需用户显式开启（DPAPI/Keychain） | 本仓库未评估 uTools 的账号与数据处理方式，不作断言 |
+| 平台与成熟度 | Windows 11 x64 一等支持（当前未代码签名，SmartScreen 可能提示）；macOS Apple Silicon 为实验性支持（ad hoc 签名、未公证）；版本 0.11.0 | **明显领先**：长期运营的成熟商业产品，经过更长时间的稳定性打磨 |
+| 性能数据 | 有公开的基准记录与原始 CSV（`docs/benchmarks/`，见下节）；热路径状态提交在 20k 真实目录压力场景下 P95 5.7–5.9 ms；但热键首帧、按键到真实呈现仍缺外部呈现验收 | 本仓库未与 uTools 做同机对比测量，因此不宣称「比 uTools 快多少」 |
+
+**结论**：Pipit 的架构优势在于主程序与插件都不携带浏览器运行时、插件进程隔离与 WASM 能力沙箱、本地优先不依赖账号与云端，以及可复核的小体积和内存实测；uTools 的优势在于成熟的插件市场与生态、插件数量与长期积累。这些是互补的事实，不是已经完成的同场比分——想对外宣称「更轻一个数量级」或「更快」，还需按 `docs/architecture-and-mvp.md` §11.3 在同一台机器上实测 uTools。
+
+## 性能数据
+
+以下均来自仓库内 `docs/benchmarks/` 的实测记录与原始 CSV（发布日期见各行），也是当前唯一的性能依据；`docs/status.md` 在每次发布时引用同一批记录。
+
+### 20,000 条热目录：Windows 11 x64 实测（2026-12-26）
+
+- 机器：Windows 11 家庭版中文版 `10.0.26300` x64；AMD Ryzen 7 5800H（8 核 16 线程），约 13.87 GiB 内存；Rust 1.100.1（`x86_64-pc-windows-gnu`，`rust-lld`）；Slint 1.19.1 软件渲染器（winit）。
+- 数据集：20,000 条（99 个真实应用 + 1,707 个真实文件 + 4 个真实窗口 + 300 个真实进程 + 合成应用/文件），其中 10,712 条含拼音标题；空插件、剪贴板关闭、无图标。
+- 方法：每次运行 360 个样本（18 个固定查询 × 20 轮），两次独立运行；计时从 Slint `QueryEdited` 回调到 `set_rows`/`set_status` 返回，**不含** OS 键盘队列、IME、winit 调度、软件渲染绘制和上屏。来源：[`docs/benchmarks/2026-12-26-real-catalog-windows.md`](docs/benchmarks/2026-12-26-real-catalog-windows.md)。
+
+| 指标 | 优化前 raw-run1 / raw-run2 | 优化后 after-run1 / after-run2 |
+|---|---:|---:|
+| 回调 → 模型提交 P50 | 13.37 / 14.88 ms | 3.68 / 3.69 ms |
+| 回调 → 模型提交 P95 | 42.03 / 47.88 ms | 5.86 / 5.73 ms |
+| 回调 → 模型提交 P99 | 47.99 / 55.92 ms | 6.16 / 6.47 ms |
+| 纯 `Catalog::search_with_settings` 探针（18 个查询，best of 5） | 4.71–40.53 ms | 0.66–4.35 ms（17/18 ≤ 2.7 ms；`wj` 约 4.3 ms） |
+| 空查询首页路径 P50 / P95 | 1.10 / 1.26 ms | 0.16 / 0.22 ms（run1） |
+| 私有工作集 `after_model_loaded` | 94.86 / 94.76 MiB | 70.24 / 70.22 MiB |
+| 私有工作集 `visible_warm` | 100.02 / 100.08 MiB | 75.68 / 75.60 MiB |
+| 私有工作集 `after_query_sweep` | 105.78 / 105.62 MiB | 76.54 / 76.41 MiB |
+
+说明：优化后的 `callback -> model commit` P95 低于 `keystroke -> next frame` P95 ≤ 16 ms 产品目标，但**只能证明热路径状态提交**，不能当作输入到上屏的呈现延迟；两次优化前运行期间同机有并行编译负载（run2 慢约 14%），优化后两次 P95 相差约 2%；18 个查询的可见结果行数优化前后一致。20k 全量压力场景的内存仍高于隐藏 ≤ 35 MB / 可见 ≤ 65 MB 门槛，产品默认文件索引上限为 6,000，该数据不等同于发布默认配置内存。
+
+### 常驻内存与热路径（真实配置 / 小列表，2026-12-19 至 2026-12-26）
+
+同一台开发机（AMD Ryzen 7 5800H，Windows 11 `10.0.26300` x64，release 构建）：
+
+| 记录（日期） | 条件 | 实测 | 与门槛的关系 |
+|---|---|---|---|
+| v0.4.0（2026-12-20） | 安装版，真实 `settings.conf`，应用与文件插件开启，无活跃 worker，`--hidden`，命中迁移后的 `v2` 图标缓存 | 私有工作集 7.25 MB，私有提交 8.30 MB，总工作集 25.82 MB，222 句柄 | 隐藏私有 ≤ 35 MB ✓（单进程） |
+| v0.4.0（2026-12-20） | 同上，显示主窗口 | 私有工作集 11.48 MB，总工作集 34.79 MB | 可见进程树 ≤ 65 MB ✓（单进程） |
+| v0.3（2026-12-20，对照） | 同上，旧图标缓存每次未命中 | 隐藏私有工作集 23.30 MB，总工作集 51.57 MB | 图标缓存按格式版本隔离后降至上一行 |
+| v0.1.0（2026-12-19） | 安装版，`--hidden` 隐藏常驻 | 私有工作集 5.89 MiB，工作集 33.56 MiB；15 秒内 CPU 时间增量 0 | 10 分钟空闲 CPU 未测 |
+| v0.1.0（2026-12-19） | 可见空闲（1000 项基准） | 私有工作集 8.57 MiB，工作集 30.23 MiB | ✓ |
+| M0-01（2026-12-19） | release，1000 项合成列表，可见稳定态 | 私有工作集 8.79 MiB，工作集 32.47 MiB；相对 0 项仅增加约 0.95 MiB 私有工作集 | ✓ |
+| M0-01（2026-12-19） | 1000 项，200 次更新 | `callback -> model commit` P50 0.92 ms / P95 1.31 ms；注入 → 回调 P95 18 µs | 内部状态提交，非呈现延迟 |
+| v0.7.0 烟测（2026-12-26） | 隔离 profile，10 条合成结果，10 个样本 | `visible_warm` 私有工作集 6.71 MiB / 工作集 27.82 MiB；回调 → 模型提交 28–160 µs | 仅烟测，非 P95 统计结论 |
+
+来源：[`2026-12-20-pipit-v0.4.0-memory.md`](docs/benchmarks/2026-12-20-pipit-v0.4.0-memory.md)、[`2026-12-19-pipit-v0.1-windows.md`](docs/benchmarks/2026-12-19-pipit-v0.1-windows.md)、[`2026-12-19-m0-01-windows.md`](docs/benchmarks/2026-12-19-m0-01-windows.md)、[`2026-12-26-translate-windows.md`](docs/benchmarks/2026-12-26-translate-windows.md)。
+
+### 启动与体积
+
+- M0-01（2026-12-19，1000 项）：自 `main` 起 Slint 组件创建 12.34 ms、模型装入 13.31 ms、`show()` 返回 14.08 ms、事件循环 50 ms 探针 97.01 ms。这些是内部阶段耗时，**不是**热键到首帧的呈现延迟。
+- v0.11.0 发布资产（2026-12-27，`docs/status.md`）：`pipit.exe` 18,067,456 字节（17.23 MiB）；`pipit-plugin-host.exe` 1,489,408 字节（1.42 MiB）；5 个首方插件包合计 6,563,291 字节（6.26 MiB）；安装目录 7 个文件合计 26,120,155 字节（24.91 MiB）；`Pipit-v0.11.0-windows-x64.zip` 12,955,073 字节（12.35 MiB）；`Pipit-v0.11.0-macos-arm64.zip` 16,672,925 字节（15.90 MiB）。
+- 自动化测试（2026-12-27，Windows）：`cargo test --workspace --locked` 893 passed / 0 failed / 1 ignored（`docs/status.md`）。
+
+### 产品性能门槛与当前差距
+
+门槛来自 `docs/product-brief.md` §4 与 `docs/architecture-and-mvp.md` §11.1：
+
+| 门槛 | 目标 | 当前状态 |
+|---|---|---|
+| 主进程隐藏私有内存 | ≤ 35 MB | 真实配置实测 7.25 MB（v0.4.0，无活跃 worker）✓；第三方 WASM/原生 worker 空闲后退出，未单独计入 |
+| 面板可见时总进程树 | ≤ 65 MB | 单进程可见总工作集 34.79 MB（v0.4.0）✓；未测含多个第三方 worker 的场景 |
+| 热键到首帧呈现 | P95 ≤ 30 ms | **未测量**（只测到 `show()` 返回，Slint API 不能证明像素上屏） |
+| 输入到下一帧呈现 | P95 ≤ 16 ms | **未测量**；已测的 `callback -> model commit` 在 20k 压力下 P95 5.7–5.9 ms、1000 项下 1.31 ms，均不含键盘队列与绘制上屏 |
+| 20,000 条热目录匹配（单线程） | P95 ≤ 4 ms | 接近但未对全部查询严格达标：内核探针 17/18 个查询 ≤ 2.7 ms，`wj` 约 4.3 ms（best of 5，单查询） |
+| 空闲 CPU（10 分钟平均） | < 0.1% | **未测量**（仅 v0.1 有一次 15 秒 CPU 时间增量为 0 的短样本） |
+| 20k 压力场景内存 | 隐藏 ≤ 35 MB / 可见 ≤ 65 MB | **高于门槛**：优化后 `after_model_loaded` 70.2 MiB、`visible_warm` 75.7 MiB；这是 20k 压力数据，不是默认配置 |
+
+### 尚未测量 / 已知限制
+
+- 热键到首帧呈现 P95 ≤ 30 ms、输入到真实上屏 P95 ≤ 16 ms：尚无外部呈现计时；现有全部数字都是进程内状态提交或启动阶段耗时。
+- 空闲 10 分钟平均 CPU < 0.1%、24 小时泄漏与 10,000 次查询稳定性：尚未测量。
+- 与 uTools 的同机、同配置、含完整进程树的基线对比：尚未测量，因此不对外宣称内存或速度的相对倍数。
+- 20k 基准使用大量合成数据（重复前缀多，与真实用户目录分布不同），真实应用 99 个、真实文件 1,707 个来自基准机；换机器绝对数字会变化，但 20,000 总数与 10,712 条拼音标题是确定性的。
+- macOS 仅有合成 20,000 条、20 个样本的采样（`docs/benchmarks/2026-12-22-macos-arm64/README.md`），其计数器口径与 Windows 不同，记录本身声明不代表真实目录扫描或驻留性能，故不纳入上表。
+
+## 当前版本
+
+当前是 **v0.11.0**（2026-12-27），同时提供 Windows 11 x64（一等支持）与 macOS Apple Silicon（实验性支持，ad hoc 临时签名、未公证）。v0.11.0 的变更与验证详见 [`docs/release-notes/v0.11.0.md`](docs/release-notes/v0.11.0.md)，要点：
+
+- **文件级增量自动更新（仅 Windows x64，ADR-0056）**：发布流水线在原有资产之外生成并发布 `update-manifest.txt`（头 `pipit-update-manifest v1`，UTF-8 无 BOM、LF，列出 `pipit.exe`、`pipit-plugin-host.exe` 与五个首方插件包的 SHA-256、字节数和发布资产名）；更新器通过 `https://github.com/Floating-Dreaming/pipit/releases/latest/download/update-manifest.txt` 发现正式新版本，比较本地文件 SHA-256 后只下载缺失或已变化的文件，下载时校验字节数与 SHA-256，先暂存在 `%LOCALAPPDATA%\Pipit\update\<version>\`，重启时应用并为旧文件保留 `.old` 备份（失败回滚，下次检查清理）；启动时也会校验并应用已暂存的较新更新。「关于 Pipit」页面提供「检查更新」/「下载并安装」/「重启以更新」并展示当前版本，设置页新增 `update.auto_check`（兼容旧别名 `update_auto_check`，默认开启；开启时启动后在后台检查，只在关于页提示，不会自动安装），CLI 提供 `pipit update check`（退出码 0 已是最新 / 2 可更新 / 1 错误）与 `pipit update install`（下载、校验、暂存并应用，不自动重启，GUI 运行时拒绝）。macOS 在拥有原生 HTTP 实现前显示「当前平台暂不支持自动更新」并禁用按钮。**v0.10.0 及更早版本的 Release 没有 `update-manifest.txt`，因此 v0.10.0 用户需要先手工安装一次 v0.11.0；从 v0.11.0 起，后续带清单的版本可在 Windows 上自动更新。**
+- **兼容性**：插件清单 V5（兼容 V1–V4）、RPC v3/v4、SDK/ABI v4 兼容性、五个首方插件版本（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）、Windows 五个首方插件包（4 Required + 1 Optional 翻译）与 macOS 四个首方包（不含翻译）均与 v0.10.0 相同；macOS 继续使用 Slint Skia/WGPU 渲染器，Windows 保持软件渲染器。v0.10.0 的 kernel 独立 crate 与端口、20k 搜索热路径优化、受信首方 inline 搜索通道及第二批评审修复详见 [`docs/release-notes/v0.10.0.md`](docs/release-notes/v0.10.0.md)。
+
+界面采用紧凑的单列命令面板：
+
+- 720×490 逻辑像素无边框深色窗口，顶部搜索框、单列结果列表、建议/结果分组和底部一行键盘提示。
+- `↑` / `↓` 循环选择并自动滚动到可见区域，`Enter` 执行，`Esc` 隐藏。
+- `Ctrl + K` 打开动作面板：打开、在资源管理器中显示、复制路径/名称、终端打开、管理员运行、移到回收站、结束进程与窗口布局等。
+- 中文拼音与首字母搜索：`wx` 匹配“微信”，`jsb` 匹配“打开记事本”；应用与系统命令优先于同名缓存文件。
+- 搜索匹配顺序可在设置中调整（完全匹配、精确关键词、拼音、前缀、分词首字母、包含、关键词、分类说明）；文件细分文件夹 / 名称 / 内容，超出预览条数时显示“查看全部”，方向键可在输入框、分类栏与结果区之间往返，`←`/`→` 在当前所在分类层级切换。
+- 设置页按“常规 / 外观 / 搜索 / 插件 / 性能监控”分区，并在常规与搜索页提供页内 Tab；液态玻璃、磨砂与动态高光会跟随主题，关闭动效后保持静态可读层次。
+- 图标缓存按格式版本隔离并自动迁移旧缓存，容量满时淘汰旧项；升级后不再因旧格式占满配额而反复调用 Shell 提取图标，隐藏驻留内存显著降低。
+- `Alt + Space`（macOS 为 `Option + Space`）在任意应用中显示或隐藏；可在设置中选择平台预设（Windows：`Alt + Space` / `Ctrl + Space` / `Ctrl + Alt + Space` / `Alt + Q`；macOS：`Option + Space` / `Control + Option + Space` / `Option + Q` / `Control + Option + Q`）或录制自定义组合键。注册冲突时保留原热键并显示原因，不会静默改成其他键；macOS 上 `Command + Space` 通常由 Spotlight 占用，Pipit 不修改系统设置，冲突时会提示到「系统设置 → 键盘 → 键盘快捷键 → 聚焦」手动关闭/更改，或改用 `Option + Space` / `Control + Option + Space`。失焦自动隐藏。
+- 托盘菜单提供「显示 Pipit」与「退出 Pipit」；Windows 上重复启动会唤醒已有实例，不会产生第二个进程（macOS 尚未实现单实例唤醒）。
+- 主分类栏为 `全部 / 应用 / 文件 / 工具 / 剪贴板 / 系统 / 网页`，可隐藏空分类并调整顺序；设置窗为 `常规 / 外观 / 搜索 / 插件 / 性能监控`。
+- 支持声明式、WASM 与受信原生插件：`.pipitpkg` v5（兼容 v1–v4）、Rust SDK v4（含 `pipit_plugin_sdk::context` 固定 JSON 上下文动作参数与严格解码、`pipit_plugin_sdk::detail` 动态详情类型、动态次要动作与 `http_post_form`/`http_request_with_content_type`）、`pipit plugin init/pack/validate/install`；WASM 在独立 `pipit-plugin-host.exe` 中运行，原生 Rust worker 也始终独立进程，不加载进主程序。V4 静态上下文动作仅 `native`/`wasm` 可声明，每插件最多 16 个，不启动 worker。V5 新增 scope 级 `inline = true|false`、`surfaces = suggest`、`[setting] required` 与 `[plugin] query_timeout_ms`；动态结果可带应用内详情（6 种纯文本块）与最多 6 个动态辅助动作（`copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/配置引导/`plugin_command`）；V5 拒绝 command 级 `surfaces`；V1–V4 清单出现 `inline` 字段会被拒绝。
+- **随附首方插件**：Windows 随附五个首方插件包（4 个 Required：Agent 会话、开发者工具、IDE 项目、系统工具；1 个 Optional：翻译 `com.pipit.translate`），macOS `Pipit.app/Contents/Resources/plugin-packages/` 保持四个 Required 包且不含翻译；Windows 安装目录 `plugin-packages/` 下的随附包在首次启动或运行 `pipit plugin list/smoke/install/uninstall` 等命令时自动同步到用户插件目录并默认启用，无需手工 `pipit plugin install`。插件中心区分“随附首方（必需）”与“随附可选（可卸载）”；Required 可停用但不可卸载；Optional 可停用/卸载，卸载写 `state.conf` 的 `uninstalled` 墓碑并清除包、worker、设置、密钥与缓存，重启或升级不自动重装，可在设置页「已卸载的内置插件」区域恢复或从随附目录显式 `pipit plugin install` 恢复。用户停用状态跨升级保留；已有更高本地版本保留；对随附首方插件，同版本但字节不同的已安装包会被随附包替换（字节相同的同版本保留），因此旧清单格式的 0.1.0 包会自动升级；`plugin list` 在 `source=bundled|user` 前新增 `bundled=required|optional|none` 列，显式 `plugin install` 对 Required 仅接受严格更高版本、对 Optional 接受任意有效版本并清除墓碑。裸开发 exe 不自动加载随附包、不写墓碑。
+- **翻译插件（Windows 随附可选）**：`com.pipit.translate` 0.1.0 使用有道智云官方文本翻译 API（`openapi.youdao.com`，`signType=v3`），AppKey/AppSecret 由用户在插件设置中填写并以 `secret` 设置 + DPAPI 保存；提供 13 个 scope（根 `translate`、6 个自动目标、6 个固定互译对）。输入任意文字后结果下方「在其他来源」出现翻译入口，进入后 `Enter` 翻译、再 `Enter` 复制译文、单击打开应用内详情并可切换语种；未配置密钥时显示配置引导、不启动 worker、不联网；只有显式进入翻译 scope 才联网请求当前文本，不落盘译文/历史（仅内存缓存 16 条、TTL 5 分钟）。有道官方文本翻译 API 的 `basic`/`web` 词典字段已于 2024-04-22 下线，详情只展示原文、译文、语种与可复制块，不含音标、释义或例句。macOS 不随附该插件（macOS 原生 HTTP 未实现）。
+- **来源提示与动态插件**：`search.source_hints` 默认开启，本地结果之后追加「在其他来源」分组（每插件最多 1 条、总上限 3 条）；本地结果优先，本地无结果时默认选中首条提示，`Enter`/点击进入目标 scope 并保留当前 query；有本地结果时需 `↓` 或 `fy 你好`/翻译 tab 进入。动态结果可带应用内详情与辅助动作：单击带详情结果打开详情页、`Enter` 执行默认动作（`single_click_open=false` 时单击选中、双击打开详情）；`required` 设置为空时显示配置引导行并打开插件设置页。
+- **Agent 会话插件**：一级「Agent 会话」与二级 Codex / Claude Code / OpenCode 两级分类，只按真实会话名称搜索；每个 Agent 可独立配置终端精确恢复、IDE 打开项目或桌面端仅启动，桌面端不声称锚定会话。
+- **IDE 项目插件**：`com.pipit.ide-projects` 0.4.0 独立原生 worker 覆盖 VS Code、VS Code Insiders、VSCodium、IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine、Zed（稳定版）与 Sublime Text 共 15 个 IDE，提供 `ide-projects`、`vscode`、`idea`、`jetbrains`、`zed`、`sublime` 6 个 scope；支持本地最近项目搜索与 15 个静态文件夹上下文动作，优先聚焦唯一匹配的已打开窗口，否则按 provider 候选启动结构化 CLI；按 scope 仅加载对应来源（每来源独立 5 秒缓存），只返回本地仍存在的项目。`vscode_program=auto` 默认按产品选择命令，`idea_program` 只影响 IntelliJ IDEA。
+- **文件/文件夹上下文动作**：动作面板固定按“宿主动作 → 插件上下文动作 → 辅助动作”排序，动作按优先级/插件/ID 排列；超过 9 项时分页（每页 8 项并带更多/返回），弹层列表可滚动且标题固定。执行前重新校验选中结果、目标、插件版本/名称/权限与动作声明快照，失效时提示“目标或插件已变化，请重试”；宿主只向受信文件/文件夹目标提供参数，目标路径 ≤2048 字节（协议字段上限 4096 字节）。
+- **macOS Apple Silicon 实验性支持**：平台适配器包含 AppKit / Accessibility / Keychain / Carbon 热键与 `LaunchAgents` 开机自启，`tools/build-macos.sh` 可构建并打包 `Pipit.app`；发布包为 ad hoc 临时签名且未公证，首次打开可能触发 Gatekeeper 提示。插件 `process_spawn` 支持常见可执行目录与已知 `.app`（以 Launch Services 文档方式打开项目，终端模式经 Terminal 安全执行命令）；真实 Mac 上的 GUI/IDE 聚焦与启动仍待人工验收。
+- 系统工具和开发者工具已拆为独立 `.pipitpkg`，与外部插件使用同一安装、scope、动作和权限契约；宿主内置计算/换算/转换与系统设置目录已退役，改由随附受信首方插件通过清单 V5 `inline = true` 的全局 inline 通道提供（仅对与随附包字节一致且已启用的首方插件生效，结果显示在「内联结果」分组），JSON/Diff 静态页面由 `com.pipit.developer-tools` 启用状态门控。
+- 原生 Windows 输入法上下文，微软拼音的 preedit、提交、取消与候选窗位置已实测。
+- 空查询只显示前 10 条建议；输入查询后显示完整匹配结果。真实 Shell 图标优先，提取失败时使用低饱和字母/汉字回退图标。
+- 提供 `cargo run -p pipit-ui --example render_preview -- <out.png>` 离屏渲染工具，便于无桌面时检查界面像素。
 
 ## 安装
 
