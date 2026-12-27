@@ -1,5 +1,42 @@
 # 项目状态
 
+## v0.11.0 正式发布收口（2026-12-27）
+
+### 发布与工作流
+
+- 最终 tag `v0.11.0`（annotated tag object `d658b6ec3b2fe6fe78fb342fb2dff1f4da7609a5`）指向 commit `803dda0cf22cf493678b69cf15fe4be687c59e6e`；发布准备提交为 `9253603aaeed524bc27df383b68706ab5e1ab91c`（`Prepare v0.11.0 release`），此前有非 Windows clippy 修复提交 `a145cc8372341a5fcc4a505a13178c89e67d386c`；`803dda0` 在 `9253603` 之上修复 macOS test 构建的 dead_code 并同步更新发布说明与本文档。`main` 与 `origin/main` 已推送至 `803dda0`（发布收口文档 commit 随后位于 `v0.11.0` tag 之后，不改变已发布 tag、Release 或资产）。
+- `Release package` run `52114323148`（https://github.com/Floating-Dreaming/pipit/actions/runs/52114323148）：`status=completed`、`conclusion=success`、`event=push`、`head_sha=803dda0`，`windows-x64` 成功（13:19:07–13:38:46Z，约 19m39s）、`macos-arm64` 成功（13:24:09–13:36:49Z，约 12m40s，排队约 5 分钟）、`publish-release` 成功（13:38:52–13:39:14Z，约 22s）。
+- 此前同一目的 tag 的首次运行 `52112509607`（tag `v0.11.0` → `9253603`）：`windows-x64` 成功（13:02:25–13:19:04Z）、`macos-arm64` 失败（13:05:27Z：`crates/platform-windows/src/http.rs` 的 `MAX_REDIRECT_LOCATION_BYTES` 与 `MAX_FOLLOW_REDIRECTS` 仅在 `#[cfg(windows)]` 传输模块使用，却以 `#[cfg(any(windows, test))]` 编译，导致 macOS lib test 构建 dead_code 在 `-D warnings` 下报错）、`publish-release` 跳过；改为 `#[cfg(windows)]`（提交 `803dda0`），本机补入 `pipit-platform-windows` 的 `aarch64-apple-darwin` 交叉 clippy 与 Windows 全套门禁复核通过后，重新指向并重推 `v0.11.0` tag（`main` 未强推，仅快进推送修复提交后删除并重建 tag）。
+- GitHub Release：https://github.com/Floating-Dreaming/pipit/releases/tag/v0.11.0（id `RE_kwDOWZxltc4dxyxR`），`name` 为 `Pipit v0.11.0`，`publishedAt` 为 `2026-12-27T13:39:11Z`；正式版本、非草稿、非 prerelease，12 个资产齐全（首次包含 `update-manifest.txt`），发布正文无 `{{...}}` 占位符（`{{TAG}}` 已替换为 `v0.11.0`，9 个 SHA-256 占位符已替换为实际哈希）。
+
+### 正式发布资产（GitHub API 清单与下载复核 SHA-256）
+
+- Windows x64（10 个）：
+  - `Pipit-v0.11.0-windows-x64.zip`：12,955,073 bytes，SHA-256 `83990a8f1b6b0a7bf16722ae3d0238f8401083f782eecebf620c61fb5b1dced6`
+  - `pipit.exe`：18,067,456 bytes，SHA-256 `011d42fe4cf3a8eb3ab318ea505da8e06a134b2a7c29f4506932a1bf67737cdc`
+  - `pipit-plugin-host.exe`：1,489,408 bytes，SHA-256 `1c9bf9ff882bd591cc24f3bd0e5c308e183ad18928071b45d617a6b9de0032ba`
+  - `com.pipit.agent-sessions.pipitpkg`：2,517,044 bytes，SHA-256 `48d6e83b150c3d7ada85dd92440a073b39d1927f33f6e138eacaa3194a297605`
+  - `com.pipit.developer-tools.pipitpkg`：446,502 bytes，SHA-256 `4124fd6567520d40210e8b098c2df7fa1318e3c890b0c5a7177e57132ec69fed`
+  - `com.pipit.ide-projects.pipitpkg`：2,702,714 bytes，SHA-256 `ccfda428a11ab97549bb0fe589da1a4733c8ec2e5f6c59e007041de103cf35a3`
+  - `com.pipit.system-tools.pipitpkg`：477,907 bytes，SHA-256 `dfe1bb91faf95ef1d3f51bb08d22dbc0920d4cb894855b6257fde5792f3176b0`
+  - `com.pipit.translate.pipitpkg`：419,124 bytes，SHA-256 `e0e08e85816100a8bf58657f0bf18817731e69e708c7a44860940cc6cdd660e7`
+  - `SHA256SUMS.txt`：760 bytes，SHA-256 `8ea6393aa38f6f740669342d6e7f36d0a19afc73f8d547ea71b3fa0b6947e564`
+  - `update-manifest.txt`：1,190 bytes，SHA-256 `1268ea6306c754544bd73e7345b3f284b5cb01c1e80b266ac82176c50c1eddcd`
+- macOS Apple Silicon（实验性，ad hoc 临时签名、未公证；2 个）：
+  - `Pipit-v0.11.0-macOS-arm64.zip`：16,672,925 bytes，SHA-256 `f3cb812519632a6b6a1dd4bc4cbfe7b9f703226a877075895d18a599a6a864ac`
+  - `SHA256SUMS-macOS-arm64.txt`：96 bytes，SHA-256 `8100dea82856926b82b6d27536cb03df89adc78a82196bf1c85f7c701d96bc97`
+
+### update-manifest.txt 与下载复核、验收边界
+
+- 12 个资产已下载到独立临时目录并逐个计算 SHA-256：与 GitHub API `digest`、`SHA256SUMS.txt`（8 行）、`SHA256SUMS-macOS-arm64.txt`（1 行）及发布正文哈希表全部一致；下载过程中 `curl` 出现一次瞬时 TLS 握手失败（`schannel: failed to receive handshake`），重试后全部 12 个文件完整下载且哈希一致。
+- `update-manifest.txt` 为 UTF-8 无 BOM、无 CR、以 LF 结尾，内容为头 `pipit-update-manifest v1`、`version=0.11.0`、`tag=v0.11.0` 与 7 行 `file=... sha256=... size=... asset=...`；7 行哈希、字节数、资产名逐一与实际上传资产、`SHA256SUMS.txt` 与 API `digest` 一致；`https://github.com/Floating-Dreaming/pipit/releases/latest/download/update-manifest.txt` 返回内容与发布资产 SHA-256 相同（`1268ea63...`）。
+- 正式 `pipit.exe --version` 输出 `pipit 0.11.0 (Slint 1.19.1)`；Windows ZIP 含 27 个文件：`pipit.exe`、`pipit-plugin-host.exe`、5 个 `plugin-packages/*.pipitpkg`（清单 V5；agent-sessions 0.2.1、developer-tools 0.2.0、ide-projects 0.4.0、system-tools 0.2.0、translate 0.1.0）、README、第三方声明、LICENSES 与插件文档；macOS ZIP 外层目录 `Pipit-v0.11.0-macOS-arm64/` 下 `Pipit.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 与 `CFBundleVersion` 均为 `0.11.0`，`Contents/MacOS/pipit`、`pipit-plugin-host` 与 `Contents/Resources/plugin-packages/`、顶层 `plugin-packages/` 均为 4 个首方包且不含翻译。
+- 真实更新检查验收：将正式发布的 `pipit.exe`、`pipit-plugin-host.exe` 与 5 个 `.pipitpkg` 复制到独立临时安装目录（隔离 `LOCALAPPDATA`/`APPDATA`/`USERPROFILE`/`HOME`），执行 `pipit.exe update check`，退出码 0，输出 `当前版本：0.11.0`、`最新版本：0.11.0`、`已是最新版本。`（实际经 HTTPS 请求 `releases/latest/download/update-manifest.txt`、跟随重定向并解析 v0.11.0 清单）。未在 Windows 真机人工执行跨版本「下载并安装 → 重启以更新 → 替换/回滚」全流程（下载、校验、暂存、应用、启动验证与损坏暂存清理由自动化测试覆盖，清单生成与真实更新检查已由本次发布验证）。
+- 本机发布门禁（tag 最终代码状态，Windows，`CARGO_TARGET_DIR=C:/pipit-target-k2`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（**893 passed / 0 failed / 1 ignored**）与 `cargo build --release --locked -p pipit -p pipit-plugin-host` 通过；`scripts/validate-first-party-plugins.ps1` 在最终代码上复跑通过并输出 `VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`（通过临时目录联接把 `target` 指向 `C:/pipit-target-k2`，结束后恢复 D: 原 `target` 目录）；macOS 交叉 `cargo check --all-targets` / `cargo clippy --all-targets -- -D warnings`（`aarch64-apple-darwin`，除 bundled sqlite 插件外的全部 17 个 workspace 包，含 `pipit-platform-windows`）通过；`git diff --check` 通过。
+- clean runner 的完整门禁/打包验证均在该 run 各 job 内成功执行（Windows job 含格式/Clippy、测试、release 构建、五包隔离验证、首启与卸载恢复验证与 `update-manifest.txt` 生成；macOS job 含 `cargo fmt`/`cargo clippy --workspace --all-targets`、`cargo test --workspace --locked`、`tools/build-macos.sh` 四包布局验证）；未下载 Actions 日志提取 clean runner 的具体测试计数，本机发布门禁计数为 893 passed / 0 failed / 1 ignored。
+- 未验证边界：真实 Windows GUI 人工验收（关于页「检查更新 / 下载并安装 / 重启以更新」、设置开关与重启替换的真机交互）未执行；真实 macOS 运行时 GUI/IDE、真实有道智云 API 沿用先前边界未执行；本机发布准备未重跑 20k 性能基准（本版未改搜索热路径，引用 v0.10.0 记录）；自动更新信任链仍仅依赖 GitHub 与 HTTPS，无代码签名；macOS 暂不支持自动更新。
+- 本次收口 commit 仅更新 `docs/status.md`，位于 `v0.11.0` tag 之后，不改变已发布 tag、Release 或资产。
+
 ## v0.11.0 发布准备（2026-12-27，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.10.0 → 0.11.0`；`Cargo.lock` 同步 14 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-kernel`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-ui`）的版本行 `0.10.0 → 0.11.0`，无第三方依赖版本或校验和变化；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.10.0 → Pipit v0.11.0`。
