@@ -106,10 +106,8 @@ jobs:
           $dist = Join-Path $PWD "dist"
           Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue
           $packageDir = Join-Path $dist "Pipit-$tag-windows-x64"
-          $pluginDir = Join-Path $dist "plugin-packages"
           $packagePluginDir = Join-Path $packageDir "plugin-packages"
-          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $pluginDir, $packagePluginDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $packageDir, $packagePluginDir | Out-Null
           Copy-Item -LiteralPath $exe -Destination (Join-Path $packageDir "pipit.exe")
           Copy-Item -LiteralPath $hostExe -Destination (Join-Path $packageDir "pipit-plugin-host.exe")
           Copy-Item -LiteralPath "README.md" -Destination $packageDir
@@ -128,68 +126,81 @@ jobs:
           foreach ($pluginPackage in $pluginPackages) {
             $source = Join-Path $PWD "artifacts\plugin-packages\$pluginPackage"
             if (-not (Test-Path -LiteralPath $source)) { throw "Missing $source" }
-            Copy-Item -LiteralPath $source -Destination $pluginDir
             Copy-Item -LiteralPath $source -Destination $packagePluginDir
           }
 
           $zipName = "Pipit-$tag-windows-x64.zip"
           $zip = Join-Path $dist $zipName
           Compress-Archive -Path $packageDir -DestinationPath $zip -CompressionLevel Optimal
-          Copy-Item -LiteralPath $exe -Destination (Join-Path $dist "pipit.exe")
-          Copy-Item -LiteralPath $hostExe -Destination (Join-Path $dist "pipit-plugin-host.exe")
+          Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
-          $exeHash = (Get-FileHash -LiteralPath (Join-Path $dist "pipit.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $hostHash = (Get-FileHash -LiteralPath (Join-Path $dist "pipit-plugin-host.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $agentHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.agent-sessions.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $devtoolsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $ideProjectsHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $systemHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $translateHash = (Get-FileHash -LiteralPath (Join-Path $pluginDir "com.pipit.translate.pipitpkg") -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sums = @(
-            "$exeHash  pipit.exe",
-            "$hostHash  pipit-plugin-host.exe",
-            "$zipHash  $zipName",
-            "$agentHash  com.pipit.agent-sessions.pipitpkg",
-            "$devtoolsHash  com.pipit.developer-tools.pipitpkg",
-            "$ideProjectsHash  com.pipit.ide-projects.pipitpkg",
-            "$systemHash  com.pipit.system-tools.pipitpkg",
-            "$translateHash  com.pipit.translate.pipitpkg"
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "6.7.4"
+          $expected = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-$version.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup $version SHA256 mismatch: $actual" }
+          $process = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($process.ExitCode)" }
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
           )
-          Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Value $sums -Encoding ascii
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup $version" }
+          Write-Host "ISCC=$iscc"
+          & $iscc /? | Select-Object -First 1
 
-          $exeSize = (Get-Item -LiteralPath (Join-Path $dist "pipit.exe")).Length
-          $hostSize = (Get-Item -LiteralPath (Join-Path $dist "pipit-plugin-host.exe")).Length
-          $agentSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.agent-sessions.pipitpkg")).Length
-          $devtoolsSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.developer-tools.pipitpkg")).Length
-          $ideProjectsSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.ide-projects.pipitpkg")).Length
-          $systemSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.system-tools.pipitpkg")).Length
-          $translateSize = (Get-Item -LiteralPath (Join-Path $pluginDir "com.pipit.translate.pipitpkg")).Length
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          & (Join-Path $PWD "tools\build-installer.ps1") -Tag $env:RELEASE_TAG
+          if (-not $?) { throw "build-installer.ps1 failed" }
+
+      - name: Generate update manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $dist = Join-Path $PWD "dist"
+          $packageDir = Join-Path $dist "Pipit-$tag-windows-x64"
+          $zipName = "Pipit-$tag-windows-x64.zip"
+          $zip = Join-Path $dist $zipName
+          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing $zip" }
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipSize = (Get-Item -LiteralPath $zip).Length
+          $files = @(
+            "pipit.exe",
+            "pipit-plugin-host.exe",
+            "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+            "plugin-packages/com.pipit.developer-tools.pipitpkg",
+            "plugin-packages/com.pipit.ide-projects.pipitpkg",
+            "plugin-packages/com.pipit.system-tools.pipitpkg",
+            "plugin-packages/com.pipit.translate.pipitpkg"
+          )
           $manifestVersion = $tag -replace '^v', ''
           $manifestLines = @(
-            "pipit-update-manifest v1",
+            "pipit-update-manifest v2",
             "version=$manifestVersion",
             "tag=$tag",
-            "file=pipit.exe sha256=$exeHash size=$exeSize asset=pipit.exe",
-            "file=pipit-plugin-host.exe sha256=$hostHash size=$hostSize asset=pipit-plugin-host.exe",
-            "file=plugin-packages/com.pipit.agent-sessions.pipitpkg sha256=$agentHash size=$agentSize asset=com.pipit.agent-sessions.pipitpkg",
-            "file=plugin-packages/com.pipit.developer-tools.pipitpkg sha256=$devtoolsHash size=$devtoolsSize asset=com.pipit.developer-tools.pipitpkg",
-            "file=plugin-packages/com.pipit.ide-projects.pipitpkg sha256=$ideProjectsHash size=$ideProjectsSize asset=com.pipit.ide-projects.pipitpkg",
-            "file=plugin-packages/com.pipit.system-tools.pipitpkg sha256=$systemHash size=$systemSize asset=com.pipit.system-tools.pipitpkg",
-            "file=plugin-packages/com.pipit.translate.pipitpkg sha256=$translateHash size=$translateSize asset=com.pipit.translate.pipitpkg"
+            "bundle=$zipName sha256=$zipHash size=$zipSize"
           )
+          foreach ($file in $files) {
+            $localPath = Join-Path $packageDir ($file -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $localPath)) { throw "Missing $localPath" }
+            $fileHash = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $fileSize = (Get-Item -LiteralPath $localPath).Length
+            $manifestLines += "file=$file sha256=$fileHash size=$fileSize"
+          }
           $manifestPath = Join-Path $dist "update-manifest.txt"
           [System.IO.File]::WriteAllText($manifestPath, ($manifestLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-
-          "EXE_SHA256=$exeHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "PLUGIN_HOST_SHA256=$hostHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "AGENT_SESSIONS_SHA256=$agentHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "DEVELOPER_TOOLS_SHA256=$devtoolsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "IDE_PROJECTS_SHA256=$ideProjectsHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "SYSTEM_TOOLS_SHA256=$systemHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TRANSLATE_SHA256=$translateHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
+          Get-Content -LiteralPath $manifestPath
 
       - name: Verify bundled first-party plugins on first run
         shell: pwsh
@@ -234,7 +245,7 @@ jobs:
               $env:LOCALAPPDATA = $distLocal
               $env:APPDATA = $distRoaming
               New-Item -ItemType Directory -Force -Path $distLocal, $distRoaming | Out-Null
-              $distExe = Join-Path $PWD "dist\pipit.exe"
+              $distExe = Join-Path $PWD "dist\Pipit-$($env:RELEASE_TAG)-windows-x64\pipit.exe"
               $list = Invoke-Pipit $distExe @("plugin", "list")
               if ($list.ExitCode -ne 0) { throw "dist pipit plugin list failed: $($list.StdErr)" }
               foreach ($id in $requiredIds) {
@@ -330,16 +341,117 @@ jobs:
               }
           }
 
+      - name: Verify Windows installer silently
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $setup = Join-Path $PWD "dist\Pipit-$tag-windows-x64-Setup.exe"
+          if (-not (Test-Path -LiteralPath $setup)) { throw "Missing installer: $setup" }
+          $root = Join-Path ([System.IO.Path]::GetTempPath()) "pipit-installer-verify-$([Guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $oldLocal = $env:LOCALAPPDATA
+          $oldAppData = $env:APPDATA
+          $startMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Pipit.lnk"
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          function Get-PipitRunValue {
+              return (Get-ItemProperty -LiteralPath $runKey -Name "Pipit" -ErrorAction SilentlyContinue).Pipit
+          }
+          function Invoke-Setup {
+              param([string]$Arguments)
+              $process = Start-Process -FilePath $setup -ArgumentList $Arguments -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw "Setup exited with code $($process.ExitCode): $Arguments" }
+          }
+          function Invoke-Uninstaller {
+              param([string]$InstallDir)
+              $uninstaller = Join-Path $InstallDir "unins000.exe"
+              $process = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw "Uninstaller exited with code $($process.ExitCode)" }
+              $deadline = (Get-Date).AddSeconds(60)
+              while ((Get-Date) -lt $deadline) {
+                  $remaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+                  if ($remaining.Count -eq 0) { return }
+                  Start-Sleep -Milliseconds 250
+              }
+              $names = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+              throw "Uninstall left files in $InstallDir`: $($names -join ', ')"
+          }
+          function Assert-Layout {
+              param([string]$InstallDir, [string]$Label)
+              foreach ($relative in @(
+                  "pipit.exe",
+                  "pipit-plugin-host.exe",
+                  "README.md",
+                  "THIRD_PARTY_NOTICES.md",
+                  "plugin-sdk-guide.md",
+                  "plugin-package-spec.md",
+                  "unins000.exe",
+                  "unins000.dat"
+              )) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $relative) -PathType Leaf)) {
+                      throw "$Label missing $relative"
+                  }
+              }
+              if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "LICENSES") -PathType Container)) {
+                  throw "$Label missing LICENSES directory"
+              }
+              $packages = @(Get-ChildItem -LiteralPath (Join-Path $InstallDir "plugin-packages") -Filter "*.pipitpkg" -File)
+              if ($packages.Count -ne 5) { throw "$Label expected 5 plugin packages, found $($packages.Count)" }
+          }
+          try {
+              $env:LOCALAPPDATA = Join-Path $root "local"
+              $env:APPDATA = Join-Path $root "roaming"
+              New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA, $env:APPDATA | Out-Null
+              $dataSentinel = Join-Path $env:LOCALAPPDATA "Pipit\installer-verify-sentinel.txt"
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dataSentinel) | Out-Null
+              Set-Content -LiteralPath $dataSentinel -Value "keep" -Encoding ascii
+              if (Test-Path -LiteralPath $startMenuShortcut) { throw "Unexpected existing Start Menu shortcut: $startMenuShortcut" }
+              if (Get-PipitRunValue) { throw "Unexpected existing HKCU Run value: Pipit" }
+
+              # 1) Silent install with the autostart task selected (default checked).
+              $installDir = Join-Path $root "Programs\Pipit"
+              Invoke-Setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$root\setup-1.log`""
+              Assert-Layout -InstallDir $installDir -Label "First install"
+              if (-not (Test-Path -LiteralPath $startMenuShortcut -PathType Leaf)) { throw "First install did not create $startMenuShortcut" }
+              $expectedRun = "`"$(Join-Path $installDir 'pipit.exe')`" --hidden"
+              $actualRun = Get-PipitRunValue
+              if ($actualRun -ne $expectedRun) { throw "Autostart Run value mismatch: got '$actualRun', expected '$expectedRun'" }
+              $versionOut = Join-Path $root "version.stdout"
+              $versionErr = Join-Path $root "version.stderr"
+              $versionProcess = Start-Process -FilePath (Join-Path $installDir "pipit.exe") -ArgumentList @("--version") -NoNewWindow -Wait -PassThru `
+                  -RedirectStandardOutput $versionOut -RedirectStandardError $versionErr
+              $versionOutput = (Get-Content -Raw -LiteralPath $versionOut).Trim()
+              if ($versionProcess.ExitCode -ne 0 -or $versionOutput -notmatch '^pipit ') { throw "Installed pipit.exe --version failed: $versionOutput" }
+              Write-Host "Installed version: $versionOutput"
+              Invoke-Uninstaller -InstallDir $installDir
+              if (Test-Path -LiteralPath $startMenuShortcut) { throw "Uninstall did not remove $startMenuShortcut" }
+              if (Get-PipitRunValue) { throw "Uninstall did not remove the HKCU Run value" }
+              if (-not (Test-Path -LiteralPath $dataSentinel)) { throw "Uninstall removed user data in LOCALAPPDATA\Pipit" }
+
+              # 2) Silent install with autostart deselected must not write the Run value.
+              Invoke-Setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /MERGETASKS=`"!autostart`" /LOG=`"$root\setup-2.log`""
+              Assert-Layout -InstallDir $installDir -Label "Second install"
+              if (Get-PipitRunValue) { throw "Autostart task was deselected but the HKCU Run value was written" }
+              Invoke-Uninstaller -InstallDir $installDir
+              if (Test-Path -LiteralPath $startMenuShortcut) { throw "Second uninstall did not remove $startMenuShortcut" }
+              if (Get-PipitRunValue) { throw "Second uninstall left the HKCU Run value" }
+              if (-not (Test-Path -LiteralPath $dataSentinel)) { throw "Second uninstall removed user data in LOCALAPPDATA\Pipit" }
+              Write-Host "Windows installer silent verification passed."
+          } finally {
+              Remove-ItemProperty -LiteralPath $runKey -Name "Pipit" -ErrorAction SilentlyContinue
+              if (Test-Path -LiteralPath $startMenuShortcut) { Remove-Item -LiteralPath $startMenuShortcut -Force -ErrorAction SilentlyContinue }
+              $env:LOCALAPPDATA = $oldLocal
+              $env:APPDATA = $oldAppData
+              if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: Pipit-${{ github.sha }}-windows-x64
           path: |
             dist/Pipit-*-windows-x64.zip
-            dist/pipit.exe
-            dist/pipit-plugin-host.exe
-            dist/plugin-packages/*.pipitpkg
-            dist/SHA256SUMS.txt
+            dist/Pipit-*-windows-x64-Setup.exe
             dist/update-manifest.txt
           if-no-files-found: error
 
@@ -392,50 +504,124 @@ jobs:
           fi
 
           windows_zip="release-windows/Pipit-${tag}-windows-x64.zip"
+          windows_setup="release-windows/Pipit-${tag}-windows-x64-Setup.exe"
+          windows_manifest="release-windows/update-manifest.txt"
           macos_zip="release-macos/Pipit-${tag}-macOS-arm64.zip"
+          macos_sums="release-macos/SHA256SUMS-macOS-arm64.txt"
           for required in \
+            "$windows_setup" \
             "$windows_zip" \
-            "release-windows/pipit.exe" \
-            "release-windows/pipit-plugin-host.exe" \
-            "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
-            "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
-            "release-windows/SHA256SUMS.txt" \
-            "release-windows/update-manifest.txt" \
+            "$windows_manifest" \
             "$macos_zip" \
-            "release-macos/SHA256SUMS-macOS-arm64.txt"; do
+            "$macos_sums"; do
             if [[ ! -f "$required" ]]; then
               echo "Missing release asset: $required" >&2
               exit 1
             fi
           done
 
-          hash() { sha256sum "$1" | awk '{print $1}'; }
-          zip_hash="$(hash "$windows_zip")"
-          exe_hash="$(hash "release-windows/pipit.exe")"
-          host_hash="$(hash "release-windows/pipit-plugin-host.exe")"
-          agent_hash="$(hash "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg")"
-          devtools_hash="$(hash "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg")"
-          ide_hash="$(hash "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg")"
-          system_hash="$(hash "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg")"
-          translate_hash="$(hash "release-windows/plugin-packages/com.pipit.translate.pipitpkg")"
-          macos_zip_hash="$(hash "$macos_zip")"
-
           (cd release-macos && sha256sum --check --strict SHA256SUMS-macOS-arm64.txt)
+
+          hash() { sha256sum "$1" | awk '{print $1}'; }
+          setup_hash="$(hash "$windows_setup")"
+          zip_hash="$(hash "$windows_zip")"
+          macos_zip_hash="$(hash "$macos_zip")"
+          manifest_hash="$(hash "$windows_manifest")"
+
+          python3 - "$tag" "release-windows" <<'PY'
+          import hashlib
+          import os
+          import sys
+          import zipfile
+
+          tag = sys.argv[1]
+          windows_dir = sys.argv[2]
+          version = tag[1:] if tag.startswith("v") else tag
+          package_prefix = f"Pipit-{tag}-windows-x64/"
+          zip_name = f"Pipit-{tag}-windows-x64.zip"
+          manifest_path = os.path.join(windows_dir, "update-manifest.txt")
+          zip_path = os.path.join(windows_dir, zip_name)
+
+          def fail(message):
+              print(f"Invalid update manifest: {message}", file=sys.stderr)
+              sys.exit(1)
+
+          raw = open(manifest_path, "rb").read()
+          if raw.startswith(b"\xef\xbb\xbf"):
+              fail("unexpected UTF-8 BOM")
+          if b"\r" in raw:
+              fail("unexpected CR byte")
+          if not raw.endswith(b"\n"):
+              fail("missing trailing newline")
+          try:
+              text = raw.decode("utf-8")
+          except UnicodeDecodeError as error:
+              fail(f"not valid UTF-8: {error}")
+          lines = text.split("\n")[:-1]
+          if len(lines) < 4 or lines[0] != "pipit-update-manifest v2":
+              fail("missing pipit-update-manifest v2 header")
+          if lines[1] != f"version={version}":
+              fail(f"version line mismatch: {lines[1]!r}")
+          if lines[2] != f"tag={tag}":
+              fail(f"tag line mismatch: {lines[2]!r}")
+
+          zip_sha256 = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+          zip_size = os.path.getsize(zip_path)
+          bundle_line = f"bundle={zip_name} sha256={zip_sha256} size={zip_size}"
+          if lines[3] != bundle_line:
+              fail(f"bundle line mismatch: {lines[3]!r} != {bundle_line!r}")
+
+          expected_files = [
+              "pipit.exe",
+              "pipit-plugin-host.exe",
+              "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+              "plugin-packages/com.pipit.developer-tools.pipitpkg",
+              "plugin-packages/com.pipit.ide-projects.pipitpkg",
+              "plugin-packages/com.pipit.system-tools.pipitpkg",
+              "plugin-packages/com.pipit.translate.pipitpkg",
+          ]
+          file_lines = lines[4:]
+          if len(file_lines) != len(expected_files):
+              fail(f"expected {len(expected_files)} file lines, found {len(file_lines)}")
+          with zipfile.ZipFile(zip_path) as archive:
+              names = set(archive.namelist())
+              for expected, line in zip(expected_files, file_lines):
+                  fields = line.split(" ")
+                  if len(fields) != 3 or not fields[0].startswith("file="):
+                      fail(f"malformed file line: {line!r}")
+                  member = package_prefix + expected
+                  if member not in names:
+                      fail(f"zip is missing {member}")
+                  data = archive.read(member)
+                  sha256 = hashlib.sha256(data).hexdigest()
+                  want = f"file={expected} sha256={sha256} size={len(data)}"
+                  if line != want:
+                      fail(f"file line mismatch: {line!r} != {want!r}")
+          print("update-manifest.txt v2 matches the Windows zip bundle.")
+          PY
+
+          (
+            cd release-windows
+            {
+              printf '%s  %s\n' "$setup_hash" "Pipit-${tag}-windows-x64-Setup.exe"
+              printf '%s  %s\n' "$zip_hash" "Pipit-${tag}-windows-x64.zip"
+              printf '%s  %s\n' "$macos_zip_hash" "Pipit-${tag}-macOS-arm64.zip"
+              printf '%s  %s\n' "$manifest_hash" "update-manifest.txt"
+            } > SHA256SUMS.txt
+          )
+          verify_dir="release-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          cp release-windows/SHA256SUMS.txt "$windows_setup" "$windows_zip" "$windows_manifest" "$verify_dir/"
+          cp "$macos_zip" "$verify_dir/"
+          (cd "$verify_dir" && sha256sum --check --strict SHA256SUMS.txt)
 
           body="$(cat "$notes_path")"
           body="${body//'{{TAG}}'/$tag}"
+          body="${body//'{{SETUP_SHA256}}'/$setup_hash}"
           body="${body//'{{ZIP_SHA256}}'/$zip_hash}"
-          body="${body//'{{EXE_SHA256}}'/$exe_hash}"
-          body="${body//'{{PLUGIN_HOST_SHA256}}'/$host_hash}"
-          body="${body//'{{AGENT_SESSIONS_SHA256}}'/$agent_hash}"
-          body="${body//'{{DEVELOPER_TOOLS_SHA256}}'/$devtools_hash}"
-          body="${body//'{{IDE_PROJECTS_SHA256}}'/$ide_hash}"
-          body="${body//'{{SYSTEM_TOOLS_SHA256}}'/$system_hash}"
-          body="${body//'{{TRANSLATE_SHA256}}'/$translate_hash}"
           body="${body//'{{MACOS_ZIP_SHA256}}'/$macos_zip_hash}"
+          body="${body//'{{MANIFEST_SHA256}}'/$manifest_hash}"
           if [[ "$body" == *"{{"* ]]; then
             echo "Unreplaced placeholder remains in release notes" >&2
             exit 1
@@ -453,34 +639,20 @@ jobs:
           fi
 
           expected_asset_names=(
+            "Pipit-${tag}-windows-x64-Setup.exe"
             "Pipit-${tag}-windows-x64.zip"
-            "pipit.exe"
-            "pipit-plugin-host.exe"
-            "com.pipit.agent-sessions.pipitpkg"
-            "com.pipit.developer-tools.pipitpkg"
-            "com.pipit.ide-projects.pipitpkg"
-            "com.pipit.system-tools.pipitpkg"
-            "com.pipit.translate.pipitpkg"
+            "Pipit-${tag}-macOS-arm64.zip"
             "SHA256SUMS.txt"
             "update-manifest.txt"
-            "Pipit-${tag}-macOS-arm64.zip"
-            "SHA256SUMS-macOS-arm64.txt"
           )
 
           upload_assets() {
             gh release upload "$tag" --repo "$repo" --clobber \
+              "$windows_setup" \
               "$windows_zip" \
-              "release-windows/pipit.exe" \
-              "release-windows/pipit-plugin-host.exe" \
-              "release-windows/plugin-packages/com.pipit.agent-sessions.pipitpkg" \
-              "release-windows/plugin-packages/com.pipit.developer-tools.pipitpkg" \
-              "release-windows/plugin-packages/com.pipit.ide-projects.pipitpkg" \
-              "release-windows/plugin-packages/com.pipit.system-tools.pipitpkg" \
-              "release-windows/plugin-packages/com.pipit.translate.pipitpkg" \
-              "release-windows/SHA256SUMS.txt" \
-              "release-windows/update-manifest.txt" \
               "$macos_zip" \
-              "release-macos/SHA256SUMS-macOS-arm64.txt"
+              "release-windows/SHA256SUMS.txt" \
+              "$windows_manifest"
           }
 
           verify_uploaded_assets() {
