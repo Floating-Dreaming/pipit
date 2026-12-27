@@ -13,14 +13,17 @@ pub fn build_tray_quick_items(
 ) -> Vec<TrayQuickItem> {
     let mut items = Vec::new();
 
+    // Retired host built-ins follow the bundled plugin's installation and
+    // enable state; an absent plugin is disabled, not re-enabled by legacy
+    // settings flags.
     let developer_tools_enabled = installed
         .iter()
         .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
-        .map_or(settings.plugins.transforms, |plugin| plugin.enabled);
+        .is_some_and(|plugin| plugin.enabled);
     let system_tools_enabled = installed
         .iter()
         .find(|plugin| plugin.package.id == "com.pipit.system-tools")
-        .map_or(settings.plugins.system_settings, |plugin| plugin.enabled);
+        .is_some_and(|plugin| plugin.enabled);
 
     let builtins = [
         ("builtin.clipboard", "剪贴板历史", true, true),
@@ -122,8 +125,12 @@ default_enabled = true
             bundled_policy: None,
         }];
         let items = build_tray_quick_items(&settings, &installed);
-        let json = items.iter().find(|i| i.id == "builtin.json").unwrap();
-        assert!(!json.enabled);
+        for retired in ["builtin.json", "builtin.diff", "builtin.settings"] {
+            assert!(
+                items.iter().all(|item| item.id != retired),
+                "retired built-in must not appear without its bundled plugin: {retired}"
+            );
+        }
         let win = items.iter().find(|i| i.id == "builtin.windows").unwrap();
         assert!(win.enabled);
         let plugin_item = items
@@ -132,5 +139,35 @@ default_enabled = true
             .unwrap();
         assert_eq!(plugin_item.source, "插件");
         assert!(plugin_item.enabled);
+
+        let manifest = |id: &str| {
+            parse_package(&format!(
+                "PIPIT-PLUGIN-V3\n[plugin]\nid = {id}\nname = {id}\nversion = 1.0.0\n[scope.find]\nlabel = Find\n"
+            ))
+            .unwrap()
+        };
+        let with_plugins = vec![
+            InstalledPlugin {
+                package: manifest("com.pipit.developer-tools"),
+                enabled: true,
+                bundled: true,
+                bundled_policy: None,
+            },
+            InstalledPlugin {
+                package: manifest("com.pipit.system-tools"),
+                enabled: false,
+                bundled: true,
+                bundled_policy: None,
+            },
+        ];
+        let items = build_tray_quick_items(&settings, &with_plugins);
+        let json = items.iter().find(|i| i.id == "builtin.json").unwrap();
+        assert!(!json.enabled, "tray override still applies");
+        let diff = items.iter().find(|i| i.id == "builtin.diff").unwrap();
+        assert!(diff.enabled);
+        assert!(
+            items.iter().all(|item| item.id != "builtin.settings"),
+            "disabled system-tools plugin hides the retired settings entry"
+        );
     }
 }

@@ -473,6 +473,88 @@ fn plugin_cli_optional_bundled_lifecycle_list_columns_and_restore() {
 }
 
 #[test]
+fn plugin_cli_runs_legacy_migration_so_enable_before_first_gui_is_not_clobbered() {
+    let root = cli_temp_root("legacy-cli");
+    let bundled = root.join("bundled");
+    let installed = root.join("installed");
+    let workers = root.join("workers");
+    let data = root.join("data");
+    let dev_id = "com.pipit.developer-tools";
+    let sys_id = "com.pipit.system-tools";
+    cli_write_package(&bundled, dev_id, dev_id, "0.2.0");
+    cli_write_package(&bundled, sys_id, sys_id, "0.2.0");
+
+    let mut settings = AppSettings::default();
+    settings.plugins.transforms = false;
+
+    // First launch is the CLI (no GUI startup ran migration yet): List syncs
+    // packages and applies the one-time opt-out migration.
+    run_plugin_cli_with_paths_and_settings(
+        PluginSubcommand::List,
+        Some(&bundled),
+        &installed,
+        &workers,
+        Some(&data),
+        Some(&settings),
+    )
+    .unwrap();
+    let state_text = std::fs::read_to_string(installed.join("state.conf")).unwrap();
+    assert!(state_text.contains("# legacy_opt_outs_migrated"));
+    assert!(state_text.contains("com.pipit.developer-tools=disabled"));
+    let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    let dev = loaded
+        .iter()
+        .find(|plugin| plugin.package.id == dev_id)
+        .unwrap();
+    assert!(!dev.enabled);
+
+    // Explicit CLI re-enable wins; the later GUI startup sync with the same
+    // legacy settings must not re-disable it because the marker is persisted.
+    run_plugin_cli_with_paths_and_settings(
+        PluginSubcommand::Enable(dev_id.to_owned()),
+        Some(&bundled),
+        &installed,
+        &workers,
+        Some(&data),
+        Some(&settings),
+    )
+    .unwrap();
+    let report = crate::bundled_plugins::sync_bundled_plugins_in_with_data_and_settings(
+        Some(&bundled),
+        &installed,
+        &workers,
+        Some(&data),
+        Some(&settings),
+    );
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let loaded = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    let dev = loaded
+        .iter()
+        .find(|plugin| plugin.package.id == dev_id)
+        .unwrap();
+    let sys = loaded
+        .iter()
+        .find(|plugin| plugin.package.id == sys_id)
+        .unwrap();
+    assert!(dev.enabled, "CLI re-enable must survive later GUI sync");
+    assert!(sys.enabled);
+    let state_text = std::fs::read_to_string(installed.join("state.conf")).unwrap();
+    assert!(!state_text.contains("com.pipit.developer-tools=disabled"));
+
+    // Without an explicit re-enable, the later startup sync keeps the migrated
+    // disabled state (marker already applied).
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn optional_uninstall_confirmation_message_lists_consequences() {
     let message = optional_uninstall_confirmation_message("翻译");
     for needle in [

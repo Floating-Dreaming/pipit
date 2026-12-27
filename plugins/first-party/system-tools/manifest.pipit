@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.system-tools
 name = 系统工具
-version = 0.1.0
+version = 0.2.0
 author = Pipit
 description = 独立打包的窗口、进程、系统设置与电源工具；危险操作由宿主再次确认。
 icon = system

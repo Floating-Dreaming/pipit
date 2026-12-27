@@ -77,11 +77,12 @@ pub(crate) fn arm_dynamic_query_debounce(state: &mut AppState, owner: &Rc<RefCel
 }
 
 pub(crate) fn developer_tools_enabled(state: &AppState) -> bool {
+    // Retired host built-ins are disabled when the bundled plugin is absent.
     state
         .installed_plugins
         .iter()
         .find(|plugin| plugin.package.id == "com.pipit.developer-tools")
-        .map_or(state.settings.plugins.transforms, |plugin| plugin.enabled)
+        .is_some_and(|plugin| plugin.enabled)
 }
 
 pub(crate) fn apply_plain_query(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, query: &str) {
@@ -2044,13 +2045,13 @@ pub(crate) fn enable_clipboard(
             } else {
                 "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned()
             };
-            {
+            let save_error = {
                 let mut state = state.borrow_mut();
                 state.clipboard_watcher = Some(watcher);
                 state.clipboard_persist = persist;
                 state.settings.plugins.clipboard = true;
                 state.settings.plugins.clipboard_persist = persist;
-                let _ = state.settings.save();
+                let save_error = state.settings.save().err();
                 state.status_hint = status.clone();
                 if reset_query {
                     state.active_tool = None;
@@ -2059,7 +2060,8 @@ pub(crate) fn enable_clipboard(
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
                     catalog.set_clipboard_enabled(true);
                 }
-            }
+                save_error
+            };
             if persist {
                 let restored = pipit_platform_windows::load_clipboard_store();
                 let mut state = state.borrow_mut();
@@ -2081,20 +2083,25 @@ pub(crate) fn enable_clipboard(
                 apply_plain_query(view, state, "");
             }
             refresh_current_view(view, state);
-            view.set_status(&status);
+            match save_error {
+                Some(error) => {
+                    show_action_error(view, format!("剪贴板已开启，但设置未能保存：{error}"));
+                }
+                None => view.set_status(&status),
+            }
         }
         Err(error) => show_action_error(view, format!("无法开启剪贴板监听：{error}")),
     }
 }
 
 pub(crate) fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
-    let (watcher, close_page) = {
+    let (watcher, close_page, save_error) = {
         let mut state = state.borrow_mut();
         let watcher = state.clipboard_watcher.take();
         state.clipboard_persist = false;
         state.settings.plugins.clipboard = false;
         state.settings.plugins.clipboard_persist = false;
-        let _ = state.settings.save();
+        let save_error = state.settings.save().err();
         state.clipboard_entries.clear();
         state.clipboard_sequence = 0;
         state.status_hint = "剪贴板历史已关闭并清除".to_owned();
@@ -2108,7 +2115,7 @@ pub(crate) fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppSta
             catalog.set_clipboard_enabled(false);
             catalog.clear_pinned_clipboard();
         }
-        (watcher, close_page)
+        (watcher, close_page, save_error)
     };
     #[cfg(any(windows, target_os = "macos"))]
     drop(watcher);
@@ -2120,7 +2127,12 @@ pub(crate) fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppSta
     if close_page {
         view.close_page();
     }
-    view.set_status("剪贴板历史已关闭并清空");
+    match save_error {
+        Some(error) => {
+            show_action_error(view, format!("剪贴板已关闭，但设置未能保存：{error}"));
+        }
+        None => view.set_status("剪贴板历史已关闭并清空"),
+    }
 }
 
 pub(crate) fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
@@ -2801,6 +2813,17 @@ pub(crate) fn refresh_current_view_cached(
     refresh_current_view_with_mode(view, state, reuse_cached_base, DynamicQueryMode::Immediate);
 }
 
+/// Refresh triggered by background catalog batches (files, windows,
+/// processes). Keeps the same debounce semantics as keyboard edits so a
+/// background refresh cannot submit pending inline/dynamic plugin queries
+/// immediately; the shell arms the one-shot debounce timer afterwards.
+pub(crate) fn refresh_current_view_debounced(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let state_owner = Rc::clone(state);
+    refresh_current_view_with_mode(view, state, false, DynamicQueryMode::Debounced);
+    let mut state_ref = state_owner.borrow_mut();
+    arm_dynamic_query_debounce(&mut state_ref, &state_owner);
+}
+
 pub(crate) fn refresh_current_view_with_mode(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
@@ -2877,12 +2900,14 @@ pub(crate) fn run_plugin_cli(subcmd: PluginSubcommand) -> Result<(), String> {
     let worker_dir = plugin_packages::plugin_worker_dir()
         .ok_or_else(|| "找不到 Pipit 插件 worker 目录".to_owned())?;
     let data_dir = pipit_platform_windows::paths::current().map(|paths| paths.plugin_data_dir());
-    run_plugin_cli_with_paths(
+    let settings = AppSettings::load();
+    run_plugin_cli_with_paths_and_settings(
         subcmd,
         bundled_dir.as_deref(),
         &installed_dir,
         &worker_dir,
         data_dir.as_deref(),
+        Some(&settings),
     )
 }
 

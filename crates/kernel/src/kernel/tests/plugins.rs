@@ -640,6 +640,7 @@ struct DynamicQueryFixture {
     debounce: DynamicQueryDebounce,
     cache: DynamicQueryCache,
     inline: InlineQueryState,
+    plugin_service: crate::plugin_runtime::PluginServiceHandle,
 }
 
 impl DynamicQueryFixture {
@@ -654,6 +655,7 @@ impl DynamicQueryFixture {
             debounce: DynamicQueryDebounce::default(),
             cache: DynamicQueryCache::new(),
             inline: InlineQueryState::default(),
+            plugin_service: crate::plugin_runtime::PluginServiceHandle::stopped_for_test(),
         }
     }
 
@@ -668,6 +670,7 @@ impl DynamicQueryFixture {
             debounce: &mut self.debounce,
             cache: &mut self.cache,
             inline: &mut self.inline,
+            plugin_service: &self.plugin_service,
         }
     }
 }
@@ -922,6 +925,45 @@ fn trusted_inline_gate_requires_enabled_bundled_first_party_plugin() {
         true,
         true
     )));
+}
+
+#[test]
+fn single_character_global_query_does_not_target_inline_plugins() {
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let mut state = inline_state_with(vec![inline_bundled_plugin(DEV, true, true)]);
+    for mode in [
+        DynamicQueryMode::Immediate,
+        DynamicQueryMode::Debounced,
+        DynamicQueryMode::Retry,
+    ] {
+        let _ = compute_global(&mut state, "1", mode);
+        assert!(
+            state.inline_query.slots.is_empty(),
+            "single-character query must not allocate inline slots ({mode:?})"
+        );
+        assert!(state.inline_query.query.is_empty());
+        assert!(
+            state.dynamic_query_debounce.pending().is_none(),
+            "single-character query must not schedule an inline debounce ({mode:?})"
+        );
+    }
+    // Whitespace padding does not make a one-character query eligible.
+    let _ = compute_global(&mut state, "  1  ", DynamicQueryMode::Immediate);
+    assert!(state.inline_query.slots.is_empty());
+
+    // A two-character query is eligible again.
+    compute_global(&mut state, "1+", DynamicQueryMode::Immediate);
+    assert_eq!(state.inline_query.slots.len(), 6);
+
+    // Typing back down to a single character clears the active inline session
+    // and any pending debounce.
+    compute_global(&mut state, "2+3", DynamicQueryMode::Debounced);
+    assert!(state.dynamic_query_debounce.pending().is_some());
+    compute_global(&mut state, "2", DynamicQueryMode::Debounced);
+    assert!(state.inline_query.slots.is_empty());
+    assert!(state.inline_query.query.is_empty());
+    assert!(state.dynamic_query_debounce.pending().is_none());
 }
 
 #[test]
@@ -1553,7 +1595,7 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
     // A third-party package reusing the first-party id, installed explicitly
     // with a strictly higher version (accepted by the required policy) is
     // still not the bundled artifact.
-    let spoof_manifest = DEV.replace("version = 0.1.0", "version = 9.0.0");
+    let spoof_manifest = DEV.replace("version = 0.2.0", "version = 9.0.0");
     let spoof_path = root.join("spoof.pipitpkg");
     std::fs::write(&spoof_path, package_bytes(&spoof_manifest, 2)).unwrap();
     let trusted_ids = crate::bundled_plugins::trusted_bundled_ids_in(Some(&bundled));
@@ -1600,8 +1642,105 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
         &installed,
         &workers,
     );
-    assert_eq!(tampered[0].package.version, "0.1.0");
+    assert_eq!(tampered[0].package.version, "0.2.0");
     assert!(!tampered[0].bundled);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing() {
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let id = "com.pipit.developer-tools";
+    let target = pipit_protocol::native::NativeTarget::current().expect("supported test host");
+    let entry = target.archive_entry_name();
+    let package_bytes = |manifest: &str, marker: u8| {
+        let exe = [b'M', b'Z', marker, 0, 0, 0];
+        crate::plugin_packages::create_stored_zip(&[
+            ("manifest.pipit", manifest.as_bytes()),
+            (entry.as_str(), exe.as_slice()),
+        ])
+    };
+    // Old V3 package still stamped 0.1.0 (the state an upgrading user has
+    // before the first-party manifests were bumped and made V5 with inline).
+    let old_manifest = DEV
+        .replacen("PIPIT-PLUGIN-V5", "PIPIT-PLUGIN-V3", 1)
+        .replace("version = 0.2.0", "version = 0.1.0")
+        .replace("inline = true\r\n", "")
+        .replace("inline = true\n", "");
+    assert!(!old_manifest.contains("inline ="));
+    let _old_package =
+        crate::plugin_packages::parse_package(&old_manifest).expect("old V3 manifest parses");
+    let root = std::env::temp_dir().join(format!(
+        "pipit-inline-upgrade-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundled = root.join("bundled");
+    let installed = root.join("installed");
+    let workers = root.join("workers");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        bundled.join(format!("{id}.pipitpkg")),
+        package_bytes(DEV, 2),
+    )
+    .unwrap();
+    std::fs::write(
+        installed.join(format!("{id}.pipitpkg")),
+        package_bytes(&old_manifest, 1),
+    )
+    .unwrap();
+    let stale = std::fs::read(installed.join(format!("{id}.pipitpkg"))).unwrap();
+    let before = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].package.version, "0.1.0");
+    assert!(!before[0].bundled);
+    assert!(!is_trusted_inline_plugin(&before[0]));
+
+    let report =
+        crate::bundled_plugins::sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.upgraded, [id]);
+    assert_ne!(
+        std::fs::read(installed.join(format!("{id}.pipitpkg"))).unwrap(),
+        stale
+    );
+    let after = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].package.version, "0.2.0");
+    assert!(after[0].enabled);
+    assert!(after[0].bundled);
+    assert!(is_trusted_inline_plugin(&after[0]));
+
+    let mut state = inline_state_with(after);
+    compute_global(&mut state, "1+2", DynamicQueryMode::Immediate);
+    assert_eq!(
+        state.inline_query.slots.len(),
+        6,
+        "upgraded bundled package must receive inline routing"
+    );
+    assert!(
+        state
+            .inline_query
+            .slots
+            .iter()
+            .any(|slot| slot.request.raw_scope_id == "calculate" && slot.request_id.is_some()),
+        "upgraded bundled package inline scopes must be submitted"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -170,8 +170,11 @@ pub fn host() -> &'static dyn KernelHost {
 
 /// Pure-std fallback host used by unit tests and embedded callers.
 ///
-/// Path lookups that only need the user profile are resolved from the
-/// environment; OS-only effects fail closed.
+/// Only `home_dir` is resolved (from `USERPROFILE`/`HOME`); all other path
+/// lookups return `None`. `make_executable` is a no-op, and
+/// `atomic_replace_file` falls back to a non-atomic remove-and-rename when a
+/// direct rename fails. OS-only effects (secrets, icon decoding, process
+/// metrics, HTTP, notifications) fail closed.
 pub struct DefaultHost;
 
 impl DefaultHost {
