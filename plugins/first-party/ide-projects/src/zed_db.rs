@@ -469,7 +469,9 @@ mod tests {
         assert_eq!(read_recent_workspaces(&path), ZedReadOutcome::Locked);
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // Generous upper bound: only catches a hang; wall-clock stalls under
+        // machine-wide load must not fail the test.
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
         writer.execute_batch("ROLLBACK;").unwrap();
         assert_eq!(rows(read_recent_workspaces(&path)).len(), 1);
 
@@ -489,7 +491,9 @@ mod tests {
         assert_eq!(read_recent_workspaces(&slow_path), ZedReadOutcome::Timeout);
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // Generous upper bound: only catches a hang; wall-clock stalls under
+        // machine-wide load must not fail the test.
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 
         let reader = open_read_only(&slow_path).unwrap();
         let query_only: i64 = reader

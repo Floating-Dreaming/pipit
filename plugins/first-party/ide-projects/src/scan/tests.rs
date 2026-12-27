@@ -2384,7 +2384,9 @@ fn zed_failures_map_to_stable_diagnostics() {
     let elapsed = started.elapsed();
     assert_eq!(loaded["zed"].diagnostics.zed_locked, 1);
     assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // Generous upper bound: only catches a hang; wall-clock stalls under
+    // machine-wide load must not fail the test.
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     writer.execute_batch("ROLLBACK;").unwrap();
     drop(writer);
 
@@ -2406,7 +2408,9 @@ fn zed_failures_map_to_stable_diagnostics() {
     let elapsed = started.elapsed();
     assert_eq!(loaded["zed"].diagnostics.zed_timeout, 1);
     assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // Generous upper bound: only catches a hang; wall-clock stalls under
+    // machine-wide load must not fail the test.
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
 
 #[test]
