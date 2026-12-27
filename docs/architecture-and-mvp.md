@@ -660,7 +660,7 @@ Agent 会话插件是这条链路的首个完整样例：宿主只提供有界�
 
 ### 内置 Optional 随附插件
 
-随附插件分两类：`Required`（现有四个首方：Agent 会话、开发者工具、IDE 项目、系统工具）与 `Optional`（白名单仅 `com.pipit.translate`，当前仅 Windows 随附）。两类在已安装包字节与随附包逐字节一致时满足 `bundled=true`，可信身份仍只来自随附目录中通过校验的固定 ID（同 ID 但来源不同的安装按用户插件处理）。`Optional` 可停用、可卸载；卸载写入 `state.conf` 的 `<id>=uninstalled` 墓碑并删除包、worker、设置、密钥与 KV 存储，启动/CLI 同步遇到墓碑跳过自动安装/升级；设置页「恢复内置插件」或显式安装随附包可恢复，恢复后默认启用且需重新配置密钥。macOS 构建、安装器与发布资产继续只有四个随附包，不注册翻译 scope/来源提示；待 `platform-macos` 原生 HTTP 实现后再放开。`plugin list` 新增 `bundled=required|optional|none` 列，末列保持 `source=bundled|user`。
+随附插件分两类：`Required`（现有四个首方：Agent 会话、开发者工具、IDE 项目、系统工具）与 `Optional`（白名单仅 `com.pipit.translate`，当前仅 Windows 随附）。两类在已安装包字节与随附包逐字节一致时满足 `bundled=true`，可信身份仍只来自随附目录中通过校验的固定 ID（同 ID 但来源不同的安装按用户插件处理）。`Optional` 可停用、可卸载；卸载写入 `state.conf` 的 `<id>=uninstalled` 墓碑并删除包、worker、设置、密钥与 KV 存储，启动/CLI 同步遇到墓碑跳过自动安装/升级；设置页「恢复内置插件」或显式安装随附包可恢复，恢复后默认启用且需重新配置密钥。macOS 构建、安装包与便携 zip 继续只有四个随附包，不注册翻译 scope/来源提示；待 `platform-macos` 原生 HTTP 实现后再放开。`plugin list` 新增 `bundled=required|optional|none` 列，末列保持 `source=bundled|user`。
 
 ### 清单 V5、来源提示与动态详情
 
