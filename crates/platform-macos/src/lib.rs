@@ -68,7 +68,7 @@ pub use clipboard_store::{
 #[cfg(target_os = "macos")]
 pub use hotkey::{GlobalHotkey, GlobalHotkeySet, register, register_bindings, register_spec};
 #[cfg(target_os = "macos")]
-pub use http::send_http_request;
+pub use http::{send_http_get_follow_redirects, send_http_request};
 #[cfg(target_os = "macos")]
 pub use icons::{IconRaster, load_or_extract_icon as load_or_extract_icon_raster};
 #[cfg(target_os = "macos")]

@@ -87,7 +87,8 @@ pub use adapter::{InstanceAcquisition, acquire_single_instance, signal_existing_
 /// Notifications, HTTP requests, and autostart registration.
 #[cfg(any(windows, target_os = "macos"))]
 pub use adapter::{
-    is_auto_start_enabled, send_http_request, set_auto_start_enabled, show_notification,
+    is_auto_start_enabled, send_http_get_follow_redirects, send_http_request,
+    set_auto_start_enabled, show_notification,
 };
 
 /// Global hotkey registration on the host platform.
