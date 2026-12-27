@@ -1,5 +1,16 @@
 # 项目状态
 
+## 第二批评审修复：随附升级、迁移时机、inline 门限、缺失插件一致性与设置只读保护（2026-12-27，分支 `fix/review-findings-2`）
+
+- 随附升级恢复信任（MUST 1）：`developer-tools` / `system-tools` 清单与 crate 版本升至 0.2.0（`Cargo.lock` 同步）；`bundled_plugins::sync` 对固定随附 ID 在已安装版本更低、或版本相等但字节不同时替换安装，字节相同的相等版本仍保留、更高版本仍保留。新增测试 `upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing`（旧 V3 0.1.0 字节 + 新 V5 0.2.0 随附 → 同步后 `bundled=true`、inline 信任恢复且 `1+2` 返回 6 槽位）与 `sync_keeps_identical_equal_version_and_replaces_different_equal_version_bytes`，更新 `sync_matrix_preserves_higher_and_replaces_stale_equal_or_lower_bytes`。
+- 旧开关迁移时机（MUST 2）：迁移并入共享同步 `sync_bundled_plugins_in_with_data_and_settings`（由 `sync_bundled_plugins_with_settings` 与 `run_plugin_cli_with_paths_and_settings` 传入设置），GUI 启动与触发同步的 `pipit plugin` 子命令共用，并在 `load_plugin_state_in` 返回默认状态前执行；目标插件未安装且存在旧停用意图时暂缓且不写标记，安装后同一次/下次同步再应用；标记写入后显式重新启用不被覆盖。新增 `plugin_cli_runs_legacy_migration_so_enable_before_first_gui_is_not_clobbered`、`legacy_opt_out_migration_defers_until_target_plugin_is_installed`。
+- inline 门限与后台刷新防抖（SHOULD 1）：`MIN_INLINE_QUERY_CHARS = 2`，`update_inline_query` 对空或单字符查询清空槽位并取消防抖与在途批量；launcher 的文件/窗口/进程后台批次改用 `refresh_current_view_debounced`（`Debounced` + 重新布防 300 ms 定时器），真实输入仍走 `Immediate`。新增 kernel `single_character_global_query_does_not_target_inline_plugins`。
+- 插件缺失即停用（SHOULD 2）：`kernel/settings.rs`、`tray_menu.rs`、`apps/launcher/src/shell/adapters.rs` 的 `developer_tools_enabled` / `system_tools_enabled` 统一为「已安装且启用」，不再回退旧设置值；更新 `merges_builtin_plugin_items_and_overrides` 覆盖缺失/启用/停用三态。
+- 未来 schema 与超大设置只读（SHOULD 3）：`settings.rs` 在 256 行窗口与 `MAX_SETTINGS_BYTES` 检查前扫描全文 `schema_version`，未来版本返回默认设置且 `save()` 保持拒绝覆盖；超限文件标记 `oversized_on_disk` 只读、`save()` 报错不覆盖；剪贴板开启/关闭与卸载主题重置路径将保存错误展示给用户。新增 `future_schema_version_beyond_parse_window_stays_read_only`、`oversized_settings_and_future_files_are_not_overwritten`。
+- 在途取消、文档与搜索测试（NICE + TESTS）：`reset_inline` / `clear_session` / 工具或空查询路径经 `PluginServiceHandle::cancel_inline_batches` 清除在途/排队批量；更新 `host.rs` 与 `system-tools/src/catalog/mod.rs` 过时注释、架构文档首方版本；新增 `bounded_top_k_search_matches_naive_full_scan_reference` 差分测试、`pinyin_match_detail_agrees_with_full_starts_with_and_contains`、Unicode 折叠（İ/ẞ/Σ/组合附加符号）与 2 字节 needle 测试，并为 `*_lower` 辅助函数加已折叠 `debug_assert`；`SearchText` 折叠统一为逐字符 `fold_char`。ADR 见 `docs/decisions.md` ADR-0055。
+- 本机门禁（Windows，`CARGO_TARGET_DIR=C:/pipit-review2-target`）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过，**862 passed / 0 failed / 1 ignored**（`pipit` 23 passed/1 既有 ignored；`pipit-kernel` lib 291 passed；`pipit-catalog` 21 passed；33 个 `test result` 行 = 21 个测试 target + 12 个 doc-test 套件）。
+- 未验证：未在 macOS 构建/运行；未运行 `scripts/validate-first-party-plugins.ps1`（脚本硬编码 `target\`，D: 盘仅剩 2.3 GB，且本次仅改首方清单版本未改源码）；未做真实 GUI 人工验收与性能基准；未 push、未创建 PR、未改产品版本号。
+
 ## 修复 ADR-0053 inline 评审发现 F1–F4（2026-12-27，分支 `fix/inline-review-findings`）
 
 - F1 随附来源绑定：`trusted_bundled_packages_in`/`trusted_bundled_packages` 提供随附包 ID → 原始字节；`plugin_packages::load_installed_from` 仅在已安装包字节与随附包逐字节一致时标记 `bundled`/`bundled_policy`，同 ID 伪造安装（含 `pipit plugin install` 从随附目录之外安装的更高版本）按用户插件处理且不进入 inline 路由；`uninstall_plugin_with_bundled_policy` 同步按字节一致判定随附来源。新增测试 `spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing`（kernel `tests/plugins.rs`）并更新受影响的 bundled/CLI 测试。

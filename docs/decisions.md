@@ -1,5 +1,25 @@
 # 架构决策记录
 
+## ADR-0055：修订 ADR-0053/0054 的第二批评审发现（随附升级、迁移时机、inline 门限、设置只读保护）
+
+**状态：** 已实现（2026-12-27，分支 `fix/review-findings-2`，基于 `main` `09ba1d2`，尚未合入 `main`）。
+
+**背景：** 第一轮修复后的独立评审发现：首方清单仍为 0.1.0 且同步按版本相等即保留，旧 V3 0.1.0 字节（无 `inline = true`）永不更新，字节来源校验使 `bundled=false`，全局内联计算/换算/转换全部消失且无法通过重装恢复；F3 迁移只在 GUI 启动执行，`pipit plugin enable` 先于首次 GUI 启动会被随后的一次性迁移覆盖，且 `state.conf` 缺失/损坏时默认 `legacy_opt_outs_migrated=false`；单个字符的全局查询会命中所有 inline scope 并可能启动最多两个 native worker 30 秒，launcher 后台目录刷新以 `Immediate` 模式绕过 300 ms 防抖；插件缺失时旧开关回退不一致（设置/托盘/启动器互不一致）；设置文件超 `MAX_SETTINGS_BYTES` 或 `schema_version` 超出 256 行解析窗口时未识别未来 schema，下一次保存会覆盖更新版本文件，且若干保存路径丢弃只读错误；另有 `reset_inline` 未取消在途批量查询、过时文档注释与搜索热路径测试缺口。
+
+**决策：**
+
+- **随附包版本与升级：** `developer-tools` 与 `system-tools` 清单及 crate 版本升至 0.2.0（V5，`inline = true` 保留）；`sync_bundled_plugins_in_with_data_and_settings` 对固定随附 ID 在已安装版本 `<` 随附版本，或版本相等但字节不同时替换安装（字节相同的相等版本仍保留）；已安装版本更高仍保留。恢复后字节与随附一致，`bundled=true` 与 inline 信任自动恢复。
+- **迁移时机与延迟：** 旧开关迁移并入共享同步流程 `sync_bundled_plugins_in_with_data_and_settings`（接收可选 `&AppSettings`），GUI 启动与 `pipit plugin` 触发同步的子命令共用，并在 `load_plugin_state_in` 返回默认状态（文件缺失/损坏）前执行；目标首方插件尚未安装且存在旧停用意图时不写迁移标记、不记录 disabled，待随附包安装后的同一次/下次同步再迁移；标记一旦写入，用户显式重新启用不会被覆盖。
+- **inline 门限与刷新模式：** `update_inline_query` 仅对 `chars().count() >= MIN_INLINE_QUERY_CHARS`（2，与 scoped 动态内容搜索一致）的未锁定全局查询建立 inline 槽位；空/单字符查询清空槽位并取消防抖与在途批量请求。launcher 的后台目录批次（文件/窗口/进程就绪）改用 `refresh_current_view_debounced`，只有真实输入走 `Immediate`，后台刷新走 `Debounced` 并重新布防 300 ms 防抖定时器。
+- **插件缺失即停用：** `settings.rs`、`kernel/settings.rs`、`tray_menu.rs` 与 `apps/launcher/src/shell/adapters.rs` 的 `developer_tools_enabled`/`system_tools_enabled` 统一为「已安装且启用」，不再在插件缺失时回退旧 `transforms`/`calculator`/`units`/`system_settings` 设置值；旧设置值仅由一次性迁移消费。
+- **设置只读保护：** `parse_for` 先扫描全文 `schema_version`，若大于当前 `SETTINGS_SCHEMA_VERSION` 即返回默认设置并设置 `future_schema_version`（不再受 256 行窗口或大小上限影响），保存继续报错拒绝覆盖；文件超 `MAX_SETTINGS_BYTES` 时设置 `oversized_on_disk` 只读标志，`save()` 拒绝覆盖原文件。`enable_clipboard`/`disable_clipboard` 与卸载主题重置路径将保存错误通过错误状态/反馈呈现，不再静默丢弃。
+- **在途取消与搜索测试：** `reset_inline`/`clear_session`/进入工具或空查询路径通过 `PluginServiceHandle::cancel_inline_batches` 清除对应插件的 `latest_batch` 与排队 batch，避免已清空槽位后仍在执行批量查询；新增有界 top-k 搜索对朴素全量参考实现的差分测试（多词、边界并列、降级、`rank_adjust`/`quality_bonus`、短拉丁词、大小写与 Unicode），`pinyin_match_detail` 等价性测试，土耳其/希腊/ẞ/组合附加符号折叠与 2 字节 needle 测试，并为 `*_lower` 辅助函数加入已折叠 `debug_assert`；`SearchText` 折叠改为逐字符 `fold_char`（与索引构造一致）。
+- **文档/注释：** 更新 `host.rs` 的 `DefaultHost` 说明、`system-tools/src/catalog/mod.rs` 的过时 `#[path]` 注释与架构文档中的首方版本。
+
+**原因：** 随附升级必须能在字节来源校验下真正更新旧包；迁移必须在任何可写入插件状态的入口执行一次且不丢失旧停用意图；普通小查询不应启动 worker 或绕过防抖；只读设置文件不得被旧版本覆盖；搜索裁剪需可证明与完整排序一致。
+
+**后果：** 升级用户的旧 V3 0.1.0 包被 0.2.0 替换并恢复 inline；单字符全局查询不再触发内联结果（显式前缀命令如 `1+2` 仍可用）；插件缺失时设置/托盘/启动器/目录一致显示停用；未来 schema 与超大设置文件保持只读；`SearchText` 的 Unicode 折叠行为在 `İ`、`Σ` 等字符上与 Rust 字符串级小写略不同但索引与查询一致。未在 macOS 构建/运行，未做真实 GUI 人工验收与性能基准。
+
 ## ADR-0054：修订 ADR-0053 inline 首方通道的评审发现（F1–F4）
 
 **状态：** 已实现（2026-12-27，分支 `fix/inline-review-findings`，基于 `main` `ddc80ac`，尚未合入 `main`）。
@@ -10,7 +30,7 @@
 
 - **F1 随附来源绑定：** `trusted_bundled_packages_in` / `trusted_bundled_packages` 返回随附包 ID → 随附包原始字节；`plugin_packages::load_installed_from` 仅在已安装 `.pipitpkg` 原始字节与随附包逐字节一致时设置 `bundled = true` 与 `bundled_policy`，同 ID 但来源不同的包按普通用户插件处理（`bundled=false`、`bundled_policy=None`、无 inline 信任）。`uninstall_plugin_with_bundled_policy` 同样按字节一致判定随附来源（Required 保护与 Optional 墓碑只作用于真实随附包，伪造同 ID 包可按用户插件卸载）；`trusted_bundled_ids_in` 仍保留给显式安装的 ID 策略校验。信任在每次加载时从文件重新计算，任何覆盖安装都会自动失效。
 - **F2 复用本地基线：** 仅 inline 结果到达时，launcher 调用 `refresh_current_view_cached(..., true)` 复用当前查询已计算的 `full_results` 基线，不再重跑热目录搜索；`compute_scoped_view` 对非空查询且本地零命中（`full_results` 为空但 `full_results_query` 匹配）也允许复用。scoped 动态插件结果仍走完整刷新；行顺序与 `selected_key` 保持稳定。
-- **F3 旧开关一次性迁移：** 启动时在 `sync_bundled_plugins` 与 `load_installed` 之间调用 `bundled_plugins::migrate_legacy_plugin_opt_outs_in`：`transforms`/`calculator`/`units` 任一为 `false` 停用 `com.pipit.developer-tools`，`system_settings=false` 停用 `com.pipit.system-tools`，并在 `state.conf` 写入 `# legacy_opt_outs_migrated` 标记；之后用户在插件中心重新启用不会被再次覆盖。旧回退逻辑仅在插件缺失时继续生效。
+- **F3 旧开关一次性迁移：** 在随附同步流程 `sync_bundled_plugins_in_with_data_and_settings` 末尾调用 `bundled_plugins::migrate_legacy_plugin_opt_outs_in`（GUI 启动与 `pipit plugin` 同步路径共用；后续修订见 ADR-0055）：`transforms`/`calculator`/`units` 任一为 `false` 停用 `com.pipit.developer-tools`，`system_settings=false` 停用 `com.pipit.system-tools`，并在 `state.conf` 写入 `# legacy_opt_outs_migrated` 标记；之后用户在插件中心重新启用不会被再次覆盖。旧回退逻辑已由 ADR-0055 移除：插件缺失即视为停用。
 - **F4 分组标题去重：** inline 结果分组标题改为「内联结果」（`INLINE_PLUGIN_GROUP` 仍为 `"内联插件"`），scoped/动态插件分组保持「插件」，两个分组同时出现时不再渲染重复标题。
 
 **原因：** 信任必须绑定随附包字节来源而非可伪造的 ID/清单字段；同一按键多个 inline 响应不应重复整库搜索；旧停用意图需在插件化迁移后保留一次；分类标题需唯一可辨识。
@@ -31,8 +51,8 @@
 - **插件运行时批量 lane：** 为同一插件的多个 inline scope 增加 `PluginServiceHandle::query_batch`（每次至多 16 个请求，分配连续 request ID）。`PluginTokens` 让单查询 token 与 batch token 互斥（`latest_batch` / `latest_query`），`LaneMailbox`/`PendingQueryBatch` 跟踪待处理 batch；lane 按序执行批量 scope 并在每个请求前与发出结果前校验 batch token，普通查询、新 batch、卸载/卸载全部、退出取消正在进行的 batch 并丢弃过期事件；卸载转移后旧 batch 不泄漏到新 lane。
 - **退役宿主内置路径：** `crates/kernel/src/commands.rs` 移除计算器/单位换算/转换的早期求值与 `Catalog` 路径，移除 `add_system_settings_pages` 及系统设置目录注入；`crates/kernel/src/lib.rs` 删除对 `developer-tools/src/engine` 与 `system-tools/src/catalog` 的 `#[path]` 包含及重导出，kernel 不再编译插件源码。`pipit-kernel` 仍只依赖 5 个平台无关 crate。`Action::OpenUri` 的 settings URI 检测统一走 `kernel::effects::is_settings_uri`。
 - **首方清单：** `developer-tools` 与 `system-tools` 清单升为 `PIPIT-PLUGIN-V5`；`developer-tools` 的 6 个 scope（`encode`/`generate`/`calculate`/`convert`/`json`/`diff`）与 `system-tools` 的 `settings` scope 声明 `inline = true`。为让显式前缀命令进入 inline lane 而不被关键词路由剥离，移除与命令前缀冲突的 scope `keywords`（`encode` 的前缀词、`generate` 的 `color`/`timestamp`、`json` 的 `pretty`/`compact`/`validate` 等）。`evaluate_encode` 只回答显式前缀编码/解码，不再把任意裸文本自动 Base64；`scripts/validate-first-party-plugins.{ps1,sh}` 的 encode 冒烟改为 `base64 hello`。
-- **设置/UI 兼容：** `PluginSettings` 保留旧 `calculator/units/transforms/system_settings` 字段及解析/保存兼容；`kernel` 的 settings 快照与托盘可用性改为由已安装的 `com.pipit.developer-tools` / `com.pipit.system-tools` 启用状态派生，并回退旧设置值；`builtin_plugins()` 返回 10 个宿主描述符（含为设置 UI/列表兼容保留的 calculator/units/transforms 描述符），不再注入系统设置描述符，旧 `BuiltinPluginId` 变体仍可解析以兼容。设置页 Slint 将计算/换算/转换卡片切换为 `com.pipit.developer-tools` 开关，将系统工具卡片/设置子页切换为 `com.pipit.system-tools` 开关，移除已无作用的旧内部开关。
-- **JSON/Diff：** 交互页面/动作依赖启动器页面栈与效果适配，未迁入插件；保留静态命令、页面与 `Action::OpenJsonTool`/`OpenDiffTool`，由 `developer_tools_enabled`（`com.pipit.developer-tools` 启用状态，回退旧 `transforms` 设置）门控。纯引擎仅由新 `apps/launcher/src/devtools.rs` 通过 `#[path = "../../../plugins/first-party/developer-tools/src/engine/devtools.rs"]` 包含，launcher 不再通过 kernel 重导出/编译整个引擎 crate；这是本项的明确例外/遗留项。
+- **设置/UI 兼容：** `PluginSettings` 保留旧 `calculator/units/transforms/system_settings` 字段及解析/保存兼容；`kernel` 的 settings 快照与托盘可用性改为由已安装的 `com.pipit.developer-tools` / `com.pipit.system-tools` 启用状态派生（后续见 ADR-0055：仅在旧开关一次性迁移时读取，插件缺失按停用处理，不再回退旧设置值）；`builtin_plugins()` 返回 10 个宿主描述符（含为设置 UI/列表兼容保留的 calculator/units/transforms 描述符），不再注入系统设置描述符，旧 `BuiltinPluginId` 变体仍可解析以兼容。设置页 Slint 将计算/换算/转换卡片切换为 `com.pipit.developer-tools` 开关，将系统工具卡片/设置子页切换为 `com.pipit.system-tools` 开关，移除已无作用的旧内部开关。
+- **JSON/Diff：** 交互页面/动作依赖启动器页面栈与效果适配，未迁入插件；保留静态命令、页面与 `Action::OpenJsonTool`/`OpenDiffTool`，由 `developer_tools_enabled`（`com.pipit.developer-tools` 安装且启用状态；ADR-0055 起插件缺失按停用处理）门控。纯引擎仅由新 `apps/launcher/src/devtools.rs` 通过 `#[path = "../../../plugins/first-party/developer-tools/src/engine/devtools.rs"]` 包含，launcher 不再通过 kernel 重导出/编译整个引擎 crate；这是本项的明确例外/遗留项。
 
 **原因：** 让全局搜索的同步热路径保持本地/宿主可控，同时允许随附受信首方插件在不加载进主进程的前提下异步补充内联结果；信任门控避免第三方声明 `inline` 绕过“普通按键不启动第三方 worker”的边界；批量 lane、防抖、缓存与多级 generation/request ID 校验避免每个按键启动多个 worker 或让过期结果污染新查询；退役 kernel 源码包含恢复 kernel 的独立 crate 边界。JSON/Diff 未强行迁入，避免为静态交互页引入额外的页面协议/动作路由改造。
 
