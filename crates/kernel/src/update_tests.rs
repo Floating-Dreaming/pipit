@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pipit_protocol::archive::create_stored_zip;
 use pipit_protocol::rpc::WindowControlAction;
 
 use super::*;
@@ -271,20 +272,51 @@ fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn make_manifest(version: &str, entries: &[(&str, &[u8])]) -> UpdateManifest {
+fn bundle_asset(version: &str) -> String {
+    format!("Pipit-v{version}-windows-x64.zip")
+}
+
+fn bundle_prefix(version: &str) -> String {
+    format!("Pipit-v{version}-windows-x64/")
+}
+
+fn bundle_zip_bytes(version: &str, entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let prefix = bundle_prefix(version);
+    let names: Vec<String> = entries
+        .iter()
+        .map(|(path, _)| format!("{prefix}{path}"))
+        .collect();
+    let zip_entries: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(entries.iter())
+        .map(|(name, (_, bytes))| (name.as_str(), *bytes))
+        .collect();
+    create_stored_zip(&zip_entries)
+}
+
+fn manifest_for_zip(version: &str, zip: &[u8], files: &[(&str, &[u8])]) -> UpdateManifest {
     UpdateManifest {
         version: version.to_owned(),
         tag: format!("v{version}"),
-        files: entries
+        bundle: ManifestBundle {
+            asset: bundle_asset(version),
+            sha256: sha256_hex(zip),
+            size: zip.len() as u64,
+        },
+        files: files
             .iter()
             .map(|(path, bytes)| ManifestFile {
                 path: (*path).to_owned(),
                 sha256: sha256_hex(bytes),
                 size: bytes.len() as u64,
-                asset: path.rsplit('/').next().unwrap().to_owned(),
             })
             .collect(),
     }
+}
+
+fn make_manifest(version: &str, entries: &[(&str, &[u8])]) -> UpdateManifest {
+    let zip = bundle_zip_bytes(version, entries);
+    manifest_for_zip(version, &zip, entries)
 }
 
 fn update_fixture(label: &str, entries: &[(&str, &[u8])]) -> (PathBuf, FakeHost, UpdateManifest) {
@@ -292,17 +324,10 @@ fn update_fixture(label: &str, entries: &[(&str, &[u8])]) -> (PathBuf, FakeHost,
     let install_dir = root.join("install");
     std::fs::create_dir_all(&install_dir).unwrap();
     let manifest = make_manifest("0.11.0", entries);
-    let mut host = FakeHost::new();
-    for file in &manifest.files {
-        let url = manifest.asset_url(&file.asset).unwrap();
-        let bytes = entries
-            .iter()
-            .find(|(path, _)| *path == file.path)
-            .map(|(_, bytes)| bytes.to_vec())
-            .unwrap();
-        host = host.respond(&url, 200, bytes);
-    }
-    host = host.respond(MANIFEST_URL, 200, manifest.format().into_bytes());
+    let zip = bundle_zip_bytes("0.11.0", entries);
+    let host = FakeHost::new()
+        .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+        .respond(&manifest.bundle_url().unwrap(), 200, zip);
     (root, host, manifest)
 }
 
@@ -362,28 +387,41 @@ fn manifest_round_trips_and_is_order_tolerant() {
         ],
     );
     let text = manifest.format();
-    assert!(text.starts_with("pipit-update-manifest v1\nversion=0.11.0\ntag=v0.11.0\n"));
+    assert!(text.starts_with("pipit-update-manifest v2\nversion=0.11.0\ntag=v0.11.0\n"));
+    assert!(text.contains(&format!(
+        "bundle=Pipit-v0.11.0-windows-x64.zip sha256={} size={}\n",
+        manifest.bundle.sha256, manifest.bundle.size
+    )));
+    assert!(text.contains(&format!(
+        "file=pipit.exe sha256={} size=12\n",
+        manifest.files[0].sha256
+    )));
+    assert!(!text.contains("asset="));
     assert_eq!(UpdateManifest::parse(&text).unwrap(), manifest);
     assert_eq!(manifest.file("pipit.exe").unwrap().size, 12);
     assert_eq!(
-        manifest.asset_url("pipit.exe").unwrap(),
-        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/pipit.exe"
+        manifest.bundle_url().unwrap(),
+        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/Pipit-v0.11.0-windows-x64.zip"
     );
 
     let reordered = format!(
-        "pipit-update-manifest v1\ntag=v0.11.0\nversion=0.11.0\nasset=pipit.exe size=12 file=pipit.exe sha256={}\nasset=com.pipit.agent-sessions.pipitpkg size=12 sha256={} file=plugin-packages/com.pipit.agent-sessions.pipitpkg\n",
-        manifest.files[0].sha256, manifest.files[1].sha256
+        "pipit-update-manifest v2\ntag=v0.11.0\nversion=0.11.0\nsize={} sha256={} bundle=Pipit-v0.11.0-windows-x64.zip\nsize=12 sha256={} file=pipit.exe\nsha256={} size=12 file=plugin-packages/com.pipit.agent-sessions.pipitpkg\n",
+        manifest.bundle.size,
+        manifest.bundle.sha256,
+        manifest.files[0].sha256,
+        manifest.files[1].sha256
     );
     assert_eq!(UpdateManifest::parse(&reordered).unwrap(), manifest);
 
     let empty = UpdateManifest {
         version: "0.11.0".to_owned(),
         tag: "v0.11.0".to_owned(),
+        bundle: manifest.bundle.clone(),
         files: Vec::new(),
     };
     assert!(UpdateManifest::parse(&empty.format()).is_err());
-    // Staging metadata may list only the downloaded subset, but still needs
-    // at least one file.
+    // Staging metadata may list only the staged subset, but still needs at
+    // least one file and the bundle line.
     assert!(UpdateManifest::parse_staged(&empty.format()).is_err());
     let staged_subset = make_manifest(
         "0.11.0",
@@ -399,100 +437,131 @@ fn manifest_round_trips_and_is_order_tolerant() {
 #[test]
 fn manifest_rejects_malformed_input() {
     let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    let header = "pipit-update-manifest v1\n";
-    let meta = "version=0.11.0\ntag=v0.11.0\n";
-    let file_line = format!("file=pipit.exe sha256={sha} size=3 asset=pipit.exe\n");
+    let header = "pipit-update-manifest v2\n";
+    let bundle_line = format!("bundle=Pipit-v0.11.0-windows-x64.zip sha256={sha} size=3\n");
+    let meta = format!("version=0.11.0\ntag=v0.11.0\n{bundle_line}");
+    let file_line = format!("file=pipit.exe sha256={sha} size=3\n");
+    let file_with_asset = format!("file=pipit.exe sha256={sha} size=3 asset=pipit.exe\n");
+    let bundle_meta = |bundle: &str| format!("{header}version=0.11.0\ntag=v0.11.0\n{bundle}");
 
     let too_many_files = {
         let mut text = format!("{header}{meta}");
         for index in 0..MAX_MANIFEST_FILES + 1 {
             text.push_str(&format!(
-                "file=plugin-packages/p{index}.pipitpkg sha256={sha} size=3 asset=p{index}.pipitpkg\n"
+                "file=plugin-packages/p{index}.pipitpkg sha256={sha} size=3\n"
             ));
         }
         text
     };
     let over_size = format!(
-        "{header}version=0.11.0\ntag=v0.11.0\nfile=pipit.exe sha256={sha} size=3 asset={}\n",
-        "a".repeat(MAX_MANIFEST_BYTES)
+        "{header}{meta}{file_line}{}\n",
+        "x".repeat(MAX_MANIFEST_BYTES)
     );
     let bad = vec![
         String::new(),
         "\n".to_owned(),
-        format!("pipit-update-manifest v2\n{meta}"),
-        meta.to_owned(),
+        // Only v2 manifests are accepted.
+        format!("pipit-update-manifest v1\n{meta}"),
+        format!("pipit-update-manifest v3\n{meta}"),
+        meta.clone(),
+        "pipit-update-manifest v2\r\nversion=0.11.0\r\ntag=v0.11.0\r\nbundle=Pipit-v0.11.0-windows-x64.zip sha256=0000000000000000000000000000000000000000000000000000000000000000\r\n".to_owned(),
+        // Missing bundle line.
+        format!("{header}version=0.11.0\ntag=v0.11.0\n"),
+        format!("{header}version=0.11.0\ntag=v0.11.0\n{file_line}"),
+        bundle_meta(&format!("sha256={sha} size=3\n")),
+        // Duplicate bundle line.
+        format!("{header}{meta}{bundle_line}"),
+        format!("{header}{meta}{bundle_line}{file_line}"),
+        // Bundle line with missing, malformed, or out-of-range fields.
+        bundle_meta("bundle=Pipit-v0.11.0-windows-x64.zip size=3\n"),
+        bundle_meta(&format!("bundle=Pipit-v0.11.0-windows-x64.zip sha256={sha}\n")),
+        bundle_meta(&format!("bundle= sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=../pipit.exe sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=a/b sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=a?b sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=a+b sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=. sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=.. sha256={sha} size=3\n")),
+        bundle_meta(&format!("bundle=a.zip sha256={} size=3\n", &sha[..63])),
+        bundle_meta(&format!("bundle=a.zip sha256={sha}0 size=3\n")),
+        bundle_meta(&format!(
+            "bundle=a.zip sha256={} size=3\n",
+            sha.to_uppercase()
+        )),
+        bundle_meta(&format!("bundle=a.zip sha256={} size=3\n", "g".repeat(64))),
+        bundle_meta(&format!("bundle=a.zip sha256={sha} size=abc\n")),
+        bundle_meta(&format!("bundle=a.zip sha256={sha} size=-1\n")),
+        bundle_meta(&format!("bundle=a.zip sha256={sha} size=0\n")),
+        bundle_meta(&format!(
+            "bundle=a.zip sha256={sha} size={}\n",
+            MAX_BUNDLE_BYTES + 1
+        )),
+        bundle_meta(&format!(
+            "bundle=a.zip sha256={sha} size=99999999999999999999999\n"
+        )),
+        bundle_meta(&format!(
+            "bundle=a.zip bundle=b.zip sha256={sha} size=3\n"
+        )),
+        bundle_meta(&format!(
+            "bundle=a.zip sha256={sha} size=3 extra=1\n"
+        )),
+        format!(
+            "{header}version=0.11.0 tag=v0.11.0 bundle=Pipit-v0.11.0-windows-x64.zip sha256={sha} size=3\n"
+        ),
         // A release manifest must list at least one file and include pipit.exe.
         format!("{header}{meta}"),
-        format!(
-            "{header}{meta}file=plugin-packages/a.pipitpkg sha256={sha} size=3 asset=a.pipitpkg\n"
-        ),
-        format!("{header}{meta}file=PIPIT.EXE sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file={STAGING_MANIFEST_FILE} sha256={sha} size=3 asset=staging\n"),
-        format!("{header}tag=v0.11.0\n"),
-        format!("{header}version=0.11.0\n"),
+        format!("{header}{meta}file=plugin-packages/a.pipitpkg sha256={sha} size=3\n"),
+        format!("{header}{meta}file=PIPIT.EXE sha256={sha} size=3\n"),
+        format!("{header}{meta}file={STAGING_MANIFEST_FILE} sha256={sha} size=3\n"),
+        format!("{header}{bundle_line}tag=v0.11.0\n"),
+        format!("{header}{bundle_line}version=0.11.0\n"),
         format!("{header}{meta}version=0.12.0\n"),
         format!("{header}{meta}tag=v0.12.0\n"),
         format!("{header}{meta}channel=stable\n"),
-        "pipit-update-manifest v1\r\nversion=0.11.0\r\ntag=v0.11.0\n".to_owned(),
         format!("{header}{meta}\n"),
         format!("{header}{meta}broken-token\n"),
-        format!("{header}{meta}version=0.12.0\n"),
-        format!("{header}{meta}{file_line}file=pipit.exe sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}{file_line}file=PIPIT.EXE sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} asset=pipit.exe\n"),
-        format!("{header}{meta}file=pipit.exe size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}{file_line}extra=1\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 asset=pipit.exe extra=1\n"),
-        format!("{header}{meta}file=/pipit.exe sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file=../pipit.exe sha256={sha} size=3 asset=pipit.exe\n"),
+        // File lines no longer carry per-file assets.
+        format!("{header}{meta}{file_with_asset}"),
+        format!("{header}{meta}{file_line}file=PIPIT.EXE sha256={sha} size=3\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha}\n"),
+        format!("{header}{meta}file=pipit.exe size=3\n"),
+        format!("{header}{meta}sha256={sha} size=3\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 extra=1\n"),
+        format!("{header}{meta}file=pipit.exe bundle=a.zip sha256={sha} size=3\n"),
+        format!("{header}{meta}file= sha256={sha} size=3\n"),
+        format!("{header}{meta}file=/pipit.exe sha256={sha} size=3\n"),
+        format!("{header}{meta}file=../pipit.exe sha256={sha} size=3\n"),
+        format!("{header}{meta}file=plugin-packages/../pipit.exe sha256={sha} size=3\n"),
+        format!("{header}{meta}file=plugin-packages\\a.pipitpkg sha256={sha} size=3\n"),
+        format!("{header}{meta}file=C:/pipit.exe sha256={sha} size=3\n"),
+        format!("{header}{meta}file=plugin-packages//a.pipitpkg sha256={sha} size=3\n"),
+        format!("{header}{meta}file=plugin-packages/ sha256={sha} size=3\n"),
+        format!("{header}{meta}file=plugin-packages/a./b sha256={sha} size=3\n"),
+        format!("{header}{meta}file=con.txt sha256={sha} size=3\n"),
+        format!("{header}{meta}file=file=pipit.exe sha256={sha} size=3\n"),
+        format!("{header}{meta}file=pipit.exe sha256={} size=3\n", &sha[..63]),
+        format!("{header}{meta}file=pipit.exe sha256={sha}0 size=3\n"),
         format!(
-            "{header}{meta}file=plugin-packages/../pipit.exe sha256={sha} size=3 asset=pipit.exe\n"
-        ),
-        format!(
-            "{header}{meta}file=plugin-packages\\a.pipitpkg sha256={sha} size=3 asset=a.pipitpkg\n"
-        ),
-        format!("{header}{meta}file=C:/pipit.exe sha256={sha} size=3 asset=pipit.exe\n"),
-        format!(
-            "{header}{meta}file=plugin-packages//a.pipitpkg sha256={sha} size=3 asset=a.pipitpkg\n"
-        ),
-        format!("{header}{meta}file=plugin-packages/ sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file=plugin-packages/a./b sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file=con.txt sha256={sha} size=3 asset=pipit.exe\n"),
-        format!("{header}{meta}file=file=pipit.exe sha256={sha} size=3 asset=pipit.exe\n"),
-        format!(
-            "{header}{meta}file=pipit.exe sha256={} size=3 asset=pipit.exe\n",
-            &sha[..63]
-        ),
-        format!("{header}{meta}file=pipit.exe sha256={sha}0 size=3 asset=pipit.exe\n"),
-        format!(
-            "{header}{meta}file=pipit.exe sha256={} size=3 asset=pipit.exe\n",
+            "{header}{meta}file=pipit.exe sha256={} size=3\n",
             sha.to_uppercase()
         ),
         format!(
-            "{header}{meta}file=pipit.exe sha256={} size=3 asset=pipit.exe\n",
+            "{header}{meta}file=pipit.exe sha256={} size=3\n",
             "g".repeat(64)
         ),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=abc asset=pipit.exe\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=-1 asset=pipit.exe\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=0 asset=pipit.exe\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha} size=abc\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha} size=-1\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha} size=0\n"),
         format!(
-            "{header}{meta}file=pipit.exe sha256={sha} size={} asset=pipit.exe\n",
+            "{header}{meta}file=pipit.exe sha256={sha} size={}\n",
             MAX_FILE_BYTES + 1
         ),
-        format!(
-            "{header}{meta}file=pipit.exe sha256={sha} size=99999999999999999999999 asset=pipit.exe\n"
-        ),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 asset=\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 asset=../pipit.exe\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 asset=a/b\n"),
-        format!("{header}{meta}file=pipit.exe sha256={sha} size=3 asset=a?b\n"),
-        format!("{header}version=v0.11.0\ntag=v0.11.0\n"),
-        format!("{header}version=0..11\ntag=v0.11.0\n"),
-        format!("{header}version=0.11.0-beta\ntag=v0.11.0\n"),
-        format!("{header}version=0.11.0\ntag=v0.11.0/inject\n"),
-        format!("{header}version=0.11.0\ntag=..\n"),
+        format!("{header}{meta}file=pipit.exe sha256={sha} size=99999999999999999999999\n"),
+        format!("{header}version=v0.11.0\ntag=v0.11.0\n{bundle_line}"),
+        format!("{header}version=0..11\ntag=v0.11.0\n{bundle_line}"),
+        format!("{header}version=0.11.0-beta\ntag=v0.11.0\n{bundle_line}"),
+        format!("{header}version=0.11.0\ntag=v0.11.0/inject\n{bundle_line}"),
+        format!("{header}version=0.11.0\ntag=..\n{bundle_line}"),
         too_many_files,
         over_size,
     ];
@@ -503,9 +572,27 @@ fn manifest_rejects_malformed_input() {
         );
     }
 
+    // Key rejections produce clear errors.
+    let error = UpdateManifest::parse(&format!("pipit-update-manifest v1\n{meta}")).unwrap_err();
+    assert!(
+        error.contains("清单头无效") && error.contains("v2"),
+        "{error}"
+    );
+    let error =
+        UpdateManifest::parse(&format!("{header}version=0.11.0\ntag=v0.11.0\n")).unwrap_err();
+    assert!(error.contains("缺少 bundle"), "{error}");
+    let error = UpdateManifest::parse(&format!("{header}{meta}{bundle_line}")).unwrap_err();
+    assert!(error.contains("重复字段：bundle"), "{error}");
+    let error = UpdateManifest::parse(&format!("{header}{meta}{file_with_asset}")).unwrap_err();
+    assert!(error.contains("未知字段：asset"), "{error}");
+    let error = UpdateManifest::parse(&format!(
+        "{header}{meta}{file_line}file=pipit.exe sha256={sha} size=3\n"
+    ))
+    .unwrap_err();
+    assert!(error.contains("重复的文件路径"), "{error}");
+
     // Reordering the fields on an otherwise valid file line is accepted.
-    let reordered_fields =
-        format!("{header}{meta}file=pipit.exe asset=pipit.exe sha256={sha} size=3\n");
+    let reordered_fields = format!("{header}{meta}size=3 file=pipit.exe sha256={sha}\n");
     assert!(UpdateManifest::parse(&reordered_fields).is_ok());
 
     // The default host fails closed instead of attempting network access.
@@ -601,14 +688,13 @@ fn check_plans_only_changed_and_missing_files() {
             ),
         ]
     );
-    assert_eq!(
-        check.total_bytes,
-        (b"new-exe-bytes".len() + plugin_missing.len()) as u64
-    );
+    assert_eq!(check.bundle, manifest.bundle);
+    assert_eq!(check.total_bytes, manifest.bundle.size);
+    assert!(check.total_bytes > 0, "changed files require the bundle");
     assert_eq!(
         host.requests().len(),
         1,
-        "planning must not download assets"
+        "planning must not download the bundle"
     );
 
     // Only the missing plugin changes when the executables already match.
@@ -717,7 +803,7 @@ fn download_and_stage_fetches_only_planned_files_and_verifies() {
         ],
     );
     // The host executable already matches the manifest, so only the exe and
-    // one plugin are planned and requested.
+    // one plugin are staged from the single bundle request.
     let install_dir = root.join("install");
     write_file(&install_dir, "pipit.exe", b"old-exe-payload");
     write_file(&install_dir, "pipit-plugin-host.exe", same_host);
@@ -747,10 +833,30 @@ fn download_and_stage_fetches_only_planned_files_and_verifies() {
         std::fs::read(staging.join("plugin-packages/com.pipit.agent-sessions.pipitpkg")).unwrap(),
         new_plugin
     );
-    assert!(!staging.join("pipit-plugin-host.exe").exists());
+    assert!(
+        !staging.join("pipit-plugin-host.exe").exists(),
+        "unchanged manifest files must not be staged"
+    );
+    let marker_text = std::fs::read_to_string(staging.join(STAGING_MANIFEST_FILE)).unwrap();
+    assert!(
+        marker_text.starts_with("pipit-update-manifest v2\n"),
+        "{marker_text}"
+    );
+    assert!(
+        marker_text.contains(&format!(
+            "bundle={} sha256={} size={}\n",
+            manifest.bundle.asset, manifest.bundle.sha256, manifest.bundle.size
+        )),
+        "{marker_text}"
+    );
+    assert!(
+        !marker_text.contains("pipit-plugin-host.exe"),
+        "staging marker lists only staged files: {marker_text}"
+    );
     let staged_manifest = read_staging_manifest(&staging).unwrap();
     assert_eq!(staged_manifest.version, "0.11.0");
     assert_eq!(staged_manifest.tag, "v0.11.0");
+    assert_eq!(staged_manifest.bundle, manifest.bundle);
     assert_eq!(
         staged_manifest
             .files
@@ -768,74 +874,353 @@ fn download_and_stage_fetches_only_planned_files_and_verifies() {
     );
 
     let requests = host.requests();
-    assert_eq!(requests.len(), 3, "manifest + two changed assets only");
+    assert_eq!(requests.len(), 2, "manifest + one bundle only");
     assert_eq!(requests[0].0, MANIFEST_URL);
     assert_eq!(
         requests[1].0,
-        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/pipit.exe"
+        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/Pipit-v0.11.0-windows-x64.zip"
     );
-    assert_eq!(requests[1].2, new_exe.len() + DOWNLOAD_SLACK_BYTES as usize);
+    assert_eq!(requests[1].1, HTTP_TIMEOUT_MS);
+    assert_eq!(
+        requests[1].2,
+        usize::try_from(manifest.bundle.size + DOWNLOAD_SLACK_BYTES).unwrap()
+    );
     assert_eq!(requests[1].3, MAX_REDIRECTS);
-    assert_eq!(
-        requests[2].0,
-        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/com.pipit.agent-sessions.pipitpkg"
-    );
-    assert_eq!(
-        requests[2].2,
-        new_plugin.len() + DOWNLOAD_SLACK_BYTES as usize
-    );
 
-    // SHA-256 mismatch: download fails and the staging directory is removed.
-    let host_bad_hash = {
-        let mut rebuilt =
-            FakeHost::new().respond(MANIFEST_URL, 200, manifest.format().into_bytes());
-        for file in &manifest.files {
-            let bytes: Vec<u8> = match file.path.as_str() {
-                "pipit.exe" => vec![b'X'; new_exe.len()],
-                "pipit-plugin-host.exe" => same_host.to_vec(),
-                _ => new_plugin.to_vec(),
-            };
-            rebuilt = rebuilt.respond(&file_url(&manifest, file), 200, bytes);
-        }
-        rebuilt
-    };
+    // SHA-256 mismatch: bundle download fails, including cleanup of a stale
+    // staging directory.
+    let mut corrupted_zip = bundle_zip_bytes(
+        "0.11.0",
+        &[
+            ("pipit.exe", new_exe),
+            ("pipit-plugin-host.exe", same_host),
+            (
+                "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+                new_plugin,
+            ),
+        ],
+    );
+    let flip = corrupted_zip.len() / 2;
+    corrupted_zip[flip] ^= 0x01;
+    let host_bad_hash = FakeHost::new()
+        .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+        .respond(&manifest.bundle_url().unwrap(), 200, corrupted_zip);
     let update_root_bad = root.join("data-bad-hash");
+    let stale_staging = update_root_bad.join("0.11.0");
+    write_file(&stale_staging, "stale.txt", b"stale");
     let error = download_and_stage_with_host(&host_bad_hash, &check, &update_root_bad).unwrap_err();
     assert!(error.contains("SHA-256"), "{error}");
-    assert!(!update_root_bad.join("0.11.0").exists());
+    assert!(
+        !stale_staging.exists(),
+        "failed staging directory is removed"
+    );
 
     // Size mismatch (short body) is rejected.
-    let host_bad_size = {
-        let mut rebuilt =
-            FakeHost::new().respond(MANIFEST_URL, 200, manifest.format().into_bytes());
-        for file in &manifest.files {
-            let bytes: Vec<u8> = match file.path.as_str() {
-                "pipit.exe" => new_exe[..4].to_vec(),
-                "pipit-plugin-host.exe" => same_host.to_vec(),
-                _ => new_plugin.to_vec(),
-            };
-            rebuilt = rebuilt.respond(&file_url(&manifest, file), 200, bytes);
-        }
-        rebuilt
-    };
+    let zip = bundle_zip_bytes("0.11.0", &[("pipit.exe", new_exe)]);
+    let host_bad_size = FakeHost::new()
+        .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+        .respond(&manifest.bundle_url().unwrap(), 200, zip[..4].to_vec());
     let update_root_bad = root.join("data-bad-size");
     let error = download_and_stage_with_host(&host_bad_size, &check, &update_root_bad).unwrap_err();
     assert!(error.contains("大小不匹配"), "{error}");
     assert!(!update_root_bad.join("0.11.0").exists());
 
-    // HTTP errors on an asset are surfaced.
-    let host_404 = FakeHost::new().respond(
-        &manifest.asset_url("pipit.exe").unwrap(),
-        404,
-        b"missing".to_vec(),
-    );
+    // HTTP errors on the bundle are surfaced.
+    let host_404 =
+        FakeHost::new().respond(&manifest.bundle_url().unwrap(), 404, b"missing".to_vec());
     let update_root_404 = root.join("data-404");
     let error = download_and_stage_with_host(&host_404, &check, &update_root_404).unwrap_err();
     assert!(error.contains("HTTP 404"), "{error}");
+    assert!(!update_root_404.join("0.11.0").exists());
+
+    // The transfer cap accepts bundle.size + slack and clamps at
+    // MAX_BUNDLE_BYTES.
+    let cap_check = UpdateCheck {
+        bundle: ManifestBundle {
+            asset: "Pipit-v0.11.0-windows-x64.zip".to_owned(),
+            sha256: sha256_hex(b"cap"),
+            size: MAX_BUNDLE_BYTES,
+        },
+        ..check.clone()
+    };
+    let host_cap = FakeHost::new().respond(
+        "https://github.com/Floating-Dreaming/pipit/releases/download/v0.11.0/Pipit-v0.11.0-windows-x64.zip",
+        404,
+        b"missing".to_vec(),
+    );
+    let error =
+        download_and_stage_with_host(&host_cap, &cap_check, &root.join("data-cap")).unwrap_err();
+    assert!(error.contains("HTTP 404"), "{error}");
+    assert_eq!(
+        host_cap.requests()[0].2,
+        usize::try_from(MAX_BUNDLE_BYTES).unwrap()
+    );
+
+    // Oversized declared bundle sizes are rejected before any request.
+    let oversized = UpdateCheck {
+        bundle: ManifestBundle {
+            asset: "Pipit-v0.11.0-windows-x64.zip".to_owned(),
+            sha256: sha256_hex(b"oversized"),
+            size: MAX_BUNDLE_BYTES + 1,
+        },
+        ..check.clone()
+    };
+    let host_none = FakeHost::new();
+    let error = download_and_stage_with_host(&host_none, &oversized, &root.join("data-oversized"))
+        .unwrap_err();
+    assert!(error.contains("大小超出允许范围"), "{error}");
+    assert!(host_none.requests().is_empty());
+    assert!(!root.join("data-oversized").join("0.11.0").exists());
 }
 
-fn file_url(manifest: &UpdateManifest, file: &ManifestFile) -> String {
-    manifest.asset_url(&file.asset).unwrap()
+#[test]
+fn download_and_stage_extracts_only_changed_and_listed_entries() {
+    let new_exe = b"new-exe-payload";
+    let same_host = b"same-host-payload";
+    let new_plugin = b"new-plugin-payload";
+    let prefix = bundle_prefix("0.11.0");
+    let exe_entry = format!("{prefix}pipit.exe");
+    let plugin_entry = format!("{prefix}plugin-packages\\com.pipit.agent-sessions.pipitpkg");
+    let host_entry = format!("{prefix}pipit-plugin-host.exe");
+    let readme_entry = format!("{prefix}README.md");
+    let license_entry = format!("{prefix}LICENSES/MIT.txt");
+    let zip = create_stored_zip(&[
+        (prefix.as_str(), b"".as_slice()),
+        (exe_entry.as_str(), new_exe.as_slice()),
+        (plugin_entry.as_str(), new_plugin.as_slice()),
+        (host_entry.as_str(), same_host.as_slice()),
+        (readme_entry.as_str(), b"# readme".as_slice()),
+        (license_entry.as_str(), b"MIT".as_slice()),
+    ]);
+    let manifest = manifest_for_zip(
+        "0.11.0",
+        &zip,
+        &[
+            ("pipit.exe", new_exe.as_slice()),
+            ("pipit-plugin-host.exe", same_host.as_slice()),
+            (
+                "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+                new_plugin.as_slice(),
+            ),
+        ],
+    );
+    let host = FakeHost::new()
+        .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+        .respond(&manifest.bundle_url().unwrap(), 200, zip);
+    let root = temp_root("download-filter");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    write_file(&install_dir, "pipit-plugin-host.exe", same_host);
+    write_file(
+        &install_dir,
+        "plugin-packages/com.pipit.agent-sessions.pipitpkg",
+        b"old-plugin",
+    );
+
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    assert_eq!(check.files.len(), 2);
+    let update_root = root.join("data").join("update");
+    let staging = download_and_stage_with_host(&host, &check, &update_root).unwrap();
+    assert_eq!(
+        std::fs::read(staging.join("pipit.exe")).unwrap(),
+        new_exe.as_slice()
+    );
+    assert_eq!(
+        std::fs::read(staging.join("plugin-packages/com.pipit.agent-sessions.pipitpkg")).unwrap(),
+        new_plugin.as_slice()
+    );
+    assert!(!staging.join("pipit-plugin-host.exe").exists());
+    assert!(!staging.join("README.md").exists());
+    assert!(!staging.join("LICENSES").exists());
+    let marker_text = std::fs::read_to_string(staging.join(STAGING_MANIFEST_FILE)).unwrap();
+    assert!(!marker_text.contains("README"), "{marker_text}");
+    assert!(!marker_text.contains("LICENSES"), "{marker_text}");
+    assert!(
+        !marker_text.contains("pipit-plugin-host.exe"),
+        "{marker_text}"
+    );
+    assert_eq!(read_staging_manifest(&staging).unwrap().files.len(), 2);
+}
+
+#[test]
+fn download_and_stage_rejects_missing_mismatched_and_unsafe_zip_entries() {
+    let version = "0.11.0";
+    let prefix = bundle_prefix(version);
+    let new_exe = b"new-exe";
+    let new_host = b"new-host";
+    let exe_entry = format!("{prefix}pipit.exe");
+
+    let run = |label: &str,
+               zip: Vec<u8>,
+               manifest_files: &[(&str, &[u8])],
+               install_files: &[(&str, &[u8])]|
+     -> String {
+        let manifest = manifest_for_zip(version, &zip, manifest_files);
+        let host = FakeHost::new()
+            .respond(MANIFEST_URL, 200, manifest.format().into_bytes())
+            .respond(&manifest.bundle_url().unwrap(), 200, zip);
+        let root = temp_root(label);
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        for (path, bytes) in install_files {
+            write_file(&install_dir, path, bytes);
+        }
+        let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+        let update_root = root.join("data").join("update");
+        let staging = update_root.join(version);
+        write_file(&staging, "stale.txt", b"stale");
+        let error = download_and_stage_with_host(&host, &check, &update_root).unwrap_err();
+        assert!(
+            !staging.exists(),
+            "failed staging directory must be removed: {label}"
+        );
+        error
+    };
+
+    // A manifest-listed changed file missing from the bundle is rejected.
+    let readme_entry = format!("{prefix}README.md");
+    let missing_zip = create_stored_zip(&[
+        (exe_entry.as_str(), new_exe.as_slice()),
+        (readme_entry.as_str(), b"readme".as_slice()),
+    ]);
+    let error = run(
+        "zip-missing",
+        missing_zip,
+        &[("pipit.exe", new_exe), ("pipit-plugin-host.exe", new_host)],
+        &[
+            ("pipit.exe", b"old-exe"),
+            ("pipit-plugin-host.exe", b"old-host"),
+        ],
+    );
+    assert!(
+        error.contains("安装包缺少更新文件：pipit-plugin-host.exe"),
+        "{error}"
+    );
+
+    // A bundle entry whose SHA-256 disagrees with the manifest is rejected.
+    let wrong_hash_zip = create_stored_zip(&[(exe_entry.as_str(), b"new-EXE".as_slice())]);
+    let error = run(
+        "zip-sha",
+        wrong_hash_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("安装包中的 pipit.exe 校验失败"), "{error}");
+    assert!(error.contains("SHA-256"), "{error}");
+
+    // A bundle entry whose size disagrees with the manifest is rejected.
+    let wrong_size_zip = create_stored_zip(&[(exe_entry.as_str(), b"new-exe-longer".as_slice())]);
+    let error = run(
+        "zip-size",
+        wrong_size_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("安装包中的 pipit.exe 大小不匹配"), "{error}");
+
+    // A CRC mismatch is detected by the bounded ZIP reader.
+    let mut bad_crc_zip = create_stored_zip(&[(exe_entry.as_str(), new_exe.as_slice())]);
+    let payload_pos = bad_crc_zip
+        .windows(new_exe.len())
+        .position(|window| window == new_exe)
+        .expect("stored payload present");
+    bad_crc_zip[payload_pos] ^= 0xFF;
+    let error = run(
+        "zip-crc",
+        bad_crc_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("CRC-32"), "{error}");
+
+    // Traversal entries and mixed top-level folders are rejected.
+    let traversal_entry = format!("{prefix}../evil");
+    let traversal_zip = create_stored_zip(&[
+        (exe_entry.as_str(), new_exe.as_slice()),
+        (traversal_entry.as_str(), b"evil".as_slice()),
+    ]);
+    let error = run(
+        "zip-traversal",
+        traversal_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("路径非法"), "{error}");
+
+    let other_entry = "Other/evil";
+    let mixed_prefix_zip = create_stored_zip(&[
+        (exe_entry.as_str(), new_exe.as_slice()),
+        (other_entry, b"evil".as_slice()),
+    ]);
+    let error = run(
+        "zip-prefix",
+        mixed_prefix_zip,
+        &[("pipit.exe", new_exe)],
+        &[("pipit.exe", b"old-exe")],
+    );
+    assert!(error.contains("顶层目录不一致"), "{error}");
+}
+
+#[test]
+fn check_with_unchanged_files_plans_nothing_to_download() {
+    let root = temp_root("nothing-to-do");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let manifest = make_manifest("0.11.0", &[("pipit.exe", b"same-exe")]);
+    write_file(&install_dir, "pipit.exe", b"same-exe");
+    let host = FakeHost::new().respond(MANIFEST_URL, 200, manifest.format().into_bytes());
+
+    let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
+    assert!(check.available);
+    assert!(check.files.is_empty());
+    assert_eq!(check.unchanged_files, 1);
+    assert_eq!(check.total_bytes, 0);
+    let text = format_update_check(&check);
+    assert!(text.contains("无需下载安装包"), "{text}");
+    assert!(!text.contains(&manifest.bundle.asset), "{text}");
+
+    let error = download_and_stage_with_host(&host, &check, &root.join("data/update")).unwrap_err();
+    assert!(error.contains("更新不包含需要下载的文件"), "{error}");
+    assert_eq!(
+        host.requests().len(),
+        1,
+        "nothing to download means no bundle request"
+    );
+    assert!(!root.join("data/update").join("0.11.0").exists());
+}
+
+#[test]
+fn apply_staged_requires_v2_staging_marker() {
+    let root = temp_root("staging-marker-v2");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    write_file(&install_dir, "pipit.exe", b"old-exe");
+    let staging = root.join("0.11.0");
+    write_file(&staging, "pipit.exe", b"new-exe");
+    let sha = sha256_hex(b"new-exe");
+
+    let v1_marker = format!(
+        "pipit-update-manifest v1\nversion=0.11.0\ntag=v0.11.0\nfile=pipit.exe sha256={sha} size=7 asset=pipit.exe\n"
+    );
+    std::fs::write(staging.join(STAGING_MANIFEST_FILE), v1_marker).unwrap();
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("清单头无效"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
+
+    let no_bundle_marker = format!(
+        "pipit-update-manifest v2\nversion=0.11.0\ntag=v0.11.0\nfile=pipit.exe sha256={sha} size=7\n"
+    );
+    std::fs::write(staging.join(STAGING_MANIFEST_FILE), no_bundle_marker).unwrap();
+    let error = apply_staged(&staging, &install_dir).unwrap_err();
+    assert!(error.contains("缺少 bundle"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+        b"old-exe"
+    );
 }
 
 fn write_staging_manifest(
@@ -1262,7 +1647,13 @@ fn check_and_install_cli_outcomes_and_formatting() {
     let text = format_update_check(&check);
     assert!(text.contains("当前版本：0.10.0"), "{text}");
     assert!(text.contains("最新版本：0.11.0"), "{text}");
-    assert!(text.contains("需下载 2 个文件"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "需下载安装包 {}（含 2 个变更文件），共 {} 字节",
+            manifest.bundle.asset, manifest.bundle.size
+        )),
+        "{text}"
+    );
     assert!(text.contains("pipit.exe（已修改，7 字节）"), "{text}");
     assert!(
         text.contains("plugin-packages/com.pipit.agent-sessions.pipitpkg（缺失，10 字节）"),
@@ -1273,6 +1664,7 @@ fn check_and_install_cli_outcomes_and_formatting() {
         current_version: "0.11.0".to_owned(),
         latest_version: "0.11.0".to_owned(),
         tag: "v0.11.0".to_owned(),
+        bundle: manifest.bundle.clone(),
         available: false,
         files: Vec::new(),
         unchanged_files: 2,
@@ -1288,13 +1680,14 @@ fn check_and_install_cli_outcomes_and_formatting() {
         current_version: "0.10.0".to_owned(),
         latest_version: "0.11.0".to_owned(),
         tag: "v0.11.0".to_owned(),
+        bundle: manifest.bundle.clone(),
         available: true,
         files: Vec::new(),
         unchanged_files: 2,
         total_bytes: 0,
     };
     assert!(
-        format_update_check(&version_only).contains("无需下载文件"),
+        format_update_check(&version_only).contains("无需下载安装包"),
         "{}",
         format_update_check(&version_only)
     );
@@ -1393,7 +1786,7 @@ fn update_phase_maps_to_about_page_ui_states() {
     let available = UpdatePhase::Available(available_summary.clone()).ui_snapshot();
     assert_eq!(
         available.status,
-        "发现新版本 v0.11.0（当前 v0.10.0）· 3 个文件 · 2.5 MB"
+        "发现新版本 v0.11.0（当前 v0.10.0）· 3 个文件 · 安装包 2.5 MB"
     );
     assert!(available.available);
     assert!(!available.busy && !available.staged && !available.error);
@@ -1402,7 +1795,9 @@ fn update_phase_maps_to_about_page_ui_states() {
     assert!(downloading.busy && downloading.downloading);
     assert!(!downloading.available && !downloading.staged && !downloading.error);
     assert!(
-        downloading.status.contains("正在下载"),
+        downloading
+            .status
+            .contains("正在下载安装包并安装更新…（v0.11.0 · 3 个文件 · 2.5 MB）"),
         "{}",
         downloading.status
     );
@@ -1543,7 +1938,7 @@ fn update_phase_maps_to_about_page_ui_states() {
 
 #[test]
 fn update_check_summary_reflects_plan_without_paths() {
-    let (root, host, _manifest) = update_fixture("summary", &[("pipit.exe", b"new-exe")]);
+    let (root, host, manifest) = update_fixture("summary", &[("pipit.exe", b"new-exe")]);
     let install_dir = root.join("install");
     write_file(&install_dir, "pipit.exe", b"old-exe");
     let check = check_for_update_with_host(&host, &install_dir, "0.10.0").unwrap();
@@ -1553,7 +1948,8 @@ fn update_check_summary_reflects_plan_without_paths() {
     assert_eq!(summary.tag, "v0.11.0");
     assert!(summary.available);
     assert_eq!(summary.file_count, 1);
-    assert_eq!(summary.total_bytes, 7);
+    assert_eq!(summary.total_bytes, manifest.bundle.size);
+    assert!(summary.total_bytes > 7, "total_bytes is the bundle size");
     assert_eq!(
         UpdatePhase::from_check(&check),
         UpdatePhase::Available(summary)

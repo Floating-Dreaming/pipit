@@ -1,14 +1,19 @@
-//! Incremental, file-level auto-update core.
+//! Bundle-based auto-update core (manifest v2).
 //!
-//! The release pipeline publishes `update-manifest.txt` alongside the release
-//! assets. The manifest lists every installed file with its expected SHA-256
-//! and size plus the asset name to download from GitHub Releases. An update
-//! check compares the manifest version with the running version, hashes the
-//! installed files, and plans to download only the files whose local SHA-256
-//! differs (or that are missing). Downloads are bounded, verified by size and
-//! SHA-256, staged under `<data_dir>/update/<version>/`, and applied in place
-//! with `.old` backups that roll back on failure and are cleaned up on the
-//! next check.
+//! The release pipeline publishes `update-manifest.txt` alongside one release
+//! bundle archive (for example `Pipit-v0.12.0-windows-x64.zip`). The manifest
+//! names the bundle with its SHA-256 and size and lists every installed file
+//! with its expected SHA-256 and size. An update check compares the manifest
+//! version with the running version, hashes the installed files, and plans to
+//! stage only the files whose local SHA-256 differs (or that are missing).
+//!
+//! Installing downloads the single bundle archive with a bounded request,
+//! verifies its size and SHA-256, and streams only the planned entries out of
+//! the archive into `<data_dir>/update/<version>/`, re-verifying every
+//! extracted file. The staging manifest is written last so an interrupted
+//! download never looks ready. Apply moves the listed files into the
+//! installation with `.old` backups that roll back on failure and are cleaned
+//! up on the next check.
 //!
 //! The expected file hashes/sizes of a staged update are persisted inside the
 //! staging directory at download time. Both the explicit "restart to update"
@@ -16,7 +21,7 @@
 //! manifest before moving only the listed files into the installation.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -24,6 +29,7 @@ use std::path::{Path, PathBuf};
 use crate::bundled_plugins::compare_versions;
 use crate::cli::UpdateSubcommand;
 use crate::host::KernelHost;
+use pipit_protocol::archive::{ZipEntryLimits, read_zip_entries};
 use pipit_protocol::view::{UpdateCheckSummary, UpdateInstallSummary, UpdateUiSnapshot};
 
 /// Where the release pipeline publishes the latest update manifest.
@@ -33,14 +39,20 @@ pub const MANIFEST_URL: &str =
 pub const RELEASE_ASSET_BASE_URL: &str =
     "https://github.com/Floating-Dreaming/pipit/releases/download";
 /// Required first line of every manifest.
-pub const MANIFEST_HEADER: &str = "pipit-update-manifest v1";
+pub const MANIFEST_HEADER: &str = "pipit-update-manifest v2";
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MANIFEST_FILES: usize = 32;
-/// Upper bound for a single release asset (and the download transfer cap).
+/// Upper bound for a single installed file (and one bundle archive entry).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Extra bytes allowed beyond the declared size so a truncated or oversized
-/// response is detected by the size check instead of being silently cut off.
+/// Upper bound for the update bundle archive download (and transfer cap).
+pub const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for the total uncompressed size of the bundle archive.
+pub const MAX_BUNDLE_UNCOMPRESSED: usize = 128 * 1024 * 1024;
+/// Upper bound for the number of entries in the bundle archive.
+pub const MAX_BUNDLE_ENTRIES: usize = 64;
+/// Extra bytes allowed beyond the declared bundle size so a truncated or
+/// oversized response is detected by the size check instead of being cut off.
 pub const DOWNLOAD_SLACK_BYTES: u64 = 1024;
 pub const HTTP_TIMEOUT_MS: u32 = 15_000;
 pub const MAX_REDIRECTS: u32 = 5;
@@ -50,6 +62,9 @@ const MAX_RELATIVE_PATH_COMPONENTS: usize = 8;
 const MAX_VERSION_BYTES: usize = 32;
 const MAX_TAG_BYTES: usize = 64;
 const MAX_ASSET_BYTES: usize = 128;
+/// Longest accepted raw entry name inside the update bundle archive (before
+/// the top-level folder is stripped).
+const MAX_BUNDLE_ENTRY_NAME_BYTES: usize = 256;
 const MAX_STAGING_DEPTH: usize = 4;
 /// Maximum number of directory entries inspected when looking for a staged
 /// update at startup.
@@ -66,6 +81,17 @@ pub fn platform_supported() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// The single bundle archive referenced by an update manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestBundle {
+    /// Release asset file name (e.g. `Pipit-v0.12.0-windows-x64.zip`).
+    pub asset: String,
+    /// Lowercase hex SHA-256 of the bundle archive.
+    pub sha256: String,
+    /// Exact byte length of the bundle archive.
+    pub size: u64,
+}
+
 /// One installed file entry from the update manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestFile {
@@ -76,15 +102,14 @@ pub struct ManifestFile {
     pub sha256: String,
     /// Exact byte length of the released file.
     pub size: u64,
-    /// Release asset name to download for this file.
-    pub asset: String,
 }
 
-/// Parsed `pipit-update-manifest v1` document.
+/// Parsed `pipit-update-manifest v2` document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateManifest {
     pub version: String,
     pub tag: String,
+    pub bundle: ManifestBundle,
     pub files: Vec<ManifestFile>,
 }
 
@@ -226,11 +251,24 @@ fn parse_tokens(line: &str, line_number: usize) -> Result<Vec<(&str, &str)>, Str
     Ok(tokens)
 }
 
+fn parse_size_field(value: &str, field: &str, subject: &str, max: u64) -> Result<u64, String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{field} 字段无效：{value}"));
+    }
+    let size = value
+        .parse::<u64>()
+        .map_err(|_| format!("{field} 字段无效：{value}"))?;
+    if size == 0 || size > max {
+        return Err(format!("{subject}大小超出允许范围：{size}"));
+    }
+    Ok(size)
+}
+
 impl UpdateManifest {
     /// Parses and validates a release manifest. Every token order within a
-    /// line is accepted; `version`/`tag` lines may appear in any order after
-    /// the header. A release manifest must list at least one file and include
-    /// `pipit.exe`.
+    /// line is accepted; `version`/`tag`/`bundle` lines may appear in any order
+    /// after the header. A release manifest must name exactly one bundle, list
+    /// at least one file, and include `pipit.exe`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let manifest = Self::parse_inner(text)?;
         if manifest.files.is_empty() {
@@ -243,7 +281,7 @@ impl UpdateManifest {
     }
 
     /// Parses the metadata manifest saved inside a staging directory. It lists
-    /// only the files that were downloaded for the update, so it must contain
+    /// only the files that were staged for the update, so it must contain
     /// at least one file but need not include `pipit.exe`.
     fn parse_staged(text: &str) -> Result<Self, String> {
         let manifest = Self::parse_inner(text)?;
@@ -272,11 +310,14 @@ impl UpdateManifest {
             .copied()
             .ok_or_else(|| manifest_error("缺少清单头"))?;
         if header != MANIFEST_HEADER {
-            return Err(manifest_error("清单头无效"));
+            return Err(manifest_error(&format!(
+                "清单头无效（仅支持 {MANIFEST_HEADER}）"
+            )));
         }
 
         let mut version: Option<String> = None;
         let mut tag: Option<String> = None;
+        let mut bundle: Option<ManifestBundle> = None;
         let mut files: Vec<ManifestFile> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
 
@@ -287,17 +328,16 @@ impl UpdateManifest {
             }
             let tokens = parse_tokens(line, line_number)?;
             let is_file_line = tokens.iter().any(|(key, _)| *key == "file");
+            let is_bundle_line = tokens.iter().any(|(key, _)| *key == "bundle");
             if is_file_line {
                 let mut path: Option<&str> = None;
                 let mut sha256: Option<&str> = None;
                 let mut size: Option<&str> = None;
-                let mut asset: Option<&str> = None;
                 for (key, value) in &tokens {
                     match *key {
                         "file" => path = Some(value),
                         "sha256" => sha256 = Some(value),
                         "size" => size = Some(value),
-                        "asset" => asset = Some(value),
                         other => {
                             return Err(manifest_error(&format!(
                                 "第 {line_number} 行包含未知字段：{other}"
@@ -310,22 +350,13 @@ impl UpdateManifest {
                 let path = path.ok_or_else(|| invalid("缺少 file 字段".to_owned()))?;
                 let sha256 = sha256.ok_or_else(|| invalid("缺少 sha256 字段".to_owned()))?;
                 let size = size.ok_or_else(|| invalid("缺少 size 字段".to_owned()))?;
-                let asset = asset.ok_or_else(|| invalid("缺少 asset 字段".to_owned()))?;
                 validate_relative_path(path).map_err(invalid)?;
                 if path.eq_ignore_ascii_case(STAGING_MANIFEST_FILE) {
                     return Err(invalid("文件路径使用了保留名称".to_owned()));
                 }
                 validate_sha256(sha256).map_err(invalid)?;
-                validate_asset(asset).map_err(invalid)?;
-                if size.is_empty() || !size.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(invalid(format!("size 字段无效：{size}")));
-                }
-                let size = size
-                    .parse::<u64>()
-                    .map_err(|_| invalid(format!("size 字段无效：{size}")))?;
-                if size == 0 || size > MAX_FILE_BYTES {
-                    return Err(invalid(format!("文件大小超出允许范围：{size}")));
-                }
+                let size =
+                    parse_size_field(size, "size", "文件", MAX_FILE_BYTES).map_err(invalid)?;
                 if files.len() >= MAX_MANIFEST_FILES {
                     return Err(manifest_error(&format!(
                         "文件数量超过上限（{MAX_MANIFEST_FILES}）"
@@ -338,7 +369,41 @@ impl UpdateManifest {
                     path: path.to_owned(),
                     sha256: sha256.to_owned(),
                     size,
+                });
+            } else if is_bundle_line {
+                let mut asset: Option<&str> = None;
+                let mut sha256: Option<&str> = None;
+                let mut size: Option<&str> = None;
+                for (key, value) in &tokens {
+                    match *key {
+                        "bundle" => asset = Some(value),
+                        "sha256" => sha256 = Some(value),
+                        "size" => size = Some(value),
+                        other => {
+                            return Err(manifest_error(&format!(
+                                "第 {line_number} 行包含未知字段：{other}"
+                            )));
+                        }
+                    }
+                }
+                let invalid =
+                    |detail: String| manifest_error(&format!("第 {line_number} 行：{detail}"));
+                let asset = asset.ok_or_else(|| invalid("缺少 bundle 字段".to_owned()))?;
+                let sha256 = sha256.ok_or_else(|| invalid("缺少 sha256 字段".to_owned()))?;
+                let size = size.ok_or_else(|| invalid("缺少 size 字段".to_owned()))?;
+                validate_asset(asset).map_err(invalid)?;
+                validate_sha256(sha256).map_err(invalid)?;
+                let size =
+                    parse_size_field(size, "size", "安装包", MAX_BUNDLE_BYTES).map_err(invalid)?;
+                if bundle.is_some() {
+                    return Err(manifest_error(&format!(
+                        "第 {line_number} 行重复字段：bundle"
+                    )));
+                }
+                bundle = Some(ManifestBundle {
                     asset: asset.to_owned(),
+                    sha256: sha256.to_owned(),
+                    size,
                 });
             } else {
                 for (key, value) in &tokens {
@@ -377,9 +442,11 @@ impl UpdateManifest {
 
         let version = version.ok_or_else(|| manifest_error("缺少 version 字段"))?;
         let tag = tag.ok_or_else(|| manifest_error("缺少 tag 字段"))?;
+        let bundle = bundle.ok_or_else(|| manifest_error("缺少 bundle 字段"))?;
         Ok(Self {
             version,
             tag,
+            bundle,
             files,
         })
     }
@@ -390,10 +457,14 @@ impl UpdateManifest {
         output.push_str(MANIFEST_HEADER);
         output.push('\n');
         output.push_str(&format!("version={}\ntag={}\n", self.version, self.tag));
+        output.push_str(&format!(
+            "bundle={} sha256={} size={}\n",
+            self.bundle.asset, self.bundle.sha256, self.bundle.size
+        ));
         for file in &self.files {
             output.push_str(&format!(
-                "file={} sha256={} size={} asset={}\n",
-                file.path, file.sha256, file.size, file.asset
+                "file={} sha256={} size={}\n",
+                file.path, file.sha256, file.size
             ));
         }
         output
@@ -403,8 +474,8 @@ impl UpdateManifest {
         self.files.iter().find(|file| file.path == path)
     }
 
-    pub fn asset_url(&self, asset: &str) -> Result<String, String> {
-        asset_download_url(&self.tag, asset)
+    pub fn bundle_url(&self) -> Result<String, String> {
+        asset_download_url(&self.tag, &self.bundle.asset)
     }
 }
 
@@ -425,13 +496,12 @@ pub enum FileChange {
     Modified,
 }
 
-/// A single file selected for download.
+/// A single file selected to be staged from the update bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedFile {
     pub path: String,
     pub sha256: String,
     pub size: u64,
-    pub asset: String,
     pub change: FileChange,
 }
 
@@ -441,13 +511,15 @@ pub struct UpdateCheck {
     pub current_version: String,
     pub latest_version: String,
     pub tag: String,
+    /// The bundle archive to download when `available` is true.
+    pub bundle: ManifestBundle,
     /// True when the manifest version is newer than `current_version`.
     pub available: bool,
-    /// Only the files that must be downloaded (changed or missing locally).
+    /// Only the files that must be staged (changed or missing locally).
     pub files: Vec<PlannedFile>,
     /// Manifest files that already match locally and are skipped.
     pub unchanged_files: usize,
-    /// Sum of `size` over `files`.
+    /// Bundle archive size to download, or 0 when there is nothing to stage.
     pub total_bytes: u64,
 }
 
@@ -485,9 +557,10 @@ pub enum UpdatePhase {
     Checking,
     /// The running version is current; the payload records the versions seen.
     UpToDate(UpdateCheckSummary),
-    /// A newer release with downloadable files was found.
+    /// A newer release with a downloadable bundle was found.
     Available(UpdateCheckSummary),
-    /// Planned files are downloading, verifying and staging in the background.
+    /// The update bundle is downloading and planned files are staging in the
+    /// background.
     Downloading(UpdateCheckSummary),
     /// The staged update is verified and applies on the next restart.
     Staged { version: String, files: usize },
@@ -612,7 +685,7 @@ impl UpdatePhase {
             }
             Self::Available(summary) => {
                 snapshot.status = format!(
-                    "发现新版本 v{}（当前 v{}）· {} 个文件 · {}",
+                    "发现新版本 v{}（当前 v{}）· {} 个文件 · 安装包 {}",
                     summary.latest_version,
                     summary.current_version,
                     summary.file_count,
@@ -622,7 +695,7 @@ impl UpdatePhase {
             }
             Self::Downloading(summary) => {
                 snapshot.status = format!(
-                    "正在下载并安装更新…（v{} · {} 个文件 · {}）",
+                    "正在下载安装包并安装更新…（v{} · {} 个文件 · {}）",
                     summary.latest_version,
                     summary.file_count,
                     format_update_size(summary.total_bytes)
@@ -699,7 +772,6 @@ pub fn plan_update_files(
                 path: file.path.clone(),
                 sha256: file.sha256.clone(),
                 size: file.size,
-                asset: file.asset.clone(),
                 change,
             });
         }
@@ -734,17 +806,23 @@ pub fn check_for_update_with_host(
         )
     })?;
     let available = ordering == Ordering::Greater;
-    let files = if available {
-        plan_update_files(install_dir, &manifest)?
+    let (files, total_bytes) = if available {
+        let files = plan_update_files(install_dir, &manifest)?;
+        let total_bytes = if files.is_empty() {
+            0
+        } else {
+            manifest.bundle.size
+        };
+        (files, total_bytes)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let unchanged_files = manifest.files.len() - files.len();
-    let total_bytes = files.iter().map(|file| file.size).sum();
     Ok(UpdateCheck {
         current_version: current_version.to_owned(),
         latest_version: manifest.version,
         tag: manifest.tag,
+        bundle: manifest.bundle,
         available,
         files,
         unchanged_files,
@@ -752,8 +830,9 @@ pub fn check_for_update_with_host(
     })
 }
 
-/// Downloads the planned files into `<update_root>/<version>/`, verifying size
-/// and SHA-256 of every file, and returns the staging directory.
+/// Downloads the single update bundle into `<update_root>/<version>/`, verifies
+/// the bundle size and SHA-256, and extracts only the planned files after
+/// verifying each one's size and SHA-256. Returns the staging directory.
 pub fn download_and_stage(check: &UpdateCheck, update_root: &Path) -> Result<PathBuf, String> {
     download_and_stage_with_host(crate::host::host(), check, update_root)
 }
@@ -766,6 +845,11 @@ pub fn download_and_stage_with_host(
 ) -> Result<PathBuf, String> {
     validate_version(&check.latest_version)?;
     validate_tag(&check.tag)?;
+    validate_asset(&check.bundle.asset)?;
+    validate_sha256(&check.bundle.sha256)?;
+    if check.bundle.size == 0 || check.bundle.size > MAX_BUNDLE_BYTES {
+        return Err(format!("安装包 {} 大小超出允许范围", check.bundle.asset));
+    }
     if check.files.len() > MAX_MANIFEST_FILES {
         return Err("更新文件数量超过上限".to_owned());
     }
@@ -780,56 +864,104 @@ pub fn download_and_stage_with_host(
     std::fs::create_dir_all(&staging).map_err(|error| format!("无法创建暂存目录：{error}"))?;
 
     let download_result = (|| -> Result<(), String> {
+        let mut planned: HashMap<String, &PlannedFile> = HashMap::with_capacity(check.files.len());
         for file in &check.files {
             validate_relative_path(&file.path)?;
             if file.path.eq_ignore_ascii_case(STAGING_MANIFEST_FILE) {
                 return Err(format!("文件路径使用了保留名称：{}", file.path));
             }
             validate_sha256(&file.sha256)?;
-            validate_asset(&file.asset)?;
             if file.size == 0 || file.size > MAX_FILE_BYTES {
                 return Err(format!("文件 {} 大小超出允许范围", file.path));
             }
-            let url = asset_download_url(&check.tag, &file.asset)?;
-            let transfer_cap = file
-                .size
-                .saturating_add(DOWNLOAD_SLACK_BYTES)
-                .min(MAX_FILE_BYTES);
-            let max_bytes = usize::try_from(transfer_cap).unwrap_or(usize::MAX);
-            let (status, body) = host.send_http_get_follow_redirects(
-                &url,
-                HTTP_TIMEOUT_MS,
-                max_bytes,
-                MAX_REDIRECTS,
-            )?;
-            if status != 200 {
-                return Err(format!("下载 {} 失败（HTTP {status}）", file.path));
+            if planned
+                .insert(file.path.to_ascii_lowercase(), file)
+                .is_some()
+            {
+                return Err(format!("更新文件路径重复：{}", file.path));
             }
-            if body.len() as u64 != file.size {
+        }
+
+        let url = asset_download_url(&check.tag, &check.bundle.asset)?;
+        let transfer_cap = check
+            .bundle
+            .size
+            .saturating_add(DOWNLOAD_SLACK_BYTES)
+            .min(MAX_BUNDLE_BYTES);
+        let max_bytes = usize::try_from(transfer_cap).unwrap_or(usize::MAX);
+        let (status, body) =
+            host.send_http_get_follow_redirects(&url, HTTP_TIMEOUT_MS, max_bytes, MAX_REDIRECTS)?;
+        if status != 200 {
+            return Err(format!(
+                "下载安装包 {} 失败（HTTP {status}）",
+                check.bundle.asset
+            ));
+        }
+        if body.len() as u64 != check.bundle.size {
+            return Err(format!(
+                "下载的安装包 {} 大小不匹配（期望 {} 字节，实际 {} 字节）",
+                check.bundle.asset,
+                check.bundle.size,
+                body.len()
+            ));
+        }
+        if sha256_hex(&body) != check.bundle.sha256 {
+            return Err(format!(
+                "安装包 {} 校验失败：SHA-256 不匹配",
+                check.bundle.asset
+            ));
+        }
+
+        let limits = ZipEntryLimits {
+            max_archive_bytes: usize::try_from(MAX_BUNDLE_BYTES).unwrap_or(usize::MAX),
+            max_entries: MAX_BUNDLE_ENTRIES,
+            max_entry_bytes: usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX),
+            max_total_uncompressed: MAX_BUNDLE_UNCOMPRESSED,
+            max_name_bytes: MAX_BUNDLE_ENTRY_NAME_BYTES,
+        };
+        let mut extracted: HashSet<String> = HashSet::with_capacity(check.files.len());
+        read_zip_entries(&body, limits, |name, data| {
+            let key = name.to_ascii_lowercase();
+            let Some(file) = planned.get(key.as_str()) else {
+                return Ok(());
+            };
+            if data.len() as u64 != file.size {
                 return Err(format!(
-                    "下载的 {} 大小不匹配（期望 {} 字节，实际 {} 字节）",
+                    "安装包中的 {} 大小不匹配（期望 {} 字节，实际 {} 字节）",
                     file.path,
                     file.size,
-                    body.len()
+                    data.len()
                 ));
             }
-            if sha256_hex(&body) != file.sha256 {
-                return Err(format!("{} 校验失败：SHA-256 不匹配", file.path));
+            if sha256_hex(data) != file.sha256 {
+                return Err(format!("安装包中的 {} 校验失败：SHA-256 不匹配", file.path));
             }
             let destination = resolve_relative_path(&staging, &file.path);
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|error| format!("无法创建暂存子目录：{error}"))?;
             }
-            std::fs::write(&destination, &body)
+            std::fs::write(&destination, data)
                 .map_err(|error| format!("无法写入暂存文件 {}：{error}", file.path))?;
+            extracted.insert(key);
+            Ok(())
+        })?;
+        if let Some(missing) = check
+            .files
+            .iter()
+            .find(|file| !extracted.contains(&file.path.to_ascii_lowercase()))
+        {
+            return Err(format!("安装包缺少更新文件：{}", missing.path));
         }
-        // Persist the exact expected staged file list (hashes and sizes) so
-        // apply time -- both the restart button and the next startup -- can
-        // re-verify the staging directory without network access.
+
+        // Persist the exact expected staged file list (hashes and sizes) last,
+        // so apply time -- both the restart button and the next startup -- can
+        // re-verify the staging directory without network access and an
+        // interrupted extraction never looks ready.
         let staged_manifest = UpdateManifest {
             version: check.latest_version.clone(),
             tag: check.tag.clone(),
+            bundle: check.bundle.clone(),
             files: check
                 .files
                 .iter()
@@ -837,7 +969,6 @@ pub fn download_and_stage_with_host(
                     path: file.path.clone(),
                     sha256: file.sha256.clone(),
                     size: file.size,
-                    asset: file.asset.clone(),
                 })
                 .collect(),
         };
@@ -1335,15 +1466,16 @@ pub fn format_update_check(check: &UpdateCheck) -> String {
     }
     if check.files.is_empty() {
         output.push_str(&format!(
-            "可更新：{}（{}），无需下载文件（仅版本号变化）。\n",
+            "可更新：{}（{}），无需下载安装包（仅版本号变化）。\n",
             check.latest_version, check.tag
         ));
         return output;
     }
     output.push_str(&format!(
-        "可更新：{}（{}），需下载 {} 个文件，共 {} 字节：\n",
+        "可更新：{}（{}），需下载安装包 {}（含 {} 个变更文件），共 {} 字节：\n",
         check.latest_version,
         check.tag,
+        check.bundle.asset,
         check.files.len(),
         check.total_bytes
     ));
