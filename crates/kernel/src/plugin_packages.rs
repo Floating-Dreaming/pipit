@@ -498,7 +498,12 @@ pub fn validate_package_file(path: &Path) -> Result<(PluginPackage, Vec<u8>), St
 pub struct PluginState {
     pub disabled: HashSet<String>,
     pub uninstalled: HashSet<String>,
+    /// Set once legacy `plugin.builtin.*=false` opt-outs have been copied into
+    /// `disabled`, so a later manual re-enable is never undone by the migration.
+    pub legacy_opt_outs_migrated: bool,
 }
+
+const LEGACY_OPT_OUTS_MIGRATED_MARKER: &str = "# legacy_opt_outs_migrated";
 
 fn is_optional_tombstone_id(id: &str) -> bool {
     crate::bundled_plugins::bundled_policy_for(id)
@@ -519,6 +524,10 @@ pub fn load_plugin_state_in(installed_dir: &Path) -> PluginState {
     let mut state = PluginState::default();
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed == LEGACY_OPT_OUTS_MIGRATED_MARKER {
+            state.legacy_opt_outs_migrated = true;
+            continue;
+        }
         let Some((id, value)) = trimmed.split_once('=') else {
             continue;
         };
@@ -556,6 +565,10 @@ pub fn save_plugin_state_in(installed_dir: &Path, state: &PluginState) -> Result
     }
     entries.sort_by(|left, right| left.0.cmp(right.0));
     let mut out = String::new();
+    if state.legacy_opt_outs_migrated {
+        out.push_str(LEGACY_OPT_OUTS_MIGRATED_MARKER);
+        out.push('\n');
+    }
     for (id, value) in entries {
         out.push_str(id);
         out.push('=');
@@ -605,10 +618,15 @@ pub fn save_disabled_set_in(
     save_plugin_state_in(installed_dir, &state)
 }
 
+/// Loads installed packages. `trusted_bundled` maps each trusted bundled
+/// package id to the exact bytes shipped beside the executable; a package is
+/// marked `bundled` (and gets bundled policy and inline trust) only when the
+/// installed file is byte-identical to that bundled artifact. A same-id
+/// package installed from anywhere else is treated as an ordinary user plugin.
 pub fn load_installed_from(
     installed_dir: &Path,
     worker_dir: &Path,
-    bundled_ids: &HashSet<String>,
+    trusted_bundled: &HashMap<String, Vec<u8>>,
 ) -> Vec<InstalledPlugin> {
     let Ok(entries) = fs::read_dir(installed_dir) else {
         return Vec::new();
@@ -625,10 +643,12 @@ pub fn load_installed_from(
         if !has_valid_extension(&path) {
             continue;
         }
-        let Ok((pkg, _)) = validate_package_file(&path) else {
+        let Ok((pkg, raw_bytes)) = validate_package_file(&path) else {
             continue;
         };
-        let bundled = bundled_ids.contains(&pkg.id);
+        let bundled = trusted_bundled
+            .get(&pkg.id)
+            .is_some_and(|expected| expected.as_slice() == raw_bytes.as_slice());
         let bundled_policy = if bundled {
             crate::bundled_plugins::bundled_policy_for(&pkg.id)
         } else {
@@ -675,8 +695,25 @@ pub fn load_installed() -> Vec<InstalledPlugin> {
     let Some(worker_dir) = plugin_worker_dir() else {
         return Vec::new();
     };
-    let bundled_ids = crate::bundled_plugins::trusted_bundled_ids();
-    load_installed_from(&dir, &worker_dir, &bundled_ids)
+    let trusted_bundled = crate::bundled_plugins::trusted_bundled_packages();
+    load_installed_from(&dir, &worker_dir, &trusted_bundled)
+}
+
+/// True only when the installed package file exists and is byte-identical to
+/// the bundled artifact, i.e. bundled provenance rather than a same-id spoof.
+pub fn installed_package_matches_bundled_in(
+    installed_dir: &Path,
+    id: &str,
+    bundled_bytes: &[u8],
+) -> bool {
+    let Some(path) = package_file_path_in(installed_dir, id) else {
+        return false;
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        _ => return false,
+    }
+    fs::read(&path).is_ok_and(|bytes| bytes.as_slice() == bundled_bytes)
 }
 
 pub fn package_file_path_in(installed_dir: &Path, id: &str) -> Option<PathBuf> {

@@ -1055,7 +1055,7 @@ fn inline_results_render_before_local_results_and_cache_reuses_slots() {
         false,
         DynamicQueryMode::Immediate,
     );
-    assert_eq!(rows[0].title, "插件");
+    assert_eq!(rows[0].title, "内联结果");
     assert!(rows[0].is_header);
     assert_eq!(rows[1].title, "= 5");
     assert_eq!(rows[1].group, crate::kernel::query::INLINE_PLUGIN_GROUP);
@@ -1329,4 +1329,279 @@ fn inline_routing_skips_untrusted_disabled_and_missing_settings_plugins() {
     assert_eq!(forged.inline_query.slots[0].request_id, Some(7));
     assert!(forged.inline_query.slots[0].items.is_empty());
     assert_eq!(forged.dynamic_query_cache.len(), 0);
+}
+
+#[test]
+fn inline_and_scoped_plugin_sections_use_distinct_headers() {
+    let mut inline = result(Action::CopyText("x".into()), "Inline");
+    inline.item.group = crate::kernel::query::INLINE_PLUGIN_GROUP.into();
+    let mut scoped_plugin = result(Action::CopyText("y".into()), "Scoped Plugin");
+    scoped_plugin.item.group = "插件".into();
+    let mut app = result(Action::CopyText("z".into()), "App");
+    app.item.group = "应用".into();
+    let rows =
+        crate::kernel::query::rows_for_results_with_home(&[inline, app, scoped_plugin], 10, false);
+    let headers: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.is_header)
+        .map(|row| row.title.as_str())
+        .collect();
+    assert_eq!(headers, ["内联结果", "应用", "插件"]);
+    let mut unique = headers.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        headers.len(),
+        "section headers must never repeat: {headers:?}"
+    );
+}
+
+#[test]
+fn cached_base_refresh_keeps_inline_rows_and_skips_catalog_research() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let mut state = inline_state_with(vec![inline_bundled_plugin(DEV, true, true)]);
+    let resolved = state.scope_registry.parse_scoped_query("2+3", "all");
+    let (_rows, _results, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "2+3",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(state.full_results_query, "2+3");
+
+    // A non-empty query with zero local hits is still a reusable cached base:
+    // recomputing would repopulate the catalog's web results.
+    state.full_results.clear();
+    let (_rows, _results, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "2+3",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        state.full_results.is_empty(),
+        "cached empty base must be reused instead of re-running the catalog search"
+    );
+
+    // Put a sentinel local result in the cached base and accept one inline
+    // scope; a cached refresh must keep the sentinel (never re-search).
+    let mut local = result(Action::CopyText("local".into()), "Local Sentinel");
+    local.item.id = 4242;
+    local.item.group = "应用".into();
+    state.full_results = vec![local];
+    let calc_index = state
+        .inline_query
+        .slots
+        .iter()
+        .position(|slot| slot.request.raw_scope_id == "calculate")
+        .unwrap();
+    let calc_request = state.inline_query.slots[calc_index]
+        .request_id
+        .expect("calculate request submitted");
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: calc_request,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "calculate",
+            event_query: "2+3",
+            event_items: vec![dynamic_item("calc", "= 5")],
+            event_error: None,
+        },
+        std::time::Instant::now(),
+    ));
+    let (rows, results, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "2+3",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(state.full_results.len(), 1);
+    assert_eq!(state.full_results[0].item.id, 4242);
+    assert_eq!(results[0].item.group, INLINE_PLUGIN_GROUP);
+    assert_eq!(results[0].item.title, "= 5");
+    assert!(
+        results
+            .iter()
+            .any(|item| item.item.title == "Local Sentinel"),
+        "cached local base must stay in the merged results"
+    );
+    assert_eq!(rows[0].title, "内联结果");
+    assert_eq!(rows[1].title, "= 5");
+    let first_row_id = rows[1].id;
+    let sentinel_position = rows
+        .iter()
+        .position(|row| !row.is_header && row.id == 4242)
+        .expect("sentinel row");
+    assert!(
+        rows.iter()
+            .position(|row| !row.is_header && row.id == first_row_id)
+            .unwrap()
+            < sentinel_position,
+        "inline rows stay ahead of local rows"
+    );
+
+    // A second inline scope completing for the same keystroke keeps ordering
+    // stable and still reuses the cached base.
+    let convert_index = state
+        .inline_query
+        .slots
+        .iter()
+        .position(|slot| slot.request.raw_scope_id == "convert")
+        .unwrap();
+    let convert_request = state.inline_query.slots[convert_index]
+        .request_id
+        .expect("convert request submitted");
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id: convert_request,
+            event_plugin_id: "com.pipit.developer-tools",
+            event_raw_scope_id: "convert",
+            event_query: "2+3",
+            event_items: vec![dynamic_item("convert", "Converted")],
+            event_error: None,
+        },
+        std::time::Instant::now(),
+    ));
+    let (rows_after, results_after, ..) = crate::kernel::query::compute_scoped_view(
+        &mut state,
+        "2+3",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(state.full_results.len(), 1);
+    assert_eq!(state.full_results[0].item.id, 4242);
+    assert_eq!(rows_after[1].id, first_row_id);
+    assert_eq!(rows_after[1].title, "= 5");
+    assert_eq!(rows_after[2].title, "Converted");
+    assert_eq!(
+        results_after
+            .iter()
+            .filter(|item| item.item.group == INLINE_PLUGIN_GROUP)
+            .count(),
+        2
+    );
+    assert!(
+        results_after
+            .iter()
+            .any(|item| item.item.title == "Local Sentinel")
+    );
+}
+
+#[test]
+fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    const DEV: &str =
+        include_str!("../../../../../plugins/first-party/developer-tools/manifest.pipit");
+    let id = "com.pipit.developer-tools";
+    let target = pipit_protocol::native::NativeTarget::current().expect("supported test host");
+    let entry = target.archive_entry_name();
+    let executable = [b'M', b'Z', 0, 0, 0, 0];
+    let package_bytes = |manifest: &str, marker: u8| {
+        let mut exe = executable.to_vec();
+        exe[2] = marker;
+        crate::plugin_packages::create_stored_zip(&[
+            ("manifest.pipit", manifest.as_bytes()),
+            (entry.as_str(), exe.as_slice()),
+        ])
+    };
+    let root = std::env::temp_dir().join(format!(
+        "pipit-inline-spoof-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundled = root.join("bundled");
+    let installed = root.join("installed");
+    let workers = root.join("workers");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::write(
+        bundled.join(format!("{id}.pipitpkg")),
+        package_bytes(DEV, 1),
+    )
+    .unwrap();
+    let report =
+        crate::bundled_plugins::sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let trusted_installed = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    assert_eq!(trusted_installed.len(), 1);
+    assert!(trusted_installed[0].bundled);
+    assert!(is_trusted_inline_plugin(&trusted_installed[0]));
+
+    // A third-party package reusing the first-party id, installed explicitly
+    // with a strictly higher version (accepted by the required policy) is
+    // still not the bundled artifact.
+    let spoof_manifest = DEV.replace("version = 0.1.0", "version = 9.0.0");
+    let spoof_path = root.join("spoof.pipitpkg");
+    std::fs::write(&spoof_path, package_bytes(&spoof_manifest, 2)).unwrap();
+    let trusted_ids = crate::bundled_plugins::trusted_bundled_ids_in(Some(&bundled));
+    crate::bundled_plugins::install_package_with_bundled_policy(
+        &spoof_path,
+        &installed,
+        &workers,
+        &trusted_ids,
+    )
+    .unwrap();
+    let installed_plugins = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    assert_eq!(installed_plugins.len(), 1);
+    assert_eq!(installed_plugins[0].package.version, "9.0.0");
+    assert!(
+        !installed_plugins[0].bundled,
+        "same id with different bytes must not be bundled"
+    );
+    assert_eq!(installed_plugins[0].bundled_policy, None);
+    assert!(!is_trusted_inline_plugin(&installed_plugins[0]));
+    let mut state = inline_state_with(installed_plugins);
+    let results = compute_global(&mut state, "1+2", DynamicQueryMode::Immediate);
+    assert!(
+        state.inline_query.slots.is_empty(),
+        "spoofed same-id install must not receive inline slots"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|item| item.item.group != INLINE_PLUGIN_GROUP)
+    );
+
+    // Same-version tampering directly in the installed dir is untrusted too.
+    std::fs::write(
+        installed.join(format!("{id}.pipitpkg")),
+        package_bytes(DEV, 3),
+    )
+    .unwrap();
+    let tampered = crate::bundled_plugins::load_installed_with_bundled_dir(
+        Some(&bundled),
+        &installed,
+        &workers,
+    );
+    assert_eq!(tampered[0].package.version, "0.1.0");
+    assert!(!tampered[0].bundled);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

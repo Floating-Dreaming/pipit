@@ -1,5 +1,22 @@
 # 架构决策记录
 
+## ADR-0054：修订 ADR-0053 inline 首方通道的评审发现（F1–F4）
+
+**状态：** 已实现（2026-12-27，分支 `fix/inline-review-findings`，基于 `main` `ddc80ac`，尚未合入 `main`）。
+
+**背景：** 对 ADR-0053 的独立评审提出四项发现：F1 `InstalledPlugin.bundled` 仅按固定 ID 判定，第三方同 ID 包可能获得 inline 路由；F2 每个 accepted inline scope 都触发整库重搜；F3 旧 `plugin.builtin.{calculator,units,transforms,system_settings}=false` 只在插件缺失时作为回退，升级用户会重新得到已停用的首方插件；F4 inline 分组与 scoped 插件分组共用「插件」标题。
+
+**决策：**
+
+- **F1 随附来源绑定：** `trusted_bundled_packages_in` / `trusted_bundled_packages` 返回随附包 ID → 随附包原始字节；`plugin_packages::load_installed_from` 仅在已安装 `.pipitpkg` 原始字节与随附包逐字节一致时设置 `bundled = true` 与 `bundled_policy`，同 ID 但来源不同的包按普通用户插件处理（`bundled=false`、`bundled_policy=None`、无 inline 信任）。`uninstall_plugin_with_bundled_policy` 同样按字节一致判定随附来源（Required 保护与 Optional 墓碑只作用于真实随附包，伪造同 ID 包可按用户插件卸载）；`trusted_bundled_ids_in` 仍保留给显式安装的 ID 策略校验。信任在每次加载时从文件重新计算，任何覆盖安装都会自动失效。
+- **F2 复用本地基线：** 仅 inline 结果到达时，launcher 调用 `refresh_current_view_cached(..., true)` 复用当前查询已计算的 `full_results` 基线，不再重跑热目录搜索；`compute_scoped_view` 对非空查询且本地零命中（`full_results` 为空但 `full_results_query` 匹配）也允许复用。scoped 动态插件结果仍走完整刷新；行顺序与 `selected_key` 保持稳定。
+- **F3 旧开关一次性迁移：** 启动时在 `sync_bundled_plugins` 与 `load_installed` 之间调用 `bundled_plugins::migrate_legacy_plugin_opt_outs_in`：`transforms`/`calculator`/`units` 任一为 `false` 停用 `com.pipit.developer-tools`，`system_settings=false` 停用 `com.pipit.system-tools`，并在 `state.conf` 写入 `# legacy_opt_outs_migrated` 标记；之后用户在插件中心重新启用不会被再次覆盖。旧回退逻辑仅在插件缺失时继续生效。
+- **F4 分组标题去重：** inline 结果分组标题改为「内联结果」（`INLINE_PLUGIN_GROUP` 仍为 `"内联插件"`），scoped/动态插件分组保持「插件」，两个分组同时出现时不再渲染重复标题。
+
+**原因：** 信任必须绑定随附包字节来源而非可伪造的 ID/清单字段；同一按键多个 inline 响应不应重复整库搜索；旧停用意图需在插件化迁移后保留一次；分类标题需唯一可辨识。
+
+**后果：** `pipit plugin install` 从随附目录之外安装同 ID 更高版本仍被显式安装策略接受，但不再获得 `bundled`/`bundled_policy`/inline 路由，`plugin list` 显示 `bundled=none source=user`；`state.conf` 新增可忽略的注释标记行。新增/更新 kernel 与 CLI 测试覆盖上述四点；未在 macOS 构建/运行验证。
+
 ## ADR-0053：可信首方插件参与全局 inline 搜索并退役宿主内置求值/系统设置路径
 
 **状态：** 已实现（2026-12-27，分支 `feat/inline-first-party`，基于 `main` `30dc836`，尚未合入 `main`）。
@@ -9,8 +26,8 @@
 **决策：**
 
 - **Manifest/protocol V5：** `[scope.<id>] inline = true|false` 可选布尔字段，默认 `false`；仅 V5 清单接受，V1–V4 出现该字段时解析拒绝并提示需要 `PIPIT-PLUGIN-V5`。`PluginScopeSpec.inline` 随 `parse`/`build` 保留；仓库没有 manifest 序列化器，原始 manifest 原样保留。`surfaces = inline` 的既有拒绝规则不变，新字段是独立的 scope 级声明。
-- **信任门控：** 仅当插件已启用、`InstalledPlugin.bundled == true`、`runtime` 非声明式且属于固定随附首方 ID（`BUNDLED_PLUGIN_IDS` / `bundled_policy_for` 的 `Some` 结果）时消费 `inline = true`。第三方、未随附用户目录、声明式插件的 `inline = true` 仍可解析/安装，但在目标选择与结果接受阶段被忽略，不能路由全局查询；`author = Pipit` 等 manifest 字段不构成信任依据。缺失 `required` 设置的插件跳过查询且不启动 worker。
-- **Kernel inline 通道：** 仅对未锁定、未命中关键词/scope 路由的全局 `all` 查询生效。同步本地结果计算后，`update_inline_query` 经既有 `DynamicQueryRequest` 防抖/缓存/请求 generation 管线为启用的受信首方插件每个 `inline = true` scope 建立槽位并调度；同一查询复用槽位与请求 ID，新查询递增 generation 并清空旧槽位。`accept_and_cache_inline_plugin_query` 仅在当前受信首方插件仍启用且仍声明 inline、槽位 generation 等于当前 inline generation、request ID/插件/raw scope/query 全匹配时接受；过期槽位、旧 generation、错误插件/scope/query 一律拒绝；插件错误清除请求且不写缓存，成功结果写入 `DynamicQueryCache`。最低层限额：最多 64 个 inline slot、每 scope 最多接受 20 条；结果以稳定 ID 生成并合并在本地结果之前（推荐分组位于首个「插件」分组标题下），scoped/关键词查询保持原路径。
+- **信任门控：** 仅当插件已启用、`InstalledPlugin.bundled == true`（经 ADR-0054 修订：已安装包字节与随附包逐字节一致）、`runtime` 非声明式且属于固定随附首方 ID（`BUNDLED_PLUGIN_IDS` / `bundled_policy_for` 的 `Some` 结果）时消费 `inline = true`。第三方、未随附用户目录、声明式插件的 `inline = true` 仍可解析/安装，但在目标选择与结果接受阶段被忽略，不能路由全局查询；`author = Pipit` 等 manifest 字段不构成信任依据。缺失 `required` 设置的插件跳过查询且不启动 worker。
+- **Kernel inline 通道：** 仅对未锁定、未命中关键词/scope 路由的全局 `all` 查询生效。同步本地结果计算后，`update_inline_query` 经既有 `DynamicQueryRequest` 防抖/缓存/请求 generation 管线为启用的受信首方插件每个 `inline = true` scope 建立槽位并调度；同一查询复用槽位与请求 ID，新查询递增 generation 并清空旧槽位。`accept_and_cache_inline_plugin_query` 仅在当前受信首方插件仍启用且仍声明 inline、槽位 generation 等于当前 inline generation、request ID/插件/raw scope/query 全匹配时接受；过期槽位、旧 generation、错误插件/scope/query 一律拒绝；插件错误清除请求且不写缓存，成功结果写入 `DynamicQueryCache`。最低层限额：最多 64 个 inline slot、每 scope 最多接受 20 条；结果以稳定 ID 生成并合并在本地结果之前（推荐分组位于首个「内联结果」分组标题下，见 ADR-0054），scoped/关键词查询保持原路径。
 - **插件运行时批量 lane：** 为同一插件的多个 inline scope 增加 `PluginServiceHandle::query_batch`（每次至多 16 个请求，分配连续 request ID）。`PluginTokens` 让单查询 token 与 batch token 互斥（`latest_batch` / `latest_query`），`LaneMailbox`/`PendingQueryBatch` 跟踪待处理 batch；lane 按序执行批量 scope 并在每个请求前与发出结果前校验 batch token，普通查询、新 batch、卸载/卸载全部、退出取消正在进行的 batch 并丢弃过期事件；卸载转移后旧 batch 不泄漏到新 lane。
 - **退役宿主内置路径：** `crates/kernel/src/commands.rs` 移除计算器/单位换算/转换的早期求值与 `Catalog` 路径，移除 `add_system_settings_pages` 及系统设置目录注入；`crates/kernel/src/lib.rs` 删除对 `developer-tools/src/engine` 与 `system-tools/src/catalog` 的 `#[path]` 包含及重导出，kernel 不再编译插件源码。`pipit-kernel` 仍只依赖 5 个平台无关 crate。`Action::OpenUri` 的 settings URI 检测统一走 `kernel::effects::is_settings_uri`。
 - **首方清单：** `developer-tools` 与 `system-tools` 清单升为 `PIPIT-PLUGIN-V5`；`developer-tools` 的 6 个 scope（`encode`/`generate`/`calculate`/`convert`/`json`/`diff`）与 `system-tools` 的 `settings` scope 声明 `inline = true`。为让显式前缀命令进入 inline lane 而不被关键词路由剥离，移除与命令前缀冲突的 scope `keywords`（`encode` 的前缀词、`generate` 的 `color`/`timestamp`、`json` 的 `pretty`/`compact`/`validate` 等）。`evaluate_encode` 只回答显式前缀编码/解码，不再把任意裸文本自动 Base64；`scripts/validate-first-party-plugins.{ps1,sh}` 的 encode 冒烟改为 `base64 hello`。

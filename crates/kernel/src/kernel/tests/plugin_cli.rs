@@ -231,10 +231,14 @@ fn plugin_cli_syncs_bundled_plugins_and_enforces_policies() {
         &workers,
     );
     assert_eq!(updated[0].package.version, "2.0.0");
-    assert!(updated[0].bundled);
+    assert!(
+        !updated[0].bundled,
+        "a same-id package installed from outside the bundled dir is a user package"
+    );
+    assert_eq!(updated[0].bundled_policy, None);
     assert!(
         !updated[0].enabled,
-        "explicit bundled update keeps disabled state"
+        "explicit same-id update keeps disabled state"
     );
     for (name, version) in [("low", "1.0.0"), ("equal", "2.0.0")] {
         let candidate = cli_write_package(&root, name, id, version);
@@ -313,7 +317,7 @@ fn plugin_cli_syncs_bundled_plugins_and_enforces_policies() {
             .expect("required plugin")
         ),
         format!(
-            "{id}\t2.0.0\tdisabled\tcommand\tdeclarative\t1 commands\tbundled=required\tsource=bundled"
+            "{id}\t2.0.0\tdisabled\tcommand\tdeclarative\t1 commands\tbundled=none\tsource=user"
         )
     );
     assert!(

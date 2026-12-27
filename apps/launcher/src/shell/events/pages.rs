@@ -158,7 +158,14 @@ pub(crate) fn on_plugin_query_finished(
         }
     };
     if accepted {
-        refresh_current_view(&view, state);
+        if scoped_accepted {
+            refresh_current_view(&view, state);
+        } else {
+            // Inline completions only add rows to the local results already
+            // computed for this keystroke; reusing the cached base avoids
+            // re-running the full catalog search for every responding scope.
+            refresh_current_view_cached(&view, state, true);
+        }
         if scoped_accepted && let Some(error) = error {
             view.set_status(&format!("插件查询失败：{error}"));
         }
