@@ -3301,6 +3301,7 @@ fn apply_settings_snapshot(ui: &LauncherUi, snapshot: SettingsSnapshot) {
 
 fn apply_update_snapshot(ui: &LauncherUi, update: &UpdateUiSnapshot) {
     ui.set_update_status(update.status.clone().into());
+    ui.set_update_supported(update.supported);
     ui.set_update_busy(update.busy);
     ui.set_update_available(update.available);
     ui.set_update_downloading(update.downloading);
@@ -4187,6 +4188,7 @@ mod tests {
                 bundled_warning: "随附插件同步警告：bad.pipitpkg（坏包）".into(),
                 update: UpdateUiSnapshot {
                     status: "发现新版本 v0.11.0（当前 v0.10.0）· 2 个文件 · 1.0 MB".into(),
+                    supported: true,
                     busy: false,
                     available: true,
                     downloading: false,
@@ -4277,6 +4279,7 @@ mod tests {
             &ui,
             &UpdateUiSnapshot {
                 status: "正在下载并安装更新…".into(),
+                supported: true,
                 busy: true,
                 available: true,
                 downloading: true,
@@ -4285,6 +4288,7 @@ mod tests {
             },
         );
         assert_eq!(ui.get_update_status().as_str(), "正在下载并安装更新…");
+        assert!(ui.get_update_supported());
         assert!(ui.get_update_busy());
         assert!(ui.get_update_available());
         assert!(ui.get_update_downloading());
@@ -4295,6 +4299,7 @@ mod tests {
             &ui,
             &UpdateUiSnapshot {
                 status: "更新已就绪，重启后生效".into(),
+                supported: true,
                 busy: false,
                 available: false,
                 downloading: false,
@@ -4311,6 +4316,7 @@ mod tests {
             &ui,
             &UpdateUiSnapshot {
                 status: "检查更新失败：超时".into(),
+                supported: true,
                 busy: false,
                 available: false,
                 downloading: false,
@@ -4320,6 +4326,21 @@ mod tests {
         );
         assert!(ui.get_update_error());
         assert_eq!(ui.get_update_status().as_str(), "检查更新失败：超时");
+
+        apply_update_snapshot(
+            &ui,
+            &UpdateUiSnapshot {
+                status: "当前平台暂不支持自动更新".into(),
+                supported: false,
+                busy: false,
+                available: false,
+                downloading: false,
+                staged: false,
+                error: false,
+            },
+        );
+        assert!(!ui.get_update_supported());
+        assert_eq!(ui.get_update_status().as_str(), "当前平台暂不支持自动更新");
     }
 
     #[test]
@@ -4334,6 +4355,10 @@ mod tests {
         assert!(settings.contains("Esc 关闭 · v\\{root.app-version}"));
         assert!(launcher.contains("app-version: root.app-version;"));
         assert!(launcher.contains("update-status: root.update-status"));
+        assert!(launcher.contains("update-supported: root.update-supported"));
+        assert!(launcher.contains("in property <bool> update-supported"));
+        assert!(launcher.contains("enabled: root.update-supported"));
+        assert!(launcher.contains("in property <bool> enabled: true"));
         assert!(launcher.contains("update-available: root.update-available"));
         assert!(launcher.contains("check-update-requested => { root.update-check-requested(); }"));
         assert!(

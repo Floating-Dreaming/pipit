@@ -3,8 +3,9 @@
 
 use super::prelude::*;
 use crate::update::{
-    UpdatePhase, apply_staged, check_for_update, cleanup_stale_backups, download_and_stage,
-    staging_dir_for, update_root_dir,
+    StartupApply, UpdatePhase, apply_pending_staged_update, apply_staged, check_for_update,
+    cleanup_stale_backups, download_and_stage, platform_supported, staging_dir_for,
+    update_root_dir,
 };
 use pipit_ui::{LauncherWindow, UpdateCheckSummary, UpdateInstallSummary};
 
@@ -29,6 +30,30 @@ pub(crate) fn cleanup_startup_backups() {
     }
 }
 
+/// Applies a verified staged update newer than the running version at startup,
+/// before the UI is created. Returns `Ok(Some(_))` when files were installed
+/// and the caller should relaunch the replaced executable.
+pub(crate) fn apply_startup_update() -> Result<Option<StartupApply>, String> {
+    let install_dir = install_dir()?;
+    let data_dir = data_dir()?;
+    apply_pending_staged_update(
+        env!("CARGO_PKG_VERSION"),
+        &update_root_dir(&data_dir),
+        &install_dir,
+    )
+}
+
+/// Launches the current executable with the same arguments. The caller must
+/// release the single-instance guard before calling this.
+pub(crate) fn relaunch_current_exe() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 fn apply_phase(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, phase: UpdatePhase) {
     state.borrow_mut().update_phase = phase;
     // The updater state travels inside the settings snapshot so the About
@@ -39,6 +64,9 @@ fn apply_phase(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, phase: Upda
 /// Starts the startup background check when `update.auto_check` is enabled
 /// and no check has run yet in this session.
 pub(crate) fn maybe_start_auto_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
+    if !platform_supported() {
+        return;
+    }
     let enabled = state.borrow().settings.update_auto_check;
     if !enabled {
         return;
@@ -50,6 +78,10 @@ fn start_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
     let Some(view) = weak_view.upgrade() else {
         return;
     };
+    if !platform_supported() {
+        apply_phase(&view, state, UpdatePhase::Unsupported);
+        return;
+    }
     if state.borrow().update_phase.is_busy() {
         return;
     }
@@ -88,7 +120,12 @@ pub(crate) fn on_update_check_finished(
     result: Result<UpdateCheckSummary, String>,
 ) {
     if let Some(view) = weak_view.upgrade() {
-        let phase = UpdatePhase::from_check_result(result);
+        // Preserve a staged update for the same release if a stale check
+        // result arrives after staging finished.
+        let phase = {
+            let state_ref = state.borrow();
+            state_ref.update_phase.clone().after_check_result(result)
+        };
         apply_phase(&view, state, phase);
     }
 }
@@ -100,6 +137,10 @@ pub(crate) fn on_settings_install_update(
     let Some(view) = weak_view.upgrade() else {
         return;
     };
+    if !platform_supported() {
+        apply_phase(&view, state, UpdatePhase::Unsupported);
+        return;
+    }
     let summary = {
         let state_ref = state.borrow();
         match &state_ref.update_phase {
@@ -192,23 +233,20 @@ pub(crate) fn on_settings_restart_to_update(
         apply_phase(&view, state, UpdatePhase::apply_failed(&error));
         return;
     }
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            apply_phase(
-                &view,
-                state,
-                UpdatePhase::restart_failed(&format!("无法定位可执行文件：{error}")),
-            );
-            return;
-        }
-    };
+    let exe = std::env::current_exe();
     // Release the single-instance mutex before launching the replacement so
     // the new process becomes the primary instance instead of waking this one.
     let guard = state.borrow_mut().instance_guard.take();
     drop(guard);
-    match std::process::Command::new(&exe).spawn() {
-        Ok(_) => {
+    let launch_error = match exe {
+        Ok(exe) => std::process::Command::new(&exe)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(format!("无法定位可执行文件：{error}")),
+    };
+    match launch_error {
+        Ok(()) => {
             let _ = slint::quit_event_loop();
         }
         Err(error) => {
@@ -220,11 +258,7 @@ pub(crate) fn on_settings_restart_to_update(
             {
                 state.borrow_mut().instance_guard = Some(guard);
             }
-            apply_phase(
-                &view,
-                state,
-                UpdatePhase::restart_failed(&error.to_string()),
-            );
+            apply_phase(&view, state, UpdatePhase::restart_failed(&error));
         }
     }
 }
