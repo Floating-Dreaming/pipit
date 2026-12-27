@@ -420,6 +420,7 @@ pub struct SettingsSnapshot {
     pub folders: Vec<String>,
     pub hide_empty_tabs: bool,
     pub source_hints: bool,
+    pub update_auto_check: bool,
     pub scopes: Vec<SettingsScopeItem>,
     pub quicklinks: Vec<SettingsQuickLinkItem>,
     pub keyword_conflicts_summary: String,
@@ -443,10 +444,48 @@ pub struct SettingsHotkeySnapshot {
     pub recording: bool,
 }
 
-/// UI-facing settings snapshot with hotkey registration state and presets.
+/// Plain summary of an update check, safe to carry through UI events (no
+/// install paths, hashes, or asset URLs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCheckSummary {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag: String,
+    pub available: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Summary of a successfully staged update, safe to carry through UI events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInstallSummary {
+    pub version: String,
+    pub files: usize,
+}
+
+/// UI-facing state of the in-app updater controls on the About page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateUiSnapshot {
+    /// Status/progress/error line shown above the update buttons.
+    pub status: String,
+    /// True while a check or download runs on a background thread.
+    pub busy: bool,
+    /// True when a newer version was found and can be downloaded.
+    pub available: bool,
+    /// True while planned files are downloading and staging.
+    pub downloading: bool,
+    /// True when the update is staged and only needs a restart to apply.
+    pub staged: bool,
+    /// True when `status` describes a failure.
+    pub error: bool,
+}
+
+/// UI-facing settings snapshot with hotkey registration state, presets and
+/// the runtime update state shown on the About page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsUiSnapshot {
     pub base: SettingsSnapshot,
     pub hotkey: SettingsHotkeySnapshot,
     pub bundled_warning: String,
+    pub update: UpdateUiSnapshot,
 }

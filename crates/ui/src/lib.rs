@@ -37,6 +37,7 @@ impl PipitSettings {
     pub fn new() -> Result<Self, slint::PlatformError> {
         let ui = LauncherUi::new()?;
         ui.set_app_page(1);
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         Ok(Self { ui })
     }
 
@@ -298,6 +299,12 @@ pub enum UiEvent {
     },
     SettingsToggleHideEmptyTabs(bool),
     SettingsToggleSourceHints(bool),
+    SettingsToggleUpdateAutoCheck(bool),
+    SettingsCheckUpdate,
+    SettingsInstallUpdate,
+    SettingsRestartToUpdate,
+    UpdateCheckFinished(Result<UpdateCheckSummary, String>),
+    UpdateInstallFinished(Result<UpdateInstallSummary, String>),
     SettingsMoveScope {
         id: String,
         delta: i32,
@@ -1096,6 +1103,7 @@ impl LauncherWindow {
         select_backend()?;
 
         let ui = LauncherUi::new()?;
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         let state = Rc::new(LauncherState::new());
 
         let activation_ui = ui.as_weak();
@@ -1942,6 +1950,18 @@ impl LauncherWindow {
 
     pub fn is_actions_open(&self) -> bool {
         self.ui.get_actions_open()
+    }
+
+    /// Sets the application version shown on the About page and in the
+    /// settings sidebar footer.
+    pub fn set_app_version(&self, version: &str) {
+        self.ui.set_app_version(version.into());
+    }
+
+    /// Pushes the runtime updater state rendered on the About page.
+    pub fn apply_update_state(&self, update: &UpdateUiSnapshot) {
+        apply_update_snapshot(&self.ui, update);
+        self.ui.window().request_redraw();
     }
 
     pub fn show_about(&self) -> Result<(), slint::PlatformError> {
@@ -3037,6 +3057,12 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
     }));
     ui.on_settings_reset_frecency(emit_event!(state, || UiEvent::SettingsResetFrecency));
     ui.on_settings_open_about(emit_event!(state, || UiEvent::SettingsOpenAbout));
+    ui.on_settings_toggle_update_auto_check(emit_event!(state, |enabled| {
+        UiEvent::SettingsToggleUpdateAutoCheck(enabled)
+    }));
+    ui.on_update_check_requested(emit_event!(state, || UiEvent::SettingsCheckUpdate));
+    ui.on_update_install_requested(emit_event!(state, || UiEvent::SettingsInstallUpdate));
+    ui.on_update_restart_requested(emit_event!(state, || UiEvent::SettingsRestartToUpdate));
 }
 
 fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view::SettingsSnapshot) {
@@ -3220,6 +3246,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
 
     ui.set_settings_hide_empty_tabs(snapshot.hide_empty_tabs);
     ui.set_settings_source_hints(snapshot.source_hints);
+    ui.set_settings_update_auto_check(snapshot.update_auto_check);
     let scope_rows = snapshot
         .scopes
         .into_iter()
@@ -3264,10 +3291,21 @@ fn apply_settings_snapshot(ui: &LauncherUi, snapshot: SettingsSnapshot) {
         base,
         hotkey,
         bundled_warning,
+        update,
     } = snapshot;
     apply_base_settings_snapshot(ui, base);
     apply_hotkey_settings_snapshot(ui, hotkey);
     ui.set_settings_bundled_plugin_warning(bundled_warning.into());
+    apply_update_snapshot(ui, &update);
+}
+
+fn apply_update_snapshot(ui: &LauncherUi, update: &UpdateUiSnapshot) {
+    ui.set_update_status(update.status.clone().into());
+    ui.set_update_busy(update.busy);
+    ui.set_update_available(update.available);
+    ui.set_update_downloading(update.downloading);
+    ui.set_update_staged(update.staged);
+    ui.set_update_error(update.error);
 }
 
 fn apply_hotkey_settings_snapshot(ui: &LauncherUi, hotkey: SettingsHotkeySnapshot) {
@@ -4111,6 +4149,7 @@ mod tests {
                     folders: vec!["D:\\code".into()],
                     hide_empty_tabs: true,
                     source_hints: false,
+                    update_auto_check: false,
                     scopes: vec![SettingsScopeItem {
                         id: "files".into(),
                         label: "文件".into(),
@@ -4146,6 +4185,14 @@ mod tests {
                     recording: false,
                 },
                 bundled_warning: "随附插件同步警告：bad.pipitpkg（坏包）".into(),
+                update: UpdateUiSnapshot {
+                    status: "发现新版本 v0.11.0（当前 v0.10.0）· 2 个文件 · 1.0 MB".into(),
+                    busy: false,
+                    available: true,
+                    downloading: false,
+                    staged: false,
+                    error: false,
+                },
             },
         );
         assert_eq!(ui.get_settings_suggestion_limit(), 8);
@@ -4198,8 +4245,111 @@ mod tests {
         assert_eq!(ui.get_settings_folders().row_count(), 1);
         assert!(ui.get_settings_hide_empty_tabs());
         assert!(!ui.get_settings_source_hints());
+        assert!(!ui.get_settings_update_auto_check());
+        assert_eq!(
+            ui.get_update_status().as_str(),
+            "发现新版本 v0.11.0（当前 v0.10.0）· 2 个文件 · 1.0 MB"
+        );
+        assert!(!ui.get_update_busy());
+        assert!(ui.get_update_available());
         assert_eq!(ui.get_settings_scopes().row_count(), 1);
         assert_eq!(ui.get_settings_quicklinks().row_count(), 1);
+    }
+
+    #[test]
+    fn update_callbacks_emit_events_and_snapshot_maps_to_properties() {
+        let (ui, _state, events) = wire_test_ui();
+        ui.invoke_settings_toggle_update_auto_check(false);
+        ui.invoke_update_check_requested();
+        ui.invoke_update_install_requested();
+        ui.invoke_update_restart_requested();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                UiEvent::SettingsToggleUpdateAutoCheck(false),
+                UiEvent::SettingsCheckUpdate,
+                UiEvent::SettingsInstallUpdate,
+                UiEvent::SettingsRestartToUpdate,
+            ]
+        );
+
+        apply_update_snapshot(
+            &ui,
+            &UpdateUiSnapshot {
+                status: "正在下载并安装更新…".into(),
+                busy: true,
+                available: true,
+                downloading: true,
+                staged: false,
+                error: false,
+            },
+        );
+        assert_eq!(ui.get_update_status().as_str(), "正在下载并安装更新…");
+        assert!(ui.get_update_busy());
+        assert!(ui.get_update_available());
+        assert!(ui.get_update_downloading());
+        assert!(!ui.get_update_staged());
+        assert!(!ui.get_update_error());
+
+        apply_update_snapshot(
+            &ui,
+            &UpdateUiSnapshot {
+                status: "更新已就绪，重启后生效".into(),
+                busy: false,
+                available: false,
+                downloading: false,
+                staged: true,
+                error: false,
+            },
+        );
+        assert!(ui.get_update_staged());
+        assert!(!ui.get_update_available());
+        assert!(!ui.get_update_downloading());
+        assert!(!ui.get_update_busy());
+
+        apply_update_snapshot(
+            &ui,
+            &UpdateUiSnapshot {
+                status: "检查更新失败：超时".into(),
+                busy: false,
+                available: false,
+                downloading: false,
+                staged: false,
+                error: true,
+            },
+        );
+        assert!(ui.get_update_error());
+        assert_eq!(ui.get_update_status().as_str(), "检查更新失败：超时");
+    }
+
+    #[test]
+    fn version_and_update_controls_slint_contract() {
+        let launcher = include_str!("../ui/launcher.slint");
+        let settings = include_str!("../ui/settings.slint");
+        assert!(!launcher.contains("v0.3.0"));
+        assert!(!settings.contains("v0.3.0"));
+        assert!(launcher.contains("in property <string> app-version"));
+        assert!(launcher.contains("· v\\{root.app-version}"));
+        assert!(settings.contains("in property <string> app-version"));
+        assert!(settings.contains("Esc 关闭 · v\\{root.app-version}"));
+        assert!(launcher.contains("app-version: root.app-version;"));
+        assert!(launcher.contains("update-status: root.update-status"));
+        assert!(launcher.contains("update-available: root.update-available"));
+        assert!(launcher.contains("check-update-requested => { root.update-check-requested(); }"));
+        assert!(
+            launcher.contains("install-update-requested => { root.update-install-requested(); }")
+        );
+        assert!(
+            launcher
+                .contains("restart-to-update-requested => { root.update-restart-requested(); }")
+        );
+        assert!(launcher.contains("\"检查更新\""));
+        assert!(launcher.contains("\"下载并安装\""));
+        assert!(launcher.contains("\"重启以更新\""));
+        assert!(settings.contains("\"启动时自动检查更新\""));
+        assert!(settings.contains("toggle-update-auto-check"));
+        assert!(launcher.contains("settings-toggle-update-auto-check"));
+        assert!(settings.contains("\"关于 Pipit · 有新版本\""));
     }
 
     fn wire_test_ui() -> (LauncherUi, Rc<LauncherState>, Rc<RefCell<Vec<UiEvent>>>) {

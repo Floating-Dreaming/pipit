@@ -2926,6 +2926,7 @@ pub(crate) fn build_settings_snapshot(state: &AppSettingsView<'_>) -> SettingsSn
         auto_start_enabled: pipit_platform_windows::is_auto_start_enabled(),
         hotkey_registered: state.hotkey_guard.is_some(),
         hotkey_recording: state.hotkey_capture.is_some(),
+        update: state.update_phase.ui_snapshot(),
     };
     kernel::settings::build_settings_snapshot_for(&state.core, &host)
 }

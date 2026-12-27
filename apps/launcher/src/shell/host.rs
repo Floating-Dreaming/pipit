@@ -142,6 +142,16 @@ impl KernelHost for ShellHost {
         platform::send_http_request(method, url, body, content_type, timeout_ms, max_bytes)
     }
 
+    fn send_http_get_follow_redirects(
+        &self,
+        url: &str,
+        timeout_ms: u32,
+        max_bytes: usize,
+        max_redirects: u32,
+    ) -> Result<(u16, Vec<u8>), String> {
+        platform::send_http_get_follow_redirects(url, timeout_ms, max_bytes, max_redirects)
+    }
+
     fn show_notification(&self, title: &str, body: &str) -> Result<(), String> {
         platform::show_notification(title, body)
     }

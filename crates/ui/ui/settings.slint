@@ -763,6 +763,8 @@ export component PipitSettings inherits Rectangle {
     clip: true;
 
     in property <int> active-tab: 0;
+    in property <string> app-version: "";
+    in property <bool> update-available: false;
     in-out property <int> general-section: 0;
     in-out property <int> search-section: 0;
     in-out property <length> general-scroll-y: 0px;
@@ -852,6 +854,7 @@ export component PipitSettings inherits Rectangle {
     in property <[SettingsFolderRow]> folders;
     in property <bool> hide-empty-tabs: true;
     in property <bool> source-hints: true;
+    in property <bool> update-auto-check: true;
     in property <[SettingsScopeRow]> scopes;
     in property <[SettingsPriorityRow]> match-priority;
     in property <[SettingsQuickLinkRow]> quicklinks;
@@ -918,6 +921,7 @@ export component PipitSettings inherits Rectangle {
     callback toggle-scope-pinned(id: string, pinned: bool);
     callback toggle-hide-empty-tabs(enabled: bool);
     callback toggle-source-hints(enabled: bool);
+    callback toggle-update-auto-check(enabled: bool);
     callback move-scope(id: string, delta: int);
     callback move-match-priority(id: string, delta: int);
     callback set-scope-hotkey(id: string, spec: string);
@@ -1256,7 +1260,7 @@ export component PipitSettings inherits Rectangle {
                     y: parent.height - 32px;
                     width: parent.width - 36px;
                     height: 20px;
-                    text: "Esc 关闭 · v0.3.0";
+                    text: "Esc 关闭 · v\{root.app-version}";
                     color: Theme.text-muted;
                     font-family: "Microsoft YaHei UI";
                     font-size: 10px;
@@ -1528,6 +1532,13 @@ export component PipitSettings inherits Rectangle {
                             subtitle: "登录系统后自动在任务栏托盘 / 菜单栏隐藏驻留，按热键随时唤起";
                             checked: root.auto-start;
                             toggled(value) => { root.toggle-auto-start(value); }
+                        }
+
+                        SettingToggleRow {
+                            title: "启动时自动检查更新";
+                            subtitle: "启动后在后台检查 GitHub Releases；发现新版本时仅在「关于 Pipit」中提示，不会自动安装";
+                            checked: root.update-auto-check;
+                            toggled(value) => { root.toggle-update-auto-check(value); }
                         }
 
                         SettingToggleRow {
@@ -1922,7 +1933,10 @@ export component PipitSettings inherits Rectangle {
                             alignment: start;
                             ActionButton { label: "清空搜索历史"; danger: true; clicked => { root.clear-search-history(); } }
                             ActionButton { label: "重置排序学习"; clicked => { root.reset-frecency(); } }
-                            ActionButton { label: "关于 Pipit"; clicked => { root.open-about(); } }
+                            ActionButton {
+                                label: root.update-available ? "关于 Pipit · 有新版本" : "关于 Pipit";
+                                clicked => { root.open-about(); }
+                            }
                         }
                         }
                     }

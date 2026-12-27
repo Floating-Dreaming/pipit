@@ -110,6 +110,17 @@ pub trait KernelHost: Send + Sync {
         timeout_ms: u32,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), String>;
+    /// GET-only HTTP transport that follows redirects explicitly. Hosts that
+    /// do not provide it fail closed so update checks simply report an error.
+    fn send_http_get_follow_redirects(
+        &self,
+        _url: &str,
+        _timeout_ms: u32,
+        _max_bytes: usize,
+        _max_redirects: u32,
+    ) -> Result<(u16, Vec<u8>), String> {
+        Err("unsupported".to_owned())
+    }
     fn show_notification(&self, title: &str, body: &str) -> Result<(), String>;
     fn copy_text_to_clipboard(&self, text: &str) -> Result<(), ClipboardError>;
     fn spawn_process_invocation(

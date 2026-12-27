@@ -7,7 +7,7 @@ mod devtools;
 pub use pipit_kernel::{
     bundled_plugins, cli, commands, content_search, context_actions, demo_data, dynamic_query,
     file_index, kernel, perf_monitor, plugin_packages, plugin_runtime, plugins, quicklinks, scopes,
-    search_history, settings, source_hints, theme, tray_menu,
+    search_history, settings, source_hints, theme, tray_menu, update,
 };
 pub use pipit_kernel::{frecency, search_text};
 mod ime_log;
@@ -32,7 +32,7 @@ use std::{
 };
 
 use benchmark::Recorder;
-use cli::{Cli, ParseOutcome};
+use cli::{Cli, ParseOutcome, UpdateSubcommand};
 use commands::Catalog;
 use dynamic_query::{DynamicQueryCache, DynamicQueryDebounce};
 use frecency::Frecency;
@@ -81,6 +81,8 @@ pub(crate) struct AppState {
     dynamic_query_timer: Option<Timer>,
     last_theme_key: String,
     idle_reap_timer: Option<Timer>,
+    update_phase: update::UpdatePhase,
+    instance_guard: Option<pipit_platform_windows::PrimaryInstance>,
 }
 
 impl std::ops::Deref for AppState {
@@ -102,6 +104,9 @@ fn main() -> ExitCode {
     match run(main_started_at) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(code) = update_cli_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
             eprintln!("pipit: {error}");
             ExitCode::FAILURE
         }
@@ -124,6 +129,9 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
         ParseOutcome::Plugin(subcmd) => {
             return run_plugin_cli(subcmd).map_err(|msg| invalid_input(msg).into());
+        }
+        ParseOutcome::Update(subcmd) => {
+            return run_update_cli(subcmd);
         }
         ParseOutcome::Run(cli) => cli,
     };
@@ -148,6 +156,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     if !demo_mode {
         quicklinks::QuickLinks::load().ensure_file_exists();
         let _ = file_index::ensure_folders_file();
+        shell::events::update::cleanup_startup_backups();
     }
     record_memory(&recorder, "before_backend")?;
 
@@ -156,6 +165,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     } else {
         LauncherWindow::new_product()?
     };
+    view.set_app_version(env!("CARGO_PKG_VERSION"));
+    view.apply_update_state(&update::UpdatePhase::Idle.ui_snapshot());
     let bundled_warning = if demo_mode {
         None
     } else {
@@ -324,6 +335,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         dynamic_query_timer: None,
         last_theme_key: String::new(),
         idle_reap_timer: None,
+        update_phase: update::UpdatePhase::Idle,
+        instance_guard: None,
         core: KernelState {
             backend,
             current_results: current_results.clone(),
@@ -382,25 +395,26 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     });
     ensure_idle_reap_timer(&state);
 
-    let _instance_guard =
-        if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
-            let activation = view.activation_handle();
-            match pipit_platform_windows::acquire_single_instance(move || activation.show()) {
-                Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
-                Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
-                    if let Err(error) = pipit_platform_windows::signal_existing_instance() {
-                        eprintln!("pipit: unable to wake existing instance: {error}");
-                    }
-                    return Ok(());
+    let instance_guard = if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none()
+    {
+        let activation = view.activation_handle();
+        match pipit_platform_windows::acquire_single_instance(move || activation.show()) {
+            Ok(pipit_platform_windows::InstanceAcquisition::Primary(guard)) => Some(guard),
+            Ok(pipit_platform_windows::InstanceAcquisition::AlreadyRunning) => {
+                if let Err(error) = pipit_platform_windows::signal_existing_instance() {
+                    eprintln!("pipit: unable to wake existing instance: {error}");
                 }
-                Err(error) => {
-                    eprintln!("pipit: single-instance guard unavailable: {error}");
-                    None
-                }
+                return Ok(());
             }
-        } else {
-            None
-        };
+            Err(error) => {
+                eprintln!("pipit: single-instance guard unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    state.borrow_mut().instance_guard = instance_guard;
 
     if !demo_mode {
         let (want_clipboard, want_persist) = {
@@ -560,6 +574,15 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         record_startup(&recorder, "redraw_requested", main_started_at);
     }
 
+    if !demo_mode
+        && recorder.is_none()
+        && cli.auto_close_ms.is_none()
+        && cli.initial_query.is_none()
+        && !cli.real_catalog_benchmark
+    {
+        shell::events::update::maybe_start_auto_check(&view.downgrade(), &state);
+    }
+
     let run_result = {
         let _timers = if let Some(recorder) = &recorder {
             (
@@ -610,6 +633,38 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         return Err(error.into());
     }
     run_result.map_err(|error| error.into())
+}
+
+/// Marker error used by `pipit update check` to exit with code 2 when a newer
+/// release is available. It prints no extra message.
+#[derive(Debug)]
+struct UpdateAvailableExit;
+
+impl std::fmt::Display for UpdateAvailableExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("update available")
+    }
+}
+
+impl Error for UpdateAvailableExit {}
+
+/// `pipit update check` signals "update available" with exit code 2 without
+/// printing an error line; all other errors keep exit code 1.
+fn update_cli_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
+    error.downcast_ref::<UpdateAvailableExit>().map(|_| 2)
+}
+
+fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
+    let install_dir = env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf))
+        .ok_or_else(|| invalid_input("无法确定 Pipit 安装目录".to_owned()))?;
+    match update::run_update_cli(subcmd, &install_dir, env!("CARGO_PKG_VERSION"))
+        .map_err(invalid_input)?
+    {
+        update::UpdateCommandOutcome::UpdateAvailable => Err(Box::new(UpdateAvailableExit)),
+        update::UpdateCommandOutcome::UpToDate | update::UpdateCommandOutcome::Installed => Ok(()),
+    }
 }
 
 fn create_recorder(cli: &Cli) -> Result<Option<Rc<RefCell<Recorder>>>, Box<dyn Error>> {
@@ -844,4 +899,18 @@ fn start_query_sweep(
 
 fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, event: UiEvent) {
     shell::events::handle_ui_event(weak_view, state, event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UpdateAvailableExit, update_cli_exit_code};
+    use crate::kernel::helpers::invalid_input;
+
+    #[test]
+    fn update_check_exit_code_is_isolated_from_regular_errors() {
+        let available: Box<dyn std::error::Error> = Box::new(UpdateAvailableExit);
+        assert_eq!(update_cli_exit_code(available.as_ref()), Some(2));
+        let other: Box<dyn std::error::Error> = Box::new(invalid_input("bad".to_owned()));
+        assert_eq!(update_cli_exit_code(other.as_ref()), None);
+    }
 }
