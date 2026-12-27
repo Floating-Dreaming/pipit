@@ -7,7 +7,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$') {
+if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
     throw "Invalid release tag: $Tag (expected vMAJOR.MINOR.PATCH)"
 }
 
