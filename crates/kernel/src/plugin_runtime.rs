@@ -210,7 +210,7 @@ fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> 
     let invocation = host::host().build_terminal_invocation(
         executable,
         &request.args,
-        request.working_directory.as_deref(),
+        request.working_directory.as_deref().map(Path::new),
     )?;
     host::host()
         .spawn_process_invocation(&invocation, None, false)
