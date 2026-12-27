@@ -1,6 +1,42 @@
 # 架构决策记录
 
-## ADR-0056：基于 GitHub Releases 的文件级增量自动更新（预计 v0.11.0 首次随版本提供）
+## ADR-0057：Inno Setup 每用户 Windows 安装包、精简发布资产与更新清单 v2（v0.12.0）
+
+**状态：** 已接受（2026-12-27，v0.12.0 开发中；取代 ADR-0056 的发布资产布局与更新清单 v1，ADR-0056 的更新来源、校验、暂存回滚与信任边界继续沿用）。
+
+**背景：** v0.11.0 的 Windows 发布把 `pipit.exe`、`pipit-plugin-host.exe` 与五个 `.pipitpkg` 作为单独资产平铺在 Release 页，普通用户需要先找对压缩包再手动解压，没有开始菜单快捷方式、卸载入口与安装向导；更新清单 v1 按文件逐个列出并作为独立资产下载，发布页资产过多（10–12 个），与常规 Windows 软件的安装/卸载体验不一致。v0.12.0 需要在不改变本地优先原则、不引入服务端与代码签名的前提下，提供普通 Windows 安装程序，并让发布资产与自动更新围绕 zip 包组织。
+
+**决策：**
+
+- **Windows 安装程序（Inno Setup 6.7.4）：** 使用 Inno Setup 6.7.4 生成 `Pipit-<tag>-windows-x64-Setup.exe`，按当前用户安装（per-user，不需要管理员权限），默认安装目录 `%LOCALAPPDATA%\Programs\Pipit`；创建开始菜单快捷方式，可在向导中勾选桌面快捷方式；提供可选「安装后运行 Pipit」复选框。
+- **开机自启：** 安装时默认写入当前用户 `HKCU\...\Run` 值 `Pipit` = `"<安装目录>\pipit.exe" --hidden`（登录后在后台隐藏待命），可在安装向导中取消勾选，安装后也可在「设置 → 常规」的「开机自动启动」关闭；卸载时移除该自启项。
+- **安装语言与卸载：** 向导使用简体中文；卸载通过 Windows「设置 → 应用」或安装目录中的 `unins000.exe` 完成；卸载只删除程序、快捷方式与自启项，不删除 `%LOCALAPPDATA%\Pipit` 下的用户数据（设置、常用度、插件数据、剪贴板等）。
+- **签名：** 发布者当前未做代码签名（Windows 未 Authenticode 签名），首次运行安装程序会触发 SmartScreen 提示，用户选择「仍要运行」；信任边界与 ADR-0056 相同（仅 GitHub + HTTPS）。
+- **便携版保留：** `Pipit-<tag>-windows-x64.zip`（解压后运行 `pipit.exe`，内含 `pipit-plugin-host.exe`、`plugin-packages/` 下五个 `.pipitpkg`、文档与许可证）继续发布，供便携用户与本仓库本地自动化测试使用。
+- **发布资产精简为 5 个：** 每次正式发布只上传 `Pipit-<tag>-windows-x64-Setup.exe`、`Pipit-<tag>-windows-x64.zip`、`Pipit-<tag>-macOS-arm64.zip`、`SHA256SUMS.txt` 与 `update-manifest.txt`。不再上传单独的 `pipit.exe`、`pipit-plugin-host.exe`、`*.pipitpkg`，也不再发布 `SHA256SUMS-macOS-arm64.txt`；`SHA256SUMS.txt` 覆盖安装程序、两个 zip 与 `update-manifest.txt`。仓库里的 `tools/install.ps1` / `tools/uninstall.ps1` 仅保留为本地开发与自动化测试脚本，不是用户安装途径。
+- **更新清单 v2（取代 v1）：** `update-manifest.txt` 使用新头 `pipit-update-manifest v2`（UTF-8、LF、无 BOM），记录 `version`、`tag`、一条整包记录（便携 zip 的发布资产名、SHA-256 与字节数）以及 7 条文件记录（`pipit.exe`、`pipit-plugin-host.exe` 与 `plugin-packages/com.pipit.{agent-sessions,developer-tools,ide-projects,system-tools,translate}.pipitpkg`，各带 SHA-256 与字节数）。示意：
+
+  ```text
+  pipit-update-manifest v2
+  version=<不带前导 v 的版本>
+  tag=<v 前缀 tag>
+  bundle asset=<便携 zip 资产名> sha256=<小写十六进制> size=<字节数>
+  file=<安装内相对路径> sha256=<小写十六进制> size=<字节数>
+  ...（共 7 条 file= 记录）
+  ```
+
+  严格校验规则沿用 v1 更新器（头部、版本/tag、字段格式、小写 SHA-256、拒绝 CR 与空行、路径深度与长度、清单大小 ≤64 KiB、条目数 ≤32、必须包含 `pipit.exe` 等）；示意中的字段名为表达语义，最终以实现与发布流水线生成的清单为准。v0.12.0 客户端**只理解 v2**，不再接受 v1；v0.11.0 客户端读到 v2 清单会报告更新清单格式/头无效。
+- **整包下载、按文件替换：** 发现新版本后，更新器下载清单指定的便携 zip（约 12 MB），先按清单校验整包的字节数与 SHA-256；通过后只从包中解出本地缺失或 SHA-256 不同的 7 个文件到暂存区（`<数据目录>/update/<version>/`），逐个校验解出文件的字节数与 SHA-256，任一不符即中止且不保留未通过校验的文件；哈希一致的文件跳过。替换在重启或下次启动时进行，行为沿用 ADR-0056：仅替换清单列出的 7 个文件，旧文件备份为 `.old`，任一步失败回滚。更新器**不得**触碰安装程序管理的 `unins000.*`、卸载程序、快捷方式、自启注册表值与其他文件。
+- **一次性手工升级：** v0.11.0 及更早版本的用户无法自动升级到 v0.12.0（旧客户端读不懂 v2 清单，会提示清单格式/头无效），需要手动运行一次 `Pipit-v0.12.0-windows-x64-Setup.exe`（或解压便携 zip）；设置与数据仍在 `%LOCALAPPDATA%\Pipit`，不受影响。安装 v0.12.0 后，后续带 v2 清单的版本可正常自动更新。
+- **平台范围：** 自动更新仍仅限 Windows x64；macOS 在实现原生 HTTP 前继续只发布 `Pipit-<tag>-macOS-arm64.zip`（校验值并入 `SHA256SUMS.txt`），手动更新。
+
+**原因：** 普通 Windows 用户期望「下载安装程序 → 下一步 → 开始菜单图标 / 卸载入口」，而不是手工管理绿色目录；把发布资产收敛为 5 个能让下载页更清楚、校验清单更简单，并让插件包只存在于 zip 与安装程序内部；更新清单 v2 用一个整包引用加 7 条文件哈希，既保留了「只替换变化文件」的效果（未变的插件包不重写、不逐个下载），又避免了 v1 把每个文件作为独立 Release 资产平铺的问题；保留便携 zip 与「卸载保留用户数据」的规则，使开发测试与便携用户不受影响。
+
+**后果：** 发布页从 10–12 个资产缩减为 5 个；用户首次安装改为 Inno Setup 向导，卸载走系统「设置 → 应用」或 `unins000.exe`；v0.11.0 及更早用户需手动安装一次 v0.12.0 才能恢复自动更新；更新下载量为整个便携 zip（约 12 MB）而非仅变化文件大小，换取更简单的发布结构与校验路径；安装程序本身未签名，SmartScreen 提示仍在；macOS 校验清单并入 `SHA256SUMS.txt`，`SHA256SUMS-macOS-arm64.txt` 不再发布；`unins000.*` 与安装器管理的快捷方式、自启项不在更新器替换范围内。
+
+## ADR-0056：基于 GitHub Releases 的文件级增量自动更新（预计 v0.11.0 首次随版本提供）【已被 ADR-0057 取代】
+
+> **已被 ADR-0057 取代（2026-12-27，v0.12.0）：** 发布资产布局与更新清单 v1 由 ADR-0057 的 Inno Setup 每用户安装包、5 个发布资产与更新清单 v2（下载整包 zip、只替换变化文件）取代；本 ADR 中更新来源为 GitHub Releases、HTTPS 重定向限制、SHA-256/size 校验、暂存后重启替换并保留 `.old` 回滚、信任链仅 GitHub + HTTPS、仅 Windows x64、启动自动检查为可选设置等原则继续沿用。下文保留 v0.11.0 当时的设计记录。
 
 **状态：** 已接受（2026-12-27；发布流水线 `update-manifest.txt` 与本文档在分支 `ci/update-manifest`，更新器核心在并行分支 `feat/auto-update`，均基于 `main` `c1734dc`，尚未合入 `main`）。
 

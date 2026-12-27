@@ -42,7 +42,7 @@ link remove docs   删除自定义快捷入口
 ## 为什么用它
 
 - **快**：搜索在你自己的电脑上完成，不用等联网，也不用等插件加载，边打字边出结果。
-- **轻**：Windows 安装包约 12 MB，解压后整个程序（含 5 个内置插件）约 25 MB；隐藏在后台待命时内存约 7 MB（v0.4.0 实测，不包含正在使用的插件）。
+- **轻**：Windows 安装包约 12 MB，安装后整个程序（含 5 个内置插件）约 25 MB；隐藏在后台待命时内存约 7 MB（v0.4.0 实测，不包含正在使用的插件）。
 - **安静**：不后台轮询；自动更新只在启动时检查一次（可在设置中关闭），不会偷偷下载或安装；插件用完 30 秒自动退出，下次用到时再启动。
 - **离线可用**：核心功能不联网也能用；不需要注册账号，也不会上传使用数据。
 
@@ -50,11 +50,11 @@ link remove docs   删除自定义快捷入口
 
 | | Pipit | 其他启动器（典型值） |
 |---|---|---|
-| 安装包体积 | 约 12 MB（解压后约 25 MB） | 通常数百 MB |
+| 安装包体积 | 约 12 MB（安装后约 25 MB） | 通常数百 MB |
 | 常驻内存 | 约 7 MB（隐藏待命，实测） | 通常上百 MB |
 | 是否依赖浏览器运行时 | 不依赖：原生程序，不打包浏览器内核 | 通常依赖：自带 Chromium 浏览器内核与 Node.js 运行时 |
 
-注：右列是公开的常见水平（典型值，不是在同一台机器上的实测），不同版本和插件差异很大；Pipit 的体积数字来自 v0.11.0 发布包的实测，内存数字来自本仓库 `docs/benchmarks/` 的实测记录。
+注：右列是公开的常见水平（典型值，不是在同一台机器上的实测），不同版本和插件差异很大；Pipit 的体积数字来自 v0.11.0 发布包的实测（v0.12.0 的安装程序与便携包大小与之相近），内存数字来自本仓库 `docs/benchmarks/` 的实测记录。
 
 一句话：Pipit 不打包一整套浏览器，所以装得小、驻得稳。
 
@@ -62,41 +62,42 @@ link remove docs   删除自定义快捷入口
 
 ### Windows 11 x64
 
-1. 到 GitHub Release 下载 `Pipit-v0.11.0-windows-x64.zip`。
-2. 解压到任意文件夹，双击运行 `pipit.exe`。压缩包里已经带了所需的全部组件和 5 个内置插件。
-3. 按 `Alt + Space` 唤起，开始输入。
+**推荐：用安装程序**
 
-Windows 版目前没有代码签名，第一次运行时 SmartScreen 可能会提示，选择“仍要运行”即可。想核对下载的文件，可以用发布页的 `SHA256SUMS.txt`（PowerShell 执行 `Get-FileHash <文件> -Algorithm SHA256`）。
+1. 到 GitHub Release 下载 `Pipit-v0.12.0-windows-x64-Setup.exe`。
+2. 双击运行，跟着中文安装向导一步步操作：只为你当前的 Windows 用户安装，不需要管理员权限；默认装到 `%LOCALAPPDATA%\Programs\Pipit\`，并创建开始菜单快捷方式。向导里可以勾选是否创建桌面快捷方式、是否开机自动启动（默认开启），以及装完后是否立即运行 Pipit。
+3. 装好后按 `Alt + Space` 唤起，开始输入。
 
-也可以用仓库里的安装脚本（需要先下载仓库）：
+Windows 版目前没有代码签名，第一次运行安装程序时 SmartScreen 可能会提示，点“更多信息 → 仍要运行”即可。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\install.ps1
-```
+**卸载**：打开 Windows 的「设置 → 应用 → 已安装的应用」，找到 Pipit 点卸载（也可以运行安装目录里的 `unins000.exe`）。卸载只删除程序，你的设置、常用度和插件数据仍保留在 `%LOCALAPPDATA%\Pipit\`；想彻底清空的话，卸载后手动删除这个文件夹即可。
 
-脚本会把程序装到 `%LOCALAPPDATA%\Programs\Pipit\`，创建开始菜单快捷方式，并设置开机后在后台隐藏待命。可用参数：`-NoStartWithWindows`（不开机自启）、`-DesktopShortcut`（创建桌面快捷方式）、`-NoLaunch`（装完不立即启动）。不需要管理员权限。卸载运行 `.\tools\uninstall.ps1`，加 `-RemoveData` 会一并删除 `%LOCALAPPDATA%\Pipit\` 里的本地数据。
+**便携版（免安装）**：也可以下载 `Pipit-v0.12.0-windows-x64.zip`，解压到任意文件夹，双击 `pipit.exe` 运行。压缩包里已经带了所需的全部组件和 5 个内置插件，设置和记录同样保存在 `%LOCALAPPDATA%\Pipit\`。
+
+想核对下载的文件，可以对照发布页的 `SHA256SUMS.txt`（覆盖安装程序、Windows 便携版 zip、macOS zip 和 `update-manifest.txt`；在 PowerShell 里执行 `Get-FileHash <文件> -Algorithm SHA256` 即可对比）。
 
 **第一次用，记住这几件事：**
 
 - 默认快捷键是 `Alt + Space`，可在「设置 → 常规」里换成 `Ctrl + Space`、`Ctrl + Alt + Space`、`Alt + Q`，或者自己录一个组合键。
+- 安装版默认开机自动启动（在后台隐藏待命），可以在安装向导里取消，也可以之后在「设置 → 常规」里关掉。
 - 设置页在窗口内，分为「常规 / 外观 / 搜索 / 插件 / 性能监控」。
 - 托盘图标可以「显示 Pipit」或「退出 Pipit」；再次启动程序只会唤醒已经开着的那个窗口，不会多开。
 - 所有设置和你的使用记录都保存在本机 `%LOCALAPPDATA%\Pipit\`，不会上传。
 
 ### macOS Apple Silicon（实验性）
 
-到 GitHub Release 下载 `Pipit-v0.11.0-macOS-arm64.zip` 和 `SHA256SUMS-macOS-arm64.txt`，在终端里校验并解压后打开 `Pipit.app`，用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新也暂不支持。配置和记录保存在 `~/Library/Application Support/Pipit`。
+到 GitHub Release 下载 `Pipit-v0.12.0-macOS-arm64.zip`，对照同一个 `SHA256SUMS.txt` 核对校验值，然后解压并打开 `Pipit.app`，用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新也暂不支持。配置和记录保存在 `~/Library/Application Support/Pipit`。
 
 ## 自动更新
 
-从 v0.11.0 起，Windows 版可以自动更新：
+Windows 版从 v0.11.0 起支持自动更新；v0.12.0 改成先下载一个新版的更新包，再只替换其中有变化的文件：
 
 - 打开「关于 Pipit」，点「检查更新」；发现新版本后点「下载并安装」，完成后点「重启以更新」即可。
-- 只下载有变化的文件（版本没变的插件包会跳过），下载时校验文件大小和 SHA-256，旧文件会保留备份，升级失败会自动回滚。
+- 每次会下载一个新版的更新包（约 12 MB），但只替换其中真正有变化的文件——版本没变的插件包会原样保留。下载的更新包和每个要替换的文件都会校验大小与 SHA-256；旧文件会保留备份，升级失败会自动回滚。
 - 启动时默认会自动检查更新，但只会在关于页提示，不会偷偷安装；也可以在「设置 → 常规」里关掉「启动时自动检查更新」。
 - 喜欢命令行的话，`pipit update check` 和 `pipit update install` 提供同样的功能。
 
-**从旧版本升级**：v0.10.0 及更早版本的发布包没有更新清单，需要先手动安装一次 v0.11.0（退出旧版后，用 v0.11.0 的压缩包覆盖安装，或替换 `pipit.exe` 与 `pipit-plugin-host.exe`；设置和数据不受影响）；装好 v0.11.0 之后，后续版本就能自动更新了。macOS 版暂不支持自动更新，仍需手动替换应用。
+**从旧版本升级**：v0.11.0 及更早版本用的是旧的更新清单格式，遇到 v0.12.0 的新清单时会提示清单格式/头无效，没法直接自动升级。手动运行一次 v0.12.0 的安装程序（`Pipit-v0.12.0-windows-x64-Setup.exe`）即可，设置和数据不受影响；装好 v0.12.0 之后，后续版本就能继续自动更新了。macOS 版暂不支持自动更新，仍需手动替换应用。
 
 ## 隐私与安全
 
@@ -123,7 +124,8 @@ Pipit 可以用插件扩展能力：在「设置 → 插件」里管理，开关
 - **快捷键和别的软件冲突了怎么办？** 到「设置 → 常规」换一个预设，或者自己录一个组合键；Pipit 不会悄悄改掉你的键，遇到冲突时会说明原因并保留原来的热键。
 - **插件需要另外安装吗？** 内置插件会在第一次启动时自动准备好并启用，不用手动安装；macOS 版内置 4 个，不含翻译。
 - **剪贴板历史会一直记录吗？** 默认关闭，需要你在设置里手动开启；开启后随时可以在设置里关闭或清空，关闭即删除已保存的内容。
-- **我的数据存在哪里？** 都在本机 `%LOCALAPPDATA%\Pipit\`（macOS 为 `~/Library/Application Support/Pipit`），不会上传；用卸载脚本加 `-RemoveData` 可以一并删除 `%LOCALAPPDATA%\Pipit\` 下的本地数据（设置、使用记录等）。
+- **我的数据存在哪里？** 都在本机 `%LOCALAPPDATA%\Pipit\`（macOS 为 `~/Library/Application Support/Pipit`），不会上传；卸载 Pipit 不会删除这些数据，想彻底清空的话，卸载后手动删除这个文件夹即可。
+- **怎么关掉开机自动启动？** 到「设置 → 常规」关掉「开机自动启动」即可（安装向导里也可以取消勾选）。
 
 ## 给想深入了解的人
 
@@ -133,7 +135,7 @@ Pipit 可以用插件扩展能力：在「设置 → 插件」里管理，开关
 - 架构与设计：[docs/architecture-and-mvp.md](docs/architecture-and-mvp.md)
 - 当前状态与决策记录：[docs/status.md](docs/status.md)、[docs/decisions.md](docs/decisions.md)
 - 性能测试数据（含原始记录）：[docs/benchmarks/](docs/benchmarks/)
-- 版本更新说明：[docs/release-notes/](docs/release-notes/)（本版见 [v0.11.0](docs/release-notes/v0.11.0.md)）
+- 版本更新说明：[docs/release-notes/](docs/release-notes/)（本版见 [v0.12.0](docs/release-notes/v0.12.0.md)）
 - 插件开发：[docs/plugin-sdk-guide.md](docs/plugin-sdk-guide.md)、[docs/plugin-package-spec.md](docs/plugin-package-spec.md)
 
 **从源码构建（Windows）**：需要 Rust 1.100.1 的 `x86_64-pc-windows-gnu` 目标，以及 MinGW-w64 的 `dlltool.exe` / `windres.exe`。在仓库根目录运行：
@@ -143,7 +145,7 @@ cargo test --workspace
 cargo build --release -p pipit -p pipit-plugin-host
 ```
 
-生成的文件在 `target\release\pipit.exe` 和 `target\release\pipit-plugin-host.exe`，需要放在同一目录。macOS 可用 `./tools/build-macos.sh` 构建实验性应用包。
+生成的文件在 `target\release\pipit.exe` 和 `target\release\pipit-plugin-host.exe`，需要放在同一目录。macOS 可用 `./tools/build-macos.sh` 构建实验性应用包。仓库里的 `tools/install.ps1` 和 `tools/uninstall.ps1` 是给本地开发和自动化测试用的开发脚本（`uninstall.ps1 -RemoveData` 可一并删除 `%LOCALAPPDATA%\Pipit\` 下的数据），普通用户请使用上面的安装程序。
 
 ## 许可证
 

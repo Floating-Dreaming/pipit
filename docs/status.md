@@ -1,5 +1,9 @@
 # 项目状态
 
+## v0.12.0 开发中（2026-12-27）
+
+- 文档先行（分支 `docs/v0.12.0`）：`README.md` 更新安装程序/便携版/校验/自动更新说明，新增 `docs/release-notes/v0.12.0.md` 草稿与 ADR-0057（Inno Setup 6.7.4 每用户 Windows 安装包、5 个发布资产、更新清单 v2 整包下载），ADR-0056 标注已被取代，`docs/plugin-package-spec.md` 与 `docs/architecture-and-mvp.md` 修正首方插件包发布方式。代码实现、版本号提升、验证记录与发布收口由后续分支完成。
+
 ## v0.11.0 正式发布收口（2026-12-27）
 
 ### 发布与工作流
