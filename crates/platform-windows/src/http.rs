@@ -9,11 +9,11 @@ const MAX_CONTENT_TYPE_BYTES: usize = 64;
 #[cfg(any(windows, test))]
 const MAX_URL_BYTES: usize = 2048;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const MAX_REDIRECT_LOCATION_BYTES: usize = 4096;
 
 /// Hard ceiling for followed redirects; callers can request fewer.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const MAX_FOLLOW_REDIRECTS: u32 = 5;
 
 /// Builds the extra `Content-Type` request header as NUL-free UTF-16. Rejects
