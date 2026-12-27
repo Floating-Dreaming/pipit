@@ -211,6 +211,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         && cli.auto_close_ms.is_none()
         && cli.initial_query.is_none()
         && !cli.real_catalog_benchmark
+        && update::platform_supported()
     {
         match shell::events::update::apply_startup_update() {
             Ok(Some(_)) => {
