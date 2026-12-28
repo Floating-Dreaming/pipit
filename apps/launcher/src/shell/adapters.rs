@@ -1849,23 +1849,49 @@ pub(crate) fn open_windows_page(view: &LauncherWindow, state: &Rc<RefCell<AppSta
         });
 }
 
+/// 在持有 `AppState` 可变借用期间执行内核动作，并把 `hide` 请求延迟到借用释放之后：
+/// `view.hide()` 会同步 emit `SettingsCancelHotkeyRecording`，其处理器会再次借用
+/// `AppState`，若此时仍持有可变借用就会 `RefCell` panic。
+fn defer_hide_after_borrow<T>(
+    state: &std::cell::RefCell<T>,
+    run: impl FnOnce(&mut T) -> (bool, bool),
+    hide: impl FnOnce(),
+) -> bool {
+    let (handled, hide_requested) = {
+        let mut state_ref = state.borrow_mut();
+        run(&mut state_ref)
+    };
+    if !(handled && hide_requested) {
+        return handled;
+    }
+    hide();
+    handled
+}
+
 pub(crate) fn execute_action(
     action: Action,
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
     key: u64,
 ) {
-    {
-        let mut state_ref = state.borrow_mut();
-        let mut effects = crate::shell::host::ShellActionEffects { view };
-        if kernel::effects::execute_effect_action(
-            action.clone(),
-            &mut state_ref.core,
-            key,
-            &mut effects,
-        ) {
-            return;
-        }
+    let handled = defer_hide_after_borrow(
+        state,
+        |state_ref| {
+            let mut effects = crate::shell::host::ShellActionEffects::new(view);
+            let handled = kernel::effects::execute_effect_action(
+                action.clone(),
+                &mut state_ref.core,
+                key,
+                &mut effects,
+            );
+            (handled, effects.hide_requested)
+        },
+        || {
+            let _ = view.hide();
+        },
+    );
+    if handled {
+        return;
     }
     match action {
         Action::EnableClipboard => enable_clipboard(view, state, false, true),
@@ -2038,17 +2064,24 @@ pub(crate) fn execute_secondary_action(
     state: &Rc<RefCell<AppState>>,
     key: u64,
 ) {
-    {
-        let mut state_ref = state.borrow_mut();
-        let mut effects = crate::shell::host::ShellActionEffects { view };
-        if kernel::effects::execute_secondary_effect_action(
-            action.clone(),
-            &mut state_ref.core,
-            key,
-            &mut effects,
-        ) {
-            return;
-        }
+    let handled = defer_hide_after_borrow(
+        state,
+        |state_ref| {
+            let mut effects = crate::shell::host::ShellActionEffects::new(view);
+            let handled = kernel::effects::execute_secondary_effect_action(
+                action.clone(),
+                &mut state_ref.core,
+                key,
+                &mut effects,
+            );
+            (handled, effects.hide_requested)
+        },
+        || {
+            let _ = view.hide();
+        },
+    );
+    if handled {
+        return;
     }
     match action {
         Action::DeleteSearchHistory(query) => {

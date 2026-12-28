@@ -347,11 +347,24 @@ impl KernelHost for ShellHost {
 /// Slint + platform implementation of the kernel's action effect port.
 pub(crate) struct ShellActionEffects<'a> {
     pub(crate) view: &'a LauncherWindow,
+    /// 隐藏请求先记下来，等调用方释放 `AppState` 的可变借用后再执行：
+    /// `view.hide()` 会同步 emit `SettingsCancelHotkeyRecording`，处理器
+    /// 再次借用 `AppState`，同层再 `borrow_mut()` 会直接 panic。
+    pub(crate) hide_requested: bool,
+}
+
+impl<'a> ShellActionEffects<'a> {
+    pub(crate) fn new(view: &'a LauncherWindow) -> Self {
+        ShellActionEffects {
+            view,
+            hide_requested: false,
+        }
+    }
 }
 
 impl ActionEffects for ShellActionEffects<'_> {
     fn hide(&mut self) {
-        let _ = self.view.hide();
+        self.hide_requested = true;
     }
 
     fn set_status(&mut self, status: &str) {
