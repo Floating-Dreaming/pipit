@@ -334,6 +334,10 @@ pub enum UiEvent {
     PageRowActivated(usize),
     PageRowSecondaryActivated(usize),
     PageMoveSelection(i32),
+    PageDetailScroll {
+        direction: i32,
+        page: bool,
+    },
     PageBlockCopy(usize),
     PageClosed,
     OpenPathFailed {
@@ -1338,6 +1342,13 @@ impl LauncherWindow {
             }
         });
 
+        let page_detail_scroll_state = Rc::downgrade(&state);
+        ui.on_page_detail_scroll(move |direction, page| {
+            if let Some(state) = page_detail_scroll_state.upgrade() {
+                state.emit(UiEvent::PageDetailScroll { direction, page });
+            }
+        });
+
         wire_page_block_copy_callback(&ui, &state);
 
         let page_close_ui = ui.as_weak();
@@ -1661,6 +1672,7 @@ impl LauncherWindow {
             apply_route_transition(&self.ui, &self.state, |route| route.reset_search());
         }
         apply_page_to_ui(&self.ui, &page, true);
+        self.ui.invoke_set_page_detail_scroll_offset(0.0);
         self.ui.set_page_open(true);
         sync_launcher_window_size(&self.ui);
         self.ui.invoke_focus_page();
@@ -1681,6 +1693,7 @@ impl LauncherWindow {
 
     pub fn close_page(&self) {
         clear_page_ui(&self.ui);
+        self.ui.invoke_set_page_detail_scroll_offset(0.0);
         sync_launcher_window_size(&self.ui);
         self.ui.invoke_focus_search();
         self.ui.window().request_redraw();
@@ -1742,6 +1755,17 @@ impl LauncherWindow {
 
     pub fn scroll_page_row(&self, index: i32) {
         self.ui.invoke_scroll_page_row(index);
+    }
+
+    /// Scroll the dynamic detail block list by one line (`page == false`) or
+    /// one viewport page (`page == true`). `direction` is negative for up.
+    pub fn scroll_page_detail(&self, direction: i32, page: bool) {
+        let viewport = self.ui.get_page_detail_viewport_height();
+        let delta = detail_scroll_delta(direction, page, viewport);
+        let current = self.ui.get_page_detail_scroll_offset();
+        let content = self.ui.get_page_detail_content_height();
+        let next = detail_scroll_offset(current, content, viewport, delta);
+        self.ui.invoke_set_page_detail_scroll_offset(next);
     }
 
     pub fn is_page_open(&self) -> bool {
@@ -2197,6 +2221,42 @@ fn clear_page_ui(ui: &LauncherUi) {
 }
 
 const ACTION_ROW_HEIGHT: f32 = 44.0;
+const DETAIL_SCROLL_LINE: f32 = 48.0;
+
+fn detail_scroll_delta(direction: i32, page: bool, viewport_height: f32) -> f32 {
+    if direction == 0 || !viewport_height.is_finite() {
+        return 0.0;
+    }
+    let step = if page {
+        (viewport_height * 0.9).max(DETAIL_SCROLL_LINE)
+    } else {
+        DETAIL_SCROLL_LINE
+    };
+    if direction > 0 { step } else { -step }
+}
+
+fn detail_scroll_offset(
+    current_offset: f32,
+    content_height: f32,
+    viewport_height: f32,
+    delta: f32,
+) -> f32 {
+    if !current_offset.is_finite()
+        || !content_height.is_finite()
+        || !viewport_height.is_finite()
+        || !delta.is_finite()
+    {
+        return 0.0;
+    }
+    if viewport_height <= 0.0 {
+        return 0.0;
+    }
+    let max_offset = (content_height - viewport_height).max(0.0);
+    if max_offset <= 0.0 {
+        return 0.0;
+    }
+    (current_offset.clamp(0.0, max_offset) + delta).clamp(0.0, max_offset)
+}
 
 fn action_scroll_offset_for_index(
     index: usize,
@@ -3856,6 +3916,31 @@ mod tests {
             0.0
         );
         assert_eq!(action_scroll_offset_for_index(0, 9, 0.0, 0.0, ROW), 0.0);
+    }
+
+    #[test]
+    fn detail_scroll_delta_and_offset_clamp_line_page_and_short_content() {
+        assert_eq!(detail_scroll_delta(1, false, 400.0), DETAIL_SCROLL_LINE);
+        assert_eq!(detail_scroll_delta(-1, false, 400.0), -DETAIL_SCROLL_LINE);
+        let page_down = detail_scroll_delta(1, true, 400.0);
+        assert!((page_down - 360.0).abs() < 0.01);
+        assert_eq!(detail_scroll_delta(-1, true, 400.0), -page_down);
+        assert_eq!(detail_scroll_delta(1, true, 10.0), DETAIL_SCROLL_LINE);
+        assert_eq!(detail_scroll_delta(0, true, 400.0), 0.0);
+        assert_eq!(detail_scroll_delta(1, false, f32::NAN), 0.0);
+
+        // Content 1000, viewport 400 -> scrollable range [0, 600].
+        assert_eq!(detail_scroll_offset(0.0, 1000.0, 400.0, 48.0), 48.0);
+        assert_eq!(detail_scroll_offset(0.0, 1000.0, 400.0, -48.0), 0.0);
+        assert_eq!(detail_scroll_offset(580.0, 1000.0, 400.0, 48.0), 600.0);
+        assert_eq!(detail_scroll_offset(100.0, 1000.0, 400.0, -400.0), 0.0);
+        assert_eq!(detail_scroll_offset(0.0, 1000.0, 400.0, 360.0), 360.0);
+        assert_eq!(detail_scroll_offset(360.0, 1000.0, 400.0, 360.0), 600.0);
+        // Short content or invalid input never scrolls.
+        assert_eq!(detail_scroll_offset(50.0, 300.0, 400.0, 48.0), 0.0);
+        assert_eq!(detail_scroll_offset(f32::NAN, 1000.0, 400.0, 48.0), 0.0);
+        assert_eq!(detail_scroll_offset(0.0, 1000.0, 0.0, 48.0), 0.0);
+        assert_eq!(detail_scroll_offset(0.0, 1000.0, 400.0, f32::NAN), 0.0);
     }
 
     #[test]
@@ -5832,6 +5917,44 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_detail_arrow_and_page_keys_request_block_scroll() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let scrolls = Rc::new(RefCell::new(Vec::new()));
+        let scroll_log = Rc::clone(&scrolls);
+        ui.on_page_detail_scroll(move |direction, page| {
+            scroll_log.borrow_mut().push((direction, page));
+        });
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let action_log = Rc::clone(&actions);
+        ui.on_page_action(move |key| action_log.borrow_mut().push(key.to_string()));
+        ui.show().unwrap();
+        ui.set_page_open(true);
+        ui.set_page_kind("plugin_dynamic_detail".into());
+        ui.set_page_primary_key("detail-action-0".into());
+        ui.invoke_focus_page();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::UpArrow);
+        dispatch_key(&ui, slint::platform::Key::PageDown);
+        dispatch_key(&ui, slint::platform::Key::PageUp);
+        assert_eq!(
+            scrolls.borrow().as_slice(),
+            [(1, false), (-1, false), (1, true), (-1, true)]
+        );
+        assert!(actions.borrow().is_empty());
+
+        dispatch_key(&ui, slint::platform::Key::Return);
+        assert_eq!(actions.borrow().as_slice(), ["detail-action-0"]);
+
+        // Other page kinds keep their existing key handling.
+        ui.set_page_kind("json".into());
+        ui.invoke_focus_page();
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(scrolls.borrow().len(), 4);
+    }
+
+    #[test]
     fn page_blocks_map_to_slint_model_and_clear_on_close() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
@@ -5938,6 +6061,8 @@ mod tests {
         let launcher = include_str!("../ui/launcher.slint");
         assert!(launcher.contains("callback row-clicked();"));
         assert!(launcher.contains("callback page-block-copy(index: int);"));
+        assert!(launcher.contains("callback page-detail-scroll(direction: int, page: bool);"));
+        assert!(launcher.contains("public function set-page-detail-scroll-offset"));
         assert!(launcher.contains("row-clicked()"));
         assert!(launcher.contains("plugin_dynamic_detail"));
         assert!(launcher.contains("page-blocks"));

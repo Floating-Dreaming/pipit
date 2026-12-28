@@ -1545,6 +1545,20 @@ pub(crate) fn handle_page_move_selection(
     view.scroll_page_row(next);
 }
 
+pub(crate) fn handle_page_detail_scroll(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    direction: i32,
+    page: bool,
+) {
+    if matches!(
+        state.borrow().active_page,
+        Some(ActivePage::DynamicDetail { .. })
+    ) {
+        view.scroll_page_detail(direction, page);
+    }
+}
+
 pub(crate) fn handle_page_row_activated(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,

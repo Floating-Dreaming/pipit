@@ -542,6 +542,9 @@ export component LauncherUi inherits Window {
     out property <length> action-scroll-offset: -action-list-flick.content-y;
     out property <length> action-list-viewport-height: action-list-flick.height;
     out property <length> action-content-height: action-list-flick.content-height;
+    out property <length> page-detail-scroll-offset: -blocks-flick.content-y;
+    out property <length> page-detail-viewport-height: blocks-flick.height;
+    out property <length> page-detail-content-height: blocks-flick.content-height;
     in property <string> status-text: "";
     in property <bool> has-selection;
     in property <string> selected-title;
@@ -709,6 +712,7 @@ export component LauncherUi inherits Window {
     callback page-row-activated(index: int);
     callback page-row-secondary-activated(index: int);
     callback page-move-selection(delta: int);
+    callback page-detail-scroll(direction: int, page: bool);
     callback page-block-copy(index: int);
     callback page-close-requested();
     callback app-back-requested();
@@ -920,6 +924,13 @@ export component LauncherUi inherits Window {
         action-list-flick.content-y = -max(0px, offset);
     }
 
+    public function set-page-detail-scroll-offset(offset: length) {
+        blocks-flick.content-y = -min(
+            max(0px, offset),
+            max(0px, blocks-flick.content-height - blocks-flick.height)
+        );
+    }
+
     public function scroll-page-row(index: int) {
         if (index >= 0) {
             if (index * 48px < -page-rows-flick.content-y) {
@@ -986,9 +997,27 @@ export component LauncherUi inherits Window {
                         return accept;
                     }
                 }
-                if (root.page-kind == "plugin_dynamic_detail" && event.text == Key.Return && !root.page-primary-key.is-empty) {
-                    root.page-action(root.page-primary-key);
-                    return accept;
+                if (root.page-kind == "plugin_dynamic_detail") {
+                    if (event.text == Key.DownArrow) {
+                        root.page-detail-scroll(1, false);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.page-detail-scroll(-1, false);
+                        return accept;
+                    }
+                    if (event.text == Key.PageDown) {
+                        root.page-detail-scroll(1, true);
+                        return accept;
+                    }
+                    if (event.text == Key.PageUp) {
+                        root.page-detail-scroll(-1, true);
+                        return accept;
+                    }
+                    if (event.text == Key.Return && !root.page-primary-key.is-empty) {
+                        root.page-action(root.page-primary-key);
+                        return accept;
+                    }
                 }
                 return reject;
             }

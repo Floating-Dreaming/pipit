@@ -60,6 +60,17 @@ pub(crate) fn on_page_move_selection(
     }
 }
 
+pub(crate) fn on_page_detail_scroll(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    direction: i32,
+    page: bool,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        handle_page_detail_scroll(&view, state, direction, page);
+    }
+}
+
 pub(crate) fn on_page_block_copy(
     weak_view: &LauncherHandle,
     state: &Rc<RefCell<AppState>>,
