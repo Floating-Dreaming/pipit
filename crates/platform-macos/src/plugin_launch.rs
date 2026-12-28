@@ -37,7 +37,7 @@ const HOME_PROGRAM_DIRS: &[&str] = &[
     ".claude/local",
 ];
 
-const TERMINAL_SCRIPT: &str = "on run argv\n  tell application \"Terminal\"\n    activate\n    do script (item 1 of argv)\n  end tell\nend run";
+use crate::terminal::{TerminalSelection, select_installed_terminal, terminal_command_script};
 
 /// A fully structured process invocation. Arguments are passed as `argv`
 /// without a shell on the non-terminal path.
@@ -404,13 +404,28 @@ pub fn quote_shell_token(token: &str) -> Result<String, String> {
     Ok(format!("'{}'", token.replace('\'', "'\\''")))
 }
 
-/// Builds the `osascript` invocation that opens Terminal and runs the target
-/// command in `working_directory`.
+/// Builds the `osascript` invocation that runs the target command in
+/// `working_directory` using the detected or configured terminal.
+///
+/// The terminal is selected with the same rules as `open_in_terminal`; only
+/// AppleScript-capable terminals (Terminal.app, iTerm) can run commands, and
+/// a missing or unsupported configured terminal returns a clear error instead
+/// of being silently replaced.
 ///
 /// Every plugin-controlled token is single-quoted for the POSIX shell and the
 /// command itself is passed to AppleScript as `argv`, never interpolated into
 /// the AppleScript source.
 pub fn build_terminal_invocation(
+    executable: &Path,
+    args: &[String],
+    working_directory: Option<&str>,
+) -> Result<PluginInvocation, String> {
+    let selection = select_installed_terminal(true)?;
+    build_terminal_invocation_for(&selection, executable, args, working_directory)
+}
+
+fn build_terminal_invocation_for(
+    selection: &TerminalSelection,
     executable: &Path,
     args: &[String],
     working_directory: Option<&str>,
@@ -432,9 +447,10 @@ pub fn build_terminal_invocation(
         command.push(' ');
         command.push_str(&quote_shell_token(arg)?);
     }
+    let script = terminal_command_script(selection.kind)?;
     Ok(PluginInvocation {
         program: PathBuf::from(OSASCRIPT_PROGRAM),
-        args: vec!["-e".to_owned(), TERMINAL_SCRIPT.to_owned(), command],
+        args: vec!["-e".to_owned(), script.to_owned(), command],
     })
 }
 
@@ -442,10 +458,11 @@ pub fn build_terminal_invocation(
 mod tests {
     use super::{
         MAX_SEARCH_DIRS, PluginInvocation, app_bundle_candidates, build_invocation,
-        build_terminal_invocation, bundle_name_matches, jetbrains_bundle_prefixes,
+        build_terminal_invocation_for, bundle_name_matches, jetbrains_bundle_prefixes,
         known_app_bundle_names, program_search_dirs, quote_shell_token, resolve_app_bundle_in,
         resolve_cli_program_in, resolve_program_in, validate_program_name,
     };
+    use crate::terminal::{TerminalKind, TerminalSelection};
     use std::{
         env, fs,
         path::{Path, PathBuf},
@@ -824,9 +841,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn terminal_selection(kind: TerminalKind) -> TerminalSelection {
+        TerminalSelection {
+            kind,
+            bundle: PathBuf::from("/Applications/iTerm.app"),
+        }
+    }
+
     #[test]
     fn terminal_invocation_quotes_plugin_controlled_tokens() {
-        let invocation = build_terminal_invocation(
+        let terminal = terminal_selection(TerminalKind::Terminal);
+        let invocation = build_terminal_invocation_for(
+            &terminal,
             Path::new("/opt/homebrew/bin/codex"),
             &["resume".to_owned(), "id with 'quote'; rm -rf ~".to_owned()],
             Some("/Users/fixture/Project $(touch pwned)"),
@@ -834,13 +860,15 @@ mod tests {
         .unwrap();
         assert_eq!(invocation.program, PathBuf::from("/usr/bin/osascript"));
         assert_eq!(invocation.args[0], "-e");
+        assert!(invocation.args[1].contains("tell application \"Terminal\""));
         assert_eq!(
             invocation.args.last().unwrap(),
             "cd -- '/Users/fixture/Project $(touch pwned)' && exec '/opt/homebrew/bin/codex' 'resume' 'id with '\\''quote'\\''; rm -rf ~'"
         );
         assert!(quote_shell_token("bad\0token").is_err());
         assert!(
-            build_terminal_invocation(
+            build_terminal_invocation_for(
+                &terminal,
                 Path::new("/opt/homebrew/bin/codex"),
                 &["bad\0arg".to_owned()],
                 None
@@ -848,7 +876,8 @@ mod tests {
             .is_err()
         );
 
-        let app_bundle = build_terminal_invocation(
+        let app_bundle = build_terminal_invocation_for(
+            &terminal,
             Path::new("/Applications/Visual Studio Code.app"),
             &["/Users/fixture/project".to_owned()],
             None,
@@ -858,5 +887,40 @@ mod tests {
             app_bundle.args.last().unwrap(),
             "exec '/usr/bin/open' '-a' '/Applications/Visual Studio Code.app' '/Users/fixture/project'"
         );
+    }
+
+    #[test]
+    fn terminal_invocation_uses_iterm_script_and_rejects_other_terminals() {
+        let iterm = build_terminal_invocation_for(
+            &terminal_selection(TerminalKind::Iterm),
+            Path::new("/opt/homebrew/bin/codex"),
+            &["resume".to_owned()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(iterm.program, PathBuf::from("/usr/bin/osascript"));
+        assert!(iterm.args[1].contains("tell application \"iTerm\""));
+        assert!(iterm.args[1].contains("write text (item 1 of argv)"));
+        assert_eq!(
+            iterm.args.last().unwrap(),
+            "exec '/opt/homebrew/bin/codex' 'resume'"
+        );
+
+        for kind in [
+            TerminalKind::Warp,
+            TerminalKind::WezTerm,
+            TerminalKind::Ghostty,
+        ] {
+            assert!(
+                build_terminal_invocation_for(
+                    &terminal_selection(kind),
+                    Path::new("/opt/homebrew/bin/codex"),
+                    &[],
+                    None,
+                )
+                .is_err(),
+                "{kind:?} cannot run plugin commands"
+            );
+        }
     }
 }

@@ -48,10 +48,9 @@ pub fn scan_installed_apps(limit: usize) -> Vec<InstalledApp> {
     finalize_candidates(candidates, limit)
 }
 
-fn mac_open(args: &[&str], target: &OsStr) -> Result<(), String> {
+fn mac_open(args: &[&OsStr]) -> Result<(), String> {
     let status = std::process::Command::new("/usr/bin/open")
         .args(args)
-        .arg(target)
         .status()
         .map_err(|error| error.to_string())?;
     if status.success() {
@@ -66,7 +65,7 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("path does not exist".to_owned());
     }
-    mac_open(&[], path.as_os_str())
+    mac_open(&[path.as_os_str()])
 }
 
 pub fn reveal_path(path: &Path) -> Result<(), String> {
@@ -74,7 +73,7 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("path does not exist".to_owned());
     }
-    mac_open(&["-R"], path.as_os_str())
+    mac_open(&[OsStr::new("-R"), path.as_os_str()])
 }
 
 pub fn open_path_as_admin(path: &Path) -> Result<(), String> {
@@ -95,7 +94,10 @@ pub fn open_in_terminal(path: &Path) -> Result<(), String> {
     } else {
         path.parent().unwrap_or(path)
     };
-    mac_open(&["-a", "Terminal"], working_directory.as_os_str())
+    let selection = crate::terminal::select_installed_terminal(false)?;
+    let args = crate::terminal::build_open_directory_args(&selection, working_directory)?;
+    let args = args.iter().map(|arg| arg.as_os_str()).collect::<Vec<_>>();
+    mac_open(&args)
 }
 
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
@@ -108,7 +110,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
 
 pub fn open_url(url: &str) -> Result<(), String> {
     validate_url(url)?;
-    mac_open(&[], OsStr::new(url))
+    mac_open(&[OsStr::new(url)])
 }
 
 /// `.lnk` and `.url` target inspection is Windows-specific.
