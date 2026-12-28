@@ -406,7 +406,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     view.set_tray_quick_items(&initial_tray_items);
     let (backend, mut rows, mut current_results, initial_status) = if cli.real_catalog_benchmark {
         let dataset_started_at = Instant::now();
-        let (catalog, summary) = benchmark::build_real_catalog(benchmark::REAL_CATALOG_TARGET);
+        let target = cli.catalog_items.unwrap_or(benchmark::REAL_CATALOG_TARGET);
+        let (catalog, summary) = benchmark::build_real_catalog(target);
         record_startup(&recorder, "catalog_dataset_loaded", dataset_started_at);
         if let Some(recorder) = &recorder {
             recorder.borrow_mut().set_dataset_summary(summary);
@@ -1020,6 +1021,13 @@ struct BenchmarkTimers {
     _warmup: Rc<Timer>,
     _idle: Rc<Timer>,
     _update: Rc<Timer>,
+    _hidden: Rc<Timer>,
+}
+
+#[derive(Clone, Copy)]
+struct BenchmarkDelays {
+    idle_ms: u64,
+    hidden_idle_ms: u64,
 }
 
 fn setup_benchmark_timers(
@@ -1033,6 +1041,7 @@ fn setup_benchmark_timers(
     let warmup_timer = Rc::new(Timer::default());
     let idle_timer = Rc::new(Timer::default());
     let update_timer = Rc::new(Timer::default());
+    let hidden_timer = Rc::new(Timer::default());
 
     let weak_view = view.downgrade();
     let visible_state = Rc::clone(state);
@@ -1040,7 +1049,11 @@ fn setup_benchmark_timers(
     let warmup_for_visible = Rc::clone(&warmup_timer);
     let idle_for_visible = Rc::clone(&idle_timer);
     let update_for_idle = Rc::clone(&update_timer);
-    let idle_ms = cli.idle_ms;
+    let hidden_for_visible = Rc::clone(&hidden_timer);
+    let delays = BenchmarkDelays {
+        idle_ms: cli.idle_ms,
+        hidden_idle_ms: cli.hidden_idle_ms,
+    };
     visible_timer.start(
         TimerMode::SingleShot,
         Duration::from_millis(50),
@@ -1067,7 +1080,8 @@ fn setup_benchmark_timers(
                     Rc::clone(&visible_recorder),
                     Rc::clone(&update_for_idle),
                     Rc::clone(&idle_for_visible),
-                    idle_ms,
+                    Rc::clone(&hidden_for_visible),
+                    delays,
                 ),
             );
         },
@@ -1078,6 +1092,7 @@ fn setup_benchmark_timers(
         _warmup: warmup_timer,
         _idle: idle_timer,
         _update: update_timer,
+        _hidden: hidden_timer,
     }
 }
 
@@ -1087,11 +1102,22 @@ fn warmup_callback(
     recorder: Rc<RefCell<Recorder>>,
     update_timer: Rc<Timer>,
     idle_timer: Rc<Timer>,
-    idle_ms: u64,
+    hidden_timer: Rc<Timer>,
+    delays: BenchmarkDelays,
 ) -> impl FnMut() + 'static {
-    let mut payload = Some((weak_view, state, recorder, update_timer, idle_timer));
+    let mut payload = Some((
+        weak_view,
+        state,
+        recorder,
+        update_timer,
+        idle_timer,
+        hidden_timer,
+        delays,
+    ));
     move || {
-        let Some((weak_view, state, recorder, update_timer, idle_timer)) = payload.take() else {
+        let Some((weak_view, state, recorder, update_timer, idle_timer, hidden_timer, delays)) =
+            payload.take()
+        else {
             return;
         };
         if let Err(error) = recorder.borrow_mut().record_memory("visible_warm") {
@@ -1101,8 +1127,15 @@ fn warmup_callback(
         }
         idle_timer.start(
             TimerMode::SingleShot,
-            Duration::from_millis(idle_ms.max(1)),
-            idle_callback(weak_view, state, recorder, update_timer),
+            Duration::from_millis(delays.idle_ms.max(1)),
+            idle_callback(
+                weak_view,
+                state,
+                recorder,
+                update_timer,
+                hidden_timer,
+                delays,
+            ),
         );
     }
 }
@@ -1112,10 +1145,20 @@ fn idle_callback(
     state: Rc<RefCell<AppState>>,
     recorder: Rc<RefCell<Recorder>>,
     update_timer: Rc<Timer>,
+    hidden_timer: Rc<Timer>,
+    delays: BenchmarkDelays,
 ) -> impl FnMut() + 'static {
-    let mut payload = Some((weak_view, state, recorder, update_timer));
+    let mut payload = Some((
+        weak_view,
+        state,
+        recorder,
+        update_timer,
+        hidden_timer,
+        delays,
+    ));
     move || {
-        let Some((weak_view, state, recorder, update_timer)) = payload.take() else {
+        let Some((weak_view, state, recorder, update_timer, hidden_timer, delays)) = payload.take()
+        else {
             return;
         };
         if let Err(error) = recorder.borrow_mut().record_memory("visible_idle_end") {
@@ -1123,7 +1166,14 @@ fn idle_callback(
             let _ = slint::quit_event_loop();
             return;
         }
-        start_query_sweep(weak_view, state, recorder, update_timer);
+        start_query_sweep(
+            weak_view,
+            state,
+            recorder,
+            update_timer,
+            hidden_timer,
+            delays,
+        );
     }
 }
 
@@ -1132,11 +1182,14 @@ fn start_query_sweep(
     state: Rc<RefCell<AppState>>,
     recorder: Rc<RefCell<Recorder>>,
     update_timer: Rc<Timer>,
+    hidden_timer: Rc<Timer>,
+    delays: BenchmarkDelays,
 ) {
     let weak_update_timer = Rc::downgrade(&update_timer);
     let timer_view = weak_view.clone();
     let timer_state = Rc::clone(&state);
     let timer_recorder = Rc::clone(&recorder);
+    let timer_hidden = Rc::clone(&hidden_timer);
 
     update_timer.start(TimerMode::Repeated, Duration::from_millis(4), move || {
         let Some(view) = timer_view.upgrade() else {
@@ -1194,7 +1247,25 @@ fn start_query_sweep(
         {
             timer_state.borrow_mut().runtime_error = Some(error);
         }
-        let _ = slint::quit_event_loop();
+        if delays.hidden_idle_ms == 0 {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        let hidden_recorder = Rc::clone(&timer_recorder);
+        let hidden_state = Rc::clone(&timer_state);
+        timer_hidden.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(delays.hidden_idle_ms),
+            move || {
+                if let Err(error) = hidden_recorder
+                    .borrow_mut()
+                    .record_memory("hidden_idle_end")
+                {
+                    hidden_state.borrow_mut().runtime_error = Some(error);
+                }
+                let _ = slint::quit_event_loop();
+            },
+        );
     });
 }
 
