@@ -28,7 +28,14 @@ const FALLBACK_PROGRAM_DIRS: &[&str] = &[
     "/sbin",
 ];
 
-const HOME_PROGRAM_DIRS: &[&str] = &[".local/bin", ".cargo/bin", "bin"];
+const HOME_PROGRAM_DIRS: &[&str] = &[
+    ".local/bin",
+    ".cargo/bin",
+    "bin",
+    ".bun/bin",
+    ".opencode/bin",
+    ".claude/local",
+];
 
 const TERMINAL_SCRIPT: &str = "on run argv\n  tell application \"Terminal\"\n    activate\n    do script (item 1 of argv)\n  end tell\nend run";
 
@@ -301,6 +308,22 @@ pub fn resolve_installed_app_bundle(program: &str) -> Option<PathBuf> {
     resolve_app_bundle_in(program, &application_roots(home.as_deref()))
 }
 
+/// Resolves only command-line executables within explicit search directories.
+///
+/// Terminal launches must execute a real CLI, so `.app` bundles are never
+/// considered. The agent-sessions plugin mirrors these directories when
+/// detecting installed CLIs.
+pub fn resolve_cli_program_in(program: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let program = validate_program_name(program).ok()?;
+    for directory in search_dirs {
+        let candidate = directory.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolves a plugin program within explicit search directories and app roots.
 ///
 /// Desktop launches without arguments prefer a known `.app` bundle so a
@@ -317,13 +340,8 @@ pub fn resolve_program_in(
     if prefer_app_bundle && let Some(bundle) = resolve_app_bundle_in(program, app_roots) {
         return Some(bundle);
     }
-    for directory in search_dirs {
-        let candidate = directory.join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    resolve_app_bundle_in(program, app_roots)
+    resolve_cli_program_in(program, search_dirs)
+        .or_else(|| resolve_app_bundle_in(program, app_roots))
 }
 
 /// Resolves a plugin program for the current user and request shape.
@@ -426,7 +444,7 @@ mod tests {
         MAX_SEARCH_DIRS, PluginInvocation, app_bundle_candidates, build_invocation,
         build_terminal_invocation, bundle_name_matches, jetbrains_bundle_prefixes,
         known_app_bundle_names, program_search_dirs, quote_shell_token, resolve_app_bundle_in,
-        resolve_program_in, validate_program_name,
+        resolve_cli_program_in, resolve_program_in, validate_program_name,
     };
     use std::{
         env, fs,
@@ -483,7 +501,14 @@ mod tests {
                 "missing {expected}"
             );
         }
-        for relative in [".local/bin", ".cargo/bin", "bin"] {
+        for relative in [
+            ".local/bin",
+            ".cargo/bin",
+            "bin",
+            ".bun/bin",
+            ".opencode/bin",
+            ".claude/local",
+        ] {
             assert!(directories.contains(&home.join(relative)));
         }
         assert!(directories.len() <= MAX_SEARCH_DIRS);
@@ -723,6 +748,34 @@ mod tests {
             Some(bin.join("codex"))
         );
         assert!(resolve_program_in("../codex", true, &search_dirs, &app_roots).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_resolution_never_returns_app_bundles() {
+        let root = env::temp_dir().join(format!("pipit-cli-order-{}", process::id()));
+        let bin = root.join("bin");
+        let apps = root.join("Applications");
+        let app_roots = vec![apps.clone()];
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(apps.join("Codex.app/Contents")).unwrap();
+        fs::write(apps.join("Codex.app/Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::write(bin.join("codex"), b"#!/bin/sh\n").unwrap();
+
+        assert_eq!(
+            resolve_cli_program_in("codex", std::slice::from_ref(&bin)),
+            Some(bin.join("codex"))
+        );
+        assert_eq!(
+            resolve_cli_program_in("codex", std::slice::from_ref(&apps)),
+            None
+        );
+        assert_eq!(
+            resolve_program_in("codex", false, std::slice::from_ref(&apps), &app_roots),
+            Some(apps.join("Codex.app"))
+        );
+        assert!(resolve_cli_program_in("../codex", &[bin]).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -1,15 +1,30 @@
+mod detect;
+
 use std::{
     collections::HashMap,
     path::Path,
     time::{Duration, Instant},
 };
 
-use pipit_plugin_sdk::{ActionRequest, ActionResponse, PipitPlugin, QueryItem, QueryRequest, host};
+use detect::{Detection, Platform, ProgramDetector, RealProbe, SystemProbe, program_label};
+use pipit_plugin_sdk::detail::{
+    MAX_DETAIL_ITEMS_PER_QUERY, MAX_DETAIL_NOTICE_BYTES, MAX_DETAIL_SUBTITLE_BYTES,
+    MAX_DETAIL_TITLE_BYTES, MAX_DETAIL_VALUE_BYTES,
+};
+use pipit_plugin_sdk::{
+    ActionRequest, ActionResponse, DetailBlock, DynamicDetail, NoticeTone, PipitPlugin, QueryItem,
+    QueryRequest, host,
+};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const SCAN_TTL: Duration = Duration::from_secs(5);
+/// Installed terminal/IDE targets and configured launch programs change
+/// rarely; the worker caches the resolved profile between queries. Saving a
+/// plugin setting unloads plugin workers, so the cache is dropped on change.
+const PROFILE_TTL: Duration = Duration::from_secs(30);
+const RESUME_STATUS_FALLBACK_MAX_BYTES: usize = 512;
 const MAX_SCAN_FILES_PER_AGENT: usize = 120;
 const MAX_SESSION_PREFIX_BYTES: u32 = 64 * 1024;
 const MAX_SESSION_INDEX_BYTES: u32 = 256 * 1024;
@@ -31,6 +46,16 @@ enum Agent {
 }
 
 impl Agent {
+    const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::OpenCode];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Codex => 0,
+            Self::Claude => 1,
+            Self::OpenCode => 2,
+        }
+    }
+
     fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -63,22 +88,6 @@ impl Agent {
             Self::OpenCode => "opencode_mode",
         }
     }
-
-    fn cli_setting(self) -> &'static str {
-        match self {
-            Self::Codex => "codex_program",
-            Self::Claude => "claude_program",
-            Self::OpenCode => "opencode_program",
-        }
-    }
-
-    fn desktop_setting(self) -> &'static str {
-        match self {
-            Self::Codex => "codex_desktop_program",
-            Self::Claude => "claude_desktop_program",
-            Self::OpenCode => "opencode_desktop_program",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,11 +114,456 @@ struct LaunchPlan {
     status: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PluginSettings {
+    codex_mode: String,
+    claude_mode: String,
+    opencode_mode: String,
+    codex_program: String,
+    claude_program: String,
+    opencode_program: String,
+    codex_desktop_program: String,
+    claude_desktop_program: String,
+    opencode_desktop_program: String,
+    ide_program: String,
+}
+
+impl PluginSettings {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let value = |key: &str, default: &str| {
+            lookup(key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| default.to_owned())
+        };
+        Self {
+            codex_mode: value("codex_mode", "terminal"),
+            claude_mode: value("claude_mode", "terminal"),
+            opencode_mode: value("opencode_mode", "terminal"),
+            codex_program: value("codex_program", "codex"),
+            claude_program: value("claude_program", "claude"),
+            opencode_program: value("opencode_program", "opencode"),
+            codex_desktop_program: value("codex_desktop_program", "codex"),
+            claude_desktop_program: value("claude_desktop_program", "claude"),
+            opencode_desktop_program: value("opencode_desktop_program", "opencode"),
+            ide_program: value("ide_program", "auto"),
+        }
+    }
+
+    fn from_host() -> Self {
+        Self::from_lookup(|key| host::get_setting(key).ok().flatten())
+    }
+
+    fn mode(&self, agent: Agent) -> &str {
+        match agent {
+            Agent::Codex => &self.codex_mode,
+            Agent::Claude => &self.claude_mode,
+            Agent::OpenCode => &self.opencode_mode,
+        }
+    }
+
+    fn cli_program(&self, agent: Agent) -> &str {
+        match agent {
+            Agent::Codex => &self.codex_program,
+            Agent::Claude => &self.claude_program,
+            Agent::OpenCode => &self.opencode_program,
+        }
+    }
+
+    fn desktop_program(&self, agent: Agent) -> &str {
+        match agent {
+            Agent::Codex => &self.codex_desktop_program,
+            Agent::Claude => &self.claude_desktop_program,
+            Agent::OpenCode => &self.opencode_desktop_program,
+        }
+    }
+
+    fn ide_program(&self) -> &str {
+        &self.ide_program
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Terminal,
+    Ide,
+    Desktop,
+}
+
+fn parse_mode(value: &str) -> Mode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ide" => Mode::Ide,
+        "desktop" => Mode::Desktop,
+        _ => Mode::Terminal,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LaunchTarget {
+    Terminal {
+        cli_label: String,
+        terminal_label: String,
+    },
+    Ide {
+        program: String,
+        label: String,
+    },
+    Desktop {
+        program: String,
+        label: String,
+    },
+}
+
+impl LaunchTarget {
+    fn hint(&self) -> String {
+        match self {
+            Self::Terminal { .. } => "终端".to_owned(),
+            Self::Ide { label, .. } => format!("IDE · {label}"),
+            Self::Desktop { label, .. } => format!("桌面端 · {label}"),
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Terminal {
+                cli_label,
+                terminal_label,
+            } => format!("终端（{terminal_label}）运行 {cli_label}"),
+            Self::Ide { label, .. } => format!("IDE（{label}）"),
+            Self::Desktop { label, .. } => format!("桌面端（{label}）"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TargetResolution {
+    Available {
+        target: LaunchTarget,
+        fallback: Option<String>,
+    },
+    Unavailable {
+        message: String,
+    },
+}
+
+impl TargetResolution {
+    fn hint(&self) -> String {
+        match self {
+            Self::Available {
+                target,
+                fallback: Some(_),
+            } => format!("{}（回退）", target.hint()),
+            Self::Available {
+                target,
+                fallback: None,
+            } => target.hint(),
+            Self::Unavailable { .. } => "未检测到打开目标".to_owned(),
+        }
+    }
+
+    fn detail_value(&self) -> String {
+        match self {
+            Self::Available { target, .. } => target.description(),
+            Self::Unavailable { .. } => "未检测到可用目标".to_owned(),
+        }
+    }
+
+    fn note(&self) -> Option<String> {
+        match self {
+            Self::Available {
+                fallback: Some(note),
+                ..
+            } => Some(note.clone()),
+            Self::Unavailable { message } => Some(message.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentLaunchState {
+    resolution: TargetResolution,
+    preferred_mode: String,
+    cli_program: String,
+    cli_detected: bool,
+}
+
+impl AgentLaunchState {
+    fn resolve(
+        agent: Agent,
+        settings: &PluginSettings,
+        detection: &Detection,
+        platform: Platform,
+        probe: &dyn SystemProbe,
+    ) -> Self {
+        let detector = ProgramDetector::new(platform, probe);
+        let cli_program = settings.cli_program(agent).to_owned();
+        let cli_detected = detector.resolve_cli(&cli_program).is_some();
+        let desktop_program = settings.desktop_program(agent).to_owned();
+        let desktop_detected = detector.resolve_program(&desktop_program, true).is_some();
+        let preferred_mode = parse_mode(settings.mode(agent));
+        let attempt = |mode: Mode| -> Result<(LaunchTarget, Option<String>), String> {
+            match mode {
+                Mode::Terminal => {
+                    resolve_terminal_target(agent, &cli_program, cli_detected, detection, platform)
+                        .map(|target| (target, None))
+                }
+                Mode::Ide => resolve_ide_target(settings, detection, &detector),
+                Mode::Desktop => resolve_desktop_target(&desktop_program, desktop_detected)
+                    .map(|target| (target, None)),
+            }
+        };
+        let resolution = match attempt(preferred_mode) {
+            Ok((target, fallback)) => TargetResolution::Available { target, fallback },
+            Err(reason) => {
+                let fallback_modes: &[Mode] = match preferred_mode {
+                    Mode::Terminal => &[Mode::Ide, Mode::Desktop],
+                    Mode::Ide => &[Mode::Terminal, Mode::Desktop],
+                    Mode::Desktop => &[Mode::Terminal, Mode::Ide],
+                };
+                let mut fallback = None;
+                for &mode in fallback_modes {
+                    if let Ok((target, _)) = attempt(mode) {
+                        fallback = Some(TargetResolution::Available {
+                            fallback: Some(format!("{reason}，已改用{}", target.description())),
+                            target,
+                        });
+                        break;
+                    }
+                }
+                fallback.unwrap_or_else(|| TargetResolution::Unavailable {
+                    message: format!(
+                        "{reason}；也未检测到其他可用的打开目标（已检测终端：{}；IDE：{}；桌面端：{}）。请在插件设置中检查 {} 与 ide_program，或安装对应程序",
+                        detection.terminal_summary(),
+                        detection.ide_summary(),
+                        if desktop_detected {
+                            desktop_label(&desktop_program)
+                        } else {
+                            "未检测到"
+                        },
+                        agent.mode_setting(),
+                    ),
+                })
+            }
+        };
+        Self {
+            resolution,
+            preferred_mode: settings.mode(agent).trim().to_ascii_lowercase(),
+            cli_program,
+            cli_detected,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueryProfile {
+    settings: PluginSettings,
+    detection: Detection,
+    launches: [AgentLaunchState; 3],
+}
+
+impl QueryProfile {
+    fn build(settings: PluginSettings, platform: Platform, probe: &dyn SystemProbe) -> Self {
+        let detection = Detection::detect(platform, probe);
+        let launches = Agent::ALL
+            .map(|agent| AgentLaunchState::resolve(agent, &settings, &detection, platform, probe));
+        Self {
+            settings,
+            detection,
+            launches,
+        }
+    }
+
+    fn state(&self, agent: Agent) -> &AgentLaunchState {
+        &self.launches[agent.index()]
+    }
+}
+
+fn resolve_terminal_target(
+    agent: Agent,
+    cli_program: &str,
+    cli_detected: bool,
+    detection: &Detection,
+    platform: Platform,
+) -> Result<LaunchTarget, String> {
+    let mut missing = Vec::new();
+    if detection.terminals.is_empty() {
+        missing.push(match platform {
+            Platform::Windows => {
+                "未检测到可用终端（Windows Terminal / PowerShell / 命令提示符）".to_owned()
+            }
+            Platform::MacOs => "未检测到 Terminal.app".to_owned(),
+        });
+    }
+    if !cli_detected {
+        missing.push(format!("未检测到 {} CLI（{cli_program}）", agent.label()));
+    }
+    if !missing.is_empty() {
+        return Err(missing.join("，"));
+    }
+    Ok(LaunchTarget::Terminal {
+        cli_label: program_label(cli_program).to_owned(),
+        terminal_label: detection
+            .terminal_label()
+            .unwrap_or_else(|| "终端".to_owned()),
+    })
+}
+
+fn resolve_ide_target(
+    settings: &PluginSettings,
+    detection: &Detection,
+    detector: &ProgramDetector<'_>,
+) -> Result<(LaunchTarget, Option<String>), String> {
+    let configured = settings.ide_program().trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        return detection
+            .ides
+            .first()
+            .map(|ide| {
+                (
+                    LaunchTarget::Ide {
+                        program: ide.program.clone(),
+                        label: ide.label(),
+                    },
+                    None,
+                )
+            })
+            .ok_or_else(|| "未检测到 IDE（VS Code / Cursor）".to_owned());
+    }
+    if detector.resolve_program(configured, false).is_some() {
+        return Ok((
+            LaunchTarget::Ide {
+                program: configured.to_owned(),
+                label: ide_label(configured).to_owned(),
+            },
+            None,
+        ));
+    }
+    if let Some(ide) = detection
+        .ides
+        .iter()
+        .find(|ide| !ide.program.eq_ignore_ascii_case(configured))
+    {
+        let label = ide.label();
+        return Ok((
+            LaunchTarget::Ide {
+                program: ide.program.clone(),
+                label: label.clone(),
+            },
+            Some(format!(
+                "未检测到配置的 IDE（{configured}），已改用 IDE（{label}）"
+            )),
+        ));
+    }
+    Err(format!(
+        "未检测到配置的 IDE（{configured}），也未检测到 VS Code 或 Cursor"
+    ))
+}
+
+fn resolve_desktop_target(program: &str, detected: bool) -> Result<LaunchTarget, String> {
+    if detected {
+        Ok(LaunchTarget::Desktop {
+            program: program.to_owned(),
+            label: desktop_label(program).to_owned(),
+        })
+    } else {
+        Err(format!("未检测到桌面端程序（{program}）"))
+    }
+}
+
+fn ide_label(program: &str) -> &str {
+    match program.to_ascii_lowercase().as_str() {
+        "code" => "VS Code",
+        "code-insiders" => "VS Code Insiders",
+        "codium" => "VSCodium",
+        "cursor" => "Cursor",
+        _ => program,
+    }
+}
+
+fn desktop_label(program: &str) -> &str {
+    match program.to_ascii_lowercase().as_str() {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "opencode" => "OpenCode",
+        _ => program,
+    }
+}
+
+fn build_launch_plan(
+    agent: Agent,
+    reference: &SessionReference,
+    state: &AgentLaunchState,
+) -> Result<LaunchPlan, String> {
+    let (target, fallback) = match &state.resolution {
+        TargetResolution::Available { target, fallback } => (target, fallback),
+        TargetResolution::Unavailable { message } => return Err(message.clone()),
+    };
+    let mut plan = match target {
+        LaunchTarget::Terminal { terminal_label, .. } => {
+            let resume_args: &[&str] = match agent {
+                Agent::Codex => &["resume"],
+                Agent::Claude => &["--resume"],
+                Agent::OpenCode => &["--session"],
+            };
+            let mut args = resume_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>();
+            args.push(reference.id.clone());
+            LaunchPlan {
+                program: state.cli_program.clone(),
+                args,
+                terminal: true,
+                status: format!("已在终端（{terminal_label}）恢复 {} 会话", agent.label()),
+            }
+        }
+        LaunchTarget::Ide { program, label } => {
+            let mut args = Vec::new();
+            if !reference.working_directory.trim().is_empty() {
+                let lower = program.to_ascii_lowercase();
+                if lower.starts_with("code") || lower.starts_with("cursor") {
+                    args.push("--reuse-window".to_owned());
+                }
+                args.push(reference.working_directory.clone());
+            }
+            LaunchPlan {
+                program: program.clone(),
+                args,
+                terminal: false,
+                status: format!("已在 IDE（{label}）打开项目；IDE 模式不保证定位到具体会话"),
+            }
+        }
+        LaunchTarget::Desktop { program, label } => LaunchPlan {
+            program: program.clone(),
+            args: Vec::new(),
+            terminal: false,
+            status: format!(
+                "已启动桌面端（{label}）；桌面端没有稳定的会话定位协议，因此不会锚定会话"
+            ),
+        },
+    };
+    if let Some(note) = fallback {
+        plan.status = format!(
+            "{}；{}",
+            truncate_utf8(note, RESUME_STATUS_FALLBACK_MAX_BYTES),
+            plan.status
+        );
+    }
+    Ok(plan)
+}
+
 #[derive(Default)]
 struct AgentSessionsPlugin {
     codex: AgentCache,
     claude: AgentCache,
     opencode: AgentCache,
+    profile: Option<CachedProfile>,
+}
+
+struct CachedProfile {
+    profile: QueryProfile,
+    loaded_at: Instant,
 }
 
 #[derive(Default)]
@@ -125,6 +579,26 @@ impl AgentSessionsPlugin {
             Agent::Claude => &mut self.claude,
             Agent::OpenCode => &mut self.opencode,
         }
+    }
+
+    fn profile(&mut self, refresh: bool) -> &QueryProfile {
+        let stale = self
+            .profile
+            .as_ref()
+            .is_none_or(|cached| cached.loaded_at.elapsed() >= PROFILE_TTL);
+        if refresh || stale {
+            let settings = PluginSettings::from_host();
+            let profile = QueryProfile::build(settings, Platform::current(), &RealProbe);
+            self.profile = Some(CachedProfile {
+                profile,
+                loaded_at: Instant::now(),
+            });
+        }
+        &self
+            .profile
+            .as_ref()
+            .expect("launch profile is initialized")
+            .profile
     }
 
     fn sessions(&mut self, filter: Option<Agent>) -> Vec<Session> {
@@ -154,7 +628,9 @@ impl AgentSessionsPlugin {
 impl PipitPlugin for AgentSessionsPlugin {
     fn query(&mut self, req: QueryRequest) -> Vec<QueryItem> {
         let agent_filter = Agent::from_id(req.scope_id.as_str());
-        query_items_for_sessions(self.sessions(agent_filter), &req.query, req.limit)
+        let sessions = self.sessions(agent_filter);
+        let profile = self.profile(false);
+        query_items_for_sessions(sessions, &req.query, req.limit, profile)
     }
 
     fn execute(&mut self, req: ActionRequest) -> ActionResponse {
@@ -173,24 +649,29 @@ impl PipitPlugin for AgentSessionsPlugin {
                 ..ActionResponse::default()
             };
         };
-        let mode = host::get_setting(agent.mode_setting())
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "terminal".to_owned());
-        let plan = build_launch_plan(agent, &reference, &mode, |key, default| {
-            host::get_setting(key)
-                .ok()
-                .flatten()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| default.to_owned())
-        });
+        let profile = self.profile(true);
+        let state = profile.state(agent);
+        let plan = match build_launch_plan(agent, &reference, state) {
+            Ok(plan) => plan,
+            Err(message) => {
+                return ActionResponse {
+                    status: message,
+                    ..ActionResponse::default()
+                };
+            }
+        };
         let working_directory = (!reference.working_directory.trim().is_empty())
             .then_some(reference.working_directory.as_str());
         if let Err(error) =
             host::spawn_process(&plan.program, &plan.args, working_directory, plan.terminal)
         {
             return ActionResponse {
-                status: format!("启动失败：{error}"),
+                status: format!(
+                    "启动失败：{} 无法启动（{error}）；当前检测到终端：{}，IDE：{}。请在插件设置中检查打开方式和程序名",
+                    plan.program,
+                    profile.detection.terminal_summary(),
+                    profile.detection.ide_summary(),
+                ),
                 ..ActionResponse::default()
             };
         }
@@ -201,7 +682,12 @@ impl PipitPlugin for AgentSessionsPlugin {
     }
 }
 
-fn query_items_for_sessions(sessions: Vec<Session>, query: &str, limit: u16) -> Vec<QueryItem> {
+fn query_items_for_sessions(
+    sessions: Vec<Session>,
+    query: &str,
+    limit: u16,
+    profile: &QueryProfile,
+) -> Vec<QueryItem> {
     let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let limit = usize::from(limit.clamp(1, 50));
     let mut ranked: Vec<_> = sessions
@@ -219,11 +705,18 @@ fn query_items_for_sessions(sessions: Vec<Session>, query: &str, limit: u16) -> 
     ranked
         .into_iter()
         .take(limit)
-        .filter_map(|(_, session)| query_item(&session))
+        .enumerate()
+        .filter_map(|(index, (_, session))| {
+            query_item(&session, profile, index < MAX_DETAIL_ITEMS_PER_QUERY)
+        })
         .collect()
 }
 
-fn query_item(session: &Session) -> Option<QueryItem> {
+fn query_item(
+    session: &Session,
+    profile: &QueryProfile,
+    include_detail: bool,
+) -> Option<QueryItem> {
     let reference = SessionReference {
         agent: session.agent.id().to_owned(),
         id: session.id.clone(),
@@ -233,11 +726,9 @@ fn query_item(session: &Session) -> Option<QueryItem> {
     if action_argument.len() > MAX_ACTION_ARGUMENT_BYTES {
         return None;
     }
-    let project = session
-        .working_directory
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or("未记录项目目录");
+    let project = session_project(session);
+    let state = profile.state(session.agent);
+    let detail = include_detail.then(|| build_session_detail(session, project, profile, state));
     Some(QueryItem {
         id: truncate_utf8(
             &format!("{}:{}", session.agent.id(), session.id),
@@ -246,8 +737,9 @@ fn query_item(session: &Session) -> Option<QueryItem> {
         title: session.title.clone(),
         subtitle: truncate_utf8(
             &format!(
-                "{} · {} · {}",
+                "{} · {} · {} · {}",
                 session.agent.label(),
+                state.resolution.hint(),
                 project,
                 short_session_id(&session.id)
             ),
@@ -258,8 +750,89 @@ fn query_item(session: &Session) -> Option<QueryItem> {
         action_value: "open".to_owned(),
         action_argument,
         secondary_actions: Vec::new(),
-        detail: None,
+        detail,
     })
+}
+
+fn session_project(session: &Session) -> &str {
+    session
+        .working_directory
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("未记录项目目录")
+}
+
+fn build_session_detail(
+    session: &Session,
+    project: &str,
+    profile: &QueryProfile,
+    state: &AgentLaunchState,
+) -> DynamicDetail {
+    let mut blocks = vec![
+        DetailBlock::KeyValue {
+            key: "打开方式".to_owned(),
+            value: truncate_utf8(&state.resolution.detail_value(), MAX_DETAIL_VALUE_BYTES),
+            copyable: false,
+        },
+        DetailBlock::KeyValue {
+            key: "已检测终端".to_owned(),
+            value: truncate_utf8(
+                &profile.detection.terminal_summary(),
+                MAX_DETAIL_VALUE_BYTES,
+            ),
+            copyable: false,
+        },
+        DetailBlock::KeyValue {
+            key: "已检测 IDE".to_owned(),
+            value: truncate_utf8(&profile.detection.ide_summary(), MAX_DETAIL_VALUE_BYTES),
+            copyable: false,
+        },
+        DetailBlock::KeyValue {
+            key: "Agent CLI".to_owned(),
+            value: format!(
+                "{}：{}",
+                state.cli_program,
+                if state.cli_detected {
+                    "已安装"
+                } else {
+                    "未检测到"
+                }
+            ),
+            copyable: false,
+        },
+        DetailBlock::KeyValue {
+            key: "配置".to_owned(),
+            value: truncate_utf8(
+                &format!(
+                    "{}={}，ide_program={}",
+                    session.agent.mode_setting(),
+                    state.preferred_mode,
+                    profile.settings.ide_program()
+                ),
+                MAX_DETAIL_VALUE_BYTES,
+            ),
+            copyable: false,
+        },
+    ];
+    if let Some(note) = state.resolution.note() {
+        let tone = match state.resolution {
+            TargetResolution::Unavailable { .. } => NoticeTone::Error,
+            _ => NoticeTone::Warning,
+        };
+        blocks.push(DetailBlock::Notice {
+            tone,
+            text: truncate_utf8(&note, MAX_DETAIL_NOTICE_BYTES),
+        });
+    }
+    DynamicDetail {
+        title: truncate_utf8(&session.title, MAX_DETAIL_TITLE_BYTES),
+        subtitle: truncate_utf8(
+            &format!("{} · {}", session.agent.label(), project),
+            MAX_DETAIL_SUBTITLE_BYTES,
+        ),
+        blocks,
+        actions: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -292,54 +865,6 @@ fn session_search_score(session: &Session, tokens: &[String]) -> Option<u64> {
         }
     }
     Some(score)
-}
-
-fn build_launch_plan(
-    agent: Agent,
-    reference: &SessionReference,
-    mode: &str,
-    setting: impl Fn(&str, &str) -> String,
-) -> LaunchPlan {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "ide" => {
-            let program = setting("ide_program", "code");
-            let mut args = Vec::new();
-            if !reference.working_directory.trim().is_empty() {
-                let lower = program.to_ascii_lowercase();
-                if lower.starts_with("code") || lower.starts_with("cursor") {
-                    args.push("--reuse-window".to_owned());
-                }
-                args.push(reference.working_directory.clone());
-            }
-            LaunchPlan {
-                program,
-                args,
-                terminal: false,
-                status: "已在 IDE 打开项目；IDE 模式不保证定位到具体会话".to_owned(),
-            }
-        }
-        "desktop" => LaunchPlan {
-            program: setting(agent.desktop_setting(), agent.id()),
-            args: Vec::new(),
-            terminal: false,
-            status: "已启动桌面端；桌面端没有稳定的会话定位协议，因此不会锚定会话".to_owned(),
-        },
-        _ => {
-            let resume_args = match agent {
-                Agent::Codex => vec!["resume".to_owned()],
-                Agent::Claude => vec!["--resume".to_owned()],
-                Agent::OpenCode => vec!["--session".to_owned()],
-            };
-            let mut args = resume_args;
-            args.push(reference.id.clone());
-            LaunchPlan {
-                program: setting(agent.cli_setting(), agent.id()),
-                args,
-                terminal: true,
-                status: format!("已在终端恢复 {} 会话", agent.label()),
-            }
-        }
-    }
 }
 
 fn scan_agent(agent: Agent) -> Vec<Session> {
@@ -797,6 +1322,182 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// Deterministic in-memory probe so Windows and macOS detection rules can
+    /// be exercised on any build host.
+    struct FakeProbe {
+        platform: Platform,
+        env: HashMap<String, String>,
+        files: HashSet<String>,
+        dirs: HashSet<String>,
+    }
+
+    impl FakeProbe {
+        fn new(platform: Platform) -> Self {
+            Self {
+                platform,
+                env: HashMap::new(),
+                files: HashSet::new(),
+                dirs: HashSet::new(),
+            }
+        }
+
+        fn with_env(mut self, key: &str, value: &str) -> Self {
+            self.env.insert(key.to_owned(), value.to_owned());
+            self
+        }
+
+        fn with_file(mut self, path: &str) -> Self {
+            self.files.insert(self.normalize(Path::new(path)));
+            self
+        }
+
+        fn with_dir(mut self, path: &str) -> Self {
+            self.dirs.insert(self.normalize(Path::new(path)));
+            self
+        }
+
+        fn with_app_bundle(mut self, path: &str) -> Self {
+            self = self.with_dir(path);
+            self.with_file(&format!("{path}/Contents/Info.plist"))
+        }
+
+        fn normalize(&self, path: &Path) -> String {
+            let text = path.to_string_lossy().replace('\\', "/");
+            if self.platform == Platform::Windows {
+                text.to_ascii_lowercase()
+            } else {
+                text
+            }
+        }
+    }
+
+    impl SystemProbe for FakeProbe {
+        fn env(&self, key: &str) -> Option<String> {
+            self.env
+                .get(key)
+                .or_else(|| self.env.get(&key.to_ascii_uppercase()))
+                .cloned()
+        }
+
+        fn is_file(&self, path: &Path) -> bool {
+            self.files.contains(&self.normalize(path))
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.dirs.contains(&self.normalize(path))
+        }
+    }
+
+    fn settings_with(pairs: &[(&str, &str)]) -> PluginSettings {
+        PluginSettings::from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    fn profile_with(platform: Platform, probe: &FakeProbe, pairs: &[(&str, &str)]) -> QueryProfile {
+        QueryProfile::build(settings_with(pairs), platform, probe)
+    }
+
+    /// Windows probe with Windows Terminal, VS Code and npm-installed CLIs.
+    fn windows_workstation() -> FakeProbe {
+        FakeProbe::new(Platform::Windows)
+            .with_env("LOCALAPPDATA", r"C:\Users\Me\AppData\Local")
+            .with_env("APPDATA", r"C:\Users\Me\AppData\Roaming")
+            .with_env("USERPROFILE", r"C:\Users\Me")
+            .with_env("SYSTEMROOT", r"C:\Windows")
+            .with_file(r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe")
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe")
+            .with_file(r"C:\Windows\System32\cmd.exe")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\codex.cmd")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\claude.cmd")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\opencode.cmd")
+    }
+
+    fn sample_session(agent: Agent, id: &str, updated_unix_ms: u64) -> Session {
+        Session {
+            agent,
+            id: id.to_owned(),
+            title: format!("Needle session {id}"),
+            working_directory: r"D:\work\demo".to_owned(),
+            updated_unix_ms,
+        }
+    }
+
+    #[test]
+    fn windows_detection_finds_installed_terminals_and_ides() {
+        let probe = windows_workstation()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\cursor\Cursor.exe");
+        let detection = Detection::detect(Platform::Windows, &probe);
+        let terminals: Vec<_> = detection
+            .terminals
+            .iter()
+            .map(|program| program.program.as_str())
+            .collect();
+        assert_eq!(terminals, ["wt", "cmd"]);
+        let ides: Vec<_> = detection
+            .ides
+            .iter()
+            .map(|program| program.program.as_str())
+            .collect();
+        assert_eq!(ides, ["code", "cursor"]);
+        assert_eq!(
+            detection.terminal_label().as_deref(),
+            Some("Windows Terminal")
+        );
+        assert_eq!(detection.terminal_summary(), "Windows Terminal、命令提示符");
+        assert_eq!(detection.ide_summary(), "VS Code、Cursor");
+
+        let detector = ProgramDetector::new(Platform::Windows, &probe);
+        assert!(detector.resolve_cli("codex").is_some());
+        assert!(detector.resolve_cli("pwsh").is_none());
+        assert!(detector.resolve_cli("..\\codex").is_none());
+    }
+
+    #[test]
+    fn windows_detection_follows_path_and_pathext() {
+        let probe = FakeProbe::new(Platform::Windows)
+            .with_env("PATH", r#""D:\tools";E:\bin"#)
+            .with_env("PATHEXT", ".EXE;.CMD")
+            .with_file(r"D:\tools\custom-agent.exe");
+        let detector = ProgramDetector::new(Platform::Windows, &probe);
+        assert_eq!(
+            detector.resolve_cli("custom-agent"),
+            Some(std::path::PathBuf::from(r"D:\tools\custom-agent.exe"))
+        );
+        assert!(detector.resolve_cli("missing").is_none());
+    }
+
+    #[test]
+    fn macos_detection_uses_terminal_app_fallback_dirs_and_app_bundles() {
+        let probe = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_env("PATH", "/usr/bin:/opt/homebrew/bin")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app")
+            .with_app_bundle("/Applications/Visual Studio Code.app")
+            .with_app_bundle("/Users/me/Applications/Cursor.app")
+            .with_file("/Users/me/.claude/local/claude");
+        let detection = Detection::detect(Platform::MacOs, &probe);
+        assert_eq!(detection.terminal_summary(), "Terminal.app");
+        assert_eq!(detection.ide_summary(), "VS Code、Cursor");
+        let detector = ProgramDetector::new(Platform::MacOs, &probe);
+        assert_eq!(
+            detector.resolve_cli("claude"),
+            Some(std::path::PathBuf::from("/Users/me/.claude/local/claude"))
+        );
+        // Terminal launches accept CLIs only, never `.app` bundles.
+        assert!(detector.resolve_cli("code").is_none());
+        assert_eq!(
+            detector.resolve_program("code", false),
+            Some(std::path::PathBuf::from(
+                "/Applications/Visual Studio Code.app"
+            ))
+        );
+    }
 
     #[test]
     fn parses_codex_metadata_and_first_user_message() {
@@ -943,7 +1644,8 @@ mod tests {
             working_directory: format!("D:\\{}\\project", "中文目录".repeat(60)),
             updated_unix_ms: 42,
         };
-        let item = query_item(&session).expect("item");
+        let profile = profile_with(Platform::Windows, &windows_workstation(), &[]);
+        let item = query_item(&session, &profile, true).expect("item");
         assert!(item.title.len() <= MAX_TITLE_BYTES);
         assert!(item.subtitle.len() <= MAX_SUBTITLE_BYTES);
         assert!(item.id.len() <= MAX_QUERY_ID_BYTES);
@@ -958,12 +1660,34 @@ mod tests {
             id: "session-123".into(),
             working_directory: r"D:\work\demo".into(),
         };
-        let plan = build_launch_plan(Agent::Codex, &reference, "terminal", |_, default| {
-            default.to_owned()
-        });
+        let probe = windows_workstation();
+        let profile = profile_with(Platform::Windows, &probe, &[]);
+        let state = profile.state(Agent::Codex);
+        let plan = build_launch_plan(Agent::Codex, &reference, state).expect("plan");
         assert_eq!(plan.program, "codex");
         assert_eq!(plan.args, vec!["resume", "session-123"]);
         assert!(plan.terminal);
+        assert!(plan.status.contains("终端（Windows Terminal）"));
+        assert!(plan.status.contains("Codex"));
+    }
+
+    #[test]
+    fn terminal_mode_uses_the_configured_cli_and_per_agent_resume_flag() {
+        let reference = SessionReference {
+            agent: "claude".into(),
+            id: "session-9".into(),
+            working_directory: r"D:\work\demo".into(),
+        };
+        let probe = windows_workstation();
+        let profile = profile_with(
+            Platform::Windows,
+            &probe,
+            &[("claude_program", "claude"), ("claude_mode", "terminal")],
+        );
+        let plan = build_launch_plan(Agent::Claude, &reference, profile.state(Agent::Claude))
+            .expect("plan");
+        assert_eq!(plan.program, "claude");
+        assert_eq!(plan.args, vec!["--resume", "session-9"]);
     }
 
     #[test]
@@ -973,16 +1697,157 @@ mod tests {
             id: "session-123".into(),
             working_directory: r"D:\work\demo".into(),
         };
-        let plan = build_launch_plan(Agent::Claude, &reference, "desktop", |key, default| {
-            if key == "claude_desktop_program" {
-                "Claude".to_owned()
-            } else {
-                default.to_owned()
-            }
-        });
-        assert_eq!(plan.program, "Claude");
+        let probe = windows_workstation();
+        let profile = profile_with(
+            Platform::Windows,
+            &probe,
+            &[
+                ("claude_mode", "desktop"),
+                ("claude_desktop_program", "claude"),
+            ],
+        );
+        let plan = build_launch_plan(Agent::Claude, &reference, profile.state(Agent::Claude))
+            .expect("plan");
+        assert_eq!(plan.program, "claude");
         assert!(plan.args.is_empty());
         assert!(plan.status.contains("不会锚定会话"));
+    }
+
+    #[test]
+    fn terminal_mode_falls_back_to_installed_ide_when_cli_is_missing() {
+        let probe = FakeProbe::new(Platform::Windows)
+            .with_env("LOCALAPPDATA", r"C:\Users\Me\AppData\Local")
+            .with_env("SYSTEMROOT", r"C:\Windows")
+            .with_file(r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe")
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe");
+        let profile = profile_with(Platform::Windows, &probe, &[]);
+        let state = profile.state(Agent::Codex);
+        let TargetResolution::Available { target, fallback } = &state.resolution else {
+            panic!("expected a fallback target");
+        };
+        assert!(matches!(target, LaunchTarget::Ide { program, .. } if program == "code"));
+        let note = fallback.as_deref().expect("fallback note");
+        assert!(note.contains("未检测到 Codex CLI（codex）"));
+        assert!(note.contains("IDE（VS Code）"));
+        assert!(state.resolution.hint().contains("（回退）"));
+        assert_eq!(state.resolution.detail_value(), "IDE（VS Code）");
+
+        let reference = SessionReference {
+            agent: "codex".into(),
+            id: "session-123".into(),
+            working_directory: r"D:\work\demo".into(),
+        };
+        let plan = build_launch_plan(Agent::Codex, &reference, state).expect("plan");
+        assert_eq!(plan.program, "code");
+        assert_eq!(plan.args, vec!["--reuse-window", r"D:\work\demo"]);
+        assert!(!plan.terminal);
+        assert!(plan.status.starts_with(note));
+        assert!(plan.status.contains("IDE（VS Code）"));
+    }
+
+    #[test]
+    fn ide_mode_auto_and_configured_fallback_follow_detected_ides() {
+        let probe = FakeProbe::new(Platform::Windows)
+            .with_env("LOCALAPPDATA", r"C:\Users\Me\AppData\Local")
+            .with_env("SYSTEMROOT", r"C:\Windows")
+            .with_file(r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe")
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\cursor\Cursor.exe")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\codex.cmd")
+            .with_env("APPDATA", r"C:\Users\Me\AppData\Roaming");
+
+        let profile = profile_with(
+            Platform::Windows,
+            &probe,
+            &[("codex_mode", "ide"), ("ide_program", "auto")],
+        );
+        let state = profile.state(Agent::Codex);
+        assert_eq!(state.resolution.detail_value(), "IDE（Cursor）");
+        assert!(state.resolution.note().is_none());
+
+        let profile = profile_with(
+            Platform::Windows,
+            &probe,
+            &[("codex_mode", "ide"), ("ide_program", "code")],
+        );
+        let state = profile.state(Agent::Codex);
+        assert!(matches!(
+            &state.resolution,
+            TargetResolution::Available { target: LaunchTarget::Ide { program, label }, fallback: Some(note) }
+                if program == "cursor" && label == "Cursor" && note.contains("未检测到配置的 IDE（code）")
+        ));
+
+        let both =
+            probe.with_file(r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe");
+        let profile = profile_with(
+            Platform::Windows,
+            &both,
+            &[("codex_mode", "ide"), ("ide_program", "auto")],
+        );
+        assert_eq!(
+            profile.state(Agent::Codex).resolution.detail_value(),
+            "IDE（VS Code）"
+        );
+        let profile = profile_with(
+            Platform::Windows,
+            &both,
+            &[("codex_mode", "ide"), ("ide_program", "code")],
+        );
+        assert_eq!(
+            profile.state(Agent::Codex).resolution.detail_value(),
+            "IDE（VS Code）"
+        );
+    }
+
+    #[test]
+    fn missing_targets_report_clear_actionable_message() {
+        let probe = FakeProbe::new(Platform::Windows);
+        let profile = profile_with(Platform::Windows, &probe, &[]);
+        let state = profile.state(Agent::Codex);
+        let TargetResolution::Unavailable { message } = &state.resolution else {
+            panic!("expected unavailable state");
+        };
+        assert!(message.contains("未检测到 Codex CLI（codex）"));
+        assert!(message.contains("未检测到其他可用的打开目标"));
+        assert!(message.contains("已检测终端：未检测到；IDE：未检测到；桌面端：未检测到"));
+        assert!(message.contains("请在插件设置中检查 codex_mode 与 ide_program"));
+        assert_eq!(state.resolution.hint(), "未检测到打开目标");
+        assert_eq!(state.resolution.detail_value(), "未检测到可用目标");
+
+        let reference = SessionReference {
+            agent: "codex".into(),
+            id: "session-123".into(),
+            working_directory: String::new(),
+        };
+        assert_eq!(
+            build_launch_plan(Agent::Codex, &reference, state),
+            Err(message.clone())
+        );
+    }
+
+    #[test]
+    fn query_surfaces_resolved_target_and_bounds_detail_items() {
+        let probe = windows_workstation();
+        let profile = profile_with(Platform::Windows, &probe, &[]);
+        let mut sessions: Vec<Session> = (0..20)
+            .map(|index| sample_session(Agent::Codex, &format!("session-{index:02}"), 100 + index))
+            .collect();
+        sessions.push(sample_session(Agent::Claude, "subtitle-hint", 5));
+        let items = query_items_for_sessions(sessions, "needle", 50, &profile);
+        assert_eq!(items.len(), 21);
+        let detail_count = items.iter().filter(|item| item.detail.is_some()).count();
+        assert_eq!(detail_count, MAX_DETAIL_ITEMS_PER_QUERY);
+        pipit_plugin_sdk::detail::validate_query_items(&items).expect("valid detail contract");
+        for item in &items {
+            assert!(item.subtitle.contains(" · 终端 · "), "{}", item.subtitle);
+        }
+        let detail = items[0].detail.as_ref().expect("detail");
+        let rendered = format!("{detail:?}");
+        assert!(rendered.contains("终端（Windows Terminal）运行 Codex CLI"));
+        assert!(rendered.contains("Windows Terminal、命令提示符"));
+        assert!(rendered.contains("VS Code"));
+        assert!(rendered.contains("codex：已安装"));
+        assert!(rendered.contains("codex_mode=terminal"));
+        assert!(rendered.contains("ide_program=auto"));
     }
 
     #[test]
@@ -1180,16 +2045,26 @@ mod tests {
             assert_eq!(empty.title, "未命名会话");
             assert_eq!(empty.working_directory, "");
 
+            let profile = profile_with(Platform::Windows, &FakeProbe::new(Platform::Windows), &[]);
             assert_eq!(
-                query_items_for_sessions(sessions.clone(), "refactor", 10).len(),
+                query_items_for_sessions(sessions.clone(), "refactor", 10, &profile).len(),
                 1
             );
-            assert!(query_items_for_sessions(sessions.clone(), "ses-visible", 10).is_empty());
-            assert!(query_items_for_sessions(sessions.clone(), "private-project", 10).is_empty());
-            assert!(query_items_for_sessions(sessions.clone(), "bodyonly", 10).is_empty());
-            assert!(query_items_for_sessions(sessions.clone(), "secret", 10).is_empty());
-            assert!(query_items_for_sessions(sessions.clone(), "ses-empty", 10).is_empty());
-            assert!(query_items_for_sessions(sessions, "empty", 10).is_empty());
+            assert!(
+                query_items_for_sessions(sessions.clone(), "ses-visible", 10, &profile).is_empty()
+            );
+            assert!(
+                query_items_for_sessions(sessions.clone(), "private-project", 10, &profile)
+                    .is_empty()
+            );
+            assert!(
+                query_items_for_sessions(sessions.clone(), "bodyonly", 10, &profile).is_empty()
+            );
+            assert!(query_items_for_sessions(sessions.clone(), "secret", 10, &profile).is_empty());
+            assert!(
+                query_items_for_sessions(sessions.clone(), "ses-empty", 10, &profile).is_empty()
+            );
+            assert!(query_items_for_sessions(sessions, "empty", 10, &profile).is_empty());
         }
 
         #[test]
@@ -1220,15 +2095,19 @@ mod tests {
             assert_eq!(sessions[0].id, "ses-419");
             assert_eq!(sessions[399].id, "ses-020");
 
+            let profile = profile_with(Platform::Windows, &FakeProbe::new(Platform::Windows), &[]);
             assert_eq!(
-                query_items_for_sessions(sessions.clone(), "needle", 50).len(),
+                query_items_for_sessions(sessions.clone(), "needle", 50, &profile).len(),
                 50
             );
             assert_eq!(
-                query_items_for_sessions(sessions.clone(), "needle", 100).len(),
+                query_items_for_sessions(sessions.clone(), "needle", 100, &profile).len(),
                 50
             );
-            assert_eq!(query_items_for_sessions(sessions, "needle", 7).len(), 7);
+            assert_eq!(
+                query_items_for_sessions(sessions, "needle", 7, &profile).len(),
+                7
+            );
         }
 
         #[test]
