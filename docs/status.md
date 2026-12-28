@@ -1,5 +1,9 @@
 # 项目状态
 
+## Delta R3：动态详情页键盘滚动（2026-12-28，分支 `legion/delta-r3`）
+
+- `crates/ui`：`launcher.slint` 动态详情页（`plugin_dynamic_detail`）键处理在 `search-scope` 中接管 Up/Down（行步长 48px）与 PageUp/PageDown（约 0.9 视口高度），通过 `page-detail-scroll(direction, page)` 回调上抛；新增 `set-page-detail-scroll-offset` 及视口/内容/偏移只读属性（`blocks-flick` 滚动由 `set-page-detail-scroll-offset` 做越界钳制）；`LauncherWindow::scroll_page_detail(direction, page)` 读取视口/内容高度经纯函数 `detail_scroll_delta`/`detail_scroll_offset` 计算并写回偏移，`show_page`/`close_page` 归零；新增 `UiEvent::PageDetailScroll`。`apps/launcher`：`events/mod.rs`/`events/pages.rs`/`shell/adapters.rs::handle_page_detail_scroll` 仅在 `ActivePage::DynamicDetail` 时转发到 `view.scroll_page_detail`。新增 2 个 `pipit-ui` 单元测试（纯滚动计算与按键回调）。`cargo fmt --all`、`cargo clippy -p pipit-ui -p pipit --all-targets --locked -- -D warnings`、`cargo test -p pipit-ui -p pipit --locked`（pipit-ui 63 passed、pipit 29 passed/1 ignored）通过；未做真实 GUI 人工验收与 release 构建。
+
 ## 启动索引缓存（2026-12-28，分支 `legion/charlie-r2`）
 
 - 2026-12-28 启动索引缓存（ADR-0061）：新增 `pipit-platform-api::index_cache`，应用/文件扫描快照以版本化 TSV 原子写入 `<cache_dir>/index/`（应用 TTL 12h ≤256 KiB、文件 TTL 6h ≤512 KiB，总上限 768 KiB，home/扫描根/上限参与失效键，损坏/过期静默删除回退）；启动器后台线程先上报缓存结果再扫描并写回，`on_files_ready` 按文件 id 去重。`cargo test -p pipit -p pipit-platform-api -p pipit-platform --locked`：pipit 26 passed/1 ignored、platform 3 passed、platform-api 11 passed（新增 8 项缓存测试）。
@@ -8,10 +12,6 @@
 
 - `apps/launcher`：`ClipboardCaptured` 同时清理 `more_scopes`（`events/clipboard.rs::apply_clipboard_capture`）；动态详情刷新时标题回退继续使用作用域标签（`adapters.rs::dynamic_detail_scope_label`）；动态详情 `OpenUri` 动作按原结果 key 记录常用度而非 0（`adapters.rs::dynamic_detail_result_key`）；`README.md` 同步 macOS DMG 与 6 个发布资产。新增 3 个 launcher 回归测试。
 - 核查：T8“QueryEdited 内容搜索提前返回未取消 pending”在当前代码已由 `prepare_explicit_content_search`（`reset_snapshot`/`reset_inline`）与 `stop_dynamic_query_timer` 取消；T6 的共用 profile 陈旧墓碑与数据清理吞错位于 `crates/kernel`（`bundled_plugins.rs`/`plugin_packages.rs`），T9 详情键盘滚动需要 `crates/ui`（`launcher.slint` 与 `LauncherWindow` 滚动接口），均不在本轮 `apps/launcher` 范围。
-
-## Delta R3：动态详情页键盘滚动（2026-12-28，分支 `legion/delta-r3`）
-
-- `crates/ui`：`launcher.slint` 动态详情页（`plugin_dynamic_detail`）键处理在 `search-scope` 中接管 Up/Down（行步长 48px）与 PageUp/PageDown（约 0.9 视口高度），通过 `page-detail-scroll(direction, page)` 回调上抛；新增 `set-page-detail-scroll-offset` 及视口/内容/偏移只读属性（`blocks-flick` 滚动由 `set-page-detail-scroll-offset` 做越界钳制）；`LauncherWindow::scroll_page_detail(direction, page)` 读取视口/内容高度经纯函数 `detail_scroll_delta`/`detail_scroll_offset` 计算并写回偏移，`show_page`/`close_page` 归零；新增 `UiEvent::PageDetailScroll`。`apps/launcher`：`events/mod.rs`/`events/pages.rs`/`shell/adapters.rs::handle_page_detail_scroll` 仅在 `ActivePage::DynamicDetail` 时转发到 `view.scroll_page_detail`。新增 2 个 `pipit-ui` 单元测试（纯滚动计算与按键回调）。`cargo fmt --all`、`cargo clippy -p pipit-ui -p pipit --all-targets --locked -- -D warnings`、`cargo test -p pipit-ui -p pipit --locked`（pipit-ui 63 passed、pipit 29 passed/1 ignored）通过；未做真实 GUI 人工验收与 release 构建。
 
 ## v0.12.0 发布准备（2026-12-27，tag 前阶段）
 
