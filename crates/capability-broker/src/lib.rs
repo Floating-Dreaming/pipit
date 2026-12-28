@@ -831,11 +831,21 @@ pub fn kv_store_path(storage_dir: &Path, plugin_id: &str) -> PathBuf {
 }
 
 pub fn purge_plugin_storage(storage_dir: &Path, plugin_id: &str) {
+    let _ = try_purge_plugin_storage(storage_dir, plugin_id);
+}
+
+/// Removes the plugin's key-value store, reporting removal failures instead of
+/// swallowing them. A missing store is treated as already purged.
+pub fn try_purge_plugin_storage(storage_dir: &Path, plugin_id: &str) -> Result<(), String> {
     if !is_valid_plugin_id(plugin_id) {
-        return;
+        return Ok(());
     }
     let path = kv_store_path(storage_dir, plugin_id);
-    let _ = fs::remove_file(path);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("删除插件存储失败: {error}")),
+    }
 }
 
 fn is_valid_kv_key(key: &str) -> bool {
