@@ -187,3 +187,42 @@ fn secrets_file_encrypts_with_dpapi_and_never_stores_plaintext() {
     assert_eq!(pipit_kernel::plugin_packages::load_secrets_file(&path), map);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn deferred_hide_runs_after_state_borrow_is_released() {
+    let state = std::cell::RefCell::new(0u32);
+    let hidden = std::cell::Cell::new(false);
+    let handled = super::defer_hide_after_borrow(
+        &state,
+        |value| {
+            *value += 1;
+            (true, true)
+        },
+        || {
+            // hide() 会同步 emit SettingsCancelHotkeyRecording，其处理器再次借用 AppState。
+            *state.borrow_mut() += 10;
+            hidden.set(true);
+        },
+    );
+    assert!(handled);
+    assert!(hidden.get());
+    assert_eq!(*state.borrow(), 11);
+}
+
+#[test]
+fn deferred_hide_is_skipped_when_unhandled_or_not_requested() {
+    let state = std::cell::RefCell::new(0u32);
+    let hidden = std::cell::Cell::new(false);
+    assert!(super::defer_hide_after_borrow(
+        &state,
+        |_| (true, false),
+        || hidden.set(true)
+    ));
+    assert!(!hidden.get());
+    assert!(!super::defer_hide_after_borrow(
+        &state,
+        |_| (false, true),
+        || hidden.set(true)
+    ));
+    assert!(!hidden.get());
+}
