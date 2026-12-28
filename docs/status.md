@@ -1,5 +1,11 @@
 # 项目状态
 
+## 崩溃日志 v1 合入 main（2026-12-28）
+
+- `feat/crash-log` @ `7d4f680`（审查 PASS gtask_f9afbcf4c2，merge `75e1f67`）：`crates/platform-api/src/logs.rs` 新增有界崩溃日志写入与 `AppPaths::logs_dir()`（Windows `%LOCALAPPDATA%\Pipit\logs`，与 operator 的 `dumps/` 分开）；`crash.log` / `crash.1.log` 各 ≤256 KiB（超限先轮转再建、单条超限截断）；`last-run.txt` 每次启动覆盖一行；`apps/launcher/src/crash_log.rs` 在 `main()` 最早安装 panic hook（保留 stderr → 写文件 → 运行时 abort），不记录查询词/路径/剪贴板/history/凭据；IO 失败静默。
+- 真机实测（rebase 前构建 `0f422e9`，仍带回车 bug）：回车触发 `RefCell already borrowed` → `0xc0000409`，`crash.log` 落盘 `panicked at apps\launcher\src\shelldapters.rs:3004:57: RefCell already borrowed`（47 帧 backtrace 地址）。
+- 合并后门禁（main `75e1f67`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **958 passed / 0 failed / 2 ignored**。
+
 ## 激活回车 panic 修复、keyword intern 与基准归档合入 main（2026-12-28）
 
 - 激活回车崩溃修复（`fix/activation-reentrant-borrow` @ `d2504cc`，merge `86550b2`；审查 PASS gtask_c79d948640）：`ShellActionEffects::hide()` 只置标志、`defer_hide_after_borrow` 在 `AppState` 借用释放后再 `view.hide()`，消除 `cancel_hotkey_recording` 重入 `borrow_mut()` 导致的 `RefCell already borrowed` panic（`panic = "abort"` → `0xc0000409`）；新增 2 条回归测试。E2E：旧二进制（`a35446f`）回车 → panic + `0xc0000409`，修复后不 panic、进程存活。
