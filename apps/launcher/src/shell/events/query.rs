@@ -495,6 +495,11 @@ pub(crate) fn on_files_ready(
                 );
             }
             if !files.is_empty() {
+                // A cached snapshot and the fresh scan can arrive in the same
+                // batch; keep the first occurrence of each file id.
+                let mut seen = std::collections::HashSet::new();
+                let mut files = files;
+                files.retain(|file| seen.insert(file.id));
                 catalog.set_files(
                     files
                         .into_iter()

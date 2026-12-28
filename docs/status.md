@@ -1,5 +1,9 @@
 # 项目状态
 
+## 启动索引缓存（2026-12-28，分支 `legion/charlie-r2`）
+
+- 2026-12-28 启动索引缓存（ADR-0061）：新增 `pipit-platform-api::index_cache`，应用/文件扫描快照以版本化 TSV 原子写入 `<cache_dir>/index/`（应用 TTL 12h ≤256 KiB、文件 TTL 6h ≤512 KiB，总上限 768 KiB，home/扫描根/上限参与失效键，损坏/过期静默删除回退）；启动器后台线程先上报缓存结果再扫描并写回，`on_files_ready` 按文件 id 去重。`cargo test -p pipit -p pipit-platform-api -p pipit-platform --locked`：pipit 26 passed/1 ignored、platform 3 passed、platform-api 11 passed（新增 8 项缓存测试）。
+
 ## Delta R2：launcher 已知缺陷修复（2026-12-28，分支 `legion/delta-r2`）
 
 - `apps/launcher`：`ClipboardCaptured` 同时清理 `more_scopes`（`events/clipboard.rs::apply_clipboard_capture`）；动态详情刷新时标题回退继续使用作用域标签（`adapters.rs::dynamic_detail_scope_label`）；动态详情 `OpenUri` 动作按原结果 key 记录常用度而非 0（`adapters.rs::dynamic_detail_result_key`）；`README.md` 同步 macOS DMG 与 6 个发布资产。新增 3 个 launcher 回归测试。

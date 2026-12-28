@@ -1,5 +1,15 @@
 # 架构决策记录
 
+## ADR-0061：启动应用/文件索引的有界短 TTL 本地缓存
+
+**状态：** 已接受（2026-12-28；Windows 本机编译与单元测试通过，真实 GUI 首屏观感待人工验证）。
+
+**背景：** 每次启动都会在后台线程执行 `scan_installed_apps(2_000)` 与 `scan_common_files(3_000)`（`apps/launcher/src/main.rs`），扫描完成前应用/文件结果为空；但把扫描结果无限期或无上限地落盘会引入过期数据、体积膨胀和隐私风险。
+
+**实现：** 新增 `pipit-platform-api::index_cache`（无新依赖、无 serde，手动版本化 TSV；仅保存启动器已展示的应用/文件的 key/name/path/group/is_directory，不保存文件内容或设置）。缓存目录为 `<cache_dir>/index/`（`apps.tsv`、`files.tsv`）。格式：`PIPIT-INDEX-CACHE\t1` 魔数+格式版本、kind、created_at、key、count 头行，字段以 `\` 转义 `\t`/`\n`/`\r`/`\\`；解析严格校验头行、条目数（上限 apps 4,096 / files 8,192）、字段与记录结构。TTL：应用 12 小时（`APPS_TTL`），文件 6 小时（`FILES_TTL`），均满足 ≤24h；硬上限：应用 256 KiB、文件 512 KiB、缓存目录总计 768 KiB，超限时截断尾部条目；每次写入清掉目录内未知/残留临时文件，加载到过期、版本不符、key 不符、损坏或超限文件时静默删除并返回 `None`，调用方回退到全新扫描。失效键 `invalidation_key` 为 FNV-1a 64 位哈希，覆盖 key 模式版本、用户 home 目录、排序去重后的扫描根与扫描上限（而非仅 mtime）。写入用同目录 `.tmp-*` 新建文件 + `sync_all` + rename（失败时删目标重试），读前校验普通文件且 `len <= cap` 并限量读取。启动器在 `pipit-file-index` 后台线程先读取缓存并上报（缓存命中项不带图标，避免阻塞首屏），再执行真实扫描；扫描结果非空时写回缓存（不放空结果覆盖旧缓存），fresh 结果经 `FilesReady` 替换目录；`on_files_ready` 按文件 id 去重，防止缓存与 fresh 同批到达时出现重复文件项。缓存缺失/损坏时行为与原先一致。
+
+**验证：** `pipit-platform-api` 新增 8 项单元测试覆盖往返与尺寸上限、字段转义、TTL 过期与删除、版本不符、key 不符与损坏/截断/超限文件回退、超限截断、残留文件清理、失效键敏感性；`pipit` 新增 1 项缓存条目到 UI 命中映射测试。`cargo clippy -p pipit -p pipit-platform-api -p pipit-platform --all-targets --locked -- -D warnings` 通过；`cargo test -p pipit -p pipit-platform-api -p pipit-platform --locked`：pipit 26 passed / 0 failed / 1 ignored、platform 3 passed、platform-api 11 passed（含新增 8 项）。未实测真实启动首屏耗时收益；预期收益为二次启动时应用/文件结果在扫描完成前立即可搜索，磁盘占用与解析开销均被 ≤768 KiB 上限约束。
+
 ## ADR-0060：macOS 单实例交接、应用激活/重开恢复与热键失败兜底（v0.12.0）
 
 **状态：** 已接受（2026-12-28，macOS 实验版修复；仅在 Windows 主机完成编译/单元测试与 `aarch64-apple-darwin` 交叉检查，真机行为待验证）。
