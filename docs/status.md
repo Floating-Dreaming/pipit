@@ -1,5 +1,12 @@
 # 项目状态
 
+## v0.12.1 发布准备（2026-12-28）
+
+- 版本收口：根 `Cargo.toml` `[workspace.package] version` `0.12.0 → 0.12.1`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.12.1；`README.md` 下载文件名与版本说明链接更新到 v0.12.1。
+- 新增 `docs/release-notes/v0.12.1.md`：回车激活崩溃修复（`0xC0000409`）、崩溃日志 v1（`crash.log`/`crash.1.log`/`last-run.txt`）、20k 目录热路径与内存优化、已知边界；保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 工作流替换。
+- 本机门禁（Windows，v0.12.1 工作区）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全部 ok，exit 0）通过。
+- 发布动作：commit → 推 `main` → 打 annotated tag `v0.12.1` 并推送，触发 `Release package`；产物核对见后续收口记录。
+
 ## 崩溃日志 v1 合入 main（2026-12-28）
 
 - `feat/crash-log` @ `7d4f680`（审查 PASS gtask_f9afbcf4c2，merge `75e1f67`）：`crates/platform-api/src/logs.rs` 新增有界崩溃日志写入与 `AppPaths::logs_dir()`（Windows `%LOCALAPPDATA%\Pipit\logs`，与 operator 的 `dumps/` 分开）；`crash.log` / `crash.1.log` 各 ≤256 KiB（超限先轮转再建、单条超限截断）；`last-run.txt` 每次启动覆盖一行；`apps/launcher/src/crash_log.rs` 在 `main()` 最早安装 panic hook（保留 stderr → 写文件 → 运行时 abort），不记录查询词/路径/剪贴板/history/凭据；IO 失败静默。
