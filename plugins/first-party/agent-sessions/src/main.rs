@@ -19,7 +19,12 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const SCAN_TTL: Duration = Duration::from_secs(5);
+/// Session scans issue a host RPC per file (up to 120 files per agent), so
+/// they must not repeat while the user is typing. The supervisor idle-exits
+/// the worker after 30 s, so the next launcher use starts from a fresh scan
+/// anyway; keeping the scan cache for the same 30 s means a warm worker scans
+/// each agent once instead of every 5 s.
+const SCAN_TTL: Duration = Duration::from_secs(30);
 /// Installed terminal/IDE targets and configured launch programs change
 /// rarely; the worker caches the resolved profile between queries. Saving a
 /// plugin setting unloads plugin workers, so the cache is dropped on change.
@@ -490,6 +495,18 @@ fn desktop_label(program: &str) -> &str {
     }
 }
 
+/// Returns the session directory to hand to the host only when it still
+/// exists locally. The host rejects a missing working directory before it
+/// spawns anything, so a session recorded on another machine or in a deleted
+/// folder would otherwise be impossible to resume.
+fn launch_working_directory(
+    reference: &SessionReference,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<&str> {
+    let trimmed = reference.working_directory.trim();
+    (!trimmed.is_empty() && is_dir(Path::new(trimmed))).then_some(trimmed)
+}
+
 fn build_launch_plan(
     agent: Agent,
     reference: &SessionReference,
@@ -572,6 +589,10 @@ struct AgentCache {
     loaded_at: Option<Instant>,
 }
 
+fn cache_is_stale(loaded_at: Option<Instant>, now: Instant, ttl: Duration) -> bool {
+    loaded_at.is_none_or(|loaded_at| now.saturating_duration_since(loaded_at) >= ttl)
+}
+
 impl AgentSessionsPlugin {
     fn cache_mut(&mut self, agent: Agent) -> &mut AgentCache {
         match agent {
@@ -582,10 +603,9 @@ impl AgentSessionsPlugin {
     }
 
     fn profile(&mut self, refresh: bool) -> &QueryProfile {
-        let stale = self
-            .profile
-            .as_ref()
-            .is_none_or(|cached| cached.loaded_at.elapsed() >= PROFILE_TTL);
+        let stale = self.profile.as_ref().is_none_or(|cached| {
+            cache_is_stale(Some(cached.loaded_at), Instant::now(), PROFILE_TTL)
+        });
         if refresh || stale {
             let settings = PluginSettings::from_host();
             let profile = QueryProfile::build(settings, Platform::current(), &RealProbe);
@@ -611,9 +631,7 @@ impl AgentSessionsPlugin {
         let mut sessions = Vec::new();
         for &agent in agents {
             let cache = self.cache_mut(agent);
-            let stale = cache
-                .loaded_at
-                .is_none_or(|loaded_at| loaded_at.elapsed() >= SCAN_TTL);
+            let stale = cache_is_stale(cache.loaded_at, Instant::now(), SCAN_TTL);
             if stale {
                 cache.sessions = scan_agent(agent);
                 cache.loaded_at = Some(Instant::now());
@@ -634,7 +652,7 @@ impl PipitPlugin for AgentSessionsPlugin {
     }
 
     fn execute(&mut self, req: ActionRequest) -> ActionResponse {
-        let reference: SessionReference = match serde_json::from_str(&req.argument) {
+        let mut reference: SessionReference = match serde_json::from_str(&req.argument) {
             Ok(reference) => reference,
             Err(error) => {
                 return ActionResponse {
@@ -649,6 +667,11 @@ impl PipitPlugin for AgentSessionsPlugin {
                 ..ActionResponse::default()
             };
         };
+        let working_directory_missing = !reference.working_directory.trim().is_empty()
+            && launch_working_directory(&reference, |path| path.is_dir()).is_none();
+        if working_directory_missing {
+            reference.working_directory.clear();
+        }
         let profile = self.profile(true);
         let state = profile.state(agent);
         let plan = match build_launch_plan(agent, &reference, state) {
@@ -660,8 +683,7 @@ impl PipitPlugin for AgentSessionsPlugin {
                 };
             }
         };
-        let working_directory = (!reference.working_directory.trim().is_empty())
-            .then_some(reference.working_directory.as_str());
+        let working_directory = launch_working_directory(&reference, |path| path.is_dir());
         if let Err(error) =
             host::spawn_process(&plan.program, &plan.args, working_directory, plan.terminal)
         {
@@ -675,8 +697,12 @@ impl PipitPlugin for AgentSessionsPlugin {
                 ..ActionResponse::default()
             };
         }
+        let mut status = plan.status;
+        if working_directory_missing {
+            status.push_str("；会话记录的项目目录不存在，已忽略");
+        }
         ActionResponse {
-            status: plan.status,
+            status,
             ..ActionResponse::default()
         }
     }
@@ -1123,42 +1149,69 @@ fn merge_opencode_sessions(legacy: Vec<Session>, database: Vec<Session>) -> Vec<
 
 fn parse_codex_session(bytes: &[u8], path: &str, modified: u64) -> Option<Session> {
     let text = String::from_utf8_lossy(bytes);
-    let mut lines = text.lines();
-    let metadata: Value = serde_json::from_str(lines.next()?.trim()).ok()?;
-    let payload = &metadata["payload"];
-    let id = payload["id"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .or_else(|| metadata["session_id"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| file_stem(path));
-    let working_directory = payload["cwd"]
-        .as_str()
-        .or_else(|| metadata["cwd"].as_str())
-        .unwrap_or("")
-        .to_owned();
+    let mut id: Option<String> = None;
+    let mut working_directory = String::new();
     let mut title = String::new();
-    for line in lines.take(160) {
+    let mut saw_record = false;
+    // Tolerate a BOM, a blank leading line or a partially written header: the
+    // first line is not guaranteed to be `session_meta`, and a session must
+    // stay searchable as long as one of its records parses.
+    for line in text.lines().take(180) {
+        let line = line.trim_start_matches('\u{feff}').trim();
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        saw_record = true;
         let record_payload = &record["payload"];
-        if record["type"] == "response_item"
-            && record_payload["type"] == "message"
-            && record_payload["role"] == "user"
-            && let Some(text) = message_content_text(record_payload)
-        {
-            title = text;
-            break;
+        if record["type"] == "session_meta" {
+            if id.is_none()
+                && let Some(value) = record_payload["id"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| record["session_id"].as_str())
+            {
+                id = Some(value.to_owned());
+            }
+            if working_directory.is_empty()
+                && let Some(value) = record_payload["cwd"]
+                    .as_str()
+                    .or_else(|| record["cwd"].as_str())
+            {
+                working_directory = value.to_owned();
+            }
+        } else {
+            if id.is_none()
+                && let Some(value) = record["session_id"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+            {
+                id = Some(value.to_owned());
+            }
+            if working_directory.is_empty()
+                && let Some(value) = record["cwd"].as_str()
+            {
+                working_directory = value.to_owned();
+            }
         }
-        if record["type"] == "event_msg"
-            && record_payload["type"] == "user_message"
-            && let Some(text) = record_payload["message"].as_str()
-        {
-            title = text.to_owned();
-            break;
+        if title.is_empty() {
+            if record["type"] == "response_item"
+                && record_payload["type"] == "message"
+                && record_payload["role"] == "user"
+                && let Some(text) = message_content_text(record_payload)
+            {
+                title = text;
+            } else if record["type"] == "event_msg"
+                && record_payload["type"] == "user_message"
+                && let Some(text) = record_payload["message"].as_str()
+            {
+                title = text.to_owned();
+            }
         }
     }
+    if !saw_record {
+        return None;
+    }
+    let id = id.unwrap_or_else(|| file_stem(path));
     Some(build_session(
         Agent::Codex,
         id,
@@ -1608,6 +1661,78 @@ mod tests {
 "#;
         let session = parse_claude_session(bytes, "claude.jsonl", 42).expect("session");
         assert_eq!(session.title, "Renamed Claude session");
+    }
+
+    #[test]
+    fn cache_ttl_expires_after_the_configured_duration() {
+        let now = Instant::now();
+        assert!(cache_is_stale(None, now, SCAN_TTL));
+        assert!(!cache_is_stale(Some(now), now, SCAN_TTL));
+        assert!(!cache_is_stale(
+            Some(now),
+            now + SCAN_TTL - Duration::from_millis(1),
+            SCAN_TTL
+        ));
+        assert!(cache_is_stale(Some(now), now + SCAN_TTL, SCAN_TTL));
+        assert!(!cache_is_stale(Some(now + SCAN_TTL), now, SCAN_TTL));
+        assert_eq!(SCAN_TTL, Duration::from_secs(30));
+        assert_eq!(SCAN_TTL, PROFILE_TTL);
+    }
+
+    #[test]
+    fn codex_parser_tolerates_bom_blank_lines_and_missing_metadata() {
+        let lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": "019-bom", "cwd": r"D:\work\demo"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Recovered title"}]
+                }
+            })
+            .to_string(),
+        ];
+        let bytes = format!("\u{feff}\n{}\n", lines.join("\n"));
+        let session = parse_codex_session(bytes.as_bytes(), "rollout-bom.jsonl", 7)
+            .expect("session with BOM and blank first line");
+        assert_eq!(session.id, "019-bom");
+        assert_eq!(session.working_directory, r"D:\work\demo");
+        assert_eq!(session.title, "Recovered title");
+
+        let headerless = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"No metadata title"}]}}"#;
+        let session =
+            parse_codex_session(headerless, "rollout-plain.jsonl", 8).expect("headerless session");
+        assert_eq!(session.id, "rollout-plain");
+        assert_eq!(session.working_directory, "");
+        assert_eq!(session.title, "No metadata title");
+
+        assert!(parse_codex_session(b"not json\n", "broken.jsonl", 9).is_none());
+    }
+
+    #[test]
+    fn launch_working_directory_drops_missing_or_blank_paths() {
+        let mut reference = SessionReference {
+            agent: "codex".into(),
+            id: "session-1".into(),
+            working_directory: r"D:\work\demo".into(),
+        };
+        assert_eq!(
+            launch_working_directory(&reference, |path| path == Path::new(r"D:\work\demo")),
+            Some(r"D:\work\demo")
+        );
+        assert_eq!(launch_working_directory(&reference, |_| false), None);
+        reference.working_directory = "   ".into();
+        assert_eq!(launch_working_directory(&reference, |_| true), None);
+        reference.working_directory = r"  D:\work\demo  ".into();
+        assert_eq!(
+            launch_working_directory(&reference, |path| path == Path::new(r"D:\work\demo")),
+            Some(r"D:\work\demo")
+        );
     }
 
     #[test]
