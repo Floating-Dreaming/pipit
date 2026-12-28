@@ -207,6 +207,16 @@ fn launch_plugin_process(request: &ProcessLaunchRequest) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
+    let is_app_bundle = executable
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
+    if is_app_bundle {
+        return Err(format!(
+            "`{}` 仅找到应用包，终端模式需要 PATH 中的命令行程序",
+            request.program
+        ));
+    }
     let invocation = host::host().build_terminal_invocation(
         executable,
         &request.args,
@@ -218,30 +228,250 @@ fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> 
 }
 
 #[cfg(not(target_os = "macos"))]
-fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
-    let ProcessInvocation {
-        program,
-        args,
-        raw_command_line,
-    } = build_process_invocation(executable, &request.args)?;
-    let terminal = resolve_plugin_program("wt", false)
-        .or_else(|_| resolve_plugin_program("wt.exe", false))
-        .map_err(|_| "Windows Terminal (wt.exe) is unavailable".to_owned())?;
-    let mut terminal_args = Vec::new();
-    if let Some(cwd) = request.working_directory.as_deref() {
-        terminal_args.push("-d".to_owned());
-        terminal_args.push(cwd.to_owned());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsTerminalKind {
+    WindowsTerminal,
+    PowerShell,
+    Cmd,
+}
+
+#[cfg(not(target_os = "macos"))]
+const WINDOWS_TERMINAL_CANDIDATES: &[(&str, WindowsTerminalKind)] = &[
+    ("wt", WindowsTerminalKind::WindowsTerminal),
+    ("wt.exe", WindowsTerminalKind::WindowsTerminal),
+    ("pwsh", WindowsTerminalKind::PowerShell),
+    ("pwsh.exe", WindowsTerminalKind::PowerShell),
+    ("powershell", WindowsTerminalKind::PowerShell),
+    ("powershell.exe", WindowsTerminalKind::PowerShell),
+    ("cmd", WindowsTerminalKind::Cmd),
+    ("cmd.exe", WindowsTerminalKind::Cmd),
+];
+
+/// Selects the first installed terminal in preference order: Windows Terminal,
+/// PowerShell 7, Windows PowerShell, then the command prompt.
+#[cfg(not(target_os = "macos"))]
+fn select_windows_terminal(
+    resolve: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<(WindowsTerminalKind, PathBuf)> {
+    WINDOWS_TERMINAL_CANDIDATES
+        .iter()
+        .find_map(|(name, kind)| resolve(name).map(|path| (*kind, path)))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsTargetKind {
+    Executable,
+    CmdScript,
+    PowerShellScript,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn windows_target_kind(executable: &Path) -> Result<WindowsTargetKind, String> {
+    let extension = executable
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "exe" | "com" => Ok(WindowsTargetKind::Executable),
+        "cmd" | "bat" => Ok(WindowsTargetKind::CmdScript),
+        "ps1" => Ok(WindowsTargetKind::PowerShellScript),
+        _ => Err(format!(
+            "unsupported executable type for `{}`",
+            executable.display()
+        )),
     }
-    terminal_args.push("--".to_owned());
-    terminal_args.push(program.to_string_lossy().into_owned());
-    terminal_args.extend(args);
-    let terminal_invocation = ProcessInvocation {
-        program: terminal,
-        args: terminal_args,
-        raw_command_line,
-    };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ps_quote_token(value: &str) -> Result<String, String> {
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201A}'
+                    | '\u{201B}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+                    | '\u{201E}'
+            )
+    }) {
+        return Err("terminal command contains unsupported characters".to_owned());
+    }
+    Ok(format!("'{}'", value.replace('\'', "''")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_cmd_script_line(executable: &Path, args: &[String]) -> Result<String, String> {
+    let executable = executable.to_string_lossy();
+    if executable.chars().any(char::is_control) {
+        return Err("script launch path contains control characters".to_owned());
+    }
+    if args.iter().any(|arg| has_cmd_metacharacter(arg)) {
+        return Err("script launch arguments contain unsafe shell characters".to_owned());
+    }
+    let mut line = quote_cmd_token(&executable);
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_cmd_token(arg));
+    }
+    Ok(line)
+}
+
+/// Builds a terminal invocation for the selected Windows terminal.
+///
+/// Returns the invocation and the working directory to spawn it in; Windows
+/// Terminal receives `-d <cwd>` itself, while PowerShell and cmd inherit the
+/// spawn directory.
+#[cfg(not(target_os = "macos"))]
+fn build_windows_terminal_invocation(
+    kind: WindowsTerminalKind,
+    terminal: &Path,
+    executable: &Path,
+    args: &[String],
+    working_directory: Option<&str>,
+) -> Result<(ProcessInvocation, Option<String>), String> {
+    let target_kind = windows_target_kind(executable)?;
+    match kind {
+        WindowsTerminalKind::WindowsTerminal => {
+            let mut terminal_args = Vec::new();
+            if let Some(cwd) = working_directory {
+                terminal_args.push("-d".to_owned());
+                terminal_args.push(cwd.to_owned());
+            }
+            terminal_args.push("--".to_owned());
+            let raw_command_line = match target_kind {
+                WindowsTargetKind::Executable => {
+                    terminal_args.push(executable.to_string_lossy().into_owned());
+                    terminal_args.extend(args.iter().cloned());
+                    None
+                }
+                WindowsTargetKind::CmdScript => {
+                    let line = build_cmd_script_line(executable, args)?;
+                    terminal_args
+                        .extend(["cmd.exe", "/D", "/S", "/K"].into_iter().map(str::to_owned));
+                    Some(format!("\"{line}\""))
+                }
+                WindowsTargetKind::PowerShellScript => {
+                    terminal_args.extend(
+                        [
+                            "powershell.exe",
+                            "-NoLogo",
+                            "-NoExit",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                        ]
+                        .into_iter()
+                        .map(str::to_owned),
+                    );
+                    terminal_args.push(executable.to_string_lossy().into_owned());
+                    terminal_args.extend(args.iter().cloned());
+                    None
+                }
+            };
+            Ok((
+                ProcessInvocation {
+                    program: terminal.to_path_buf(),
+                    args: terminal_args,
+                    raw_command_line,
+                },
+                None,
+            ))
+        }
+        WindowsTerminalKind::PowerShell => {
+            let terminal_args = match target_kind {
+                WindowsTargetKind::PowerShellScript => {
+                    let mut terminal_args = [
+                        "-NoLogo",
+                        "-NoExit",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                    terminal_args.push(executable.to_string_lossy().into_owned());
+                    terminal_args.extend(args.iter().cloned());
+                    terminal_args
+                }
+                _ => {
+                    let mut script = String::from("& ");
+                    script.push_str(&ps_quote_token(&executable.to_string_lossy())?);
+                    for arg in args {
+                        script.push(' ');
+                        script.push_str(&ps_quote_token(arg)?);
+                    }
+                    vec![
+                        "-NoLogo".to_owned(),
+                        "-NoExit".to_owned(),
+                        "-NoProfile".to_owned(),
+                        "-Command".to_owned(),
+                        script,
+                    ]
+                }
+            };
+            Ok((
+                ProcessInvocation {
+                    program: terminal.to_path_buf(),
+                    args: terminal_args,
+                    raw_command_line: None,
+                },
+                working_directory.map(str::to_owned),
+            ))
+        }
+        WindowsTerminalKind::Cmd => {
+            let line = match target_kind {
+                WindowsTargetKind::PowerShellScript => {
+                    let mut line = String::from(
+                        "powershell.exe -NoLogo -NoExit -NoProfile -ExecutionPolicy Bypass -File ",
+                    );
+                    line.push_str(&quote_cmd_token(&executable.to_string_lossy()));
+                    for arg in args {
+                        if has_cmd_metacharacter(arg) {
+                            return Err("script launch arguments contain unsafe shell characters"
+                                .to_owned());
+                        }
+                        line.push(' ');
+                        line.push_str(&quote_cmd_token(arg));
+                    }
+                    line
+                }
+                _ => build_cmd_script_line(executable, args)?,
+            };
+            Ok((
+                ProcessInvocation {
+                    program: terminal.to_path_buf(),
+                    args: vec!["/D".to_owned(), "/S".to_owned(), "/K".to_owned()],
+                    raw_command_line: Some(format!("\"{line}\"")),
+                },
+                working_directory.map(str::to_owned),
+            ))
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_plugin_terminal(executable: &Path, request: &ProcessLaunchRequest) -> Result<(), String> {
+    let (kind, terminal) = select_windows_terminal(|name| resolve_plugin_program(name, false).ok())
+        .ok_or_else(|| {
+            "未找到可用的终端程序（需要 Windows Terminal、PowerShell 或 cmd）".to_owned()
+        })?;
+    let (invocation, cwd) = build_windows_terminal_invocation(
+        kind,
+        &terminal,
+        executable,
+        &request.args,
+        request.working_directory.as_deref(),
+    )?;
     host::host()
-        .spawn_process_invocation(&terminal_invocation, None, false)
+        .spawn_process_invocation(&invocation, cwd.as_deref().map(Path::new), false)
         .map_err(|e| format!("launch terminal process failed: {e}"))
 }
 
@@ -287,18 +517,13 @@ fn build_process_invocation(
         });
     }
     if matches!(extension.as_str(), "cmd" | "bat") {
-        if args.iter().any(|arg| has_cmd_metacharacter(arg)) {
-            return Err("script launch arguments contain unsafe shell characters".to_owned());
-        }
-        let mut line = quote_cmd_token(&executable.to_string_lossy());
-        for arg in args {
-            line.push(' ');
-            line.push_str(&quote_cmd_token(arg));
-        }
+        let line = build_cmd_script_line(executable, args)?;
         return Ok(ProcessInvocation {
             program: PathBuf::from("cmd.exe"),
             args: vec!["/D".to_owned(), "/S".to_owned(), "/C".to_owned()],
-            raw_command_line: Some(line),
+            // `cmd /S /C` strips the outer quotes, so the whole line must be
+            // wrapped once more to keep a quoted path with arguments intact.
+            raw_command_line: Some(format!("\"{line}\"")),
         });
     }
     Err(format!(
@@ -388,35 +613,132 @@ fn resolve_plugin_program(program: &str, _prefer_app_bundle: bool) -> Result<Pat
 }
 
 #[cfg(not(target_os = "macos"))]
+const MAX_WINDOWS_PROGRAM_CANDIDATES: usize = 64;
+
+#[cfg(not(target_os = "macos"))]
 fn known_windows_program_candidates(program: &str) -> Vec<PathBuf> {
+    known_windows_program_candidates_with(program, |key| std::env::var_os(key))
+}
+
+/// Known Windows installation paths for terminals, IDEs and agent CLIs.
+/// Mirrors `known_windows_program_candidates` in the `agent-sessions` plugin
+/// so detection and actual launch resolution agree.
+#[cfg(not(target_os = "macos"))]
+fn known_windows_program_candidates_with(
+    program: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let lower = program.to_ascii_lowercase();
-    let suffix = if lower.ends_with(".exe") { "" } else { ".exe" };
-    let name = format!("{program}{suffix}");
+    let base = ["exe", "cmd", "bat", "com", "ps1"]
+        .iter()
+        .find_map(|extension| lower.strip_suffix(&format!(".{extension}")))
+        .unwrap_or(lower.as_str());
+    let exe_name = format!("{base}.exe");
+    let cmd_name = format!("{base}.cmd");
     let mut candidates = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    let mut push = |path: PathBuf| {
+        if candidates.len() < MAX_WINDOWS_PROGRAM_CANDIDATES && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(local) = env("LOCALAPPDATA") {
         let local = PathBuf::from(local);
-        if lower.trim_end_matches(".exe") == "code" {
-            candidates.push(
-                local
-                    .join("Programs")
-                    .join("Microsoft VS Code")
-                    .join("Code.exe"),
-            );
-            candidates.push(
-                local
-                    .join("Programs")
-                    .join("Microsoft VS Code")
-                    .join("bin")
-                    .join("code.exe"),
-            );
+        push(local.join("Programs").join(&exe_name));
+        push(local.join("Programs").join(base).join(&exe_name));
+        push(local.join("Microsoft").join("WindowsApps").join(&exe_name));
+        match base {
+            "code" => {
+                push(
+                    local
+                        .join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("Code.exe"),
+                );
+                push(
+                    local
+                        .join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("bin")
+                        .join("code.cmd"),
+                );
+                push(
+                    local
+                        .join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("bin")
+                        .join("code.exe"),
+                );
+            }
+            "code-insiders" => {
+                push(
+                    local
+                        .join("Programs")
+                        .join("Microsoft VS Code Insiders")
+                        .join("Code - Insiders.exe"),
+                );
+            }
+            "codium" => {
+                push(local.join("Programs").join("VSCodium").join("VSCodium.exe"));
+            }
+            "cursor" => {
+                push(local.join("Programs").join("cursor").join("Cursor.exe"));
+                push(
+                    local
+                        .join("Programs")
+                        .join("cursor")
+                        .join("resources")
+                        .join("app")
+                        .join("bin")
+                        .join("cursor.cmd"),
+                );
+            }
+            _ => {}
         }
-        candidates.push(local.join("Programs").join(&name));
     }
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        let base = PathBuf::from(program_files);
-        if lower.trim_end_matches(".exe") == "code" {
-            candidates.push(base.join("Microsoft VS Code").join("Code.exe"));
+    if let Some(program_files) = env("PROGRAMFILES") {
+        let root = PathBuf::from(program_files);
+        match base {
+            "code" => push(root.join("Microsoft VS Code").join("Code.exe")),
+            "code-insiders" => push(
+                root.join("Microsoft VS Code Insiders")
+                    .join("Code - Insiders.exe"),
+            ),
+            "codium" => push(root.join("VSCodium").join("VSCodium.exe")),
+            "cursor" => push(root.join("Cursor").join("Cursor.exe")),
+            "pwsh" => {
+                push(root.join("PowerShell").join("7").join("pwsh.exe"));
+                push(root.join("PowerShell").join("7-preview").join("pwsh.exe"));
+            }
+            _ => {}
         }
+    }
+    if let Some(system_root) = env("SYSTEMROOT") {
+        let root = PathBuf::from(system_root);
+        match base {
+            "cmd" => push(root.join("System32").join("cmd.exe")),
+            "powershell" => push(
+                root.join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe"),
+            ),
+            _ => {}
+        }
+    }
+    if let Some(app_data) = env("APPDATA") {
+        let npm = PathBuf::from(app_data).join("npm");
+        push(npm.join(&cmd_name));
+        push(npm.join(&exe_name));
+        push(npm.join(base));
+    }
+    if let Some(profile) = env("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        push(profile.join(".local").join("bin").join(&exe_name));
+        push(profile.join(".local").join("bin").join(base));
+        push(profile.join(".opencode").join("bin").join(&exe_name));
+        push(profile.join(".bun").join("bin").join(&exe_name));
+        push(profile.join(".cargo").join("bin").join(&exe_name));
+        push(profile.join(".claude").join("local").join(&exe_name));
     }
     candidates
 }
@@ -2909,6 +3231,221 @@ mod tests {
         assert_eq!(invocation.args[5], r"C:\Tools\agent.ps1");
         assert_eq!(invocation.args[6], "resume");
         assert!(invocation.raw_command_line.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cmd_script_launch_outer_quotes_the_raw_command_line() {
+        let invocation = build_process_invocation(
+            Path::new(r"C:\Tools\agent.cmd"),
+            &["resume".to_owned(), "session-1".to_owned()],
+        )
+        .unwrap();
+
+        assert_eq!(invocation.program, PathBuf::from("cmd.exe"));
+        assert_eq!(invocation.args, ["/D", "/S", "/C"]);
+        assert_eq!(
+            invocation.raw_command_line.as_deref(),
+            Some("\"\"C:\\Tools\\agent.cmd\" \"resume\" \"session-1\"\"")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_terminal_selection_prefers_wt_then_powershell_then_cmd() {
+        let wt = PathBuf::from(r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe");
+        let pwsh = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let powershell =
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+
+        assert_eq!(
+            select_windows_terminal(|name| (name == "wt").then(|| wt.clone())),
+            Some((WindowsTerminalKind::WindowsTerminal, wt.clone()))
+        );
+        assert_eq!(
+            select_windows_terminal(|name| match name {
+                "powershell" => Some(powershell.clone()),
+                "cmd" => Some(cmd.clone()),
+                _ => None,
+            }),
+            Some((WindowsTerminalKind::PowerShell, powershell.clone()))
+        );
+        assert_eq!(
+            select_windows_terminal(|name| match name {
+                "pwsh.exe" => Some(pwsh.clone()),
+                "cmd" => Some(cmd.clone()),
+                _ => None,
+            }),
+            Some((WindowsTerminalKind::PowerShell, pwsh))
+        );
+        assert_eq!(
+            select_windows_terminal(|name| (name == "cmd").then(|| cmd.clone())),
+            Some((WindowsTerminalKind::Cmd, cmd))
+        );
+        assert_eq!(select_windows_terminal(|_| None), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_terminal_invocations_cover_wt_powershell_and_cmd() {
+        let terminal = Path::new(r"C:\Windows\System32\cmd.exe");
+        let target = Path::new(r"C:\Tools\agent.cmd");
+        let args = ["resume".to_owned(), "session-1".to_owned()];
+
+        let (wt, cwd) = build_windows_terminal_invocation(
+            WindowsTerminalKind::WindowsTerminal,
+            Path::new(r"C:\wt.exe"),
+            Path::new(r"C:\Tools\agent.exe"),
+            &args,
+            Some(r"D:\work\demo"),
+        )
+        .unwrap();
+        assert_eq!(wt.program, PathBuf::from(r"C:\wt.exe"));
+        assert_eq!(
+            wt.args,
+            [
+                "-d",
+                r"D:\work\demo",
+                "--",
+                r"C:\Tools\agent.exe",
+                "resume",
+                "session-1"
+            ]
+        );
+        assert!(wt.raw_command_line.is_none());
+        assert!(cwd.is_none());
+
+        let (powershell, cwd) = build_windows_terminal_invocation(
+            WindowsTerminalKind::PowerShell,
+            terminal,
+            target,
+            &[args[0].clone(), "it's".to_owned()],
+            Some(r"D:\work\demo"),
+        )
+        .unwrap();
+        assert_eq!(
+            powershell.args,
+            [
+                "-NoLogo",
+                "-NoExit",
+                "-NoProfile",
+                "-Command",
+                "& 'C:\\Tools\\agent.cmd' 'resume' 'it''s'"
+            ]
+        );
+        assert!(powershell.raw_command_line.is_none());
+        assert_eq!(cwd.as_deref(), Some(r"D:\work\demo"));
+
+        let (cmd, cwd) = build_windows_terminal_invocation(
+            WindowsTerminalKind::Cmd,
+            terminal,
+            target,
+            &args,
+            Some(r"D:\work\demo"),
+        )
+        .unwrap();
+        assert_eq!(cmd.args, ["/D", "/S", "/K"]);
+        assert_eq!(
+            cmd.raw_command_line.as_deref(),
+            Some("\"\"C:\\Tools\\agent.cmd\" \"resume\" \"session-1\"\"")
+        );
+        assert_eq!(cwd.as_deref(), Some(r"D:\work\demo"));
+        assert!(
+            build_windows_terminal_invocation(
+                WindowsTerminalKind::Cmd,
+                terminal,
+                target,
+                &["& calc".to_owned()],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_windows_terminal_invocation(
+                WindowsTerminalKind::Cmd,
+                terminal,
+                Path::new(r"C:\Tools\agent.txt"),
+                &[],
+                None,
+            )
+            .is_err()
+        );
+        // Control characters and smart quotes are rejected by the PowerShell
+        // command builder so they cannot terminate the single-quoted token.
+        assert!(
+            build_windows_terminal_invocation(
+                WindowsTerminalKind::PowerShell,
+                terminal,
+                Path::new(r"C:\Tools\agent.exe"),
+                &["bad\narg".to_owned()],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_windows_terminal_invocation(
+                WindowsTerminalKind::PowerShell,
+                terminal,
+                Path::new(r"C:\Tools\agent.exe"),
+                &["bad\u{2019}arg".to_owned()],
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn known_windows_program_candidates_mirror_detection_paths() {
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            match key {
+                "LOCALAPPDATA" => Some(std::ffi::OsString::from(r"C:\Users\Me\AppData\Local")),
+                "APPDATA" => Some(std::ffi::OsString::from(r"C:\Users\Me\AppData\Roaming")),
+                "PROGRAMFILES" => Some(std::ffi::OsString::from(r"C:\Program Files")),
+                "SYSTEMROOT" => Some(std::ffi::OsString::from(r"C:\Windows")),
+                "USERPROFILE" => Some(std::ffi::OsString::from(r"C:\Users\Me")),
+                _ => None,
+            }
+        };
+        assert!(
+            known_windows_program_candidates_with("wt", env).contains(&PathBuf::from(
+                r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe"
+            ))
+        );
+        let code = known_windows_program_candidates_with("code", env);
+        assert!(code.contains(&PathBuf::from(
+            r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        )));
+        assert!(code.contains(&PathBuf::from(
+            r"C:\Program Files\Microsoft VS Code\Code.exe"
+        )));
+        assert!(
+            known_windows_program_candidates_with("cursor", env).contains(&PathBuf::from(
+                r"C:\Users\Me\AppData\Local\Programs\cursor\Cursor.exe"
+            ))
+        );
+        assert!(
+            known_windows_program_candidates_with("codex", env)
+                .contains(&PathBuf::from(r"C:\Users\Me\AppData\Roaming\npm\codex.cmd"))
+        );
+        assert!(
+            known_windows_program_candidates_with("pwsh", env)
+                .contains(&PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"))
+        );
+        assert!(
+            known_windows_program_candidates_with("powershell", env).contains(&PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            ))
+        );
+        assert!(
+            known_windows_program_candidates_with("cmd", env)
+                .contains(&PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+        );
+        assert!(
+            known_windows_program_candidates_with("claude", env)
+                .contains(&PathBuf::from(r"C:\Users\Me\.claude\local\claude.exe"))
+        );
     }
 
     #[cfg(target_os = "macos")]

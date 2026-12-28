@@ -2,9 +2,9 @@ PIPIT-PLUGIN-V3
 [plugin]
 id = com.pipit.agent-sessions
 name = Agent 会话
-version = 0.2.1
+version = 0.3.0
 author = Pipit
-description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端。
+description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端；自动检测本机已安装的终端、IDE 与 CLI，缺少首选目标时回退或给出明确提示。
 icon = code
 runtime = native
 host_api = ^1
@@ -16,21 +16,21 @@ process_spawn = codex, claude, opencode, code, cursor, wt
 
 [setting.codex_mode]
 label = Codex 打开方式
-description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。首选目标未安装时会自动回退到已检测到的方式。
 type = select
 options = terminal, ide, desktop
 default = terminal
 
 [setting.claude_mode]
 label = Claude Code 打开方式
-description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。首选目标未安装时会自动回退到已检测到的方式。
 type = select
 options = terminal, ide, desktop
 default = terminal
 
 [setting.opencode_mode]
 label = OpenCode 打开方式
-description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。
+description = 终端可精确恢复会话；IDE 打开项目；桌面端只启动应用。首选目标未安装时会自动回退到已检测到的方式。
 type = select
 options = terminal, ide, desktop
 default = terminal
@@ -67,8 +67,10 @@ default = opencode
 
 [setting.ide_program]
 label = IDE 程序
-description = IDE 模式使用的可执行程序名，例如 code 或 cursor。
-default = code
+description = IDE 模式使用的程序。auto 优先使用检测到的第一个 IDE（VS Code 优先于 Cursor）；配置的 IDE 未安装时回退到另一个已检测到的 IDE。
+type = select
+options = auto, code, cursor
+default = auto
 
 [scope.agent-sessions]
 label = Agent 会话

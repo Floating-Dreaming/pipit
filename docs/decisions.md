@@ -1,5 +1,24 @@
 # 架构决策记录
 
+## ADR-0058：Agent 会话插件的打开目标检测、按 Agent 配置与回退
+
+**状态：** 已接受（2026-12-28，分支 `legion/echo`，尚未合入 `main`；`agent-sessions` 升至 0.3.0，仍为 `PIPIT-PLUGIN-V3`）。
+
+**背景：** `agent-sessions` 已有按 Agent 独立的 `*_mode`（`terminal`/`ide`/`desktop`）与程序名设置，但缺少“本机到底装了什么”的检测：终端模式在 Windows 上要求 `wt.exe`，未安装时直接失败；在 macOS 上只要找到同名 `.app` 应用包也会被当作终端命令交给 `open -a`；IDE 程序固定在 `code`；用户只有在点击后看到一句启动失败，无法知道是缺少 CLI、缺少 IDE 还是缺少终端。按用户需求，需要让用户按 Agent 配置在终端或 IDE 打开，检测实际已安装的目标，在首选目标缺失时干净回退或给出明确提示，并把检测结果展示给用户，同时不破坏现有 manifest/RPC/SDK 契约。
+
+**决策：**
+
+- **检测放在 native worker 内（可信本机代码）：** `plugins/first-party/agent-sessions/src/detect.rs` 通过 `SystemProbe` 抽象（环境变量 + 路径存在性）实现纯函数检测，Windows 与 macOS 规则可在任意宿主上单测。Windows 先按 `PATH` + `PATHEXT` 解析，再检查已知安装位置（`%LOCALAPPDATA%\Programs`、`Microsoft\WindowsApps`、VS Code/Cursor 安装目录、`%PROGRAMFILES%`、`%SYSTEMROOT%`、`%APPDATA%\npm`、`%USERPROFILE%` 的 `.local/bin`、`.opencode/bin`、`.bun/bin`、`.cargo/bin`、`.claude/local`），上限 64 个候选。macOS 按 `PATH` 绝对路径 + `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin` 等固定目录 + `$HOME` 的 `.local/bin`、`.cargo/bin`、`bin`、`.bun/bin`、`.opencode/bin`、`.claude/local`；终端检测要求 `/System/Applications/Utilities/Terminal.app` 等位置的 `Contents/Info.plist`；IDE/桌面端按 `/Applications` 与 `~/Applications` 的已知 `.app` 包解析。检测与宿主解析规则保持一致：`crates/kernel/src/plugin_runtime.rs` 的 `known_windows_program_candidates_with` 镜像同一组 Windows 候选，`crates/platform-macos/src/plugin_launch.rs` 增加同样的 home bin 目录与只解析 CLI 的 `resolve_cli_program_in`。
+- **配置保持向后兼容：** 保留每个 Agent 的 `*_mode`（默认仍 `terminal`）、`*_program`、`*_desktop_program` 键与默认值；`ide_program` 由自由文本改为 `select`，选项 `auto, code, cursor`，默认 `auto`（先检测到的 IDE，VS Code 优先于 Cursor）。旧的显式值（含历史自定义程序名）仍按显式程序解析；未知 `*_mode` 值按 `terminal` 处理。不新增 manifest/RPC/SDK 字段，不改变 RPC v3/v4 与 SDK v4 契约。
+- **首选目标 + 回退顺序：** 每个 Agent 解析出一个打开目标：`terminal`（要求已检测到终端且已检测到该 Agent CLI）→ 失败时依次尝试 `ide` → `desktop`；`ide`（`auto` 取检测到的第一个 IDE；显式 IDE 未安装时改用另一个已检测到的 IDE 并记录原因）→ 失败时依次尝试 `terminal` → `desktop`；`desktop` → 失败时依次尝试 `terminal` → `ide`。全部不可用时状态为「未检测到打开目标」，消息列出已检测到的终端/IDE/桌面端并提示检查 `<agent>_mode` 与 `ide_program`。回退会在操作状态文本、副标题（`（回退）`）与详情提示中说明原因；桌面端仍不宣称锚定会话，IDE 模式仍不保证定位到具体会话。
+- **检测结果展示：** 查询结果的副标题加入当前解析出的目标提示（如 `终端`、`IDE · VS Code`、`桌面端 · Codex`，回退时加 `（回退）`）；前 `MAX_DETAIL_ITEMS_PER_QUERY`（16）条结果附带 `DynamicDetail`，列出「打开方式」「已检测终端」「已检测 IDE」「Agent CLI（已安装/未检测到）」「配置（<agent>_mode 与 ide_program）」以及回退/不可用提示（`Warning`/`Error`），全部按 SDK 字节上限截断，整体通过 `validate_query_items`。配置与检测结果在 worker 内缓存 30 秒（`PROFILE_TTL`），执行动作时强制刷新；保存插件设置会卸载 worker，因此修改立即生效。
+- **Windows 终端回退：** 宿主 `launch_plugin_terminal` 不再硬编码 `wt.exe`，按 Windows Terminal（`wt`）→ PowerShell 7（`pwsh`）→ Windows PowerShell（`powershell`）→ `cmd` 顺序选择第一个可用终端。`wt` 继续用 `-d <cwd> -- <program> <args>`；PowerShell 以 `-NoLogo -NoExit -NoProfile` 启动并在工作目录中执行（`.ps1` 走 `-ExecutionPolicy Bypass -File`，其他用 `-Command "& '<exe>' '<args>'..."` 并对单引号转义、拒绝控制字符与弯引号）；`cmd` 以 `/D /S /K` 加外层引号后的命令行启动；都不可用时返回「未找到可用的终端程序（需要 Windows Terminal、PowerShell 或 cmd）」。macOS 终端模式保持 `/usr/bin/osascript` + `Terminal.app`，但宿主的 Mac 终端启动与插件 CLI 检测均拒绝把 `.app` 包当作 CLI（返回「仅找到应用包，终端模式需要 PATH 中的命令行程序」）。
+- **`.cmd`/`.bat` 引号修复：** `build_process_invocation` 生成 `cmd.exe /D /S /C` 的原始命令行改为外层再包一对引号（`""C:\path\app.cmd" "arg""`）。实测 `cmd /S /C "script" "arg"` 会吞掉脚本输出，外层加引号后恢复；这同时修复 npm 全局安装的 `codex.cmd`/`claude.cmd`/`opencode.cmd` 启动。
+
+**原因：** 插件是 native worker，本机路径检测无需新的宿主能力或 RPC 字段；纯 `SystemProbe` 让 Windows 与 macOS 规则都能在单测覆盖。保留原有设置键与默认值避免破坏已有用户配置；`auto` 默认让未改设置的用户自动使用已安装的 IDE。宿主侧回退让没有 Windows Terminal 的机器也能在终端打开会话，`.cmd` 引号修复解决了 npm CLI 在 Windows 上实际无法启动的问题。
+
+**后果：** 用户按 Agent 在 `codex_mode`/`claude_mode`/`opencode_mode` 选择 `terminal`/`ide`/`desktop`，在 `ide_program` 选择 `auto`/`code`/`cursor`；打开失败时状态栏、结果副标题与详情会说明已检测到的目标和缺失项。旧的自定义 `ide_program` 值仍可用但不再出现在设置下拉选项中。Windows 上未安装 `wt` 时会打开 PowerShell 或 cmd 窗口；macOS 真正的终端与 `.app` 启动路径以及 Windows 实际拉起终端窗口的行为仍需在对应真机验证（本分支只在 Windows 上完成单元测试与编译验证）。
+
 ## ADR-0057：Inno Setup 每用户 Windows 安装包、精简发布资产与更新清单 v2（v0.12.0）
 
 **状态：** 已接受（2026-12-27，v0.12.0 开发中；取代 ADR-0056 的发布资产布局与更新清单 v1，ADR-0056 的更新来源、校验、暂存回滚与信任边界继续沿用）。
