@@ -1,44 +1,91 @@
-//! Process-wide panic capture: writes a bounded `crash.log` entry and records
-//! the launch in `last-run.txt`. Text only; never records query text, clipboard
-//! contents, frecency/search history or file paths.
+//! Process-wide panic capture and bounded runtime-event logging: writes
+//! `crash.log`, `events.log` and the launch record `last-run.txt`. Text only;
+//! never records query text, result titles, clipboard contents, frecency or
+//! search history, credentials or file paths.
 
 use std::backtrace::Backtrace;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pipit_platform_windows::logs;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Installs the panic hook and records `last-run.txt`. Called from `main()`
-/// before anything else so early panics are captured too.
-pub(crate) fn install() {
+/// Set when the current process was asked to quit through the confirm-quit
+/// action, so the `exit` event can report `reason=confirm_quit`.
+static CONFIRMED_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Records one whitelisted runtime event in `events.log`. I/O failures are
+/// ignored and a missing log directory simply skips the event.
+pub(crate) fn log_event(kind: &str, detail: &str) {
+    let Some(dir) = pipit_platform_windows::paths::current().map(|paths| paths.logs_dir()) else {
+        return;
+    };
+    log_event_into(&dir, kind, detail);
+}
+
+fn log_event_into(dir: &std::path::Path, kind: &str, detail: &str) {
+    logs::append_event(dir, unix_seconds(), kind, detail);
+}
+
+/// Marks that the process is quitting because the user confirmed `ConfirmQuit`.
+pub(crate) fn note_confirmed_quit() {
+    CONFIRMED_QUIT.store(true, Ordering::Relaxed);
+}
+
+/// Whether a `ConfirmQuit` action asked the event loop to stop.
+pub(crate) fn confirmed_quit() -> bool {
+    CONFIRMED_QUIT.load(Ordering::Relaxed)
+}
+
+/// Short, closed-set label for a hotkey registration failure.
+pub(crate) fn hotkey_error_code(
+    error: &pipit_platform_windows::HotkeyRegistrationError,
+) -> &'static str {
+    match error {
+        pipit_platform_windows::HotkeyRegistrationError::Conflict => "conflict",
+        pipit_platform_windows::HotkeyRegistrationError::Invalid => "invalid",
+        pipit_platform_windows::HotkeyRegistrationError::Backend(_) => "backend",
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Installs the panic hook and, for GUI launches, records `last-run.txt`.
+/// Called from `main()` before anything else so early panics are captured
+/// too. CLI-only subcommands pass `record_launch = false` so tools such as
+/// `pipit logs export` leave the logs directory untouched.
+pub(crate) fn install(record_launch: bool) {
     let dir = pipit_platform_windows::paths::current().map(|paths| paths.logs_dir());
-    install_with(dir);
+    install_with(dir, record_launch);
 }
 
 /// Testable entry point: installs the hook writing into `dir` (no-op without one).
 ///
 /// The hook returns after writing; under `panic = "abort"` the runtime aborts
 /// right afterwards, while tests keep unwinding into `catch_unwind`.
-pub(crate) fn install_with(dir: Option<PathBuf>) {
+pub(crate) fn install_with(dir: Option<PathBuf>, record_launch: bool) {
     let Some(dir) = dir else {
         return;
     };
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    logs::write_last_run(
-        &dir,
-        &logs::format_last_run(
-            VERSION,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            started,
-        ),
-    );
+    if record_launch {
+        logs::write_last_run(
+            &dir,
+            &logs::format_last_run(
+                VERSION,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                unix_seconds(),
+            ),
+        );
+    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let entry = crash_entry(info);
@@ -50,10 +97,7 @@ pub(crate) fn install_with(dir: Option<PathBuf>) {
 }
 
 fn crash_entry(info: &std::panic::PanicHookInfo<'_>) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let now = unix_seconds();
     let meta = format!(
         "time_unix={now} pipit {VERSION} {}/{} pid={}",
         std::env::consts::OS,
@@ -106,7 +150,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pipit-crash-log-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let previous = std::panic::take_hook();
-        install_with(Some(dir.clone()));
+        install_with(Some(dir.clone()), true);
         let result = std::panic::catch_unwind(|| panic!("pipit crash log probe"));
         std::panic::set_hook(previous);
         assert!(result.is_err());
@@ -117,6 +161,38 @@ mod tests {
         assert!(text.contains("thread: "), "{text}");
         let last_run = std::fs::read_to_string(dir.join("last-run.txt")).expect("last-run.txt");
         assert!(last_run.starts_with("pipit "), "{last_run}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_without_launch_record_leaves_logs_directory_untouched() {
+        let _guard = HOOK_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("pipit-cli-hook-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::panic::take_hook();
+        super::install_with(Some(dir.clone()), false);
+        std::panic::set_hook(previous);
+        assert!(!dir.join("last-run.txt").exists());
+        assert!(!dir.join("crash.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_event_into_appends_sanitized_lines_to_events_log() {
+        use super::log_event_into;
+        let dir =
+            std::env::temp_dir().join(format!("pipit-events-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        log_event_into(&dir, "start", "version=0.12.1 os=windows\nforged=1");
+        log_event_into(&dir, "exit", "reason=tray_quit");
+        let text = std::fs::read_to_string(dir.join("events.log")).expect("events.log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].ends_with(" start version=0.12.1 os=windows forged=1"),
+            "{text}"
+        );
+        assert!(lines[1].ends_with(" exit reason=tray_quit"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

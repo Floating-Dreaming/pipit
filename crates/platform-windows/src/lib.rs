@@ -11,11 +11,13 @@ pub mod dpapi;
 pub mod http;
 pub mod icons;
 pub mod instance;
+pub mod local_time;
 pub mod notify;
 pub mod windows_shell;
 
 pub use autostart::{is_auto_start_enabled, set_auto_start_enabled};
 pub use http::{send_http_get_follow_redirects, send_http_request};
+pub use local_time::local_utc_offset_minutes;
 pub use notify::show_notification;
 pub use pipit_platform_api::hotkey::HotkeyRegistrationError;
 pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};

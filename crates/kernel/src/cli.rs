@@ -5,8 +5,14 @@ Pipit M0-01 launcher prototype
 
 USAGE:
     pipit [OPTIONS]
+    pipit logs export [--out <PATH>]
     pipit plugin <SUBCOMMAND> [ARG]
     pipit update <SUBCOMMAND>
+
+LOGS SUBCOMMANDS:
+    logs export [--out <PATH>]
+                            Write the local crash and event logs to a single
+                            text file (default: ./pipit-logs-<stamp>.txt)
 
 UPDATE SUBCOMMANDS:
     update check            Check GitHub Releases for a newer version
@@ -115,11 +121,19 @@ pub enum UpdateSubcommand {
     Install,
 }
 
+/// `pipit logs <SUBCOMMAND>`. `pipit logs export` exits with 0 on success and
+/// 1 on an argument or I/O error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogsSubcommand {
+    Export { out: Option<String> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseOutcome {
     Run(Cli),
     Plugin(PluginSubcommand),
     Update(UpdateSubcommand),
+    Logs(LogsSubcommand),
     Help,
     Version,
 }
@@ -139,6 +153,10 @@ where
     if arguments.peek().map(String::as_str) == Some("update") {
         let _ = arguments.next();
         return parse_update_subcommand(&mut arguments).map(ParseOutcome::Update);
+    }
+    if arguments.peek().map(String::as_str) == Some("logs") {
+        let _ = arguments.next();
+        return parse_logs_subcommand(&mut arguments).map(ParseOutcome::Logs);
     }
 
     while let Some(argument) = arguments.next() {
@@ -354,6 +372,37 @@ where
     Ok(cmd)
 }
 
+fn parse_logs_subcommand<I>(
+    arguments: &mut std::iter::Peekable<I>,
+) -> Result<LogsSubcommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let sub = arguments
+        .next()
+        .ok_or_else(|| "missing logs subcommand (expected export)".to_owned())?;
+    match sub.as_str() {
+        "export" => {
+            let mut out = None;
+            while let Some(argument) = arguments.next() {
+                match argument.as_str() {
+                    "--out" => {
+                        if out.is_some() {
+                            return Err("`--out` may only be given once".to_owned());
+                        }
+                        out = Some(take_value(arguments, "--out")?);
+                    }
+                    other => return Err(format!("unknown logs export option: `{other}`")),
+                }
+            }
+            Ok(LogsSubcommand::Export { out })
+        }
+        other => Err(format!(
+            "unknown logs subcommand: `{other}` (expected export)"
+        )),
+    }
+}
+
 fn take_value<I>(arguments: &mut std::iter::Peekable<I>, option: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -525,6 +574,26 @@ mod tests {
         assert!(parse(["--items"]).is_err());
         assert!(parse(["--benchmark-dir", "--items", "2"]).is_err());
         assert!(parse(["unexpected"]).is_err());
+    }
+
+    #[test]
+    fn parses_logs_export_with_optional_out() {
+        use super::LogsSubcommand;
+        assert_eq!(
+            parse(["logs", "export"]),
+            Ok(ParseOutcome::Logs(LogsSubcommand::Export { out: None }))
+        );
+        assert_eq!(
+            parse(["logs", "export", "--out", "bundle.txt"]),
+            Ok(ParseOutcome::Logs(LogsSubcommand::Export {
+                out: Some("bundle.txt".to_owned())
+            }))
+        );
+        assert!(parse(["logs"]).is_err());
+        assert!(parse(["logs", "import"]).is_err());
+        assert!(parse(["logs", "export", "--out"]).is_err());
+        assert!(parse(["logs", "export", "--out", "a", "--out", "b"]).is_err());
+        assert!(parse(["logs", "export", "--force"]).is_err());
     }
 
     #[test]
