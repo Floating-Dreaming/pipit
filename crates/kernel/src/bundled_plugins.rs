@@ -709,6 +709,7 @@ fn install_optional_bundled_package(
     if next != state_before
         && let Err(error) = plugin_packages::save_plugin_state_in(installed_dir, &next)
     {
+        let _ = plugin_packages::save_plugin_state_in(installed_dir, &state_before);
         if !was_installed {
             let _ = plugin_packages::remove_installed_package_artifacts_in(
                 &pkg.id,
@@ -1675,6 +1676,117 @@ mod tests {
         assert!(!installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
         let state_text = fs::read_to_string(installed.join("state.conf")).unwrap_or_default();
         assert!(!state_text.contains("uninstalled"));
+    }
+
+    #[test]
+    fn bare_exe_install_clears_stale_tombstone_and_later_sync_keeps_package() {
+        let root = TempRoot::new("stale-tombstone");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        write_package(&bundled, OPTIONAL_ID, "0.1.0", 2);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        let trusted = trusted_bundled_packages_in(Some(&bundled));
+        uninstall_plugin_with_bundled_policy(
+            OPTIONAL_ID,
+            &installed,
+            &workers,
+            Some(&data),
+            &trusted,
+        )
+        .unwrap();
+        assert!(
+            plugin_packages::load_plugin_state_in(&installed)
+                .uninstalled
+                .contains(OPTIONAL_ID)
+        );
+
+        // The bare exe shares the profile but has no bundled package directory,
+        // so the same package installs as a plain user plugin.
+        let package = bundled.join(format!("{OPTIONAL_ID}.pipitpkg"));
+        let bare_ids = HashSet::new();
+        install_package_with_bundled_policy(&package, &installed, &workers, &bare_ids).unwrap();
+        let state = plugin_packages::load_plugin_state_in(&installed);
+        assert!(
+            !state.uninstalled.contains(OPTIONAL_ID),
+            "fresh install must clear the stale tombstone"
+        );
+        // Disabling after the bare-exe install must stick; a stale tombstone
+        // would have suppressed the disabled entry.
+        super::plugin_packages::set_plugin_enabled_in(&installed, OPTIONAL_ID, false).unwrap();
+        let state = plugin_packages::load_plugin_state_in(&installed);
+        assert!(state.disabled.contains(OPTIONAL_ID));
+
+        // The installed app's next bundled sync no longer reconciles a tombstone.
+        let report =
+            sync_bundled_plugins_in_with_data(Some(&bundled), &installed, &workers, Some(&data));
+        assert!(
+            report.skipped_uninstalled.is_empty(),
+            "{:?}",
+            report.skipped_uninstalled
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(installed.join(format!("{OPTIONAL_ID}.pipitpkg")).exists());
+        let loaded = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
+        let translate = loaded
+            .iter()
+            .find(|plugin| plugin.package.id == OPTIONAL_ID)
+            .expect("installed package must survive sync");
+        assert!(!translate.enabled, "explicit disable survives sync");
+        assert!(
+            translate.bundled,
+            "identical bytes regain bundled provenance"
+        );
+    }
+
+    #[test]
+    fn uninstall_surfaces_worker_and_data_cleanup_failures() {
+        let root = TempRoot::new("cleanup-errors");
+        let bundled = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        let workers = root.path().join("workers");
+        let data = root.path().join("data");
+        write_package(&bundled, REQUIRED_ID, "1.0.0", 1);
+        sync_bundled_plugins_in(Some(&bundled), &installed, &workers);
+        write_plugin_artifacts(&data, REQUIRED_ID);
+        let worker = worker_files_for(&workers, REQUIRED_ID)
+            .pop()
+            .expect("worker file");
+        let conf = data.join(format!("{REQUIRED_ID}.conf"));
+        let secrets = data.join(format!("{REQUIRED_ID}.secrets.dat"));
+        let kv = data.join(format!("{REQUIRED_ID}.kv.dat"));
+        for blocked in [&worker, &conf, &secrets, &kv] {
+            fs::remove_file(blocked).unwrap();
+            fs::create_dir_all(blocked).unwrap();
+        }
+
+        let error = plugin_packages::remove_installed_package_artifacts_in(
+            REQUIRED_ID,
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap_err();
+        assert!(error.contains("worker"), "{error}");
+        assert!(error.contains("插件配置"), "{error}");
+        assert!(error.contains("插件密钥"), "{error}");
+        assert!(error.contains("插件存储"), "{error}");
+        assert!(!installed.join(format!("{REQUIRED_ID}.pipitpkg")).exists());
+
+        // Cleanup was best-effort: every failure was reported and a retry
+        // after clearing the blockers succeeds idempotently.
+        for blocked in [&worker, &conf, &secrets, &kv] {
+            fs::remove_dir_all(blocked).unwrap();
+        }
+        plugin_packages::remove_installed_package_artifacts_in(
+            REQUIRED_ID,
+            &installed,
+            &workers,
+            Some(&data),
+        )
+        .unwrap();
     }
 
     #[test]

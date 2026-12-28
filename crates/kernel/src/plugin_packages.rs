@@ -768,7 +768,8 @@ pub fn install_package_file_in(
     fs::create_dir_all(installed_dir).map_err(|e| format!("创建插件存储目录失败: {e}"))?;
 
     let target = installed_dir.join(format!("{}.{PACKAGE_EXTENSION}", pkg.id));
-    if !target.exists() {
+    let existed_before = target.exists();
+    if !existed_before {
         let count = fs::read_dir(installed_dir)
             .map(|rd| {
                 rd.flatten()
@@ -797,8 +798,34 @@ pub fn install_package_file_in(
     if let Some(worker) = &worker {
         remove_stale_native_workers_in(worker_dir, &pkg.id, &worker.path);
     }
+    // A fresh install supersedes any stale uninstall tombstone left in a
+    // shared profile (for example a bare-exe install over a profile where the
+    // installed app uninstalled the optional bundled plugin). Otherwise the
+    // next bundled sync would reconcile the tombstone and delete this package.
+    let mut state = load_plugin_state_in(installed_dir);
+    if state.uninstalled.remove(&pkg.id)
+        && let Err(error) = save_plugin_state_in(installed_dir, &state)
+    {
+        if !existed_before {
+            let _ = fs::remove_file(&target);
+            if let Some(worker) = &worker
+                && worker.created
+            {
+                let _ = fs::remove_file(&worker.path);
+            }
+        }
+        return Err(error);
+    }
     // Disabled state is intentionally preserved across installs and upgrades.
     Ok(pkg)
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn remove_installed_package_artifacts_in(
@@ -812,15 +839,30 @@ pub fn remove_installed_package_artifacts_in(
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("卸载插件失败: {e}"))?;
     }
+    // Best-effort cleanup of every remaining artifact, then report whatever
+    // failed instead of silently leaving workers/config/secrets/storage behind.
+    let mut failures = Vec::new();
     for worker in native_worker_paths_in(worker_dir, id) {
-        let _ = fs::remove_file(worker);
+        if let Err(error) = remove_file_if_exists(&worker) {
+            failures.push(format!("删除 worker 失败 ({}): {error}", worker.display()));
+        }
     }
     if let Some(dir) = data_dir {
-        let _ = fs::remove_file(dir.join(format!("{id}.conf")));
-        let _ = fs::remove_file(secrets_path(dir, id));
-        pipit_capability_broker::purge_plugin_storage(dir, id);
+        if let Err(error) = remove_file_if_exists(&dir.join(format!("{id}.conf"))) {
+            failures.push(format!("删除插件配置失败: {error}"));
+        }
+        if let Err(error) = remove_file_if_exists(&secrets_path(dir, id)) {
+            failures.push(format!("删除插件密钥失败: {error}"));
+        }
+        if let Err(error) = pipit_capability_broker::try_purge_plugin_storage(dir, id) {
+            failures.push(error);
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("清理插件数据不完整: {}", failures.join("；")))
+    }
 }
 
 pub fn uninstall_package_in(
