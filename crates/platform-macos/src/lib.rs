@@ -20,6 +20,11 @@ pub fn atomic_replace_file(
 /// can be unit tested directly.
 pub mod plugin_launch;
 
+/// macOS terminal detection and selection. The candidate and invocation
+/// helpers are pure and compile on every target so they can be unit tested
+/// directly.
+pub mod terminal;
+
 #[cfg(target_os = "macos")]
 pub mod activation;
 #[cfg(target_os = "macos")]

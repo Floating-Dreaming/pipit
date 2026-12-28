@@ -397,7 +397,7 @@ fn resolve_terminal_target(
             Platform::Windows => {
                 "未检测到可用终端（Windows Terminal / PowerShell / 命令提示符）".to_owned()
             }
-            Platform::MacOs => "未检测到 Terminal.app".to_owned(),
+            Platform::MacOs => "未检测到可用终端（Terminal.app / iTerm.app）".to_owned(),
         });
     }
     if !cli_detected {
@@ -1550,6 +1550,23 @@ mod tests {
                 "/Applications/Visual Studio Code.app"
             ))
         );
+    }
+
+    #[test]
+    fn macos_detection_prefers_iterm_when_installed() {
+        let probe = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app")
+            .with_app_bundle("/Users/me/Applications/iTerm.app");
+        let detection = Detection::detect(Platform::MacOs, &probe);
+        let programs: Vec<_> = detection
+            .terminals
+            .iter()
+            .map(|terminal| terminal.program.as_str())
+            .collect();
+        assert_eq!(programs, ["iterm.app", "terminal.app"]);
+        assert_eq!(detection.terminal_label().as_deref(), Some("iTerm.app"));
+        assert_eq!(detection.terminal_summary(), "iTerm.app、Terminal.app");
     }
 
     #[test]

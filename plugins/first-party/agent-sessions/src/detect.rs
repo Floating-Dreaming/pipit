@@ -37,6 +37,9 @@ const MACOS_TERMINAL_BUNDLES: &[&str] = &[
     "/System/Applications/Terminal.app",
 ];
 
+/// iTerm bundle names under `/Applications` and `~/Applications`.
+const MACOS_ITERM_BUNDLES: &[&str] = &["iTerm.app", "iTerm2.app"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Platform {
     Windows,
@@ -126,7 +129,7 @@ impl Detection {
                         })
                 })
                 .collect(),
-            Platform::MacOs => macos_terminal(probe).into_iter().collect(),
+            Platform::MacOs => macos_terminals(probe),
         };
         let ides = ["code", "cursor"]
             .into_iter()
@@ -167,15 +170,41 @@ fn summary_of(programs: &[DetectedProgram]) -> String {
     }
 }
 
-fn macos_terminal(probe: &dyn SystemProbe) -> Option<DetectedProgram> {
-    MACOS_TERMINAL_BUNDLES
+/// Detects AppleScript-capable macOS terminals in the host's preference
+/// order: iTerm first (when installed), then Terminal.app as the system
+/// fallback. Mirrors `pipit_platform_macos::terminal::select_terminal` for
+/// command launches; Warp/WezTerm/Ghostty are directory-only terminals.
+fn macos_terminals(probe: &dyn SystemProbe) -> Vec<DetectedProgram> {
+    let mut terminals = Vec::new();
+    let mut app_roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = probe.env("HOME").filter(|home| home.starts_with('/')) {
+        app_roots.push(PathBuf::from(home).join("Applications"));
+    }
+    if let Some(found) = MACOS_ITERM_BUNDLES.iter().find_map(|name| {
+        app_roots.iter().find_map(|root| {
+            let path = root.join(name);
+            (probe.is_dir(&path) && probe.is_file(&path.join("Contents/Info.plist"))).then(|| {
+                DetectedProgram {
+                    program: "iterm.app".to_owned(),
+                    path,
+                }
+            })
+        })
+    }) {
+        terminals.push(found);
+    }
+    if let Some(found) = MACOS_TERMINAL_BUNDLES
         .iter()
         .map(Path::new)
         .find(|path| probe.is_dir(path) && probe.is_file(&path.join("Contents/Info.plist")))
         .map(|path| DetectedProgram {
-            program: "Terminal.app".to_owned(),
+            program: "terminal.app".to_owned(),
             path: path.to_path_buf(),
         })
+    {
+        terminals.push(found);
+    }
+    terminals
 }
 
 /// Resolves program names against the installations of one platform.
@@ -464,6 +493,7 @@ pub(crate) fn program_label(program: &str) -> &str {
         "powershell" | "powershell.exe" => "Windows PowerShell",
         "cmd" | "cmd.exe" => "命令提示符",
         "terminal.app" => "Terminal.app",
+        "iterm.app" | "iterm2.app" => "iTerm.app",
         "code" | "code.exe" => "VS Code",
         "code-insiders" => "VS Code Insiders",
         "codium" => "VSCodium",
