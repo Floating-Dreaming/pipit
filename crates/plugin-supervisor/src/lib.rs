@@ -34,6 +34,15 @@ use pipit_protocol::{
 /// First manifest version that negotiates RPC v4 with a native worker.
 const V5_MANIFEST_VERSION: u16 = 5;
 
+/// Supervisor error text returned when a plugin call exceeds its deadline.
+pub const PLUGIN_TIMEOUT_MESSAGE: &str = "插件执行超时，已强制终止工作进程";
+/// Supervisor error text returned when the worker stream times out or fails.
+pub const PLUGIN_TIMEOUT_OR_IO_MESSAGE: &str = "插件执行超时或读取失败，已强制终止工作进程";
+/// Supervisor error text returned when the worker cannot be (re)started.
+pub const PLUGIN_INIT_FAILURE_MESSAGE: &str = "插件工作进程初始化超时或意外退出";
+/// Supervisor error text returned while the circuit breaker is open.
+pub const PLUGIN_BREAKER_OPEN_MESSAGE: &str = "该插件因连续失败已暂时熔断，请稍后重试";
+
 #[derive(Clone, Copy)]
 pub enum WorkerSource<'a> {
     Wasm(&'a [u8]),
@@ -189,6 +198,13 @@ impl PluginSupervisor {
             .get(plugin_id)
             .and_then(|b| b.open_until)
             .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Consecutive failures recorded for `plugin_id`'s circuit breaker.
+    pub fn breaker_failures(&self, plugin_id: &str) -> u32 {
+        self.breakers
+            .get(plugin_id)
+            .map_or(0, |b| b.consecutive_failures)
     }
 
     pub fn reset_breaker(&mut self, plugin_id: &str) {
@@ -493,7 +509,7 @@ impl PluginSupervisor {
                 let _ = child.kill();
                 let _ = child.wait();
                 reader.close();
-                Err("插件工作进程初始化超时或意外退出".to_owned())
+                Err(PLUGIN_INIT_FAILURE_MESSAGE.to_owned())
             }
         }
     }
@@ -537,7 +553,7 @@ impl PluginSupervisor {
         cancel: &dyn Fn() -> bool,
     ) -> Result<WorkerResponse, String> {
         if self.is_breaker_open(plugin_id) {
-            return Err("该插件因连续失败已暂时熔断，请稍后重试".to_owned());
+            return Err(PLUGIN_BREAKER_OPEN_MESSAGE.to_owned());
         }
         if cancel() {
             return Err("plugin call cancelled".to_owned());
@@ -586,7 +602,7 @@ impl PluginSupervisor {
             if Instant::now() >= deadline {
                 worker.terminate();
                 self.record_failure(plugin_id);
-                return Err("插件执行超时，已强制终止工作进程".to_owned());
+                return Err(PLUGIN_TIMEOUT_MESSAGE.to_owned());
             }
             match worker.reader.recv_until(deadline, cancel) {
                 Ok(Some(frame)) => {
@@ -655,7 +671,7 @@ impl PluginSupervisor {
                 Err(FrameReadError::Timeout) => {
                     worker.terminate();
                     self.record_failure(plugin_id);
-                    return Err("插件执行超时，已强制终止工作进程".to_owned());
+                    return Err(PLUGIN_TIMEOUT_MESSAGE.to_owned());
                 }
                 Err(FrameReadError::Io) => {
                     worker.terminate();
@@ -663,7 +679,7 @@ impl PluginSupervisor {
                         return Err("plugin call cancelled".to_owned());
                     }
                     self.record_failure(plugin_id);
-                    return Err("插件执行超时或读取失败，已强制终止工作进程".to_owned());
+                    return Err(PLUGIN_TIMEOUT_OR_IO_MESSAGE.to_owned());
                 }
             }
         }
@@ -1380,5 +1396,20 @@ while ($true) {
             sup.unload_all();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn breaker_failures_counts_consecutive_failures() {
+        let mut supervisor = PluginSupervisor::new(SupervisorConfig {
+            breaker_threshold: 2,
+            ..SupervisorConfig::default()
+        });
+        assert_eq!(supervisor.breaker_failures("com.example.a"), 0);
+        supervisor.record_failure("com.example.a");
+        assert_eq!(supervisor.breaker_failures("com.example.a"), 1);
+        assert!(!supervisor.is_breaker_open("com.example.a"));
+        supervisor.record_failure("com.example.a");
+        assert_eq!(supervisor.breaker_failures("com.example.a"), 2);
+        assert!(supervisor.is_breaker_open("com.example.a"));
     }
 }

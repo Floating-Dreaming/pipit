@@ -19,7 +19,10 @@ use std::{
 
 use crate::host::{self, ClipboardError, ProcessInvocation};
 use pipit_capability_broker::{CapabilityBroker, HostActionSink, HttpTransport};
-use pipit_plugin_supervisor::{PluginSupervisor, SupervisorConfig, WorkerSource};
+use pipit_plugin_supervisor::{
+    PLUGIN_BREAKER_OPEN_MESSAGE, PLUGIN_INIT_FAILURE_MESSAGE, PLUGIN_TIMEOUT_MESSAGE,
+    PLUGIN_TIMEOUT_OR_IO_MESSAGE, PluginSupervisor, SupervisorConfig, WorkerSource,
+};
 use pipit_protocol::{
     plugin::PluginPackage,
     rpc::{
@@ -1039,7 +1042,7 @@ impl PluginLaneBackend for SupervisorLaneBackend {
         limit: u16,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<DynamicPluginItem>, String> {
-        execute_plugin_query(
+        let result = execute_plugin_query(
             &mut self.supervisor,
             &self.storage_dir,
             plugin,
@@ -1048,7 +1051,9 @@ impl PluginLaneBackend for SupervisorLaneBackend {
             query,
             limit,
             cancel,
-        )
+        );
+        log_plugin_outcome(&self.supervisor, &plugin.package.id, "query", &result);
+        result
     }
 
     fn execute(
@@ -1059,7 +1064,7 @@ impl PluginLaneBackend for SupervisorLaneBackend {
         argument: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<DynamicActionOutcome, String> {
-        execute_plugin_action(
+        let result = execute_plugin_action(
             &mut self.supervisor,
             &self.storage_dir,
             plugin,
@@ -1067,7 +1072,9 @@ impl PluginLaneBackend for SupervisorLaneBackend {
             command_id,
             argument,
             cancel,
-        )
+        );
+        log_plugin_outcome(&self.supervisor, &plugin.package.id, "execute", &result);
+        result
     }
 
     fn unload_plugin(&mut self, plugin_id: &str) {
@@ -1080,6 +1087,49 @@ impl PluginLaneBackend for SupervisorLaneBackend {
 
     fn reap_idle(&mut self) {
         let _ = self.supervisor.reap_idle();
+    }
+}
+
+/// Reports a supervisor failure to the host event log when it is part of the
+/// whitelisted event vocabulary: plugin timeouts and circuit-breaker opens.
+/// Nothing else about the failure (query text, plugin output) is recorded.
+fn log_plugin_outcome<T>(
+    supervisor: &PluginSupervisor,
+    plugin_id: &str,
+    operation: &str,
+    result: &Result<T, String>,
+) {
+    let Err(error) = result else {
+        return;
+    };
+    if let Some((kind, detail)) = plugin_failure_event(supervisor, plugin_id, operation, error) {
+        host::host().log_event(kind, &detail);
+    }
+}
+
+fn plugin_failure_event(
+    supervisor: &PluginSupervisor,
+    plugin_id: &str,
+    operation: &str,
+    error: &str,
+) -> Option<(&'static str, String)> {
+    if error == PLUGIN_TIMEOUT_MESSAGE || error == PLUGIN_TIMEOUT_OR_IO_MESSAGE {
+        Some((
+            "plugin.timeout",
+            format!("plugin={plugin_id} op={operation}"),
+        ))
+    } else if error == PLUGIN_INIT_FAILURE_MESSAGE {
+        Some(("plugin.timeout", format!("plugin={plugin_id} op=init")))
+    } else if error == PLUGIN_BREAKER_OPEN_MESSAGE {
+        Some((
+            "plugin.breaker_open",
+            format!(
+                "plugin={plugin_id} failures={}",
+                supervisor.breaker_failures(plugin_id)
+            ),
+        ))
+    } else {
+        None
     }
 }
 
@@ -3789,5 +3839,57 @@ mod tests {
             assert!(state.pending_query.is_none());
             assert_eq!(state.pending_unload, Some(false));
         }
+    }
+
+    #[test]
+    fn plugin_failure_event_maps_only_whitelisted_failures() {
+        let supervisor = PluginSupervisor::new(SupervisorConfig::default());
+        assert_eq!(
+            plugin_failure_event(
+                &supervisor,
+                "com.example.a",
+                "query",
+                PLUGIN_TIMEOUT_MESSAGE
+            ),
+            Some(("plugin.timeout", "plugin=com.example.a op=query".to_owned()))
+        );
+        assert_eq!(
+            plugin_failure_event(
+                &supervisor,
+                "com.example.a",
+                "execute",
+                PLUGIN_TIMEOUT_OR_IO_MESSAGE
+            ),
+            Some((
+                "plugin.timeout",
+                "plugin=com.example.a op=execute".to_owned()
+            ))
+        );
+        assert_eq!(
+            plugin_failure_event(
+                &supervisor,
+                "com.example.a",
+                "query",
+                PLUGIN_INIT_FAILURE_MESSAGE
+            ),
+            Some(("plugin.timeout", "plugin=com.example.a op=init".to_owned()))
+        );
+        assert_eq!(
+            plugin_failure_event(
+                &supervisor,
+                "com.example.a",
+                "query",
+                PLUGIN_BREAKER_OPEN_MESSAGE
+            ),
+            Some((
+                "plugin.breaker_open",
+                "plugin=com.example.a failures=0".to_owned()
+            ))
+        );
+        // Any other error text (which can carry plugin output) is never logged.
+        assert_eq!(
+            plugin_failure_event(&supervisor, "com.example.a", "query", "query secret text"),
+            None
+        );
     }
 }

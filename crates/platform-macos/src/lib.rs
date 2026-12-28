@@ -5,6 +5,47 @@
 //! this adapter only for macOS targets. The pure plugin launch helpers compile
 //! on every target so their path and quoting rules can be tested directly.
 
+/// Returns the host's current UTC offset in whole minutes east of UTC
+/// (for example `480` for UTC+8).
+#[cfg(target_os = "macos")]
+pub fn local_utc_offset_minutes() -> i32 {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+
+    unsafe extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    // SAFETY: `now` is a plain `time_t` value and `result` points to a
+    // caller-owned `struct tm`; `localtime_r` writes only into `result`.
+    let mut result = std::mem::MaybeUninit::<Tm>::zeroed();
+    if unsafe { localtime_r(&now, result.as_mut_ptr()) }.is_null() {
+        return 0;
+    }
+    let tm = unsafe { result.assume_init() };
+    (tm.tm_gmtoff / 60) as i32
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn local_utc_offset_minutes() -> i32 {
+    0
+}
+
 /// Atomically replaces `target` with an already-written same-directory
 /// `replacement` file using macOS `rename(2)` semantics.
 pub fn atomic_replace_file(

@@ -80,6 +80,10 @@ impl KernelHost for ShellHost {
         platform::bundled_plugin_packages_dir()
     }
 
+    fn log_event(&self, kind: &str, detail: &str) {
+        crate::crash_log::log_event(kind, detail);
+    }
+
     fn make_executable(&self, path: &Path) -> Result<(), String> {
         platform::make_executable(path)
     }
@@ -380,6 +384,7 @@ impl ActionEffects for ShellActionEffects<'_> {
     }
 
     fn quit(&mut self) {
+        crate::crash_log::note_confirmed_quit();
         let _ = slint::quit_event_loop();
     }
 

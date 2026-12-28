@@ -99,6 +99,10 @@ pub use adapter::{
 #[cfg(any(windows, target_os = "macos"))]
 pub use adapter::{GlobalHotkey, register_spec};
 
+/// Local-time offset (minutes east of UTC) used to render log export timestamps.
+#[cfg(any(windows, target_os = "macos"))]
+pub use adapter::local_utc_offset_minutes;
+
 /// macOS-only diagnostics and app-bundle launch helpers used by the launcher.
 #[cfg(target_os = "macos")]
 pub use pipit_platform_macos::{

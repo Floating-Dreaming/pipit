@@ -412,6 +412,11 @@ where
     Err(UNSUPPORTED.to_owned())
 }
 
+/// Linux fallback reports UTC (zero offset) until a desktop adapter exists.
+pub fn local_utc_offset_minutes() -> i32 {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HotkeySpec, register_spec};

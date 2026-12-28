@@ -147,9 +147,16 @@ pub(crate) fn register_scope_hotkey(
 ) -> Result<GlobalHotkey, HotkeyRegistrationError> {
     let activation = activation.clone();
     let scope_id = scope_id.to_owned();
-    pipit_platform_windows::register_spec(spec, move || {
+    let result = pipit_platform_windows::register_spec(spec, move || {
         activation.show_with_scope(scope_id.clone());
-    })
+    });
+    if let Err(error) = &result {
+        crate::crash_log::log_event(
+            "hotkey.register_failed",
+            &format!("code={}", crate::crash_log::hotkey_error_code(error)),
+        );
+    }
+    result
 }
 
 pub(crate) fn rebuild_scopes_and_hotkeys(
@@ -3168,6 +3175,10 @@ pub(crate) fn apply_hotkey_spec(
             let active_label = hotkey_label_for(platform, active_spec);
             let message = match error {
                 HotkeyRebindError::Register(error) => {
+                    crate::crash_log::log_event(
+                        "hotkey.register_failed",
+                        &format!("code={}", crate::crash_log::hotkey_error_code(&error)),
+                    );
                     error.user_message(platform, &requested_label)
                 }
                 HotkeyRebindError::Save(error) => {

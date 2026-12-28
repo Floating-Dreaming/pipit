@@ -33,7 +33,7 @@ use std::{
 };
 
 use benchmark::Recorder;
-use cli::{Cli, ParseOutcome, UpdateSubcommand};
+use cli::{Cli, LogsSubcommand, ParseOutcome, UpdateSubcommand};
 use commands::Catalog;
 use dynamic_query::{DynamicQueryCache, DynamicQueryDebounce};
 use frecency::Frecency;
@@ -172,7 +172,16 @@ fn acquire_primary_instance(
 }
 
 fn main() -> ExitCode {
-    crash_log::install();
+    // CLI-only subcommands install the panic hook but never record a launch,
+    // so `pipit logs export` cannot modify the logs directory.
+    let cli_only = matches!(
+        env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|argument| argument.to_str()),
+        Some("logs" | "plugin" | "update")
+    );
+    crash_log::install(!cli_only);
     let main_started_at = Instant::now();
     match run(main_started_at) {
         Ok(()) => ExitCode::SUCCESS,
@@ -206,8 +215,22 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         ParseOutcome::Update(subcmd) => {
             return run_update_cli(subcmd);
         }
+        ParseOutcome::Logs(subcmd) => {
+            return run_logs_cli(subcmd);
+        }
         ParseOutcome::Run(cli) => cli,
     };
+
+    crash_log::log_event(
+        "start",
+        &format!(
+            "version={} os={} arch={} pid={}",
+            env!("CARGO_PKG_VERSION"),
+            env::consts::OS,
+            env::consts::ARCH,
+            std::process::id()
+        ),
+    );
 
     let recorder = create_recorder(&cli)?;
     let benchmark_queries = recorder
@@ -650,6 +673,10 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 persist_hotkey_migration(&state);
             }
             Err(error) => {
+                crash_log::log_event(
+                    "hotkey.register_failed",
+                    &format!("code={}", crash_log::hotkey_error_code(&error)),
+                );
                 let message = error.user_message(platform, &desired_label);
                 hotkey_unavailable = true;
                 eprintln!("pipit: global hotkey unavailable: {message}");
@@ -887,6 +914,15 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     }
     let runtime_error = state.borrow_mut().runtime_error.take();
 
+    let exit_reason = if runtime_error.is_some() {
+        "error"
+    } else if crash_log::confirmed_quit() {
+        "confirm_quit"
+    } else {
+        "tray_quit"
+    };
+    crash_log::log_event("exit", &format!("reason={exit_reason}"));
+
     drop(view);
     drop(state);
 
@@ -969,6 +1005,48 @@ fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
         update::UpdateCommandOutcome::UpdateAvailable => Err(Box::new(UpdateAvailableExit)),
         update::UpdateCommandOutcome::UpToDate | update::UpdateCommandOutcome::Installed => Ok(()),
     }
+}
+
+fn run_logs_cli(subcmd: LogsSubcommand) -> Result<(), Box<dyn Error>> {
+    match subcmd {
+        LogsSubcommand::Export { out } => run_logs_export(out.as_deref()),
+    }
+}
+
+/// `pipit logs export [--out <PATH>]`: packs the whitelisted text logs under
+/// `logs_dir()` into one text file. Never reads the OS crash-dump directory and
+/// never modifies or removes anything inside the logs directory.
+fn run_logs_export(out: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let logs_dir = pipit_platform_windows::paths::current()
+        .map(|paths| paths.logs_dir())
+        .ok_or_else(|| invalid_input("无法确定 Pipit 日志目录".to_owned()))?;
+    let cwd =
+        env::current_dir().map_err(|error| invalid_input(format!("无法确定当前目录：{error}")))?;
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let offset = pipit_platform_windows::local_utc_offset_minutes();
+    let dest = pipit_platform_windows::logs::resolve_export_destination(
+        out,
+        &cwd,
+        &pipit_platform_windows::logs::file_stamp(now, offset),
+    )
+    .map_err(invalid_input)?;
+    let header = format!(
+        "pipit logs export {} {}",
+        env!("CARGO_PKG_VERSION"),
+        pipit_platform_windows::logs::format_timestamp(now, offset)
+    );
+    let summary =
+        pipit_platform_windows::logs::export(&logs_dir, &dest, &header).map_err(invalid_input)?;
+    println!(
+        "{} ({} files, {} bytes)",
+        dest.display(),
+        summary.files,
+        summary.bytes
+    );
+    Ok(())
 }
 
 fn create_recorder(cli: &Cli) -> Result<Option<Rc<RefCell<Recorder>>>, Box<dyn Error>> {

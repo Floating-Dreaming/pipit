@@ -88,6 +88,10 @@ pub trait KernelHost: Send + Sync {
     fn plugin_workers_dir(&self) -> Option<PathBuf>;
     fn bundled_plugins_dir(&self) -> Option<PathBuf>;
 
+    /// Records one whitelisted runtime event for local diagnostics. Hosts
+    /// without a local event sink keep the default no-op.
+    fn log_event(&self, _kind: &str, _detail: &str) {}
+
     fn make_executable(&self, path: &Path) -> Result<(), String>;
     fn atomic_replace_file(&self, replacement: &Path, target: &Path) -> Result<(), String>;
 
