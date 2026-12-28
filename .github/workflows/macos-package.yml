@@ -76,6 +76,34 @@ jobs:
           shasum -a 256 -c SHA256SUMS.txt
           unzip -l Pipit-*-macOS-arm64.zip
 
+      - name: Verify macOS disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=("$PWD"/dist/Pipit-*-macOS-arm64.dmg)
+          if [[ ${#dmgs[@]} -ne 1 ]]; then
+            echo "Expected exactly one macOS disk image, found ${#dmgs[@]}" >&2
+            exit 1
+          fi
+          dmg_path="${dmgs[0]}"
+          hdiutil verify "$dmg_path"
+          mount_dir=$(mktemp -d "${TMPDIR:-/tmp}/pipit-dmg.XXXXXX")
+          cleanup() {
+            hdiutil detach "$mount_dir" -quiet >/dev/null 2>&1 || true
+            rm -rf "$mount_dir"
+          }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" "$dmg_path" >/dev/null
+          test -d "$mount_dir/Pipit.app"
+          test -x "$mount_dir/Pipit.app/Contents/MacOS/pipit"
+          test -L "$mount_dir/Applications"
+          test "$(readlink "$mount_dir/Applications")" = "/Applications"
+          codesign --verify --deep --strict --verbose=2 "$mount_dir/Pipit.app"
+          hdiutil detach "$mount_dir" -quiet
+          rm -rf "$mount_dir"
+          trap - EXIT
+
       - name: Verify bundled first-party plugins on first run
         shell: bash
         run: |
@@ -133,7 +161,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          shasum -a 256 Pipit-*-macOS-arm64.zip > SHA256SUMS-macOS-arm64.txt
+          shasum -a 256 Pipit-*-macOS-arm64.dmg Pipit-*-macOS-arm64.zip > SHA256SUMS-macOS-arm64.txt
           shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
 
       - name: Upload macOS package
@@ -141,6 +169,7 @@ jobs:
         with:
           name: Pipit-${{ github.sha }}-macOS-arm64
           path: |
+            dist/Pipit-*-macOS-arm64.dmg
             dist/Pipit-*-macOS-arm64.zip
             dist/Pipit.app
             dist/pipit

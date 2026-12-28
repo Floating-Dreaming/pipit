@@ -509,12 +509,14 @@ jobs:
           windows_zip="release-windows/Pipit-${tag}-windows-x64.zip"
           windows_setup="release-windows/Pipit-${tag}-windows-x64-Setup.exe"
           windows_manifest="release-windows/update-manifest.txt"
+          macos_dmg="release-macos/Pipit-${tag}-macOS-arm64.dmg"
           macos_zip="release-macos/Pipit-${tag}-macOS-arm64.zip"
           macos_sums="release-macos/SHA256SUMS-macOS-arm64.txt"
           for required in \
             "$windows_setup" \
             "$windows_zip" \
             "$windows_manifest" \
+            "$macos_dmg" \
             "$macos_zip" \
             "$macos_sums"; do
             if [[ ! -f "$required" ]]; then
@@ -528,6 +530,7 @@ jobs:
           hash() { sha256sum "$1" | awk '{print $1}'; }
           setup_hash="$(hash "$windows_setup")"
           zip_hash="$(hash "$windows_zip")"
+          macos_dmg_hash="$(hash "$macos_dmg")"
           macos_zip_hash="$(hash "$macos_zip")"
           manifest_hash="$(hash "$windows_manifest")"
 
@@ -608,6 +611,7 @@ jobs:
             {
               printf '%s  %s\n' "$setup_hash" "Pipit-${tag}-windows-x64-Setup.exe"
               printf '%s  %s\n' "$zip_hash" "Pipit-${tag}-windows-x64.zip"
+              printf '%s  %s\n' "$macos_dmg_hash" "Pipit-${tag}-macOS-arm64.dmg"
               printf '%s  %s\n' "$macos_zip_hash" "Pipit-${tag}-macOS-arm64.zip"
               printf '%s  %s\n' "$manifest_hash" "update-manifest.txt"
             } > SHA256SUMS.txt
@@ -616,13 +620,14 @@ jobs:
           rm -rf "$verify_dir"
           mkdir -p "$verify_dir"
           cp release-windows/SHA256SUMS.txt "$windows_setup" "$windows_zip" "$windows_manifest" "$verify_dir/"
-          cp "$macos_zip" "$verify_dir/"
+          cp "$macos_dmg" "$macos_zip" "$verify_dir/"
           (cd "$verify_dir" && sha256sum --check --strict SHA256SUMS.txt)
 
           body="$(cat "$notes_path")"
           body="${body//'{{TAG}}'/$tag}"
           body="${body//'{{SETUP_SHA256}}'/$setup_hash}"
           body="${body//'{{ZIP_SHA256}}'/$zip_hash}"
+          body="${body//'{{MACOS_DMG_SHA256}}'/$macos_dmg_hash}"
           body="${body//'{{MACOS_ZIP_SHA256}}'/$macos_zip_hash}"
           body="${body//'{{MANIFEST_SHA256}}'/$manifest_hash}"
           if [[ "$body" == *"{{"* ]]; then
@@ -644,6 +649,7 @@ jobs:
           expected_asset_names=(
             "Pipit-${tag}-windows-x64-Setup.exe"
             "Pipit-${tag}-windows-x64.zip"
+            "Pipit-${tag}-macOS-arm64.dmg"
             "Pipit-${tag}-macOS-arm64.zip"
             "SHA256SUMS.txt"
             "update-manifest.txt"
@@ -653,6 +659,7 @@ jobs:
             gh release upload "$tag" --repo "$repo" --clobber \
               "$windows_setup" \
               "$windows_zip" \
+              "$macos_dmg" \
               "$macos_zip" \
               "release-windows/SHA256SUMS.txt" \
               "$windows_manifest"
