@@ -33,6 +33,9 @@ pub(crate) fn handle_ui_event(
             pages::on_page_row_secondary_activated(weak_view, state, index)
         }
         UiEvent::PageMoveSelection(delta) => pages::on_page_move_selection(weak_view, state, delta),
+        UiEvent::PageDetailScroll { direction, page } => {
+            pages::on_page_detail_scroll(weak_view, state, direction, page)
+        }
         UiEvent::PageBlockCopy(index) => pages::on_page_block_copy(weak_view, state, index),
         UiEvent::PageClosed => pages::on_page_closed(state),
         UiEvent::ScopeSelected(scope_key) => query::on_scope_selected(weak_view, state, scope_key),
