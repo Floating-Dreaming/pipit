@@ -331,7 +331,10 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        let dir: PathBuf = std::env::temp_dir().join(format!(
+        // Keep the socket path under the macOS `SUN_LEN` limit; `temp_dir()`
+        // under a CI runner's `/var/folders/...` prefix is too long once the
+        // unique test suffix and `pipit.sock` are appended.
+        let dir: PathBuf = PathBuf::from("/tmp").join(format!(
             "pipit-instance-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
