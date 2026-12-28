@@ -1,5 +1,16 @@
 # 项目状态
 
+## 日志 v2 合入 main：最小运行事件日志 + `pipit logs export`（2026-12-28）
+
+- `feat/runtime-events` @ `250270d`（审查 PASS gtask_b63f91321c，merge `01aa3ac`）：
+  - `events.log` / `events.1.log` 各 ≤200 KiB（超限先 rename 再新建），行格式 `time_unix=<n> <kind> <detail>`，控制字符→空格、单字段截 200 字节，IO 失败静默；总预算 crash 2×256 + events 2×200 + last-run ≈ 912 KiB / 5 文件 ≤ 1 MiB。
+  - 闭集事件：`start`(version/os/arch/pid)、`exit`(reason=tray_quit|confirm_quit|error)、`hotkey.register_failed`(code)、`plugin.timeout`(plugin/op)、`plugin.breaker_open`(plugin/failures)；不记查询词/标题/路径/剪贴板/history/凭据。
+  - 契约修订（architect 裁定，无 ADR）：`KernelHost::log_event(&self, kind: &str, detail: &str)` 默认空实现（`host()` 返回 `&'static dyn KernelHost`），`ShellHost` 落地到 events.log；plugin 超时/熔断按 `plugin-supervisor` 导出的 pub const 错误文本等值分类；CLI-only 子命令（`logs|plugin|update`）只装 panic hook，不写 `last-run.txt`、不记 `start`/`exit`。
+  - `pipit logs export [--out <path>]`：GUI 初始化前处理（不建窗口/不抢单实例/不注册热键），头行 `pipit logs export <version> <本地时间带偏移>`，白名单 `crash.log→crash.1.log→events.log→events.1.log→last-run.txt`，缺文件跳过、无文件 `=== (no logs) ===` 退出 0；`--out` 三种判定（已存在目录 / 分隔符结尾当目录不建 / 否则当文件，父目录不存在退出 1）；不读 `dumps/`、不改写日志目录内文件。
+  - 本地时区偏移：新增 `crates/platform-windows/src/local_time.rs`（`GetLocalTime`/`GetSystemTime`，`unsafe extern "system"`，无新依赖/feature），macOS 用 `localtime_r` 的 `tm_gmtoff`，Linux 回退 0。
+- 合并后门禁（main `01aa3ac`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **971 passed / 0 failed / 2 ignored**；受影响 6 个 crate 的 `aarch64-apple-darwin` 交叉 check 通过（全量 mac check 本机受 `libsqlite3-sys`/`skia-bindings` 环境限制）。
+- 审查非阻塞建议（未阻塞合并，留作后续小修）：export 白名单测试未直接断言 `dumps/x.dmp`；`log_plugin_outcome → log_event` 一跳缺 recording host 测试；`exit` reason 在 `runtime_error` 早退时记 `tray_quit`；熔断打开期间每次被拒都会写 `plugin.breaker_open`；`--out` 指向 logs 目录内白名单文件会覆盖自身。
+
 ## v0.12.1 正式发布收口（2026-12-28）
 
 - 版本收口：main `1261129`（"Prepare v0.12.1 release"，含 `Cargo.toml` / `Cargo.lock` workspace 版本 0.12.1、`README.md`、`THIRD_PARTY_NOTICES.md`、`docs/release-notes/v0.12.1.md`）；annotated tag `v0.12.1`（tag 对象 `72fca08` → 提交 `1261129`）。`main` 与 tag 均已推送到 `origin`。
