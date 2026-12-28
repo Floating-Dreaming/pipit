@@ -1,5 +1,15 @@
 # 架构决策记录
 
+## ADR-0062：发布资产精简为仅安装文件并暂时停用应用内自动更新
+
+**状态：** 已接受（2026-12-28，v0.12.0 发布前；用户要求发布页只保留 Windows 与 macOS 安装程序 + GitHub 源码压缩包）。
+
+**背景：** 用户偏好发布页尽量精简：仅提供 Windows 安装程序（`Pipit-<tag>-windows-x64-Setup.exe`）、macOS 磁盘映像（`Pipit-<tag>-macOS-arm64.dmg`）与 GitHub 自动生成的源码 zip/tar.gz。v0.12.0 原计划的 Windows 便携 zip、`update-manifest.txt`、`SHA256SUMS.txt`、macOS zip、`Pipit.app` 归档、单独二进制与 `*.pipitpkg` 都不再上传。应用内自动更新（ADR-0056/0057）依赖发布页的 `update-manifest.txt` 与便携 zip 整包；移到 `releases/latest/download/update-manifest.txt` 会在 404 时失败，不能静默保留一个必然失败的更新入口。
+
+**实现：** `.github/workflows/release.yml` 的 Windows 任务只构建并上传 `Setup.exe`（仍用暂存目录构建安装程序并执行静默安装/卸载与首启插件验证）；`macos-package.yml` 仍构建/校验 DMG 但只上传 `.dmg`；`publish-release` 只要求并上传两个安装文件，发布说明仅保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，并校验无残留 `{{`，不再生成/校验 `update-manifest.txt` 与 `SHA256SUMS.txt`。自动更新核心代码与测试保留，但新增 `crates/kernel/src/update.rs::UPDATE_ASSETS_PUBLISHED = false` 与 `updates_enabled()`：`UpdatePhase::initial()` 返回 `Unsupported`，关于页显示「自动更新暂不可用，请到 GitHub Releases 下载安装程序」并禁用按钮，启动自动检查、启动应用暂存更新、GUI 安装/重启与 `pipit update check|install`（应用层）均走该门控；需要更新时手动下载安装程序/磁盘映像。`UPDATE_ASSETS_PUBLISHED` 改回 `true` 并恢复发布 `update-manifest.txt` 与便携 zip 即可重新启用更新器。
+
+**验证：** 工作流 YAML 用 `python -c yaml.safe_load` 校验、内嵌 bash 用 `bash -n` 校验；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过，更新单一 UI 状态测试同步为新文案。未重新启用自动更新，也未在本机运行完整发布工作流。
+
 ## ADR-0061：启动应用/文件索引的有界短 TTL 本地缓存
 
 **状态：** 已接受（2026-12-28；Windows 本机编译与单元测试通过，真实 GUI 首屏观感待人工验证）。

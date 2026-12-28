@@ -1,5 +1,12 @@
 # 项目状态
 
+## v0.12.0 发布资产精简与自动更新停用（2026-12-28）
+
+- 发布资产（ADR-0062）：`.github/workflows/release.yml` 只上传 `Pipit-<tag>-windows-x64-Setup.exe` 与 `Pipit-<tag>-macOS-arm64.dmg`；Windows 任务移除便携 zip 打包与 `update-manifest.txt` 生成，macOS 任务（`macos-package.yml`）只上传 DMG；`publish-release` 只要求/exact 检查/上传两个安装文件，不再生成/校验 `update-manifest.txt` 与 `SHA256SUMS.txt`，发布说明仅保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符。
+- 自动更新（ADR-0062）：应用内更新依赖发布页 `update-manifest.txt` 与便携 zip，本版不再发布，因此新增 `crates/kernel/src/update.rs::UPDATE_ASSETS_PUBLISHED = false` 与 `updates_enabled()`；`UpdatePhase::initial()` 返回 `Unsupported`（关于页文案「自动更新暂不可用，请到 GitHub Releases 下载安装程序」并禁用按钮），启动自动检查/启动应用暂存更新/GUI 下载安装与 `pipit update check|install` 均被门控；更新器核心代码与测试保留，改回 `true` 并恢复发布更新清单/便携 zip 即可重新启用。
+- 文档：`README.md` 安装/更新/隐私说明改为仅两个安装文件与自动更新停用；`docs/release-notes/v0.12.0.md` 更新占位符与资产清单；`docs/decisions.md` 新增 ADR-0062；`docs/status.md` 本条目。已确认 v0.12.0 尚未打 tag/发布（GitHub 最新 Release 为 v0.11.0）。
+- 校验：`python -c yaml.safe_load` 校验两个 workflow YAML；Git Bash `bash -n` 校验全部 9 个 `shell: bash` 步骤通过；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（**948 passed / 0 failed / 1 ignored**，33 个测试目标）通过。未在本地运行完整发布工作流（由 push tag 触发）。
+
 ## Delta R3：动态详情页键盘滚动（2026-12-28，分支 `legion/delta-r3`）
 
 - `crates/ui`：`launcher.slint` 动态详情页（`plugin_dynamic_detail`）键处理在 `search-scope` 中接管 Up/Down（行步长 48px）与 PageUp/PageDown（约 0.9 视口高度），通过 `page-detail-scroll(direction, page)` 回调上抛；新增 `set-page-detail-scroll-offset` 及视口/内容/偏移只读属性（`blocks-flick` 滚动由 `set-page-detail-scroll-offset` 做越界钳制）；`LauncherWindow::scroll_page_detail(direction, page)` 读取视口/内容高度经纯函数 `detail_scroll_delta`/`detail_scroll_offset` 计算并写回偏移，`show_page`/`close_page` 归零；新增 `UiEvent::PageDetailScroll`。`apps/launcher`：`events/mod.rs`/`events/pages.rs`/`shell/adapters.rs::handle_page_detail_scroll` 仅在 `ActivePage::DynamicDetail` 时转发到 `view.scroll_page_detail`。新增 2 个 `pipit-ui` 单元测试（纯滚动计算与按键回调）。`cargo fmt --all`、`cargo clippy -p pipit-ui -p pipit --all-targets --locked -- -D warnings`、`cargo test -p pipit-ui -p pipit --locked`（pipit-ui 63 passed、pipit 29 passed/1 ignored）通过；未做真实 GUI 人工验收与 release 构建。
