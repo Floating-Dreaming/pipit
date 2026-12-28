@@ -63,6 +63,12 @@ impl AppPaths {
         self.data.join("plugin-workers")
     }
 
+    /// Bounded text log directory (`crash.log`, `last-run.txt`). Kept apart
+    /// from the OS crash-dump directory.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data.join("logs")
+    }
+
     pub fn icon_cache_dir(&self, schema: &str) -> PathBuf {
         self.cache.join("icons").join(schema)
     }
@@ -297,6 +303,7 @@ mod tests {
             paths.settings_file(),
             paths.data_dir().join("settings.conf")
         );
+        assert_eq!(paths.logs_dir(), paths.data_dir().join("logs"));
         assert_eq!(
             paths.icon_cache_dir("v2"),
             paths.cache_dir().join("icons").join("v2")
