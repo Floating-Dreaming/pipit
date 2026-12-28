@@ -1,0 +1,14 @@
+schema=m0-01-v1
+package_version=0.12.0
+items=0
+target_samples=360
+idle_ms=1000
+mode=real-catalog
+dataset_entries=20000
+dataset_pinyin_entries=10693
+query_count=18
+slint_version=1.19.1
+renderer=software
+backend=winit
+target_os=windows
+target_arch=x86_64

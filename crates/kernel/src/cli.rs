@@ -36,6 +36,8 @@ OPTIONS:
     --benchmark-dir <DIR>   Run the deterministic UI benchmark and write CSV files
     --real-catalog-benchmark
                             Benchmark the real catalog (~20000 apps/files) via the UI hot path
+    --catalog-items <N>     App/file entry target for the real catalog benchmark (default: 20000)
+    --hidden-idle-ms <N>    Hidden idle observation window after the benchmark query sweep (default: 0)
     --samples <N>           Query updates in the benchmark (default: 100)
     --idle-ms <N>           Visible idle observation window in benchmark (default: 1000)
     -h, --help              Show this help
@@ -53,8 +55,10 @@ pub struct Cli {
     pub initial_action: Option<usize>,
     pub benchmark_dir: Option<PathBuf>,
     pub real_catalog_benchmark: bool,
+    pub catalog_items: Option<usize>,
     pub samples: u32,
     pub idle_ms: u64,
+    pub hidden_idle_ms: u64,
 }
 
 impl Default for Cli {
@@ -69,8 +73,10 @@ impl Default for Cli {
             initial_action: None,
             benchmark_dir: None,
             real_catalog_benchmark: false,
+            catalog_items: None,
             samples: 100,
             idle_ms: 1_000,
+            hidden_idle_ms: 0,
         }
     }
 }
@@ -175,6 +181,18 @@ where
                 )?));
             }
             "--real-catalog-benchmark" => cli.real_catalog_benchmark = true,
+            "--catalog-items" => {
+                cli.catalog_items = Some(
+                    take_value(&mut arguments, "--catalog-items")?
+                        .parse()
+                        .map_err(|_| "`--catalog-items` requires a positive integer".to_owned())?,
+                );
+            }
+            "--hidden-idle-ms" => {
+                cli.hidden_idle_ms = take_value(&mut arguments, "--hidden-idle-ms")?
+                    .parse()
+                    .map_err(|_| "`--hidden-idle-ms` requires a non-negative integer".to_owned())?;
+            }
             "--samples" => {
                 cli.samples = take_value(&mut arguments, "--samples")?
                     .parse()
@@ -356,6 +374,17 @@ fn validate(cli: &Cli) -> Result<(), String> {
     if cli.idle_ms > 3_600_000 {
         return Err("`--idle-ms` must be no greater than 3600000".to_owned());
     }
+    if let Some(target) = cli.catalog_items
+        && !(1..=20_000).contains(&target)
+    {
+        return Err("`--catalog-items` must be between 1 and 20000".to_owned());
+    }
+    if cli.catalog_items.is_some() && !cli.real_catalog_benchmark {
+        return Err("`--catalog-items` requires `--real-catalog-benchmark`".to_owned());
+    }
+    if cli.hidden_idle_ms > 3_600_000 {
+        return Err("`--hidden-idle-ms` must be no greater than 3600000".to_owned());
+    }
     if cli.real_catalog_benchmark && cli.benchmark_dir.is_none() {
         return Err("`--real-catalog-benchmark` requires `--benchmark-dir`".to_owned());
     }
@@ -436,6 +465,48 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_catalog_items_and_hidden_idle() {
+        let ParseOutcome::Run(cli) = parse([
+            "--real-catalog-benchmark",
+            "--benchmark-dir",
+            "out",
+            "--catalog-items",
+            "6000",
+            "--hidden-idle-ms",
+            "10000",
+        ])
+        .expect("catalog items should parse") else {
+            panic!("expected a runnable command");
+        };
+        assert_eq!(cli.catalog_items, Some(6_000));
+        assert_eq!(cli.hidden_idle_ms, 10_000);
+        assert_eq!(Cli::default().catalog_items, None);
+        assert_eq!(Cli::default().hidden_idle_ms, 0);
+        assert!(
+            parse([
+                "--real-catalog-benchmark",
+                "--benchmark-dir",
+                "out",
+                "--catalog-items",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse([
+                "--real-catalog-benchmark",
+                "--benchmark-dir",
+                "out",
+                "--catalog-items",
+                "20001"
+            ])
+            .is_err()
+        );
+        assert!(parse(["--catalog-items", "6000"]).is_err());
+        assert!(parse(["--hidden-idle-ms", "3600001"]).is_err());
     }
 
     #[test]

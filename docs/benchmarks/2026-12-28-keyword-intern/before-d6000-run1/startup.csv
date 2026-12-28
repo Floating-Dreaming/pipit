@@ -1,0 +1,7 @@
+phase,at_unix_ms,duration_us
+component_created,1798452523239,31277
+catalog_dataset_loaded,1798452523452,212526
+model_loaded,1798452523452,244325
+show_returned,1798452523459,250699
+redraw_requested,1798452523459,250707
+visible_event_loop_probe,1798452523536,328423

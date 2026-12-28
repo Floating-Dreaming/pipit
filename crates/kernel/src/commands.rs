@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pipit_protocol::{IconImage, LauncherItem};
 
@@ -197,6 +198,39 @@ fn group_kind_for(group: &str) -> GroupKind {
     }
 }
 
+/// 一个被 intern 的关键词：小写文本与由它派生的、跨命令共享的 `SearchText`。
+#[derive(Clone, Debug)]
+struct KeywordEntry {
+    text: String,
+    search: SearchText,
+}
+
+/// 随 `Catalog` 存活的关键词 intern 表；条目数由唯一关键词词表决定（有界）。
+#[derive(Clone, Debug, Default)]
+struct KeywordTable {
+    entries: HashMap<String, Arc<KeywordEntry>>,
+}
+
+impl KeywordTable {
+    fn intern(&mut self, keyword: &str) -> Arc<KeywordEntry> {
+        let lowered = keyword.to_lowercase();
+        if let Some(entry) = self.entries.get(&lowered) {
+            return Arc::clone(entry);
+        }
+        let entry = Arc::new(KeywordEntry {
+            text: lowered.clone(),
+            search: SearchText::from_text(&lowered),
+        });
+        self.entries.insert(lowered, Arc::clone(&entry));
+        entry
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<SearchText>() == 240);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Command>() == 800);
+
 #[derive(Clone, Debug)]
 struct Command {
     item: LauncherItem,
@@ -208,9 +242,8 @@ struct Command {
     /// 没有这个字段的话性能面板永远看不到它们的耗时。
     telemetry_id: Option<String>,
     secondary_actions: Vec<(String, Action)>,
-    keywords: Vec<String>,
+    keywords: Vec<Arc<KeywordEntry>>,
     title_search: SearchText,
-    keyword_search: Vec<SearchText>,
     title_lower: String,
     subtitle_lower: String,
     group_lower: String,
@@ -231,7 +264,13 @@ struct Command {
 }
 
 impl Command {
-    fn new(item: LauncherItem, action: Action, keywords: Vec<String>, priority: u8) -> Self {
+    fn new(
+        item: LauncherItem,
+        action: Action,
+        keywords: &[&str],
+        keyword_table: &mut KeywordTable,
+        priority: u8,
+    ) -> Self {
         let title_search = SearchText::from_text(&item.title);
         let title_lower = item.title.to_lowercase();
         let title_length_score = 99 - title_lower.chars().count().min(60) as i32;
@@ -246,12 +285,8 @@ impl Command {
         let home_curated = is_home_app(&item.title);
         let low_value_home = is_low_value_home_app(&item.title, &item.group);
         let keywords = keywords
-            .into_iter()
-            .map(|keyword| keyword.to_lowercase())
-            .collect::<Vec<_>>();
-        let keyword_search = keywords
             .iter()
-            .map(|keyword| SearchText::from_text(keyword))
+            .map(|keyword| keyword_table.intern(keyword))
             .collect::<Vec<_>>();
         let mut command = Self {
             item,
@@ -262,7 +297,6 @@ impl Command {
             secondary_actions: Vec::new(),
             keywords,
             title_search,
-            keyword_search,
             title_lower,
             subtitle_lower,
             group_lower,
@@ -285,15 +319,15 @@ impl Command {
         haystack.push_str(self.title_search.pinyin_initials());
         haystack.push_str(self.title_search.word_initials());
         for keyword in &self.keywords {
-            haystack.push_str(keyword);
+            haystack.push_str(&keyword.text);
         }
         self.match_high_len = haystack.len() as u32;
         haystack.push_str(self.title_search.short_word_initials());
         haystack.push_str(self.title_search.latin_text());
-        for indexed in &self.keyword_search {
-            haystack.push_str(indexed.pinyin_initials());
-            haystack.push_str(indexed.short_word_initials());
-            haystack.push_str(indexed.latin_text());
+        for keyword in &self.keywords {
+            haystack.push_str(keyword.search.pinyin_initials());
+            haystack.push_str(keyword.search.short_word_initials());
+            haystack.push_str(keyword.search.latin_text());
         }
         haystack.push_str(&self.group_lower);
         if self.subtitle_lower.is_empty() && !self.item.subtitle.is_empty() {
@@ -320,6 +354,7 @@ impl Command {
 #[derive(Clone, Debug)]
 pub struct Catalog {
     commands: Vec<Command>,
+    keyword_table: KeywordTable,
     apps: Vec<Command>,
     files: Vec<Command>,
     windows: Vec<Command>,
@@ -363,8 +398,10 @@ impl Default for Catalog {
 impl Catalog {
     pub fn new() -> Self {
         let mut commands = Vec::new();
+        let mut keyword_table = KeywordTable::default();
         add(
             &mut commands,
+            &mut keyword_table,
             1,
             "打开记事本",
             "快速记录文本与临时笔记",
@@ -386,6 +423,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             2,
             "打开文件资源管理器",
             "浏览文件、下载和此电脑",
@@ -407,6 +445,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             4,
             "打开计算器",
             "启动 Windows 计算器",
@@ -420,6 +459,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             5,
             "打开终端（PowerShell）",
             "启动 PowerShell 命令行",
@@ -433,6 +473,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             6,
             "打开任务管理器",
             "查看进程、性能和启动项",
@@ -453,6 +494,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             7,
             "打开控制面板",
             "经典 Windows 控制面板",
@@ -499,6 +541,7 @@ impl Catalog {
             ] {
                 add(
                     &mut commands,
+                    &mut keyword_table,
                     id,
                     title,
                     subtitle,
@@ -514,6 +557,7 @@ impl Catalog {
         }
         add(
             &mut commands,
+            &mut keyword_table,
             22,
             "编辑快捷链接",
             "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv",
@@ -569,6 +613,7 @@ impl Catalog {
         ] {
             add(
                 &mut commands,
+                &mut keyword_table,
                 id,
                 title,
                 subtitle,
@@ -653,6 +698,7 @@ impl Catalog {
         ] {
             add(
                 &mut commands,
+                &mut keyword_table,
                 id,
                 title,
                 subtitle,
@@ -708,6 +754,7 @@ impl Catalog {
         ] {
             add(
                 &mut commands,
+                &mut keyword_table,
                 id,
                 title,
                 subtitle,
@@ -722,6 +769,7 @@ impl Catalog {
         }
         add(
             &mut commands,
+            &mut keyword_table,
             36,
             "打开剪贴板历史",
             "进入剪贴板页面 · 可筛选、复制、固定和删除",
@@ -746,6 +794,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             16,
             "开启剪贴板历史",
             "仅在内存中记录最近复制的文本",
@@ -769,6 +818,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             31,
             "开启剪贴板历史（加密保存）",
             "使用当前用户的系统密钥加密保存",
@@ -792,6 +842,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             17,
             "关闭剪贴板历史",
             "停止监听并清除内存中的记录",
@@ -814,6 +865,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             32,
             "取消全部固定剪贴板",
             "只取消固定标记，不删除记录",
@@ -827,6 +879,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             34,
             "Pipit 设置",
             "配置建议内容、快捷键、插件和项目目录",
@@ -851,6 +904,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             35,
             "性能监控",
             "实时查看 Pipit 内存、CPU、搜索延迟与插件状态",
@@ -873,6 +927,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             33,
             "关于 Pipit",
             "版本、开源许可与 Slint 署名",
@@ -886,6 +941,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             18,
             "清空剪贴板历史",
             "删除当前会话的全部剪贴板记录",
@@ -1025,6 +1081,7 @@ impl Catalog {
         ] {
             add(
                 &mut commands,
+                &mut keyword_table,
                 id,
                 title,
                 subtitle,
@@ -1039,6 +1096,7 @@ impl Catalog {
         }
         add(
             &mut commands,
+            &mut keyword_table,
             109,
             "JSON 工具",
             "校验、格式化、压缩、转义与去转义",
@@ -1062,6 +1120,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             110,
             "文本 Diff",
             "左右对比两段文本，逐行高亮新增与删除",
@@ -1084,6 +1143,7 @@ impl Catalog {
         );
         add(
             &mut commands,
+            &mut keyword_table,
             111,
             "窗口管理",
             "切换窗口并在页面中分屏、最大化或居中",
@@ -1112,6 +1172,7 @@ impl Catalog {
         );
         Self {
             commands,
+            keyword_table,
             apps: Vec::new(),
             files: Vec::new(),
             windows: Vec::new(),
@@ -1183,6 +1244,7 @@ impl Catalog {
         ] {
             add(
                 &mut self.commands,
+                &mut self.keyword_table,
                 id,
                 title,
                 name,
@@ -1309,6 +1371,7 @@ impl Catalog {
                 } else {
                     format!("{} · {plugin_name}", cmd.subtitle)
                 };
+                let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
                 let mut built = Command::new(
                     LauncherItem {
                         id,
@@ -1327,7 +1390,8 @@ impl Catalog {
                         is_header: false,
                     },
                     action,
-                    keywords,
+                    &keyword_refs,
+                    &mut self.keyword_table,
                     36,
                 );
                 built.plugin_id = Some(plugin_id.clone());
@@ -1335,6 +1399,7 @@ impl Catalog {
                 self.plugin_commands.push(built);
             }
         }
+        self.prune_keyword_table();
     }
 
     pub fn set_clipboard_enabled(&mut self, enabled: bool) {
@@ -1391,6 +1456,13 @@ impl Catalog {
         self.pinned_clipboard.clear();
     }
 
+    /// 重建/追加结束后丢弃只有 intern 表自己引用的关键词条目（Arc 强引用 == 1），保持表有界。
+    fn prune_keyword_table(&mut self) {
+        self.keyword_table
+            .entries
+            .retain(|_, entry| Arc::strong_count(entry) > 1);
+    }
+
     pub fn set_apps(&mut self, mut apps: Vec<AppEntry>) {
         apps.sort_by(|left, right| {
             left.name
@@ -1412,6 +1484,8 @@ impl Catalog {
                 command.item.icon = app.icon.clone();
             }
         }
+        self.keyword_table.entries.clear();
+        let keyword_table = &mut self.keyword_table;
         self.apps = apps
             .into_iter()
             .map(|app| {
@@ -1439,14 +1513,17 @@ impl Catalog {
                         is_header: false,
                     },
                     Action::OpenPath(app.path),
-                    vec!["app".to_owned(), "应用".to_owned(), "程序".to_owned()],
+                    &["app", "应用", "程序"],
+                    keyword_table,
                     35,
                 )
             })
             .collect();
+        self.prune_keyword_table();
     }
 
     pub fn set_files(&mut self, files: Vec<FileEntry>) {
+        let keyword_table = &mut self.keyword_table;
         self.files = files
             .into_iter()
             .map(|file| {
@@ -1476,6 +1553,7 @@ impl Catalog {
                 if let Some(extension) = file.path.extension() {
                     keywords.push(extension.to_string_lossy().to_lowercase());
                 }
+                let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
                 let kind = if file.is_directory {
                     "文件夹"
                 } else {
@@ -1510,7 +1588,8 @@ impl Catalog {
                         is_header: false,
                     },
                     Action::OpenPath(file.path),
-                    keywords,
+                    &keyword_refs,
+                    keyword_table,
                     20,
                 );
                 command.title_search = SearchText::from_text(&file_search_title);
@@ -1519,6 +1598,7 @@ impl Catalog {
                 command
             })
             .collect();
+        self.prune_keyword_table();
     }
 
     pub fn append_files(&mut self, files: Vec<FileEntry>) {
@@ -1572,6 +1652,7 @@ impl Catalog {
             if let Some(extension) = file.path.extension() {
                 keywords.push(extension.to_string_lossy().to_lowercase());
             }
+            let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
             let mut command = Command::new(
                 LauncherItem {
                     id: file.id,
@@ -1592,7 +1673,8 @@ impl Catalog {
                     is_header: false,
                 },
                 Action::OpenPath(file.path),
-                keywords,
+                &keyword_refs,
+                &mut self.keyword_table,
                 20,
             );
             command.title_search = SearchText::from_text(&file_search_title);
@@ -1600,10 +1682,12 @@ impl Catalog {
             command.context_target = context_target;
             self.files.push(command);
         }
+        self.prune_keyword_table();
     }
 
     pub fn set_windows(&mut self, windows: Vec<WindowEntry>) {
         self.window_entries = windows.iter().take(500).cloned().collect();
+        let keyword_table = &mut self.keyword_table;
         self.windows = windows
             .into_iter()
             .take(500)
@@ -1627,11 +1711,13 @@ impl Catalog {
                         is_header: false,
                     },
                     Action::FocusWindow(window.hwnd),
-                    vec!["window".to_owned(), process.to_lowercase()],
+                    &["window", process.to_lowercase().as_str()],
+                    keyword_table,
                     28,
                 )
             })
             .collect();
+        self.prune_keyword_table();
     }
 
     pub fn window_entries(&self) -> &[WindowEntry] {
@@ -1728,12 +1814,23 @@ impl Catalog {
     }
 
     pub fn set_processes(&mut self, processes: Vec<ProcessEntry>) {
+        let keyword_table = &mut self.keyword_table;
         self.processes = processes
             .into_iter()
             .take(300)
             .enumerate()
             .map(|(index, process)| {
                 let process_search_name = Self::executable_search_stem(&process.name).to_owned();
+                let process_keyword = process_search_name.to_lowercase();
+                let pid_keyword = process.pid.to_string();
+                let keywords: [&str; 6] = [
+                    "process",
+                    "kill",
+                    "进程",
+                    "结束",
+                    &process_keyword,
+                    &pid_keyword,
+                ];
                 let mut command = Command::new(
                 LauncherItem {
                     id: u64::MAX - 20_000 - index as u64,
@@ -1757,14 +1854,8 @@ impl Catalog {
                     pid: process.pid,
                     name: process.name.clone(),
                 },
-                vec![
-                    "process".to_owned(),
-                    "kill".to_owned(),
-                    "进程".to_owned(),
-                    "结束".to_owned(),
-                    process_search_name.to_lowercase(),
-                    process.pid.to_string(),
-                ],
+                &keywords,
+                keyword_table,
                 18,
                 );
                 command.title_search = SearchText::from_text(&process_search_name);
@@ -1772,6 +1863,7 @@ impl Catalog {
                 command
             })
             .collect();
+        self.prune_keyword_table();
     }
 
     fn executable_search_stem(name: &str) -> &str {
@@ -2483,7 +2575,7 @@ impl Catalog {
                     || command
                         .keywords
                         .iter()
-                        .any(|keyword| keyword.contains(&filter))
+                        .any(|keyword| keyword.text.contains(&filter))
                 {
                     0
                 } else {
@@ -2767,7 +2859,7 @@ fn match_rule_detail(
         MatchPriorityRule::KeywordExact => command
             .keywords
             .iter()
-            .any(|keyword| keyword == term_text)
+            .any(|keyword| keyword.text == term_text)
             .then_some(120),
         MatchPriorityRule::PinyinFull => command.title_search.pinyin_match_detail(term_text),
         MatchPriorityRule::PinyinInitials if command.title_search.has_pinyin() => {
@@ -2809,8 +2901,7 @@ fn match_rule_detail(
             if command
                 .keywords
                 .iter()
-                .zip(command.keyword_search.iter())
-                .any(|(keyword, indexed)| keyword_matches_term(keyword, indexed, term))
+                .any(|keyword| keyword_matches_term(&keyword.text, &keyword.search, term))
             {
                 Some(80)
             } else {
@@ -3384,6 +3475,7 @@ fn percent_encode(input: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn add(
     commands: &mut Vec<Command>,
+    keyword_table: &mut KeywordTable,
     id: u64,
     title: &'static str,
     subtitle: &'static str,
@@ -3411,10 +3503,8 @@ fn add(
             is_header: false,
         },
         action,
-        keywords
-            .iter()
-            .map(|keyword| (*keyword).to_owned())
-            .collect(),
+        keywords,
+        keyword_table,
         priority,
     ));
 }
@@ -5163,10 +5253,12 @@ title = Main Page
             keywords: &[&str],
             priority: u8,
         ) -> super::Command {
+            let mut keyword_table = super::KeywordTable::default();
             super::Command::new(
                 item(id, title, group),
                 action,
-                keywords.iter().map(|value| (*value).to_owned()).collect(),
+                keywords,
+                &mut keyword_table,
                 priority,
             )
         }
@@ -5648,5 +5740,170 @@ title = Main Page
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn command_and_search_text_layout_stay_compact() {
+        assert_eq!(std::mem::size_of::<super::SearchText>(), 240);
+        assert_eq!(std::mem::size_of::<super::Command>(), 800);
+    }
+
+    #[test]
+    fn identical_keywords_share_one_interned_entry() {
+        use std::sync::Arc;
+
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![
+            AppEntry {
+                id: 1,
+                name: "Alpha".into(),
+                path: PathBuf::from("C:/PipitTest/alpha.lnk"),
+                group: "应用".into(),
+                icon: None,
+            },
+            AppEntry {
+                id: 2,
+                name: "Beta".into(),
+                path: PathBuf::from("C:/PipitTest/beta.lnk"),
+                group: "应用".into(),
+                icon: None,
+            },
+        ]);
+        assert_eq!(catalog.apps.len(), 2);
+        let left = &catalog.apps[0].keywords;
+        let right = &catalog.apps[1].keywords;
+        assert_eq!(left.len(), right.len());
+        for (one, other) in left.iter().zip(right.iter()) {
+            assert!(
+                Arc::ptr_eq(one, other),
+                "identical keywords must share one entry"
+            );
+        }
+    }
+
+    /// Manual release-only probe for the per-field cost of the built catalog.
+    /// Run with:
+    /// `cargo test --release -p pipit-kernel --locked command_memory_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "builds a 20000-entry synthetic catalog to measure per-field memory"]
+    fn command_memory_probe() {
+        use std::collections::BTreeSet;
+        use std::mem::size_of;
+        use std::sync::Arc;
+
+        const APP_BASES: &[&str] = &["系统设置", "代码编辑器", "Edge Lite", "Notes"];
+        const APP_VARIANTS: &[&str] = &["", "Pro", "企业版"];
+        const FILE_CJK_STEMS: &[&str] = &["项目计划", "季度报告", "会议纪要", "设计文档"];
+        const FILE_CJK_EXTS: &[&str] = &[".md", ".txt", ".docx", ".pdf", ".xlsx", ".pptx"];
+        const FILE_CJK_GROUPS: &[&str] = &["桌面", "文档", "下载"];
+        const FILE_LATIN_STEMS: &[&str] = &["main", "readme", "config", "notes"];
+        const FILE_LATIN_EXTS: &[&str] = &[
+            ".rs", ".ts", ".json", ".toml", ".md", ".py", ".css", ".html", ".sql", ".tsx",
+        ];
+        const FILE_LATIN_GROUPS: &[&str] = &["Desktop", "Documents", "Downloads"];
+
+        let mut catalog = Catalog::new();
+        let apps = (0..4_000)
+            .map(|index| AppEntry {
+                id: (1_u64 << 63) | index as u64,
+                name: format!(
+                    "{} {} {:04}",
+                    APP_BASES[index % APP_BASES.len()],
+                    APP_VARIANTS[(index / APP_BASES.len()) % APP_VARIANTS.len()],
+                    index + 1
+                ),
+                path: PathBuf::from(format!(
+                    "C:\\PipitProbe\\Programs\\app-{:05}.lnk",
+                    index + 1
+                )),
+                group: "Programs".to_owned(),
+                icon: None,
+            })
+            .collect();
+        catalog.set_apps(apps);
+        let files = (0..16_000)
+            .map(|index| {
+                let chinese = index % 2 == 0;
+                let (stem, extension, group) = if chinese {
+                    (
+                        FILE_CJK_STEMS[index % FILE_CJK_STEMS.len()],
+                        FILE_CJK_EXTS[(index / 3) % FILE_CJK_EXTS.len()],
+                        FILE_CJK_GROUPS[index % FILE_CJK_GROUPS.len()],
+                    )
+                } else {
+                    (
+                        FILE_LATIN_STEMS[index % FILE_LATIN_STEMS.len()],
+                        FILE_LATIN_EXTS[index % FILE_LATIN_EXTS.len()],
+                        FILE_LATIN_GROUPS[index % FILE_LATIN_GROUPS.len()],
+                    )
+                };
+                let name = format!("{stem}-{:05}{extension}", index + 1);
+                FileEntry {
+                    id: index as u64 + 1,
+                    path: PathBuf::from(format!("C:\\PipitProbe\\Files\\{group}\\{name}")),
+                    name,
+                    group: group.to_owned(),
+                    is_directory: false,
+                    icon: None,
+                }
+            })
+            .collect();
+        catalog.set_files(files);
+
+        let mut keyword_entries = 0usize;
+        let mut keyword_instances = 0usize;
+        let mut keyword_capacity = 0usize;
+        let mut keyword_string_bytes = 0usize;
+        let mut unique_keywords: BTreeSet<String> = BTreeSet::new();
+        let mut unique_keyword_texts: BTreeSet<String> = BTreeSet::new();
+        let mut unique_keyword_entries: BTreeSet<usize> = BTreeSet::new();
+        let all_commands: Vec<&super::Command> = catalog
+            .commands
+            .iter()
+            .chain(catalog.apps.iter())
+            .chain(catalog.files.iter())
+            .chain(catalog.windows.iter())
+            .chain(catalog.processes.iter())
+            .chain(catalog.plugin_commands.iter())
+            .collect();
+        for command in &all_commands {
+            keyword_entries += command.keywords.len();
+            keyword_instances += command.keywords.len();
+            keyword_capacity += command.keywords.capacity();
+            for keyword in &command.keywords {
+                unique_keyword_entries.insert(Arc::as_ptr(keyword) as usize);
+                unique_keywords.insert(keyword.text.clone());
+                unique_keyword_texts.insert(keyword.search.full().to_owned());
+                keyword_string_bytes += keyword.search.full().len()
+                    + keyword.search.initials().len()
+                    + keyword.search.word_initials().len()
+                    + keyword.search.pinyin_full().len()
+                    + keyword.search.pinyin_initials().len()
+                    + keyword.search.short_word_initials().len()
+                    + keyword.search.latin_text().len();
+            }
+        }
+        println!("commands {}", all_commands.len());
+        println!("size_of::<Command>() {}", size_of::<super::Command>());
+        println!("size_of::<SearchText>() {}", size_of::<super::SearchText>());
+        println!("keywords entries (len sum) {keyword_entries}");
+        println!("keywords instances (len sum) {keyword_instances}");
+        println!("keywords capacity sum {keyword_capacity}");
+        println!("unique keywords {}", unique_keywords.len());
+        println!("unique keyword_search texts {}", unique_keyword_texts.len());
+        println!(
+            "unique interned keyword entries (Arc identity) {}",
+            unique_keyword_entries.len()
+        );
+        println!(
+            "Command struct bytes {}",
+            all_commands.len() * size_of::<super::Command>()
+        );
+        println!(
+            "keywords vec bytes {}",
+            keyword_capacity * size_of::<std::sync::Arc<super::KeywordEntry>>()
+        );
+        println!("keyword_search string bytes {keyword_string_bytes}");
     }
 }
