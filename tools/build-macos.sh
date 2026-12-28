@@ -103,14 +103,25 @@ cp -R LICENSES "$package_root/"
 cp docs/plugin-sdk-guide.md docs/plugin-package-spec.md "$package_root/"
 zip="Pipit-$label-macOS-$arch.zip"
 ditto -c -k --keepParent "$package_root" "$stage/$zip"
+# DMG for drag-to-Applications installation; the zip stays for automation and
+# users who prefer extracting it manually. Built from the already ad-hoc signed
+# app bundle, with an /Applications symlink beside Pipit.app.
+dmg="Pipit-$label-macOS-$arch.dmg"
+dmg_root="$stage/dmg"
+mkdir -p "$dmg_root"
+cp -R "$app" "$dmg_root/Pipit.app"
+ln -s /Applications "$dmg_root/Applications"
+hdiutil create -volname Pipit -srcfolder "$dmg_root" -ov -format UDZO "$stage/$dmg"
+hdiutil verify "$stage/$dmg"
 rm -rf "$PWD/dist/Pipit.app" "$PWD/dist/plugin-packages"
 mkdir -p "$PWD/dist/plugin-packages"
 cp -R "$app" "$PWD/dist/"
 cp -R "$plugin_packages/." "$PWD/dist/plugin-packages/"
 cp target/release/pipit target/release/pipit-plugin-host "$PWD/dist/"
 cp "$stage/$zip" "$PWD/dist/"
+cp "$stage/$dmg" "$PWD/dist/"
 (
     cd "$PWD/dist"
-    shasum -a 256 "$zip" pipit pipit-plugin-host plugin-packages/*.pipitpkg > SHA256SUMS.txt
+    shasum -a 256 "$zip" "$dmg" pipit pipit-plugin-host plugin-packages/*.pipitpkg > SHA256SUMS.txt
 )
-shasum -a 256 "dist/$zip"
+shasum -a 256 "dist/$zip" "dist/$dmg"

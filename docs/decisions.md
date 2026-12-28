@@ -1,5 +1,22 @@
 # 架构决策记录
 
+## ADR-0059：macOS 发布新增 DMG 磁盘映像（v0.12.0）
+
+**状态：** 已接受（2026-12-28，v0.12.0 发布前；补充 ADR-0057 的发布资产清单，其余发布约定继续沿用）。
+
+**背景：** 用户反馈 macOS 只发布 `Pipit-<tag>-macOS-arm64.zip`，需要先解压再手动把 `Pipit.app` 拖进「应用程序」，不符合 macOS 常见的 DMG 安装习惯；构建机为 macOS runner，系统自带 `hdiutil`，无需引入第三方打包工具。原有 zip 仍被本地自动化测试、便携解压与排障使用，不能移除。
+
+**决策：**
+
+- **DMG 生成：** `tools/build-macos.sh` 在完成 `Pipit.app` 的 ad hoc 签名（`codesign -f -s -`）之后，创建临时目录 `$stage/dmg`，放入已签名的 `Pipit.app` 与指向 `/Applications` 的符号链接，再执行 `hdiutil create -volname Pipit -srcfolder "$dmg_root" -ov -format UDZO "$stage/Pipit-$label-macOS-$arch.dmg"`，并用 `hdiutil verify` 自检；`$label` 仍由 `PIPIT_PACKAGE_LABEL` 覆盖（默认 `v<version>`，正式发布即 `Pipit-<tag>-macOS-arm64.dmg`）。镜像内只含 `Pipit.app` 与 `Applications` 链接（四个首方插件仍随包位于 `Contents/Resources/plugin-packages/`）；原有 `Pipit-<label>-macOS-arm64.zip` 保持不变，仍含 `Pipit.app`、顶层 `plugin-packages/` 与文档。
+- **校验和与工作流：** `dist/` 内的 `SHA256SUMS.txt` 加入 DMG 行；`macos-package.yml` 新增只读挂载验证（`hdiutil verify`、`hdiutil attach -readonly -nobrowse -noautoopen -mountpoint <临时目录>`、检查 `Pipit.app` 可执行文件与 `/Applications` 符号链接、`codesign --verify --deep --strict`、失败时清理挂载），`SHA256SUMS-macOS-arm64.txt` 同时覆盖 DMG 与 zip，上传 artifact 路径加入 `dist/Pipit-*-macOS-arm64.dmg`。该文件仍只在 macOS 作业内部校验，不作为发布资产上传。
+- **发布传递：** `release.yml` 的 `publish-release` 把 `Pipit-<tag>-macOS-arm64.dmg` 加入必需资产检查、`SHA256SUMS.txt` 生成与自检（`SHA256SUMS.txt` 变为 5 行：Windows 安装程序、Windows 便携 zip、macOS DMG、macOS zip、`update-manifest.txt`）、期望资产列表与 `gh release upload`；正式发布资产变为 6 个。发布说明新增占位符 `{{MACOS_DMG_SHA256}}`，`docs/release-notes/v0.12.0.md` 同步加入 DMG 安装说明、校验表与 6 个资产的描述。
+- **签名与自动更新不变：** DMG 内的 `Pipit.app` 仍为 ad hoc 临时签名、未公证，Gatekeeper 首次打开提示与手动更新方式同 zip；macOS 仍不参与自动更新，`update-manifest.txt` 与更新器只描述 Windows 安装文件。
+
+**原因：** DMG 是 macOS 用户熟悉的「打开镜像 → 拖入应用程序」安装路径，`hdiutil` 随系统提供，不增加依赖、不改变应用包内容与签名方式；同时保留 zip 可避免破坏本地脚本与已有说明。
+
+**后果：** 正式发布资产从 5 个增加到 6 个，`SHA256SUMS.txt` 从 4 行增加到 5 行，发布说明占位符从 5 个增加到 6 个；macOS 构建时间增加一次 `hdiutil create`/`verify`/挂载检查（预计秒级）；DMG 与 zip 的 `Pipit.app` 相同，两份发布体积约为原 zip 的两倍（存储与下载页体积增加），但用户只需下载其一。本机未在 macOS 上实际执行 `hdiutil` 与挂载/签名验证，需由 macOS CI 或真机确认；`README.md` 等用户文档的 macOS 下载说明需在后续发布收口时同步。
+
 ## ADR-0058：Agent 会话插件的打开目标检测、按 Agent 配置与回退
 
 **状态：** 已接受（2026-12-28，分支 `legion/echo`，尚未合入 `main`；`agent-sessions` 升至 0.3.0，仍为 `PIPIT-PLUGIN-V3`）。
