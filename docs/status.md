@@ -1,5 +1,12 @@
 # 项目状态
 
+## 激活回车 panic 修复、keyword intern 与基准归档合入 main（2026-12-28）
+
+- 激活回车崩溃修复（`fix/activation-reentrant-borrow` @ `d2504cc`，merge `86550b2`；审查 PASS gtask_c79d948640）：`ShellActionEffects::hide()` 只置标志、`defer_hide_after_borrow` 在 `AppState` 借用释放后再 `view.hide()`，消除 `cancel_hotkey_recording` 重入 `borrow_mut()` 导致的 `RefCell already borrowed` panic（`panic = "abort"` → `0xc0000409`）；新增 2 条回归测试。E2E：旧二进制（`a35446f`）回车 → panic + `0xc0000409`，修复后不 panic、进程存活。
+- keyword intern 内存优化（`perf/keyword-intern` @ `bec384c` + `e7fbec0`，merge `c5f1e3f`；审查 PASS gtask_ccc23abed8）：`Command` 关键词 `SearchText` 共享 `Arc<KeywordEntry>`（`KeywordTable` 挂 `Catalog`、重建后按 `Arc::strong_count > 1` 剪枝），新增 `--catalog-items <n>` / `--hidden-idle-ms <n>` 基准开关。6,000 档隐藏 10 s 20.6 MiB（≤25，距 35 门限余量 ≥14 MiB）；20k 档 `after_model_loaded` 70 → 38.2 MiB、`hidden_immediately` 76 → 44.6 MiB（20k 仍超 35 门限约 9.6 MiB，未达标）；20k 延迟 P95 5.34 / 5.36 ms。
+- 基准归档（`bench/mem-2026-12-28` @ `91bafa2` + `801ce11`，merge `160bc8f`）：`docs/benchmarks/2026-12-28-*` 与原始 CSV 记录。
+- 合并后门禁（main `c5f1e3f`）：`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过、`cargo test --workspace --locked` **953 passed / 0 failed / 2 ignored**（33 个测试目标）。
+
 ## v0.12.0 发布资产精简与自动更新停用（2026-12-28）
 
 - 发布资产（ADR-0062）：`.github/workflows/release.yml` 只上传 `Pipit-<tag>-windows-x64-Setup.exe` 与 `Pipit-<tag>-macOS-arm64.dmg`；Windows 任务移除便携 zip 打包与 `update-manifest.txt` 生成，macOS 任务（`macos-package.yml`）只上传 DMG；`publish-release` 只要求/exact 检查/上传两个安装文件，不再生成/校验 `update-manifest.txt` 与 `SHA256SUMS.txt`，发布说明仅保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符。
