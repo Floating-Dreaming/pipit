@@ -9,6 +9,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::c_void,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
     rc::Rc,
 };
@@ -86,7 +87,8 @@ extern "C" fn pressed(_: Handle, event: Handle, _: Handle) -> i32 {
         return NOT_HANDLED;
     }
     if let Some(callback) = CALLBACKS.with(|map| map.borrow().get(&key.id).cloned()) {
-        callback();
+        // A panic must never unwind across the Carbon C callback boundary.
+        let _ = catch_unwind(AssertUnwindSafe(|| callback()));
         return 0;
     }
     NOT_HANDLED
@@ -355,7 +357,8 @@ extern "C" fn capture_sink(_context: *mut c_void, key_code: u32, modifier_bits: 
                 pipit_hotkey_capture_stop(state.handle);
             }
             if let Some(callback) = callback {
-                callback(event);
+                // A panic must never unwind across the AppKit monitor callback.
+                let _ = catch_unwind(AssertUnwindSafe(|| callback(event)));
             }
         }
     }

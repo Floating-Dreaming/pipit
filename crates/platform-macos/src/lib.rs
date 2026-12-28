@@ -21,6 +21,8 @@ pub fn atomic_replace_file(
 pub mod plugin_launch;
 
 #[cfg(target_os = "macos")]
+pub mod activation;
+#[cfg(target_os = "macos")]
 pub mod apps;
 #[cfg(target_os = "macos")]
 pub mod autostart;
@@ -34,7 +36,8 @@ pub mod dpapi;
 pub mod http;
 #[cfg(target_os = "macos")]
 pub mod icons;
-#[cfg(target_os = "macos")]
+/// Single-instance socket protocol. Pure path/message helpers compile on every
+/// target so they can be unit tested; the socket transport is Unix-only.
 pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod notify;
@@ -51,6 +54,8 @@ pub use plugin_launch::{
     plugin_program_search_dirs, resolve_plugin_program,
 };
 
+#[cfg(target_os = "macos")]
+pub use activation::{ActivationObserver, observe as observe_app_activation};
 #[cfg(target_os = "macos")]
 pub use apps::{
     InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,

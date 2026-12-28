@@ -1,5 +1,13 @@
 # 架构决策记录
 
+## ADR-0060：macOS 单实例交接、应用激活/重开恢复与热键失败兜底（v0.12.0）
+
+**状态：** 已接受（2026-12-28，macOS 实验版修复；仅在 Windows 主机完成编译/单元测试与 `aarch64-apple-darwin` 交叉检查，真机行为待验证）。
+
+**背景：** macOS 版运行一次后窗口被 Esc、关闭按钮、失焦自动隐藏或 `--hidden` 开机自启隐藏，就无法再次唤出：`crates/platform-macos/src/instance.rs` 的单实例守卫是永远返回 Primary 的占位实现；Finder/LaunchServices 二次打开 `.app` 不会启动新进程，只会发送 reopen，但 winit 0.30.13 的 macOS delegate 不实现 `applicationShouldHandleReopen`；全局热键注册失败时 `--hidden` 启动会一直隐藏且无其他入口；关闭窗口走 `CloseRequestResponse::HideWindow`，只能靠托盘退出。**实现：** `pipit_platform_macos::instance` 在 `std::env::temp_dir()` 下建立每用户 Unix 域套接字（路径超过 100 字节时回退到 `/tmp/pipit-launcher-<fnv64(home)>.sock`）；绑定失败时先探测 connect，成功即返回 `AlreadyRunning`（由调用方显式发送 `show\n`），失败且文件确实是 socket 时删除陈旧套接字并重试，最多 3 次。监听线程从每次连接最多读取 64 字节（500ms 读超时），仅接受 `show` / `show\n` / `show\r\n`，回调用 `catch_unwind` 包裹；Drop 时置 stop、自连唤醒 `accept`、join 线程并删除套接字。非 Unix 目标保持原占位实现，Windows 路径未改动。`pipit_platform_macos::activation` + `Desktop.swift` 安装 `NSApplication.didBecomeActiveNotification` 观察者和 `kAEReopenApplication` Apple Event 处理器，把 Dock 点击、`open -a`/reopen 转成回调；回调经 `slint::invoke_from_event_loop` 投递 UI 线程。`LauncherWindow` 新增 `set_tray_tooltip`（`PipitTray` 暴露 `tooltip-text` 属性）与 `LauncherActivationHandle::show_if_hidden()`（新增 `ACTIVATION_SHOW_IF_HIDDEN`，只在窗口隐藏时显示，可见时不做任何切换）。`apps/launcher/src/main.rs` 在 macOS 产品模式持有 `ActivationObserver` 守卫；`--hidden` 启动后延迟 800ms 才启用激活回调，避免忽略首次登录激活却误弹窗口。全局热键注册失败时记录 `hotkey_warning`、设置托盘提示 `Pipit · 热键不可用 · 仅窗口模式`，macOS 的 `--hidden` 启动改为直接 `show_and_focus()`，状态栏不再被“启动中”覆盖。`pipit-platform` 的 `Capability::SingleInstance` 在 macOS 返回 `Available`。Carbon 热键回调、快捷键录制回调、剪贴板 Swift 回调、激活回调、实例监听回调和启动器的 `pipit-file-index` 后台线程均加 `catch_unwind`；注意 release profile 仍为 `panic = "abort"`（未改动以免改变 Windows 发布语义），在 abort 下这些守卫不会生效，若要真正防止后台线程 panic 终止进程，需要在 macOS 发布构建启用 unwind。
+
+**验证：** `cargo test -p pipit-platform-macos -p pipit-platform --locked`：platform-macos 16 passed / 0 failed（新增 3 项纯逻辑/路径测试，Unix 套接字往返测试在 macOS CI 运行），platform 3 passed / 0 failed；`cargo test -p pipit-ui --locked`：61 passed / 0 failed（新增 `show_if_hidden_activation_reveals_hidden_window_without_toggling_visible`）；`cargo check --target aarch64-apple-darwin -p pipit-platform-macos -p pipit-platform -p pipit-ui -p pipit --all-targets --locked` 通过；Windows 上运行的纯逻辑测试不覆盖 Unix 套接字实现和 Swift/AppKit 注解器。真机仍需验证：Dock 点击/重新打开 `.app` 唤出、终端二次启动交接、`--hidden` + 热键失败弹出窗口、托盘提示文本、以及真实 macOS 编译 Swift 桥。
+
 ## ADR-0059：macOS 发布新增 DMG 磁盘映像（v0.12.0）
 
 **状态：** 已接受（2026-12-28，v0.12.0 发布前；补充 ADR-0057 的发布资产清单，其余发布约定继续沿用）。

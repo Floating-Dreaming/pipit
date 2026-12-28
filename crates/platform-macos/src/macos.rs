@@ -66,10 +66,13 @@ extern "C" fn changed(context: *mut c_void, sequence: isize, text: *const c_char
     // context and a temporary NUL-terminated UTF-8 string.
     let (callback, text) = unsafe { (&*context.cast::<Callback>(), CStr::from_ptr(text)) };
     if let Ok(text) = text.to_str() {
-        callback(ClipboardText {
-            sequence: sequence as u64,
-            text: text.to_owned(),
-        });
+        // A panic must never unwind across the Swift run-loop callback.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(ClipboardText {
+                sequence: sequence as u64,
+                text: text.to_owned(),
+            });
+        }));
     }
 }
 pub fn start(
