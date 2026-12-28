@@ -1520,7 +1520,7 @@ mod tests {
         let detector = ProgramDetector::new(Platform::Windows, &probe);
         assert_eq!(
             detector.resolve_cli("custom-agent"),
-            Some(std::path::PathBuf::from(r"D:\tools\custom-agent.exe"))
+            Some(std::path::Path::new(r"D:\tools").join("custom-agent.exe"))
         );
         assert!(detector.resolve_cli("missing").is_none());
     }
