@@ -100,8 +100,8 @@ pub use adapter::{GlobalHotkey, register_spec};
 /// macOS-only diagnostics and app-bundle launch helpers used by the launcher.
 #[cfg(target_os = "macos")]
 pub use pipit_platform_macos::{
-    build_plugin_invocation, build_terminal_invocation, mac_fd_count, mac_sample,
-    resolve_plugin_program, window_access,
+    ActivationObserver, build_plugin_invocation, build_terminal_invocation, mac_fd_count,
+    mac_sample, observe_app_activation, resolve_plugin_program, window_access,
 };
 
 #[cfg(target_os = "linux")]
@@ -206,9 +206,7 @@ pub fn capability_status(capability: Capability) -> CapabilityStatus {
         Capability::WindowManagement if !window_access() => {
             CapabilityStatus::RequiresPermission("Accessibility")
         }
-        Capability::SingleInstance => {
-            CapabilityStatus::Unavailable("macOS single-instance activation is not implemented")
-        }
+        Capability::SingleInstance => CapabilityStatus::Available,
         Capability::SystemActions => CapabilityStatus::Unavailable(
             "only part of the macOS system-action catalog is implemented",
         ),
@@ -267,6 +265,12 @@ mod tests {
                 CapabilityStatus::Unavailable(_)
             ));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_single_instance_activation_is_available() {
+        assert!(capability_status(Capability::SingleInstance).is_available());
     }
 
     #[test]

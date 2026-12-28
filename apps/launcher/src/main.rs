@@ -83,6 +83,8 @@ pub(crate) struct AppState {
     idle_reap_timer: Option<Timer>,
     update_phase: update::UpdatePhase,
     instance_guard: Option<pipit_platform_windows::PrimaryInstance>,
+    #[cfg(target_os = "macos")]
+    activation_observer: Option<pipit_platform_windows::ActivationObserver>,
 }
 
 impl std::ops::Deref for AppState {
@@ -453,6 +455,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         idle_reap_timer: None,
         update_phase: initial_update_phase,
         instance_guard: None,
+        #[cfg(target_os = "macos")]
+        activation_observer: None,
         core: KernelState {
             backend,
             current_results: current_results.clone(),
@@ -513,6 +517,42 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
 
     state.borrow_mut().instance_guard = instance_guard;
 
+    // On macOS, clicking the Dock icon or reopening the bundle sends an
+    // activation/reopen event that winit does not forward. Reveal a hidden
+    // launcher instead of leaving an unreachable resident process. The first
+    // launch activation is ignored for `--hidden` starts so autostart stays
+    // hidden until the user actually activates the app again.
+    #[cfg(target_os = "macos")]
+    if wants_single_instance {
+        let armed = Arc::new(AtomicBool::new(!cli.hidden));
+        let slot = Arc::clone(&activation_slot);
+        let callback_armed = Arc::clone(&armed);
+        match pipit_platform_windows::observe_app_activation(move || {
+            if !callback_armed.load(Ordering::Relaxed) {
+                return;
+            }
+            let slot = match slot.lock() {
+                Ok(slot) => slot,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(activation) = slot.handle.clone() {
+                drop(slot);
+                activation.show_if_hidden();
+            }
+        }) {
+            Ok(observer) => state.borrow_mut().activation_observer = Some(observer),
+            Err(error) => {
+                eprintln!("pipit: unable to observe app activation: {error}")
+            }
+        }
+        if cli.hidden {
+            let armed = Arc::clone(&armed);
+            slint::Timer::single_shot(Duration::from_millis(800), move || {
+                armed.store(true, Ordering::Relaxed);
+            });
+        }
+    }
+
     if !demo_mode {
         let (want_clipboard, want_persist) = {
             let state = state.borrow();
@@ -532,6 +572,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let mut hotkey_unavailable = false;
     if !demo_mode && cli.auto_close_ms.is_none() && cli.initial_query.is_none() {
         let desired_hotkey = state.borrow().settings.hotkey;
         let platform = HotkeyPlatform::current();
@@ -553,6 +594,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         match registration {
             Ok(hotkey) => {
                 let status = format!("{} 唤起 · Esc 隐藏", hotkey.shortcut());
+                #[cfg(target_os = "macos")]
+                view.set_tray_tooltip(&format!("Pipit · {}", hotkey.shortcut()));
                 {
                     let mut state_ref = state.borrow_mut();
                     state_ref.hotkey_guard = Some(hotkey);
@@ -564,6 +607,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             }
             Err(error) => {
                 let message = error.user_message(platform, &desired_label);
+                hotkey_unavailable = true;
                 eprintln!("pipit: global hotkey unavailable: {message}");
                 {
                     let mut state_ref = state.borrow_mut();
@@ -572,14 +616,21 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                     state_ref.status_hint = "热键不可用 · 仅窗口模式".to_owned();
                 }
                 view.set_status("热键不可用 · 仅窗口模式");
+                #[cfg(target_os = "macos")]
+                view.set_tray_tooltip("Pipit · 热键不可用 · 仅窗口模式");
             }
         }
         let _ = rebuild_scopes_and_hotkeys(&state, true);
     }
 
     if !demo_mode {
-        state.borrow_mut().status_hint = "启动中 · 正在载入应用和文件".to_owned();
-        view.set_status("启动中 · 正在载入应用和文件");
+        let status = if cfg!(target_os = "macos") && hotkey_unavailable {
+            "热键不可用 · 仅窗口模式".to_owned()
+        } else {
+            "启动中 · 正在载入应用和文件".to_owned()
+        };
+        state.borrow_mut().status_hint = status.clone();
+        view.set_status(&status);
     }
 
     if !demo_mode {
@@ -597,51 +648,60 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         if let Err(error) = std::thread::Builder::new()
             .name("pipit-file-index".to_owned())
             .spawn(move || {
-                if scan_apps {
-                    let apps = pipit_platform_windows::scan_installed_apps(2_000)
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(index, app)| {
-                            let parsed = app
-                                .key
-                                .strip_prefix("app-")
-                                .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
-                            let key = parsed | (1_u64 << 63);
-                            Some(pipit_ui::FileHit {
-                                id: key,
-                                name: app.name,
-                                path: app.path.to_string_lossy().into_owned(),
-                                group: app.group,
-                                is_directory: false,
-                                is_app: true,
-                                icon: (index < if cfg!(target_os = "macos") { 512 } else { 64 })
+                // Keep a stray panic in app/file/icon scanning from taking the
+                // launcher down and always finish the UI refresh instead of
+                // leaving the app index stuck in "loading".
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if scan_apps {
+                        let apps = pipit_platform_windows::scan_installed_apps(2_000)
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(index, app)| {
+                                let parsed = app
+                                    .key
+                                    .strip_prefix("app-")
+                                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+                                let key = parsed | (1_u64 << 63);
+                                Some(pipit_ui::FileHit {
+                                    id: key,
+                                    name: app.name,
+                                    path: app.path.to_string_lossy().into_owned(),
+                                    group: app.group,
+                                    is_directory: false,
+                                    is_app: true,
+                                    icon: (index
+                                        < if cfg!(target_os = "macos") { 512 } else { 64 })
                                     .then(|| icon_from_path(&app.path, key))
                                     .flatten(),
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>();
-                    files_handle.report(apps);
-                }
+                            .collect::<Vec<_>>();
+                        files_handle.report(apps);
+                    }
 
-                if scan_files {
-                    let files = file_index::scan_common_files(3_000)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, file)| pipit_ui::FileHit {
-                            id: file.id,
-                            name: file.name,
-                            path: file.path.to_string_lossy().into_owned(),
-                            group: file.group,
-                            is_directory: file.is_directory,
-                            is_app: false,
-                            icon: (index < 24)
-                                .then(|| icon_from_path(&file.path, file.id))
-                                .flatten(),
-                        })
-                        .collect::<Vec<_>>();
-                    files_handle.report(files);
-                    file_in_flight.store(false, Ordering::Relaxed);
+                    if scan_files {
+                        let files = file_index::scan_common_files(3_000)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, file)| pipit_ui::FileHit {
+                                id: file.id,
+                                name: file.name,
+                                path: file.path.to_string_lossy().into_owned(),
+                                group: file.group,
+                                is_directory: file.is_directory,
+                                is_app: false,
+                                icon: (index < 24)
+                                    .then(|| icon_from_path(&file.path, file.id))
+                                    .flatten(),
+                            })
+                            .collect::<Vec<_>>();
+                        files_handle.report(files);
+                    }
+                }));
+                if outcome.is_err() {
+                    eprintln!("pipit: background file index failed");
                 }
+                file_in_flight.store(false, Ordering::Relaxed);
                 files_handle.report_finished();
             })
         {
@@ -653,11 +713,19 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if cli.hidden && !demo_mode {
+    // A hidden autostart with no working global hotkey would leave no way back
+    // into the launcher; reveal the window instead of staying unreachable.
+    let reveal_hotkey_fallback = cfg!(target_os = "macos") && hotkey_unavailable;
+    if cli.hidden && !demo_mode && !reveal_hotkey_fallback {
         record_memory(&recorder, "before_hidden_loop")?;
     } else {
         record_memory(&recorder, "before_show")?;
-        view.show()?;
+        if reveal_hotkey_fallback {
+            view.show()?;
+            view.show_and_focus();
+        } else {
+            view.show()?;
+        }
         if cli.open_actions {
             view.open_actions_for_selection();
             if let Some(index) = cli.initial_action {

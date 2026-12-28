@@ -138,6 +138,78 @@ func activateApp() {
     (app.keyWindow ?? app.mainWindow)?.makeKeyAndOrderFront(nil)
 }
 
+// winit's macOS delegate does not handle reopen, so a hidden launcher could
+// not be restored from the Dock or by opening the bundle again. Observe app
+// activation plus the reopen Apple event and forward both to the launcher.
+typealias ActivationSink = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
+final class ActivationBridge: NSObject {
+    private let context: UnsafeMutableRawPointer?
+    private let sink: ActivationSink
+    private var activeObserver: NSObjectProtocol?
+
+    init(_ context: UnsafeMutableRawPointer?, _ sink: @escaping ActivationSink) {
+        self.context = context
+        self.sink = sink
+        super.init()
+    }
+
+    func start() {
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.fire()
+        }
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleReopen(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEReopenApplication)
+        )
+    }
+
+    func stop() {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
+        NSAppleEventManager.shared().removeEventHandler(
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEReopenApplication)
+        )
+    }
+
+    private func fire() {
+        if Thread.isMainThread {
+            sink(context)
+        }
+    }
+
+    @objc func handleReopen(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        fire()
+    }
+}
+
+@_cdecl("pipit_activation_observe")
+func activationObserve(_ context: UnsafeMutableRawPointer?, _ sink: @escaping ActivationSink)
+    -> UnsafeMutableRawPointer? {
+    guard Thread.isMainThread else { return nil }
+    let bridge = ActivationBridge(context, sink)
+    bridge.start()
+    return Unmanaged.passRetained(bridge).toOpaque()
+}
+
+@_cdecl("pipit_activation_unobserve")
+func activationUnobserve(_ ptr: UnsafeMutableRawPointer) {
+    if Thread.isMainThread {
+        Unmanaged<ActivationBridge>.fromOpaque(ptr).takeRetainedValue().stop()
+    } else {
+        DispatchQueue.main.async {
+            Unmanaged<ActivationBridge>.fromOpaque(ptr).takeRetainedValue().stop()
+        }
+    }
+}
+
 @_cdecl("pipit_light")
 func isLight() -> Bool {
     NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua

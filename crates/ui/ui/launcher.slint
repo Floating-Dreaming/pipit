@@ -3526,7 +3526,8 @@ export struct TrayQuickMenuItem {
 
 export component PipitTray inherits SystemTrayIcon {
     icon: @image-url("../assets/pipit-tray.svg");
-    tooltip: "Pipit";
+    in-out property <string> tooltip-text: "Pipit";
+    tooltip: root.tooltip-text;
 
     in property <[TrayQuickMenuItem]> quick-items;
 

@@ -889,6 +889,9 @@ impl LauncherHandle {
 const ACTIVATION_TOGGLE: i32 = 0;
 const ACTIVATION_SHOW: i32 = 1;
 const ACTIVATION_SHOW_WITH_SCOPE: i32 = 2;
+/// Reveals a hidden launcher without toggling a visible one off. Used by the
+/// macOS app activation/reopen bridge and other re-display signals.
+const ACTIVATION_SHOW_IF_HIDDEN: i32 = 3;
 
 #[derive(Clone)]
 pub struct LauncherActivationHandle {
@@ -917,6 +920,12 @@ impl LauncherActivationHandle {
 
     pub fn show_with_scope(&self, scope_id: String) {
         self.request(ACTIVATION_SHOW_WITH_SCOPE, scope_id);
+    }
+
+    /// Shows the launcher only when it is hidden; a visible launcher is left
+    /// untouched so app-activation signals never toggle the window away.
+    pub fn show_if_hidden(&self) {
+        self.request(ACTIVATION_SHOW_IF_HIDDEN, String::new());
     }
 }
 
@@ -1106,30 +1115,7 @@ impl LauncherWindow {
         ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         let state = Rc::new(LauncherState::new());
 
-        let activation_ui = ui.as_weak();
-        let activation_state = Rc::downgrade(&state);
-        ui.on_activation_requested(move |action, scope_id| {
-            let (Some(ui), Some(state)) = (activation_ui.upgrade(), activation_state.upgrade())
-            else {
-                return;
-            };
-            match action {
-                ACTIVATION_TOGGLE => toggle_launcher(&ui, &state),
-                ACTIVATION_SHOW => {
-                    if ui.window().is_visible() {
-                        center_and_activate(&ui);
-                        focus_after_show(&ui);
-                        ui.window().request_redraw();
-                    } else {
-                        toggle_launcher(&ui, &state);
-                    }
-                }
-                ACTIVATION_SHOW_WITH_SCOPE => {
-                    show_launcher_with_scope(&ui, &state, scope_id.to_string());
-                }
-                _ => {}
-            }
-        });
+        wire_activation_callback(&ui, &state);
 
         let close_state = Rc::downgrade(&state);
         ui.window().on_close_requested(move || {
@@ -1573,6 +1559,13 @@ impl LauncherWindow {
                 })
                 .collect();
             tray.set_quick_items(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    /// Updates the menu-bar/tray tooltip, e.g. to surface a hotkey warning.
+    pub fn set_tray_tooltip(&self, tooltip: &str) {
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray.set_tooltip_text(tooltip.into());
         }
     }
 
@@ -2465,6 +2458,35 @@ fn can_auto_hide(ui: &LauncherUi, state: &LauncherState, allow_auto_hide: bool) 
         && !ui.get_page_open()
         && !ui.get_hotkey_recording()
         && !state.focus.borrow().is_suppressed()
+}
+
+fn wire_activation_callback(ui: &LauncherUi, state: &Rc<LauncherState>) {
+    let activation_ui = ui.as_weak();
+    let activation_state = Rc::downgrade(state);
+    ui.on_activation_requested(move |action, scope_id| {
+        let (Some(ui), Some(state)) = (activation_ui.upgrade(), activation_state.upgrade()) else {
+            return;
+        };
+        match action {
+            ACTIVATION_TOGGLE => toggle_launcher(&ui, &state),
+            ACTIVATION_SHOW => {
+                if ui.window().is_visible() {
+                    center_and_activate(&ui);
+                    focus_after_show(&ui);
+                    ui.window().request_redraw();
+                } else {
+                    toggle_launcher(&ui, &state);
+                }
+            }
+            ACTIVATION_SHOW_WITH_SCOPE => {
+                show_launcher_with_scope(&ui, &state, scope_id.to_string());
+            }
+            ACTIVATION_SHOW_IF_HIDDEN if !ui.window().is_visible() => {
+                toggle_launcher(&ui, &state);
+            }
+            _ => {}
+        }
+    });
 }
 
 fn install_window_events(ui: &LauncherUi, state: &Rc<LauncherState>, allow_auto_hide: bool) {
@@ -4668,6 +4690,25 @@ mod tests {
 
         show_launcher_with_scope(&ui, &state, "apps".into());
         assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn show_if_hidden_activation_reveals_hidden_window_without_toggling_visible() {
+        let (ui, state, _events) = wire_test_ui();
+        wire_activation_callback(&ui, &state);
+        assert!(!ui.window().is_visible());
+
+        ui.invoke_activation_requested(ACTIVATION_SHOW_IF_HIDDEN, "".into());
+        assert!(ui.window().is_visible());
+
+        // A repeated activation signal must not hide an already visible window.
+        ui.invoke_activation_requested(ACTIVATION_SHOW_IF_HIDDEN, "".into());
+        assert!(ui.window().is_visible());
+
+        hide_launcher_ui(&ui, &state);
+        assert!(!ui.window().is_visible());
+        ui.invoke_activation_requested(ACTIVATION_SHOW_IF_HIDDEN, "".into());
+        assert!(ui.window().is_visible());
     }
 
     #[test]
