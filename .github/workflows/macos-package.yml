@@ -157,24 +157,10 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare macOS release checksum
-        shell: bash
-        run: |
-          cd dist
-          shasum -a 256 Pipit-*-macOS-arm64.dmg Pipit-*-macOS-arm64.zip > SHA256SUMS-macOS-arm64.txt
-          shasum -a 256 -c SHA256SUMS-macOS-arm64.txt
-
       - name: Upload macOS package
         uses: actions/upload-artifact@v4
         with:
           name: Pipit-${{ github.sha }}-macOS-arm64
           path: |
             dist/Pipit-*-macOS-arm64.dmg
-            dist/Pipit-*-macOS-arm64.zip
-            dist/Pipit.app
-            dist/pipit
-            dist/pipit-plugin-host
-            dist/plugin-packages/*.pipitpkg
-            dist/SHA256SUMS.txt
-            dist/SHA256SUMS-macOS-arm64.txt
           if-no-files-found: error

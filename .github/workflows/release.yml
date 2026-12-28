@@ -129,10 +129,7 @@ jobs:
             Copy-Item -LiteralPath $source -Destination $packagePluginDir
           }
 
-          $zipName = "Pipit-$tag-windows-x64.zip"
-          $zip = Join-Path $dist $zipName
-          Compress-Archive -Path $packageDir -DestinationPath $zip -CompressionLevel Optimal
-          Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
+          Get-ChildItem -LiteralPath $packageDir | Select-Object Name, Length
 
       - name: Install Inno Setup
         shell: pwsh
@@ -161,45 +158,6 @@ jobs:
         run: |
           & (Join-Path $PWD "tools\build-installer.ps1") -Tag $env:RELEASE_TAG
           if (-not $?) { throw "build-installer.ps1 failed" }
-
-      - name: Generate update manifest
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = $env:RELEASE_TAG
-          $dist = Join-Path $PWD "dist"
-          $packageDir = Join-Path $dist "Pipit-$tag-windows-x64"
-          $zipName = "Pipit-$tag-windows-x64.zip"
-          $zip = Join-Path $dist $zipName
-          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing $zip" }
-          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipSize = (Get-Item -LiteralPath $zip).Length
-          $files = @(
-            "pipit.exe",
-            "pipit-plugin-host.exe",
-            "plugin-packages/com.pipit.agent-sessions.pipitpkg",
-            "plugin-packages/com.pipit.developer-tools.pipitpkg",
-            "plugin-packages/com.pipit.ide-projects.pipitpkg",
-            "plugin-packages/com.pipit.system-tools.pipitpkg",
-            "plugin-packages/com.pipit.translate.pipitpkg"
-          )
-          $manifestVersion = $tag -replace '^v', ''
-          $manifestLines = @(
-            "pipit-update-manifest v2",
-            "version=$manifestVersion",
-            "tag=$tag",
-            "bundle=$zipName sha256=$zipHash size=$zipSize"
-          )
-          foreach ($file in $files) {
-            $localPath = Join-Path $packageDir ($file -replace '/', '\')
-            if (-not (Test-Path -LiteralPath $localPath)) { throw "Missing $localPath" }
-            $fileHash = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $fileSize = (Get-Item -LiteralPath $localPath).Length
-            $manifestLines += "file=$file sha256=$fileHash size=$fileSize"
-          }
-          $manifestPath = Join-Path $dist "update-manifest.txt"
-          [System.IO.File]::WriteAllText($manifestPath, ($manifestLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-          Get-Content -LiteralPath $manifestPath
 
       - name: Verify bundled first-party plugins on first run
         shell: pwsh
@@ -453,9 +411,7 @@ jobs:
         with:
           name: Pipit-${{ github.sha }}-windows-x64
           path: |
-            dist/Pipit-*-windows-x64.zip
             dist/Pipit-*-windows-x64-Setup.exe
-            dist/update-manifest.txt
           if-no-files-found: error
 
   macos-arm64:
@@ -506,130 +462,23 @@ jobs:
             exit 1
           fi
 
-          windows_zip="release-windows/Pipit-${tag}-windows-x64.zip"
           windows_setup="release-windows/Pipit-${tag}-windows-x64-Setup.exe"
-          windows_manifest="release-windows/update-manifest.txt"
           macos_dmg="release-macos/Pipit-${tag}-macOS-arm64.dmg"
-          macos_zip="release-macos/Pipit-${tag}-macOS-arm64.zip"
-          macos_sums="release-macos/SHA256SUMS-macOS-arm64.txt"
-          for required in \
-            "$windows_setup" \
-            "$windows_zip" \
-            "$windows_manifest" \
-            "$macos_dmg" \
-            "$macos_zip" \
-            "$macos_sums"; do
+          for required in "$windows_setup" "$macos_dmg"; do
             if [[ ! -f "$required" ]]; then
               echo "Missing release asset: $required" >&2
               exit 1
             fi
           done
 
-          (cd release-macos && sha256sum --check --strict SHA256SUMS-macOS-arm64.txt)
-
           hash() { sha256sum "$1" | awk '{print $1}'; }
           setup_hash="$(hash "$windows_setup")"
-          zip_hash="$(hash "$windows_zip")"
           macos_dmg_hash="$(hash "$macos_dmg")"
-          macos_zip_hash="$(hash "$macos_zip")"
-          manifest_hash="$(hash "$windows_manifest")"
-
-          python3 - "$tag" "release-windows" <<'PY'
-          import hashlib
-          import os
-          import sys
-          import zipfile
-
-          tag = sys.argv[1]
-          windows_dir = sys.argv[2]
-          version = tag[1:] if tag.startswith("v") else tag
-          package_prefix = f"Pipit-{tag}-windows-x64/"
-          zip_name = f"Pipit-{tag}-windows-x64.zip"
-          manifest_path = os.path.join(windows_dir, "update-manifest.txt")
-          zip_path = os.path.join(windows_dir, zip_name)
-
-          def fail(message):
-              print(f"Invalid update manifest: {message}", file=sys.stderr)
-              sys.exit(1)
-
-          raw = open(manifest_path, "rb").read()
-          if raw.startswith(b"\xef\xbb\xbf"):
-              fail("unexpected UTF-8 BOM")
-          if b"\r" in raw:
-              fail("unexpected CR byte")
-          if not raw.endswith(b"\n"):
-              fail("missing trailing newline")
-          try:
-              text = raw.decode("utf-8")
-          except UnicodeDecodeError as error:
-              fail(f"not valid UTF-8: {error}")
-          lines = text.split("\n")[:-1]
-          if len(lines) < 4 or lines[0] != "pipit-update-manifest v2":
-              fail("missing pipit-update-manifest v2 header")
-          if lines[1] != f"version={version}":
-              fail(f"version line mismatch: {lines[1]!r}")
-          if lines[2] != f"tag={tag}":
-              fail(f"tag line mismatch: {lines[2]!r}")
-
-          zip_sha256 = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
-          zip_size = os.path.getsize(zip_path)
-          bundle_line = f"bundle={zip_name} sha256={zip_sha256} size={zip_size}"
-          if lines[3] != bundle_line:
-              fail(f"bundle line mismatch: {lines[3]!r} != {bundle_line!r}")
-
-          expected_files = [
-              "pipit.exe",
-              "pipit-plugin-host.exe",
-              "plugin-packages/com.pipit.agent-sessions.pipitpkg",
-              "plugin-packages/com.pipit.developer-tools.pipitpkg",
-              "plugin-packages/com.pipit.ide-projects.pipitpkg",
-              "plugin-packages/com.pipit.system-tools.pipitpkg",
-              "plugin-packages/com.pipit.translate.pipitpkg",
-          ]
-          file_lines = lines[4:]
-          if len(file_lines) != len(expected_files):
-              fail(f"expected {len(expected_files)} file lines, found {len(file_lines)}")
-          with zipfile.ZipFile(zip_path) as archive:
-              names = set(archive.namelist())
-              for expected, line in zip(expected_files, file_lines):
-                  fields = line.split(" ")
-                  if len(fields) != 3 or not fields[0].startswith("file="):
-                      fail(f"malformed file line: {line!r}")
-                  member = package_prefix + expected
-                  if member not in names:
-                      fail(f"zip is missing {member}")
-                  data = archive.read(member)
-                  sha256 = hashlib.sha256(data).hexdigest()
-                  want = f"file={expected} sha256={sha256} size={len(data)}"
-                  if line != want:
-                      fail(f"file line mismatch: {line!r} != {want!r}")
-          print("update-manifest.txt v2 matches the Windows zip bundle.")
-          PY
-
-          (
-            cd release-windows
-            {
-              printf '%s  %s\n' "$setup_hash" "Pipit-${tag}-windows-x64-Setup.exe"
-              printf '%s  %s\n' "$zip_hash" "Pipit-${tag}-windows-x64.zip"
-              printf '%s  %s\n' "$macos_dmg_hash" "Pipit-${tag}-macOS-arm64.dmg"
-              printf '%s  %s\n' "$macos_zip_hash" "Pipit-${tag}-macOS-arm64.zip"
-              printf '%s  %s\n' "$manifest_hash" "update-manifest.txt"
-            } > SHA256SUMS.txt
-          )
-          verify_dir="release-verify"
-          rm -rf "$verify_dir"
-          mkdir -p "$verify_dir"
-          cp release-windows/SHA256SUMS.txt "$windows_setup" "$windows_zip" "$windows_manifest" "$verify_dir/"
-          cp "$macos_dmg" "$macos_zip" "$verify_dir/"
-          (cd "$verify_dir" && sha256sum --check --strict SHA256SUMS.txt)
 
           body="$(cat "$notes_path")"
           body="${body//'{{TAG}}'/$tag}"
           body="${body//'{{SETUP_SHA256}}'/$setup_hash}"
-          body="${body//'{{ZIP_SHA256}}'/$zip_hash}"
           body="${body//'{{MACOS_DMG_SHA256}}'/$macos_dmg_hash}"
-          body="${body//'{{MACOS_ZIP_SHA256}}'/$macos_zip_hash}"
-          body="${body//'{{MANIFEST_SHA256}}'/$manifest_hash}"
           if [[ "$body" == *"{{"* ]]; then
             echo "Unreplaced placeholder remains in release notes" >&2
             exit 1
@@ -648,21 +497,13 @@ jobs:
 
           expected_asset_names=(
             "Pipit-${tag}-windows-x64-Setup.exe"
-            "Pipit-${tag}-windows-x64.zip"
             "Pipit-${tag}-macOS-arm64.dmg"
-            "Pipit-${tag}-macOS-arm64.zip"
-            "SHA256SUMS.txt"
-            "update-manifest.txt"
           )
 
           upload_assets() {
             gh release upload "$tag" --repo "$repo" --clobber \
               "$windows_setup" \
-              "$windows_zip" \
-              "$macos_dmg" \
-              "$macos_zip" \
-              "release-windows/SHA256SUMS.txt" \
-              "$windows_manifest"
+              "$macos_dmg"
           }
 
           verify_uploaded_assets() {
