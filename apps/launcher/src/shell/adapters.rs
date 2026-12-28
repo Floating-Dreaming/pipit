@@ -540,12 +540,17 @@ pub(crate) fn refresh_page_dynamic(view: &LauncherWindow, state: &Rc<RefCell<App
         }
         ActivePage::DynamicDetail {
             plugin_name,
+            resolved_scope_id,
             detail,
             actions,
             status,
             ..
         } => {
-            let page = dynamic_detail_page(&plugin_name, "", &detail, &actions, &status);
+            let scope_label = {
+                let state_ref = state.borrow();
+                dynamic_detail_scope_label(&state_ref.scope_registry, &resolved_scope_id)
+            };
+            let page = dynamic_detail_page(&plugin_name, &scope_label, &detail, &actions, &status);
             view.update_page_dynamic(&page);
         }
     }
@@ -587,13 +592,36 @@ pub(crate) fn handle_page_action(view: &LauncherWindow, state: &Rc<RefCell<AppSt
     }
 }
 
+/// Scope label shown in the detail title when the plugin leaves `title`
+/// empty. Must stay identical between the initial page build and every
+/// refresh (`refresh_page_dynamic`).
+pub(crate) fn dynamic_detail_scope_label(
+    registry: &scopes::ScopeRegistry,
+    resolved_scope_id: &str,
+) -> String {
+    registry
+        .get(resolved_scope_id)
+        .map(|scope| scope.label.clone())
+        .unwrap_or_default()
+}
+
+/// The result key used to record frecency/history for a dynamic detail
+/// action. Never 0: detail actions belong to the result that opened the page.
+pub(crate) fn dynamic_detail_result_key(active_page: &Option<ActivePage>) -> u64 {
+    match active_page {
+        Some(ActivePage::DynamicDetail { result_key, .. }) => *result_key,
+        _ => 0,
+    }
+}
+
 pub(crate) fn handle_dynamic_detail_action(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
     index: usize,
 ) {
-    let (plugin_id, spec, snapshot_current) = {
+    let (plugin_id, spec, snapshot_current, result_key) = {
         let state_ref = state.borrow();
+        let result_key = dynamic_detail_result_key(&state_ref.active_page);
         let Some(ActivePage::DynamicDetail {
             plugin_id,
             resolved_scope_id,
@@ -612,7 +640,7 @@ pub(crate) fn handle_dynamic_detail_action(
         let current = *resolved_scope_id == state_ref.dynamic_plugin_scope_id
             && expected_scope == state_ref.active_scope_id
             && *query == state_ref.dynamic_plugin_query;
-        (plugin_id.clone(), action.spec.clone(), current)
+        (plugin_id.clone(), action.spec.clone(), current, result_key)
     };
     if !snapshot_current {
         set_page_status(view, state, "详情已过期，请重新查询");
@@ -643,7 +671,7 @@ pub(crate) fn handle_dynamic_detail_action(
             }
         }
         Action::OpenUri(uri) => {
-            execute_action(Action::OpenUri(uri), view, state, 0);
+            execute_action(Action::OpenUri(uri), view, state, result_key);
         }
         Action::Notify { title, body } => {
             let _ = pipit_platform_windows::show_notification(&title, &body);

@@ -1,5 +1,40 @@
 //! Clipboard capture and clipboard settings events.
 use super::prelude::*;
+
+/// Applies a captured clipboard text to kernel state (history, catalog,
+/// current results) and returns the rows plus selected key for the view.
+/// Clears stale navigation maps (`source_hints` and `more_scopes`) together
+/// with the previous query's results so old rows cannot stay routable.
+pub(crate) fn apply_clipboard_capture(
+    state: &mut KernelState,
+    text: String,
+) -> (Vec<pipit_protocol::LauncherItem>, Option<u64>) {
+    state.clipboard_sequence = state.clipboard_sequence.saturating_add(1);
+    let sequence = state.clipboard_sequence;
+    push_clipboard_entry(
+        &mut state.clipboard_entries,
+        ClipboardEntry { sequence, text },
+    );
+    let entries = state.clipboard_entries.clone();
+    if let SearchBackend::Commands(catalog) = &mut state.backend {
+        catalog.set_clipboard_entries(entries);
+    }
+    let query = state.query.clone();
+    let (rows, results) = search_backend(
+        &state.backend,
+        &state.frecency,
+        &state.search_history,
+        &state.settings,
+        &query,
+    );
+    let selected = demo_data::selected_key(&rows, state.selected_key);
+    state.selected_key = selected;
+    state.current_results = results;
+    state.source_hints.clear();
+    state.more_scopes.clear();
+    (rows, selected)
+}
+
 pub(crate) fn on_clipboard_captured(
     weak_view: &LauncherHandle,
     state: &Rc<RefCell<AppState>>,
@@ -16,12 +51,7 @@ pub(crate) fn on_clipboard_captured(
         if state_ref.clipboard_watcher.is_none() {
             return;
         }
-        state_ref.clipboard_sequence = state_ref.clipboard_sequence.saturating_add(1);
-        let sequence = state_ref.clipboard_sequence;
-        push_clipboard_entry(
-            &mut state_ref.clipboard_entries,
-            ClipboardEntry { sequence, text },
-        );
+        let (rows, selected) = apply_clipboard_capture(&mut state_ref, text);
         if state_ref.clipboard_persist {
             let stored = state_ref
                 .clipboard_entries
@@ -35,22 +65,6 @@ pub(crate) fn on_clipboard_captured(
                 state_ref.status_hint = format!("历史仅保留在内存中，保存失败：{e}");
             }
         }
-        let entries = state_ref.clipboard_entries.clone();
-        if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
-            catalog.set_clipboard_entries(entries);
-        }
-        let query = state_ref.query.clone();
-        let (rows, results) = search_backend(
-            &state_ref.backend,
-            &state_ref.frecency,
-            &state_ref.search_history,
-            &state_ref.settings,
-            &query,
-        );
-        let selected = demo_data::selected_key(&rows, state_ref.selected_key);
-        state_ref.selected_key = selected;
-        state_ref.current_results = results;
-        state_ref.source_hints.clear();
         invalidate_action_panel(Some(&view), &mut state_ref);
         if let Some(ActivePage::Clipboard {
             status: page_status,
