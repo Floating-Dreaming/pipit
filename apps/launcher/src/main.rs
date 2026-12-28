@@ -28,7 +28,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use benchmark::Recorder;
@@ -43,7 +43,7 @@ use kernel::query::*;
 use kernel::state::{KernelState, SearchBackend};
 use pipit_platform_windows::{
     GlobalHotkey, HotkeyCapture, HotkeyPlatform, HotkeyRegistrationError, hotkey_label,
-    hotkey_label_for,
+    hotkey_label_for, index_cache,
 };
 use pipit_ui::{LauncherActivationHandle, LauncherHandle, LauncherWindow, UiEvent};
 use settings::{AppSettings, DisplayMode};
@@ -51,6 +51,47 @@ use shell::adapters::*;
 use slint::{Timer, TimerMode};
 
 const SLINT_VERSION: &str = "1.19.1";
+const STARTUP_APP_SCAN_LIMIT: usize = 2_000;
+const STARTUP_FILE_SCAN_LIMIT: usize = 3_000;
+
+/// Converts cache-restored app entries to UI hits. Icons stay empty so cached
+/// results appear immediately; the fresh scan supplies icons afterwards.
+fn cached_app_hits(apps: Vec<index_cache::CachedApp>) -> Vec<pipit_ui::FileHit> {
+    apps.into_iter()
+        .filter_map(|app| {
+            let parsed = app
+                .key
+                .strip_prefix("app-")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+            let key = parsed | (1_u64 << 63);
+            Some(pipit_ui::FileHit {
+                id: key,
+                name: app.name,
+                path: app.path,
+                group: app.group,
+                is_directory: false,
+                is_app: true,
+                icon: None,
+            })
+        })
+        .collect()
+}
+
+/// Converts cache-restored file entries to UI hits (icons stay empty).
+fn cached_file_hits(files: Vec<index_cache::CachedFile>) -> Vec<pipit_ui::FileHit> {
+    files
+        .into_iter()
+        .map(|file| pipit_ui::FileHit {
+            id: file.id,
+            name: file.name,
+            path: file.path,
+            group: file.group,
+            is_directory: file.is_directory,
+            is_app: false,
+            icon: None,
+        })
+        .collect()
+}
 
 struct BenchmarkProgress {
     target_samples: u32,
@@ -652,35 +693,93 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 // launcher down and always finish the UI refresh instead of
                 // leaving the app index stuck in "loading".
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Bounded, short-TTL index cache: report a fresh cached
+                    // snapshot first so results appear immediately, then run
+                    // the real scans and refresh the cache on success.
+                    let now = SystemTime::now();
+                    let cache = index_cache::IndexCache::current();
+                    let home = file_index::profile_dir();
+                    let apps_key =
+                        index_cache::invalidation_key(home.as_deref(), &[], STARTUP_APP_SCAN_LIMIT);
+                    let files_key = index_cache::invalidation_key(
+                        home.as_deref(),
+                        &file_index::search_roots(),
+                        STARTUP_FILE_SCAN_LIMIT,
+                    );
+                    if scan_apps
+                        && let Some(cached) = cache
+                            .as_ref()
+                            .and_then(|cache| cache.load_apps(&apps_key, now))
+                    {
+                        files_handle.report(cached_app_hits(cached));
+                    }
+                    if scan_files
+                        && let Some(cached) = cache
+                            .as_ref()
+                            .and_then(|cache| cache.load_files(&files_key, now))
+                    {
+                        files_handle.report(cached_file_hits(cached));
+                    }
+
                     if scan_apps {
-                        let apps = pipit_platform_windows::scan_installed_apps(2_000)
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(index, app)| {
-                                let parsed = app
-                                    .key
-                                    .strip_prefix("app-")
-                                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
-                                let key = parsed | (1_u64 << 63);
-                                Some(pipit_ui::FileHit {
-                                    id: key,
-                                    name: app.name,
-                                    path: app.path.to_string_lossy().into_owned(),
-                                    group: app.group,
-                                    is_directory: false,
-                                    is_app: true,
-                                    icon: (index
-                                        < if cfg!(target_os = "macos") { 512 } else { 64 })
-                                    .then(|| icon_from_path(&app.path, key))
-                                    .flatten(),
+                        let mut cache_entries = Vec::new();
+                        let apps =
+                            pipit_platform_windows::scan_installed_apps(STARTUP_APP_SCAN_LIMIT)
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(index, app)| {
+                                    let parsed = app
+                                        .key
+                                        .strip_prefix("app-")
+                                        .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+                                    let key = parsed | (1_u64 << 63);
+                                    let path = app.path.to_string_lossy().into_owned();
+                                    cache_entries.push(index_cache::CachedApp {
+                                        key: app.key.clone(),
+                                        name: app.name.clone(),
+                                        path: path.clone(),
+                                        group: app.group.clone(),
+                                    });
+                                    Some(pipit_ui::FileHit {
+                                        id: key,
+                                        name: app.name,
+                                        path,
+                                        group: app.group,
+                                        is_directory: false,
+                                        is_app: true,
+                                        icon: (index
+                                            < if cfg!(target_os = "macos") { 512 } else { 64 })
+                                        .then(|| icon_from_path(&app.path, key))
+                                        .flatten(),
+                                    })
                                 })
-                            })
-                            .collect::<Vec<_>>();
+                                .collect::<Vec<_>>();
+                        if !cache_entries.is_empty()
+                            && let Some(cache) = &cache
+                        {
+                            let _ = cache.store_apps(&apps_key, &cache_entries, SystemTime::now());
+                        }
                         files_handle.report(apps);
                     }
 
                     if scan_files {
-                        let files = file_index::scan_common_files(3_000)
+                        let scanned = file_index::scan_common_files(STARTUP_FILE_SCAN_LIMIT);
+                        if let Some(cache) = &cache {
+                            let entries = scanned
+                                .iter()
+                                .map(|file| index_cache::CachedFile {
+                                    id: file.id,
+                                    name: file.name.clone(),
+                                    path: file.path.to_string_lossy().into_owned(),
+                                    group: file.group.clone(),
+                                    is_directory: file.is_directory,
+                                })
+                                .collect::<Vec<_>>();
+                            if !entries.is_empty() {
+                                let _ = cache.store_files(&files_key, &entries, SystemTime::now());
+                            }
+                        }
+                        let files = scanned
                             .into_iter()
                             .enumerate()
                             .map(|(index, file)| pipit_ui::FileHit {
@@ -1099,8 +1198,45 @@ fn handle_ui_event(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, ev
 
 #[cfg(test)]
 mod tests {
-    use super::{UpdateAvailableExit, update_cli_exit_code, update_install_guard_from_acquisition};
+    use super::{
+        UpdateAvailableExit, cached_app_hits, cached_file_hits, index_cache, update_cli_exit_code,
+        update_install_guard_from_acquisition,
+    };
     use crate::kernel::helpers::invalid_input;
+
+    #[test]
+    fn cached_index_entries_map_to_ui_hits() {
+        let apps = cached_app_hits(vec![
+            index_cache::CachedApp {
+                key: "app-1a2b".to_owned(),
+                name: "Notes".to_owned(),
+                path: "C:\\Tools\\notes.exe".to_owned(),
+                group: "应用".to_owned(),
+            },
+            index_cache::CachedApp {
+                key: "not-an-app-key".to_owned(),
+                name: "Bad".to_owned(),
+                path: "C:\\bad.exe".to_owned(),
+                group: "应用".to_owned(),
+            },
+        ]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, 0x1a2b | (1_u64 << 63));
+        assert!(apps[0].is_app && apps[0].icon.is_none());
+        assert_eq!(apps[0].path, "C:\\Tools\\notes.exe");
+
+        let files = cached_file_hits(vec![index_cache::CachedFile {
+            id: 7,
+            name: "Report".to_owned(),
+            path: "C:\\Docs\\Report.pdf".to_owned(),
+            group: "Documents".to_owned(),
+            is_directory: false,
+        }]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, 7);
+        assert!(!files[0].is_app && files[0].icon.is_none());
+        assert_eq!(files[0].path, "C:\\Docs\\Report.pdf");
+    }
 
     #[test]
     fn update_check_exit_code_is_isolated_from_regular_errors() {

@@ -9,7 +9,9 @@
 pub use pipit_platform_api::paths::{
     HostOs, bundled_plugin_packages_dir as bundled_plugin_packages_dir_for,
 };
-pub use pipit_platform_api::{AppPaths, Capability, CapabilityStatus, home_dir, paths};
+pub use pipit_platform_api::{
+    AppPaths, Capability, CapabilityStatus, home_dir, index_cache, paths,
+};
 
 /// Resolves the fixed bundled-plugin directory beside the running executable.
 pub fn bundled_plugin_packages_dir() -> Option<std::path::PathBuf> {

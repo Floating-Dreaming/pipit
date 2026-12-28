@@ -1,5 +1,7 @@
 # 项目状态
 
+- 2026-12-28 启动索引缓存（ADR-0061）：新增 `pipit-platform-api::index_cache`，应用/文件扫描快照以版本化 TSV 原子写入 `<cache_dir>/index/`（应用 TTL 12h ≤256 KiB、文件 TTL 6h ≤512 KiB，总上限 768 KiB，home/扫描根/上限参与失效键，损坏/过期静默删除回退）；启动器后台线程先上报缓存结果再扫描并写回，`on_files_ready` 按文件 id 去重。`cargo test -p pipit -p pipit-platform-api -p pipit-platform --locked`：pipit 26 passed/1 ignored、platform 3 passed、platform-api 11 passed（新增 8 项缓存测试）。
+
 ## v0.12.0 发布准备（2026-12-27，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.11.0 → 0.12.0`；`Cargo.lock` 同步 14 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-kernel`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-ui`）的版本行 `0.11.0 → 0.12.0`，无第三方依赖版本或校验和变化（`pinyin` 依赖与锁文件条目仍为 0.11.0，`THIRD_PARTY_NOTICES.md` 中的 `pinyin 0.11.0` 为 crate 版本）；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.11.0 → Pipit v0.12.0`。`CARGO_NET_OFFLINE=true cargo metadata --locked --no-deps` 通过（19 个 workspace 包）。
