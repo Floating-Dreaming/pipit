@@ -1,5 +1,10 @@
 # 项目状态
 
+## Delta R2：launcher 已知缺陷修复（2026-12-28，分支 `legion/delta-r2`）
+
+- `apps/launcher`：`ClipboardCaptured` 同时清理 `more_scopes`（`events/clipboard.rs::apply_clipboard_capture`）；动态详情刷新时标题回退继续使用作用域标签（`adapters.rs::dynamic_detail_scope_label`）；动态详情 `OpenUri` 动作按原结果 key 记录常用度而非 0（`adapters.rs::dynamic_detail_result_key`）；`README.md` 同步 macOS DMG 与 6 个发布资产。新增 3 个 launcher 回归测试。
+- 核查：T8“QueryEdited 内容搜索提前返回未取消 pending”在当前代码已由 `prepare_explicit_content_search`（`reset_snapshot`/`reset_inline`）与 `stop_dynamic_query_timer` 取消；T6 的共用 profile 陈旧墓碑与数据清理吞错位于 `crates/kernel`（`bundled_plugins.rs`/`plugin_packages.rs`），T9 详情键盘滚动需要 `crates/ui`（`launcher.slint` 与 `LauncherWindow` 滚动接口），均不在本轮 `apps/launcher` 范围。
+
 ## v0.12.0 发布准备（2026-12-27，tag 前阶段）
 
 - 版本收口：`Cargo.toml` `[workspace.package] version` `0.11.0 → 0.12.0`；`Cargo.lock` 同步 14 个继承版本的 workspace 包（`pipit`、`pipit-capability-broker`、`pipit-catalog`、`pipit-kernel`、`pipit-platform`、`pipit-platform-api`、`pipit-platform-macos`、`pipit-platform-windows`、`pipit-plugin-host`、`pipit-plugin-sdk`、`pipit-plugin-supervisor`、`pipit-processes`、`pipit-protocol`、`pipit-ui`）的版本行 `0.11.0 → 0.12.0`，无第三方依赖版本或校验和变化（`pinyin` 依赖与锁文件条目仍为 0.11.0，`THIRD_PARTY_NOTICES.md` 中的 `pinyin 0.11.0` 为 crate 版本）；五个首方插件版本保持不变（`com.pipit.agent-sessions` 0.2.1、`com.pipit.developer-tools` 0.2.0、`com.pipit.ide-projects` 0.4.0、`com.pipit.system-tools` 0.2.0、`com.pipit.translate` 0.1.0）；`THIRD_PARTY_NOTICES.md` 顶部当前版本文字 `Pipit v0.11.0 → Pipit v0.12.0`。`CARGO_NET_OFFLINE=true cargo metadata --locked --no-deps` 通过（19 个 workspace 包）。

@@ -1,5 +1,145 @@
 //! Unit tests for `shell::adapters`.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64},
+};
+
+use crate::dynamic_query::{DynamicQueryCache, DynamicQueryDebounce};
+use crate::frecency::Frecency;
+use crate::kernel::state::{ActivePage, KernelState, SearchBackend};
+use crate::perf_monitor::PerfMonitor;
+use crate::plugin_runtime::{PluginRuntimeManager, PluginServiceHandle};
+use crate::scopes::ScopeRegistry;
+use crate::search_history::SearchHistory;
+use crate::settings::AppSettings;
+use pipit_protocol::detail::DynamicDetail;
+
+fn test_kernel_state() -> KernelState {
+    crate::shell::host::install();
+    KernelState {
+        backend: SearchBackend::Demo(Vec::new()),
+        current_results: Vec::new(),
+        full_results: Vec::new(),
+        scope_registry: ScopeRegistry::default(),
+        active_scope_id: "all".into(),
+        visible_primary_scope_ids: Vec::new(),
+        visible_sub_scope_ids: Vec::new(),
+        more_scopes: Default::default(),
+        source_hints: Default::default(),
+        action_options: Vec::new(),
+        action_panel: None,
+        query: String::new(),
+        active_tool: None,
+        selected_key: None,
+        status_hint: String::new(),
+        frecency: Frecency::default(),
+        search_history: SearchHistory::default(),
+        settings: AppSettings::default(),
+        perf: PerfMonitor::new(),
+        hotkey_warning: None,
+        content_generation: Arc::new(AtomicU64::new(0)),
+        content_cancel: Arc::new(AtomicBool::new(false)),
+        clipboard_entries: Vec::new(),
+        clipboard_sequence: 0,
+        clipboard_persist: false,
+        runtime_error: None,
+        active_page: None,
+        installed_plugins: Vec::new(),
+        bundled_warning: None,
+        plugin_settings_cache: Default::default(),
+        plugin_runtime: PluginRuntimeManager::new(),
+        plugin_service: PluginServiceHandle::start(|_| {}),
+        dynamic_plugin_owner: None,
+        dynamic_plugin_scope_id: String::new(),
+        dynamic_plugin_query: String::new(),
+        dynamic_plugin_items: Vec::new(),
+        dynamic_plugin_error: None,
+        plugin_query_generation: 0,
+        dynamic_query_debounce: DynamicQueryDebounce::default(),
+        dynamic_query_cache: DynamicQueryCache::new(),
+        inline_query: Default::default(),
+        full_results_query: String::new(),
+        content_hit_count: 0,
+        content_hits: Vec::new(),
+        last_file_refresh: None,
+        file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+#[test]
+fn clipboard_capture_clears_stale_more_scopes_and_source_hints() {
+    let mut state = test_kernel_state();
+    state.more_scopes.insert(901, "apps".to_owned());
+    state.source_hints.insert(902, "files".to_owned());
+
+    let (rows, selected) = crate::shell::events::clipboard::apply_clipboard_capture(
+        &mut state,
+        "captured text".to_owned(),
+    );
+
+    assert!(state.more_scopes.is_empty(), "more_scopes must be cleared");
+    assert!(
+        state.source_hints.is_empty(),
+        "source_hints must be cleared"
+    );
+    assert_eq!(state.clipboard_entries.len(), 1);
+    assert_eq!(state.clipboard_entries[0].text, "captured text");
+    assert_eq!(state.clipboard_sequence, 1);
+    assert_eq!(state.selected_key, selected);
+    assert_eq!(rows.is_empty(), state.current_results.is_empty());
+}
+
+#[test]
+fn dynamic_detail_result_key_uses_opening_result_not_zero() {
+    let detail = DynamicDetail {
+        title: String::new(),
+        subtitle: String::new(),
+        blocks: Vec::new(),
+        actions: Vec::new(),
+    };
+    let page = Some(ActivePage::DynamicDetail {
+        plugin_id: "com.example.plugin".to_owned(),
+        plugin_name: "Example".to_owned(),
+        result_key: 42,
+        resolved_scope_id: "com.example.plugin:search".to_owned(),
+        raw_scope_id: "search".to_owned(),
+        query: "abc".to_owned(),
+        detail,
+        actions: Vec::new(),
+        status: String::new(),
+    });
+    assert_eq!(super::dynamic_detail_result_key(&page), 42);
+    assert_eq!(super::dynamic_detail_result_key(&None), 0);
+}
+
+#[test]
+fn dynamic_detail_refresh_keeps_scope_label_title_fallback() {
+    let registry = ScopeRegistry::default();
+    let scope_label = super::dynamic_detail_scope_label(&registry, "files");
+    assert_eq!(scope_label, "文件");
+    assert_eq!(super::dynamic_detail_scope_label(&registry, "missing"), "");
+
+    // A detail with an empty title falls back to the scope label, matching
+    // the initial page build in `open_dynamic_detail`.
+    let detail = DynamicDetail {
+        title: "   ".to_owned(),
+        subtitle: String::new(),
+        blocks: Vec::new(),
+        actions: Vec::new(),
+    };
+    let page = crate::kernel::plugins::dynamic_detail_page(
+        "示例插件",
+        &scope_label,
+        &detail,
+        &[],
+        "示例插件 · Esc 返回",
+    );
+    assert_eq!(page.title, scope_label);
+    assert_eq!(page.subtitle, "示例插件");
+}
+
 #[test]
 fn missing_shortcut_target_requires_shortcut_extension_and_missing_error() {
     let shortcut = std::path::Path::new(r"C:\Users\Yang\Desktop\Ghost.lnk");

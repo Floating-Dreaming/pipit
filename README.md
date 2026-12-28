@@ -74,7 +74,7 @@ Windows 版目前没有代码签名，第一次运行安装程序时 SmartScreen
 
 **便携版（免安装）**：也可以下载 `Pipit-v0.12.0-windows-x64.zip`（约 13 MB），解压到任意文件夹，双击 `pipit.exe` 运行。压缩包里已经带了所需的全部组件和 5 个内置插件，设置和记录同样保存在 `%LOCALAPPDATA%\Pipit\`。
 
-想核对下载的文件，可以对照发布页的 `SHA256SUMS.txt`（覆盖安装程序、Windows 便携版 zip、macOS zip 和 `update-manifest.txt`；在 PowerShell 里执行 `Get-FileHash <文件> -Algorithm SHA256` 即可对比）。
+想核对下载的文件，可以对照发布页的 `SHA256SUMS.txt`（正式发布资产共 6 个，校验表覆盖其中的安装程序、Windows 便携版 zip、macOS DMG、macOS zip 与 `update-manifest.txt`；在 PowerShell 里执行 `Get-FileHash <文件> -Algorithm SHA256` 即可对比）。
 
 **第一次用，记住这几件事：**
 
@@ -86,7 +86,7 @@ Windows 版目前没有代码签名，第一次运行安装程序时 SmartScreen
 
 ### macOS Apple Silicon（实验性）
 
-到 GitHub Release 下载 `Pipit-v0.12.0-macOS-arm64.zip`，对照同一个 `SHA256SUMS.txt` 核对校验值，然后解压并打开 `Pipit.app`，用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新也暂不支持。配置和记录保存在 `~/Library/Application Support/Pipit`。
+到 GitHub Release 下载 `Pipit-v0.12.0-macOS-arm64.dmg`（推荐）或 `Pipit-v0.12.0-macOS-arm64.zip`，对照同一个 `SHA256SUMS.txt` 核对校验值。DMG 打开后把 `Pipit.app` 拖进「应用程序」文件夹；zip 解压后打开 `Pipit.app`。然后用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新也暂不支持（更新时手动替换 `Pipit.app`）。配置和记录保存在 `~/Library/Application Support/Pipit`。
 
 ## 自动更新
 
