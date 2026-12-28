@@ -3,6 +3,7 @@
 extern crate pipit_platform as pipit_platform_windows;
 
 mod benchmark;
+mod crash_log;
 mod devtools;
 pub use pipit_kernel::{
     bundled_plugins, cli, commands, content_search, context_actions, demo_data, dynamic_query,
@@ -171,6 +172,7 @@ fn acquire_primary_instance(
 }
 
 fn main() -> ExitCode {
+    crash_log::install();
     let main_started_at = Instant::now();
     match run(main_started_at) {
         Ok(()) => ExitCode::SUCCESS,

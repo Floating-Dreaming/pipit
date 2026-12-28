@@ -5,6 +5,7 @@
 pub mod capabilities;
 pub mod hotkey;
 pub mod index_cache;
+pub mod logs;
 pub mod paths;
 
 pub use capabilities::{Capability, CapabilityStatus};
