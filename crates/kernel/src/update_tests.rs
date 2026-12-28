@@ -1893,14 +1893,8 @@ fn update_phase_maps_to_about_page_ui_states() {
     );
 
     assert_eq!(platform_supported(), cfg!(target_os = "windows"));
-    assert_eq!(
-        UpdatePhase::initial(),
-        if platform_supported() {
-            UpdatePhase::Idle
-        } else {
-            UpdatePhase::Unsupported
-        }
-    );
+    assert!(!updates_enabled());
+    assert_eq!(UpdatePhase::initial(), UpdatePhase::Unsupported);
 
     let idle = UpdatePhase::Idle.ui_snapshot();
     assert_eq!(idle.status, "尚未检查更新");
@@ -1908,7 +1902,10 @@ fn update_phase_maps_to_about_page_ui_states() {
     assert!(!idle.busy && !idle.available && !idle.downloading && !idle.staged && !idle.error);
 
     let unsupported = UpdatePhase::Unsupported.ui_snapshot();
-    assert_eq!(unsupported.status, "当前平台暂不支持自动更新");
+    assert_eq!(
+        unsupported.status,
+        "自动更新暂不可用，请到 GitHub Releases 下载安装程序"
+    );
     assert!(!unsupported.supported);
     assert!(
         !unsupported.busy

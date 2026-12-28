@@ -4,8 +4,7 @@
 use super::prelude::*;
 use crate::update::{
     StartupApply, UpdatePhase, apply_pending_staged_update, apply_staged, check_for_update,
-    cleanup_stale_backups, download_and_stage, platform_supported, staging_dir_for,
-    update_root_dir,
+    cleanup_stale_backups, download_and_stage, staging_dir_for, update_root_dir, updates_enabled,
 };
 use pipit_ui::{LauncherWindow, UpdateCheckSummary, UpdateInstallSummary};
 
@@ -33,9 +32,10 @@ pub(crate) fn cleanup_startup_backups() {
 /// Applies a verified staged update newer than the running version at startup,
 /// before the UI is created. Returns `Ok(Some(_))` when files were installed
 /// and the caller should relaunch the replaced executable. Platforms without
-/// an update transport never apply staged updates.
+/// an update transport (or releases without update assets) never apply staged
+/// updates.
 pub(crate) fn apply_startup_update() -> Result<Option<StartupApply>, String> {
-    if !platform_supported() {
+    if !updates_enabled() {
         return Ok(None);
     }
     let install_dir = install_dir()?;
@@ -68,7 +68,7 @@ fn apply_phase(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, phase: Upda
 /// Starts the startup background check when `update.auto_check` is enabled
 /// and no check has run yet in this session.
 pub(crate) fn maybe_start_auto_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
-    if !platform_supported() {
+    if !updates_enabled() {
         return;
     }
     let enabled = state.borrow().settings.update_auto_check;
@@ -82,7 +82,7 @@ fn start_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
     let Some(view) = weak_view.upgrade() else {
         return;
     };
-    if !platform_supported() {
+    if !updates_enabled() {
         apply_phase(&view, state, UpdatePhase::Unsupported);
         return;
     }
@@ -141,7 +141,7 @@ pub(crate) fn on_settings_install_update(
     let Some(view) = weak_view.upgrade() else {
         return;
     };
-    if !platform_supported() {
+    if !updates_enabled() {
         apply_phase(&view, state, UpdatePhase::Unsupported);
         return;
     }

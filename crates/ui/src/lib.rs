@@ -4437,7 +4437,7 @@ mod tests {
         apply_update_snapshot(
             &ui,
             &UpdateUiSnapshot {
-                status: "当前平台暂不支持自动更新".into(),
+                status: "自动更新暂不可用，请到 GitHub Releases 下载安装程序".into(),
                 supported: false,
                 busy: false,
                 available: false,
@@ -4447,7 +4447,10 @@ mod tests {
             },
         );
         assert!(!ui.get_update_supported());
-        assert_eq!(ui.get_update_status().as_str(), "当前平台暂不支持自动更新");
+        assert_eq!(
+            ui.get_update_status().as_str(),
+            "自动更新暂不可用，请到 GitHub Releases 下载安装程序"
+        );
     }
 
     #[test]

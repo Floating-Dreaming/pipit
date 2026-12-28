@@ -254,7 +254,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         && cli.auto_close_ms.is_none()
         && cli.initial_query.is_none()
         && !cli.real_catalog_benchmark
-        && update::platform_supported()
+        && update::updates_enabled()
     {
         match shell::events::update::apply_startup_update() {
             Ok(Some(_)) => {
@@ -843,7 +843,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         && cli.auto_close_ms.is_none()
         && cli.initial_query.is_none()
         && !cli.real_catalog_benchmark
-        && update::platform_supported()
+        && update::updates_enabled()
     {
         shell::events::update::maybe_start_auto_check(&view.downgrade(), &state);
     }
@@ -943,6 +943,12 @@ fn acquire_update_install_guard() -> Result<pipit_platform_windows::PrimaryInsta
 }
 
 fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
+    if !update::updates_enabled() {
+        return Err(invalid_input(
+            "自动更新暂不可用，请到 GitHub Releases 下载安装程序".to_owned(),
+        )
+        .into());
+    }
     let install_dir = env::current_exe()
         .ok()
         .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf))

@@ -82,6 +82,19 @@ pub fn platform_supported() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// Whether the GitHub Release publishes the update manifest and portable
+/// bundle the in-app updater downloads.
+///
+/// Since v0.12.0 releases publish only installers (Windows `Setup.exe` and
+/// macOS `.dmg`) plus GitHub's source archives, so in-app/CLI checking and
+/// installing are disabled and users update manually by running the installer.
+pub const UPDATE_ASSETS_PUBLISHED: bool = false;
+
+/// True when this build can check for and install released updates.
+pub fn updates_enabled() -> bool {
+    platform_supported() && UPDATE_ASSETS_PUBLISHED
+}
+
 /// The single bundle archive referenced by an update manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestBundle {
@@ -586,11 +599,12 @@ pub fn format_update_size(bytes: u64) -> String {
 }
 
 impl UpdatePhase {
-    /// Initial phase for the running host. Unsupported platforms start in
-    /// [`UpdatePhase::Unsupported`] so the About page explains why controls
-    /// are disabled instead of showing a failed check.
+    /// Initial phase for the running host. Platforms without an update
+    /// transport, and builds whose release does not publish update assets,
+    /// start in [`UpdatePhase::Unsupported`] so the About page explains why
+    /// controls are disabled instead of showing a failed check.
     pub fn initial() -> Self {
-        if platform_supported() {
+        if updates_enabled() {
             Self::Idle
         } else {
             Self::Unsupported
@@ -713,7 +727,7 @@ impl UpdatePhase {
                 snapshot.error = true;
             }
             Self::Unsupported => {
-                snapshot.status = "当前平台暂不支持自动更新".to_owned();
+                snapshot.status = "自动更新暂不可用，请到 GitHub Releases 下载安装程序".to_owned();
                 snapshot.supported = false;
             }
         }
