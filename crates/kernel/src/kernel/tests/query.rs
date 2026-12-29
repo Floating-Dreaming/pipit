@@ -1352,6 +1352,66 @@ fn all_chip_count_equals_all_rows_with_content_hits() {
 }
 
 #[test]
+fn all_chip_count_is_truncated_by_results_limit_like_its_rows() {
+    let mut state = clipboard_state(true);
+    let mut results: Vec<SearchResult> = (0..6).map(|i| group_result(1 + i, "应用")).collect();
+    results.extend((0..6).map(|i| group_result(20 + i, "文件")));
+    state.full_results = results;
+    state.full_results_query = "abc".into();
+    state.settings.results.limit = 5;
+    state.settings.scope_tabs_min_results = 2;
+    let resolved = state.scope_registry.parse_scoped_query("abc", "all");
+    let (_, rows, chips, ..) = compute_scoped_view(
+        &mut state,
+        "abc",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    let all = chips
+        .iter()
+        .find(|chip| chip.key == "all")
+        .expect("all chip");
+    assert_eq!(all.count, 5, "all count honours results.limit");
+    assert_eq!(rows.len(), all.count, "all chip count equals its rows");
+}
+
+#[test]
+fn locked_files_keeps_scope_keyword_as_filter_word() {
+    let mut state = clipboard_state(true);
+    let query = "文件 about";
+    let resolved = state.scope_registry.parse_scoped_query(query, "files");
+    assert_eq!(resolved.scope_id, "files");
+    assert_eq!(resolved.effective_query, "文件 about");
+    state.active_scope_id = "files".into();
+    let (rows, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        rows.is_empty(),
+        "locked files must search the full phrase, not the stripped keyword rest"
+    );
+    assert!(
+        state
+            .full_results
+            .iter()
+            .all(|result| !result.item.title.contains("关于")),
+        "backend needle keeps 文件 as a filter word: {:?}",
+        state
+            .full_results
+            .iter()
+            .map(|result| result.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
     let mut state = clipboard_state(true);
     let query = "zzzz-not-in-clipboard";
