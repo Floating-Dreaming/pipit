@@ -1,5 +1,14 @@
 # 项目状态
 
+## 导航 / tab 体系：N3 首方 inline + 剪贴板直出合入 main（2026-12-29，基准 `2ec1588`）
+
+- 合并：`feat/nav-inline` @ `1ec59cb`（base `efc13b8`，单提交）以 `--no-ff` 合入 origin/main `2ec1588`，merge commit `1a7349b`；在独立 worktree `D:/code/pipit-wt/merge-nav-inline` 完成。
+- 内容（契约 K6′ / K7）：`com.pipit.agent-sessions`（V3→V5）与 `com.pipit.ide-projects`（V4→V5）升 `0.5.0`、仅顶层 scope `inline = true`；进 inline 候选四条件（`is_trusted_inline_plugin` ∧ manifest `inline=true` ∧ `dynamic_scope_preflight == Query` ∧ 权限已授予，缺失静默跳过）；冷启动扫描留 worker/lane 线程 + 超时 `warming_up` 门控（有界 64）；`count_overrides` 写 inline 命中数；剪贴板关键词族（clip/clipboard/jqb/jtb/剪贴板/剪切板/剪切）未启用时直接 0 结果、无引导；启用时 all 下裸关键词直出 20 条不被 `section_limit` 截断、锁定 clipboard scope 剥自身关键词（空查询直出含图片、过滤词只文本）。
+- 审查：`gtask_92690b85c4` PASS（`1ec59cb`）。
+- 验证：worker 报 fmt/clippy 通过、`cargo test --workspace --locked` **1078 passed / 0 failed / 2 ignored**、`scripts/validate-first-party-plugins.ps1` EXIT=0、benchmark 前后各 3 次 P95 4.86–4.97 → 5.07–5.31 ms（`docs/benchmarks/2026-12-29-nav-inline-windows.md`）。
+- 版本：main 上 `Cargo.toml` 仍为 `0.13.2`（v0.13.2 tag / Release 尚未创建，v0.13.2 将包含导航 / tab 三项重构）；`docs/release-notes/v0.13.2.md` 已补导航 / tab 章节。
+- 后续：合并后门禁；operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 真机验收；发版由 pipit-builder 自动发版 routine 打 tag。
+
 ## 导航 / tab 体系：N2 ui 分区导航状态机合入 main（2026-12-29，基准 `efc13b8`）
 
 - 合并：`feat/nav-ui`（`bb4911e` + 修复 `3b22ecf` / `9360ecc`，base `dd0da41`）以 `--no-ff` 合入 origin/main `efc13b8`，merge commit `17608b3`；在独立 worktree `D:/code/pipit-wt/merge-nav-ui` 完成。
