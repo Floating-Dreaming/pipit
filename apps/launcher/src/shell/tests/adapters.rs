@@ -529,6 +529,23 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
 }
 
 #[test]
+fn cycling_onto_clipboard_clears_a_bare_keyword_only() {
+    assert!(super::cycle_clears_clipboard_keyword("clipboard", "剪贴板"));
+    assert!(super::cycle_clears_clipboard_keyword("clipboard", " clip "));
+    assert!(super::cycle_clears_clipboard_keyword("clipboard", "JQB"));
+    assert!(!super::cycle_clears_clipboard_keyword("files", "剪贴板"));
+    assert!(!super::cycle_clears_clipboard_keyword(
+        "clipboard",
+        "剪贴板 发票"
+    ));
+    assert!(!super::cycle_clears_clipboard_keyword("clipboard", "发票"));
+    assert!(!super::cycle_clears_clipboard_keyword(
+        "clipboard",
+        "clipper"
+    ));
+}
+
+#[test]
 fn sub_scope_cycle_without_sub_ring_never_switches_primary_tab() {
     let mut state = test_kernel_state();
     state.active_scope_id = "all".into();
