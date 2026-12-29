@@ -2597,6 +2597,97 @@ pub(crate) fn schedule_volatile_refresh_if_needed(view: &LauncherWindow, state: 
     }
 }
 
+/// K2-A: content scans belong to the query text, never to the active scope.
+/// The backend needle is derived from the raw query with the same unscoped
+/// parse the 全部 view uses, so every tab sees the same content hits.
+pub(crate) fn content_scan_needle(
+    state: &crate::kernel::state::KernelState,
+    query: &str,
+) -> Option<String> {
+    if state.active_tool.is_some() || !state.settings.plugins.files {
+        return None;
+    }
+    if content_search::parse_content_query(query).is_some() {
+        return None;
+    }
+    let needle = state
+        .scope_registry
+        .parse_scoped_query(query, "all")
+        .effective_query;
+    let trimmed = needle.trim();
+    (trimmed.chars().count() >= 2).then(|| trimmed.to_owned())
+}
+
+pub(crate) fn cancel_pending_content_scan(state: &mut AppState) {
+    state.content_scan_pending = None;
+    if let Some(timer) = &state.content_scan_timer {
+        timer.stop();
+    }
+}
+
+/// Query-level content scan with debounce (K2-A): called only when the query
+/// text changes. Tab switches (select / cycle / Esc) never cancel, restart or
+/// clear a scan.
+pub(crate) fn schedule_content_scan_for_query(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+) {
+    let files_handle = view.files_handle();
+    let weak_state = Rc::downgrade(state);
+    let Some((needle, next_gen, cancel_flag)) = ({
+        let mut state_ref = state.borrow_mut();
+        state_ref.content_cancel.store(true, Ordering::Relaxed);
+        let needle = content_scan_needle(&state_ref, &state_ref.query.clone());
+        match needle {
+            Some(needle) => {
+                let next_gen = state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                state_ref.content_cancel = Arc::clone(&cancel_flag);
+                state_ref.content_scan_pending = Some((next_gen, needle.clone()));
+                Some((needle, next_gen, cancel_flag))
+            }
+            None => {
+                cancel_pending_content_scan(&mut state_ref);
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    let mut state_ref = state.borrow_mut();
+    let timer = state_ref
+        .content_scan_timer
+        .get_or_insert_with(Timer::default);
+    timer.start(
+        TimerMode::SingleShot,
+        pipit_kernel::dynamic_query::DYNAMIC_QUERY_DEBOUNCE,
+        move || {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            let should_spawn =
+                {
+                    let mut state_ref = state.borrow_mut();
+                    let matches_pending = state_ref.content_scan_pending.as_ref().is_some_and(
+                        |(generation, pending)| *generation == next_gen && *pending == needle,
+                    );
+                    if matches_pending {
+                        state_ref.content_scan_pending = None;
+                    }
+                    matches_pending
+                };
+            if should_spawn {
+                spawn_content_search_worker(
+                    files_handle.clone(),
+                    next_gen,
+                    Arc::clone(&cancel_flag),
+                    needle.clone(),
+                );
+            }
+        },
+    );
+}
+
 pub(crate) fn spawn_content_search_worker(
     files_handle: pipit_ui::LauncherFilesHandle,
     next_gen: u64,
@@ -2974,7 +3065,6 @@ pub(crate) fn cycle_visible_scope(
     let clear_keyword = {
         let mut state_ref = state.borrow_mut();
         state_ref.active_scope_id = next_scope.clone();
-        state_ref.content_cancel.store(true, Ordering::Relaxed);
         // K7″: cycling onto 剪贴板 with only a clipboard keyword in the box
         // clears it, so the keyword never turns into a filter term.
         let clear = cycle_clears_clipboard_keyword(&next_scope, &state_ref.query);
@@ -2987,7 +3077,9 @@ pub(crate) fn cycle_visible_scope(
         view.set_query("");
     }
     refresh_current_view_cached(view, state, true);
-    ensure_content_scan_for_scope(view, state, &next_scope);
+    if clear_keyword {
+        schedule_content_scan_for_query(view, state);
+    }
 }
 
 /// K7″: cycling onto the 剪贴板 scope while the query is exactly a clipboard
@@ -3030,9 +3122,6 @@ pub(crate) fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>,
         let mut state_ref = state.borrow_mut();
         if plan.replaced_query {
             state_ref.query = plan.updated_query.clone();
-            state_ref.content_cancel.store(true, Ordering::Relaxed);
-            state_ref.content_hit_count = 0;
-            state_ref.content_hits.clear();
         }
         state_ref.active_scope_id = plan.target_scope_id.clone();
     }
@@ -3042,35 +3131,9 @@ pub(crate) fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>,
         view.focus_search();
     }
     refresh_current_view_cached(view, state, true);
-    ensure_content_scan_for_scope(view, state, &plan.target_scope_id);
-}
-
-pub(crate) fn ensure_content_scan_for_scope(
-    view: &LauncherWindow,
-    state: &Rc<RefCell<AppState>>,
-    scope_id: &str,
-) {
-    if !scope_needs_content_scan(scope_id) {
-        return;
+    if plan.replaced_query {
+        schedule_content_scan_for_query(view, state);
     }
-    let needle = {
-        let state_ref = state.borrow();
-        if !state_ref.settings.plugins.files || !state_ref.content_hits.is_empty() {
-            return;
-        }
-        state_ref
-            .scope_registry
-            .parse_scoped_query(&state_ref.query, scope_id)
-            .effective_query
-    };
-    if needle.chars().count() < 2 {
-        return;
-    }
-    let mut state_ref = state.borrow_mut();
-    let next_gen = state_ref.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    state_ref.content_cancel = Arc::clone(&cancel_flag);
-    spawn_content_search_worker(view.files_handle(), next_gen, cancel_flag, needle);
 }
 
 pub(crate) fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {

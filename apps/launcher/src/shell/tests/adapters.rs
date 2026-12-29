@@ -86,6 +86,45 @@ fn compute_view_via_kernel(
 }
 
 #[test]
+fn content_scan_needle_depends_only_on_query_text() {
+    let mut state = test_kernel_state();
+    assert_eq!(
+        super::content_scan_needle(&state, "code"),
+        Some("code".to_owned())
+    );
+    // Same text, different active tabs -> same scan needle.
+    for scope in ["all", "apps", "files", "clipboard"] {
+        state.active_scope_id = scope.to_owned();
+        assert_eq!(
+            super::content_scan_needle(&state, "  code  "),
+            Some("code".to_owned()),
+            "active scope {scope} must not change the scan needle"
+        );
+    }
+    // An unscoped scope keyword routes like the 全部 view.
+    state.active_scope_id = "files".into();
+    assert_eq!(
+        super::content_scan_needle(&state, "文件 报告"),
+        Some("报告".to_owned())
+    );
+    // Too short, blank, explicit content queries and disabled files plugin
+    // never schedule a query-level scan.
+    assert_eq!(super::content_scan_needle(&state, "c"), None);
+    assert_eq!(super::content_scan_needle(&state, "   "), None);
+    assert_eq!(super::content_scan_needle(&state, "内容: code"), None);
+    state.settings.plugins.files = false;
+    assert_eq!(super::content_scan_needle(&state, "code"), None);
+    state.settings.plugins.files = true;
+    state.active_tool = Some(crate::kernel::state::ToolQueryContext {
+        prefix: "base64 ".into(),
+        label: "base64".into(),
+        previous_query: String::new(),
+        previous_scope_id: "all".into(),
+    });
+    assert_eq!(super::content_scan_needle(&state, "code"), None);
+}
+
+#[test]
 fn clipboard_capture_clears_stale_more_scopes_and_source_hints() {
     let mut state = test_kernel_state();
     state.more_scopes.insert(901, "apps".to_owned());

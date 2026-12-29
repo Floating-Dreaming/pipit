@@ -1539,6 +1539,123 @@ fn content_hits_on_locked_files_keep_inline_counts_and_all_rows_in_sync() {
 }
 
 #[test]
+fn content_hits_land_under_all_and_clicking_files_keeps_every_count() {
+    let mut state = clipboard_state(true);
+    state.settings.scope_tabs_min_results = 2;
+    let query = "code";
+    state.query = query.into();
+    state.full_results_query = query.into();
+    state.full_results = vec![
+        group_result(1, "应用"),
+        group_result(2, "应用"),
+        group_result(3, "文件"),
+        group_result(4, "文件"),
+    ];
+    let resolved_all = state.scope_registry.parse_scoped_query(query, "all");
+    let (_, _, before, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved_all,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    let files_before = before
+        .iter()
+        .find(|chip| chip.key == "files")
+        .expect("files chip")
+        .count;
+    assert_eq!(files_before, 2, "no content hits yet");
+
+    // Query-level content scan finishes while 全部 is active (no tab clicked).
+    let plan = apply_content_hits(
+        &mut state,
+        vec![
+            pipit_protocol::view::ContentHit {
+                id: 900,
+                name: "a.rs".into(),
+                path: "C:/work/a.rs".into(),
+                line_number: 1,
+                snippet: "code".into(),
+            },
+            pipit_protocol::view::ContentHit {
+                id: 901,
+                name: "b.rs".into(),
+                path: "C:/work/b.rs".into(),
+                line_number: 2,
+                snippet: "code".into(),
+            },
+        ],
+    )
+    .expect("content hits apply under all");
+    let counts = |chips: &[pipit_protocol::view::SearchScopeChipItem]| {
+        chips
+            .iter()
+            .map(|chip| (chip.key.clone(), chip.count))
+            .collect::<Vec<_>>()
+    };
+    let base_counts = counts(&plan.primary_chips);
+    assert_eq!(
+        plan.primary_chips
+            .iter()
+            .find(|chip| chip.key == "files")
+            .map(|chip| chip.count),
+        Some(4),
+        "files chip already includes content hits before clicking it"
+    );
+    assert_eq!(
+        plan.primary_chips
+            .iter()
+            .find(|chip| chip.key == "all")
+            .map(|chip| chip.count),
+        Some(6),
+        "all = local 4 + content 2"
+    );
+
+    // Clicking 文件 must leave every chip exactly as it was.
+    let resolved_files = state.scope_registry.parse_scoped_query(query, "files");
+    state.active_scope_id = "files".into();
+    let (_, files_rows, on_files, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved_files,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(
+        counts(&on_files),
+        base_counts,
+        "tab click never changes counts"
+    );
+    assert_eq!(
+        files_rows.len(),
+        on_files
+            .iter()
+            .find(|chip| chip.key == "files")
+            .expect("files chip")
+            .count
+    );
+
+    // Back in 全部 the count and rows still agree.
+    state.active_scope_id = "all".into();
+    let (_, all_rows, on_all, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved_all,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(counts(&on_all), base_counts);
+    let all = on_all
+        .iter()
+        .find(|chip| chip.key == "all")
+        .expect("all chip");
+    assert_eq!(all_rows.len(), all.count);
+}
+
+#[test]
 fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
     let mut state = clipboard_state(true);
     let query = "zzzz-not-in-clipboard";

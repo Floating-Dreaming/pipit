@@ -61,6 +61,7 @@ pub(crate) fn on_query_edited(
         schedule_volatile_refresh_if_needed(&view, &mut state);
     }
     if let Some(needle) = explicit_content {
+        cancel_pending_content_scan(&mut state);
         let plan = prepare_explicit_content_search(&mut state, needle);
         stop_dynamic_query_timer(&state);
         let ExplicitContentPlan {
@@ -107,22 +108,6 @@ pub(crate) fn on_query_edited(
     let selected_key = default_selection_for_rows(&rows, &state.source_hints);
     state.selected_key = selected_key;
     state.current_results = current_results;
-    if scope_needs_content_scan(&resolved.scope_id)
-        && state.settings.plugins.files
-        && resolved.effective_query.chars().count() >= 2
-    {
-        let next_gen = state.content_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        state.content_cancel = Arc::clone(&cancel_flag);
-        state.content_hit_count = 0;
-        state.content_hits.clear();
-        spawn_content_search_worker(
-            view.files_handle(),
-            next_gen,
-            cancel_flag,
-            resolved.effective_query.clone(),
-        );
-    }
     state
         .perf
         .record_query(duration_micros(query_started.elapsed()));
@@ -160,6 +145,9 @@ pub(crate) fn on_query_edited(
             },
         );
     }
+    drop(state);
+    // K2-A: content scan follows the query text (debounced), not the tab.
+    schedule_content_scan_for_query(&view, &state_owner);
 }
 
 pub(crate) fn on_row_selected(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>, key: u64) {
@@ -282,7 +270,6 @@ pub(crate) fn on_escape_pressed(weak_view: &LauncherHandle, state: &Rc<RefCell<A
         let mut state_ref = state.borrow_mut();
         if state_ref.active_scope_id != "all" {
             state_ref.active_scope_id = "all".to_owned();
-            state_ref.content_cancel.store(true, Ordering::Relaxed);
             true
         } else {
             false
