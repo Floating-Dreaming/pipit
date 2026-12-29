@@ -4226,7 +4226,7 @@ mod tests {
         ui.invoke_focus_search();
 
         dispatch_key(&ui, slint::platform::Key::Tab);
-        assert_eq!(ui.get_nav_zone(), 1);
+        assert_eq!(ui.get_nav_zone(), 0, "Tab must not move nav-zone");
         assert_eq!(primary.borrow().as_slice(), [1]);
         assert!(
             sub.borrow().is_empty(),
@@ -4234,7 +4234,36 @@ mod tests {
         );
 
         dispatch_key(&ui, slint::platform::Key::Tab);
+        assert_eq!(ui.get_nav_zone(), 0);
         assert_eq!(primary.borrow().as_slice(), [1, 1]);
+    }
+
+    #[test]
+    fn tab_then_enter_still_activates_the_selected_row() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let activated = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&activated);
+        ui.on_row_activated(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 2, false),
+        ])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.set_selected_index(0);
+        ui.set_selection_at_first(true);
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::Tab);
+        dispatch_key(&ui, slint::platform::Key::Return);
+
+        assert_eq!(
+            *activated.borrow(),
+            1,
+            "Tab keeps the search box active so Enter still activates the row"
+        );
     }
 
     #[test]

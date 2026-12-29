@@ -1103,8 +1103,10 @@ export component LauncherUi inherits Window {
     }
 
     public function cycle-primary-tab(delta: int) {
+        // K4': Tab / Shift+Tab / Alt+arrows walk the primary ring only and never
+        // move nav-zone: zone 1 Tab equals "->", zone 2/3 keep their zone, and
+        // zone 0 keeps Enter on the selected row result.
         if (root.show-scope-bars) {
-            root.nav-zone = 1;
             root.cycle-primary-scope(delta);
         }
     }
