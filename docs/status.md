@@ -1,5 +1,16 @@
 # 项目状态
 
+## v0.12.3 正式发布收口（2026-12-29）
+
+- 版本收口：main `afab5f5`（"Prepare v0.12.3 release"，base `a3d1e8f`）；annotated tag `v0.12.3`（tag 对象 `b7e288f` → 提交 `afab5f5`）。`main` 与 tag 均已推送到 `origin`。
+- 发布前门禁（`afab5f5`，Windows 11 x64）：`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过、`cargo test --workspace --locked` **986 passed / 0 failed / 2 ignored**。
+- `Release package` 工作流 run `52431731388`（push tag 触发）**success**：`windows-x64`、`macos-arm64 / macos-arm64`、`publish-release` 3 个 job 全部通过（macOS `cargo test --workspace` 全绿，含 `4e11b5b` 的 `join` 链断言修复）。Release 页面 `v0.12.3`（非草稿、非预发布，发布于 2026-12-29 10:30 +08）。
+- 发布资产（两个）：
+  - `Pipit-v0.12.3-windows-x64-Setup.exe`，9,759,080 bytes，SHA-256 `7656a1551cae113e49fdad9af5aa0cebf8d4dba416a45082396647efe37c9ab9`
+  - `Pipit-v0.12.3-macOS-arm64.dmg`，14,787,763 bytes，SHA-256 `80b3adae1c3e2798c8c48f00bcde4a1bd2e10437671677c300e09bb773e1328d`
+- 发布说明：`docs/release-notes/v0.12.3.md` 的 3 个占位符已由工作流替换为实际值，Release body 无残留占位符，文件校验表与上列 SHA-256 一致。远端 `v0.12.2` tag 保留不动（该 tag 未产出 Release）。
+- 发布边界（ADR-0062，installer-only）：Windows 只有 `Setup.exe`；应用内与 CLI 自动更新停用；macOS ad hoc 签名未公证；macOS 终端真机验收未执行（开发环境无 Mac，仅单测 + 交叉 check + CI 构建/测试）。
+
 ## v0.12.3 发布准备（2026-12-29）
 
 - 版本收口：main `a3d1e8f`（含修复 `4e11b5b`，只改 agent-sessions 测试断言为 `join` 链）；根 `Cargo.toml` `[workspace.package] version` `0.12.2 → 0.12.3`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.12.3；`README.md` 下载文件名与版本说明链接更新到 v0.12.3。
