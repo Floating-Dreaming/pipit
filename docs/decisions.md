@@ -2,7 +2,7 @@
 
 ## ADR-0066：launcher 导航 / tab 体系——ScopeView 单一事实源、可见性与 Tab 环、分区导航状态机
 
-**状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收 `f203b37` 按 `artifacts/accept-nav/CHECKLIST.md` A–G 通过（operator 报告 `artifacts/accept-nav/REPORT.md`，92 张截图；G4 单实例 / G5 图片贴回沿用前轮 accept-w1 结果，本轮未复测））。
+**状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收 `f203b37` 按 `artifacts/accept-nav/CHECKLIST.md` A–G 通过（operator 报告 `artifacts/accept-nav/REPORT.md`，92 张截图；G4 单实例 / G5 图片贴回沿用前轮 accept-w1 结果，本轮未复测）；2026-12-29 追加 N4 tab 栏显示门槛 / 计数不变式 `aa6f939` 已合 main，真机复验由 operator 在合并后执行）。
 
 **背景：** 用户报 4 条导航缺陷（Tab 切到第三个失效、空分类 tab 仍显示、全局搜不到 Agent 会话、上下键无默认选中），勘察发现根因是「可见 tab 集」「active 选中」在两处各算一遍：`primary_chips_with_overrides` 对 pinned 一律 always_keep（默认 7 个内置 scope 全 pinned，阈值规则从未生效），且 `active_index` 要求 `count>0` 否则回落 `all`，与 `state.active_scope_id` 分叉；`cycle_visible_scope` 还有第三套环；`agent-sessions`/`ide-projects` 未声明 `inline`，全局永不查询；剪贴板默认 opt-in 关闭但 tab 因 pinned 常驻、锁 scope 后关键词被当过滤词。
 
@@ -15,6 +15,10 @@
 - **分区导航状态机（ui）**：`nav-primary-chip-index` / `nav-sub-chip-index` 默认 = 该区 active chip，否则第 0 个；选中 chip 用 accent 描边、`empty` 用 `Theme.text-muted` 灰显；`↓` 输入框 → zone1 → zone2 → 结果（跳过不存在的区），`↑` 反向；`set_scope_state` 重置并 clamp 两级下标并调用 `normalize-nav-zone()`（二级清空时 zone2 降到 1/0、zone3 无行降 1/2）；zone 1/2 内 `←/→` 即时生效；zone 1/2 内 `Enter` 与 `Esc` 只回输入框（Esc 不发 `escape-pressed`，zone 0 才清 scope / 关窗）。
 - **首方 inline（K6′）**：`agent-sessions`、`ide-projects` 升 `PIPIT-PLUGIN-V5`（0.5.0）、仅顶层 scope `inline = true`；进 inline 候选四条件：`is_trusted_inline_plugin` ∧ manifest `inline=true` ∧ `dynamic_scope_preflight == Query` ∧ scope 所需权限已授予（缺失静默跳过）；沿用既有防抖/ generation/每插件 1 in-flight/≤20 条/缓存；冷启动扫描在 worker 线程，超时后按 scope 的 `warming_up` 门控（有界 64，完成一次成功查询后解除）；inline 命中数写 `count_overrides`；第三方插件仍不进全局 inline。
 - **剪贴板直出兼容（K7）**：未启用时 `clipboard` 不进候选集、关键词族 0 结果、**无引导条**；启用时 all 下裸关键词直出 20 条不被 `section_limit` 截断、chip 计数=条目总数；选择/循环切到 clipboard 且整串为剪贴板关键词族时清空查询（`plan_scope_selection` / `cycle_visible_scope`）；锁定 clipboard 后剥离自身关键词只对 clipboard 生效（files/apps/tools/web/插件 scope 恢复 `effective_query = trimmed`）。
+
+- **tab 栏显示门槛（K2‴，2026-12-29 追加）**：一级 / 二级 tab 栏仅在候选中有命中的非 `all` 分类 ≥2 且（空查询或命中总数 ≥ `search.scope_tabs_min_results`，默认 10，范围 1..=100，超范围 clamp，非数字保留默认）时渲染；命中总数 = `all` 计数（含 inline + content），空查询只看入口分类、不适用结果数阈值；`hide_empty_tabs=false` 不豁免（只决定 0 命中候选是否灰显）；门槛不满足时 kernel 返回空 primary/sub chips，`active_scope_id` / label / placeholder 不变（K3 回落仅由 scope 不可用触发）；删除旧常量 `SCOPE_TABS_MIN_RESULTS = 6`。设置链路：`kernel/settings.rs` → `SettingsSnapshot` → `UiEvent::SettingsSetScopeTabsMinResults` → `launcher.slint` → `settings.slint` PillButton 5/10/15/20（默认 10），改动即时重算当前视图。
+- **只发 count>0 的 chip（K2⁴）**：非空查询下 chips 只含 `count > 0` 的分类，0 命中一律不发（无 active / 插件 / `hide_empty_tabs` 豁免）；ui `show-scope-bars` 要求 chips > 2、`show-sub-scopes` 要求 sub > 1（`[all, app]` 隐藏）。
+- **计数只由查询决定（K2⁗）**：`chip.count = f(raw_query, 数据快照)`，与 `active_scope_id` 无关；select / cycle / Tab 环 / Esc 复用 full_results + inline 快照，不重算、不归零、不重跑搜索；缓存键 `trim(raw_query)`；显示与计数同源（`ScopeBase` 快照 + `scope_rows_for` / `scope_row_count`，`count == rows.len()`，`all` 含 inline + content 并按 `results.limit` 截断，inline 并入 `all` 且 web history 不重复）；`prepare_explicit_content_search` / `apply_content_hits` 也走同一 `ScopeBase`；锁定非剪贴板 scope 时关键词仍为过滤词（`base_query = resolved.effective_query`），锁定 clipboard 保持 K7″ 剥离语义。
 
 **后果：** 可见 tab 集与 active 只有一份实现（kernel），launcher 适配与 ui 只消费；Tab / 箭头 / Enter / Esc 的语义有行为级测试与真机验收清单；全局搜索多首方两条 inline 异步查询（有缓存与门控，benchmark keystroke→next-frame P95 5.07–5.31 ms ≤ 16 ms）。
 
