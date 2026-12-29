@@ -724,4 +724,37 @@ mod tests {
                 + with_detail
         );
     }
+
+    #[test]
+    fn warming_up_is_bounded_and_survives_reset() {
+        let mut state = InlineQueryState::default();
+        for index in 0..(MAX_INLINE_WARMING_SCOPES + 5) {
+            state.mark_warming_up(format!("com.example.p:scope{index}"));
+        }
+        assert_eq!(state.warming_up.len(), MAX_INLINE_WARMING_SCOPES);
+        assert!(state.is_warming_up("com.example.p:scope0"));
+        // Re-marking an existing scope never grows the bounded set.
+        state.mark_warming_up("com.example.p:scope0".into());
+        assert_eq!(state.warming_up.len(), MAX_INLINE_WARMING_SCOPES);
+
+        state.generation = 7;
+        state.query = "x".into();
+        state.reset();
+        assert_eq!(state.generation, 8);
+        assert!(!state.is_active());
+        assert!(
+            state.is_warming_up("com.example.p:scope0"),
+            "reset keeps the warm-up gate until a scan completes"
+        );
+    }
+
+    #[test]
+    fn clearing_a_warmup_gate_is_idempotent() {
+        let mut state = InlineQueryState::default();
+        state.mark_warming_up("p:s".into());
+        assert!(state.is_warming_up("p:s"));
+        assert!(state.clear_warming_up("p:s"));
+        assert!(!state.clear_warming_up("p:s"));
+        assert!(!state.is_warming_up("p:s"));
+    }
 }

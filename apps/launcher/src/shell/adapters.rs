@@ -2971,13 +2971,29 @@ pub(crate) fn cycle_visible_scope(
     }
     dismiss_active_tool(view, state);
     let next_scope = cycle_scope_target(&state.borrow(), primary_only, delta);
-    {
+    let clear_keyword = {
         let mut state_ref = state.borrow_mut();
         state_ref.active_scope_id = next_scope.clone();
         state_ref.content_cancel.store(true, Ordering::Relaxed);
+        // K7″: cycling onto 剪贴板 with only a clipboard keyword in the box
+        // clears it, so the keyword never turns into a filter term.
+        let clear = cycle_clears_clipboard_keyword(&next_scope, &state_ref.query);
+        if clear {
+            state_ref.query.clear();
+        }
+        clear
+    };
+    if clear_keyword {
+        view.set_query("");
     }
     refresh_current_view_cached(view, state, true);
     ensure_content_scan_for_scope(view, state, &next_scope);
+}
+
+/// K7″: cycling onto the 剪贴板 scope while the query is exactly a clipboard
+/// keyword clears the query (see `plan_scope_selection` for the select path).
+fn cycle_clears_clipboard_keyword(next_scope: &str, query: &str) -> bool {
+    next_scope == "clipboard" && pipit_kernel::commands::is_clipboard_keyword(query)
 }
 
 /// K4′ ring target: primary moves (Tab/Shift+Tab/Alt+←→) walk only the

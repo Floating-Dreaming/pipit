@@ -31,7 +31,7 @@ const PROCESS_DEMOTION: i32 = RULE_TIER * 8;
 
 /// 剪贴板关键词族（K7′）：与 `clipboard_prefix_search` 的裸关键词一致，
 /// 也同步进 `ScopeRegistry` 的 clipboard scope keywords。
-pub(crate) fn is_clipboard_keyword(query: &str) -> bool {
+pub fn is_clipboard_keyword(query: &str) -> bool {
     let lower = query.trim().to_lowercase();
     matches!(
         lower.as_str(),

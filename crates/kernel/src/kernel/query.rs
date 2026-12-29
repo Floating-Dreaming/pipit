@@ -1217,8 +1217,15 @@ pub fn plan_scope_selection(
 ) -> ScopeSelectionPlan {
     let target_scope_id = registry.normalize_scope_id(scope_key);
     let resolved = registry.parse_scoped_query(query, active_scope_id);
-    let replaced_query = resolved.inline_triggered;
-    let updated_query = if replaced_query {
+    // K7″: picking the 剪贴板 scope while the box only holds a clipboard
+    // keyword clears the box, so the keyword never becomes a filter term and
+    // the direct history listing stays intact (and typing continues cleanly).
+    let clipboard_keyword =
+        target_scope_id == "clipboard" && crate::commands::is_clipboard_keyword(query.trim());
+    let replaced_query = resolved.inline_triggered || clipboard_keyword;
+    let updated_query = if clipboard_keyword {
+        String::new()
+    } else if resolved.inline_triggered {
         resolved.effective_query
     } else {
         query.to_owned()
