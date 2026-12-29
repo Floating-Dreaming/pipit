@@ -1,5 +1,13 @@
 # 项目状态
 
+## 导航 / tab 体系：N2 ui 分区导航状态机合入 main（2026-12-29，基准 `efc13b8`）
+
+- 合并：`feat/nav-ui`（`bb4911e` + 修复 `3b22ecf` / `9360ecc`，base `dd0da41`）以 `--no-ff` 合入 origin/main `efc13b8`，merge commit `17608b3`；在独立 worktree `D:/code/pipit-wt/merge-nav-ui` 完成。
+- 内容（契约 K5 + K4′，仅 `crates/ui/ui/launcher.slint`、`crates/ui/src/lib.rs`、`crates/ui/examples/render_preview.rs`）：`SearchScopeChip.empty` 接到 UI（灰显但仍可点、仍进 Tab 环）；`set_scope_state` 按 active chip 定默认选中（无 active 回退第 0 个）、重置并 clamp `nav-primary-chip-index`/`nav-sub-chip-index` 并调用 `normalize-nav-zone()`（清空二级 chips 时 zone 2 降到 1/0，zone 3 无行降 1/2）；`↓` 输入框→zone1→zone2→结果、`↑` 反向跳过不存在区；zone 1/2 内选中 chip 加 accent 描边；`Tab`/`Shift+Tab`/`Alt+←→` 只发 `cycle-primary-scope` 且不改 `nav-zone`（Tab→Enter 仍 `row-activated`）；zone 2 内 `←/→` 只发 `cycle-scope`；zone 1/2 内 `Enter` 与 `Esc` 只回输入框（Esc 不再发 `escape-pressed`，zone 0 才清 scope/关窗）。
+- 审查：初审 `bb4911e` FAIL（Tab 改 `nav-zone` 致 Tab→Enter 不执行结果行；zone 1/2 Esc 直接 `escape-pressed` 会关窗）→ 修复 `3b22ecf` + `9360ecc` → 复核 `9360ecc` PASS（1077 passed）。
+- 合并后门禁（Windows 11 x64，`17608b3`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1077 passed / 0 failed / 2 ignored**。
+- 后续：N3（首方 inline agent-sessions/ide-projects + 剪贴板历史直出兼容）审查中；真机验收 `artifacts/accept-nav/CHECKLIST.md` A–G。
+
 ## 导航 / tab 体系：N1 ScopeView 单一事实源合入 main（2026-12-29，基准 `94daacd`）
 
 - 合并：`feat/nav-scope-view`（`41848d8` + 修复 `dd0da41`，base `798f416`）以 `--no-ff` 合入 origin/main `94daacd`，merge commit `93d7cf0`；在独立 worktree `D:/code/pipit-wt/merge-nav-scope`（分支 `merge/nav-scope-view`）完成，未碰本地 main 上未推送的 visual-redesign 提交。
