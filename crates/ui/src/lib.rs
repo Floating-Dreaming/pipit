@@ -1132,6 +1132,24 @@ pub struct LauncherWindow {
     current_theme: Rc<RefCell<Option<UiThemePalette>>>,
 }
 
+/// K5: 该区默认选中的 chip 下标 = active chip，没有则第 0 个。
+fn default_scope_chip_index(chips: &[SearchScopeChipItem]) -> i32 {
+    chips
+        .iter()
+        .position(|chip| chip.active)
+        .map_or(0, |index| index as i32)
+}
+
+fn scope_chip_item(chip: SearchScopeChipItem) -> SearchScopeChip {
+    SearchScopeChip {
+        key: chip.key.into(),
+        label: chip.label.into(),
+        count: chip.count as i32,
+        active: chip.active,
+        empty: chip.empty,
+    }
+}
+
 impl LauncherWindow {
     pub fn new() -> Result<Self, slint::PlatformError> {
         Self::new_with_options(UiOptions::default())
@@ -1656,17 +1674,12 @@ impl LauncherWindow {
         sync_launcher_window_size(&self.ui);
     }
 
+    /// K5: 该区默认选中的 chip 下标 = active chip，没有则第 0 个。
     pub fn set_scope_chips(&self, chips: Vec<SearchScopeChipItem>) {
-        let rows: Vec<SearchScopeChip> = chips
-            .into_iter()
-            .map(|c| SearchScopeChip {
-                key: c.key.into(),
-                label: c.label.into(),
-                count: c.count as i32,
-                active: c.active,
-            })
-            .collect();
+        let nav_index = default_scope_chip_index(&chips);
+        let rows: Vec<SearchScopeChip> = chips.into_iter().map(scope_chip_item).collect();
         self.ui.set_scope_chips(ModelRc::new(VecModel::from(rows)));
+        self.ui.set_nav_primary_chip_index(nav_index);
     }
 
     pub fn set_scope_state(
@@ -1679,17 +1692,14 @@ impl LauncherWindow {
         self.ui.set_active_scope_label(active_label.into());
         self.ui.set_search_placeholder(placeholder.into());
         self.set_scope_chips(primary_chips);
-        let sub_rows: Vec<SearchScopeChip> = sub_chips
-            .into_iter()
-            .map(|c| SearchScopeChip {
-                key: c.key.into(),
-                label: c.label.into(),
-                count: c.count as i32,
-                active: c.active,
-            })
-            .collect();
+        let nav_index = default_scope_chip_index(&sub_chips);
+        let sub_rows: Vec<SearchScopeChip> = sub_chips.into_iter().map(scope_chip_item).collect();
         self.ui
             .set_sub_scope_chips(ModelRc::new(VecModel::from(sub_rows)));
+        self.ui.set_nav_sub_chip_index(nav_index);
+        // K5: a vanished zone (e.g. sub-scope bar emptied) must fall to the nearest
+        // existing zone instead of stranding nav-zone on a region that no longer exists.
+        self.ui.invoke_normalize_nav_zone();
         sync_launcher_window_size(&self.ui);
     }
 
@@ -3712,6 +3722,17 @@ mod tests {
             label: label.into(),
             count,
             active,
+            empty: false,
+        }
+    }
+
+    fn scope_chip_item(key: &str, count: usize, active: bool) -> SearchScopeChipItem {
+        SearchScopeChipItem {
+            key: key.into(),
+            label: key.into(),
+            count,
+            active,
+            empty: count == 0,
         }
     }
 
@@ -4009,12 +4030,14 @@ mod tests {
             label: "all".into(),
             count: 3,
             active: true,
+            empty: false,
         }])));
         ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![SearchScopeChip {
             key: "files:folders".into(),
             label: "folders".into(),
             count: 1,
             active: true,
+            empty: false,
         }])));
         ui.invoke_focus_search();
         assert_eq!(ui.get_nav_zone(), 0);
@@ -4024,6 +4047,9 @@ mod tests {
                 .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
         };
 
+        // Down from the search box lands on the primary scope bar first (K5).
+        dispatch(slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
         dispatch(slint::platform::Key::DownArrow);
         assert_eq!(ui.get_nav_zone(), 2);
         dispatch(slint::platform::Key::UpArrow);
@@ -4058,6 +4084,8 @@ mod tests {
         ui.set_selection_at_first(true);
         ui.invoke_set_query_with_cursor("wx".into(), 1);
 
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
         dispatch_key(&ui, slint::platform::Key::DownArrow);
         assert_eq!(ui.get_nav_zone(), 2);
         dispatch_key(&ui, slint::platform::Key::DownArrow);
@@ -4109,6 +4137,7 @@ mod tests {
 
         dispatch_key(&ui, slint::platform::Key::DownArrow);
         dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
         assert_eq!(ui.get_nav_zone(), 3);
 
         dispatch_key(&ui, slint::platform::Key::UpArrow);
@@ -4144,6 +4173,7 @@ mod tests {
         ui.invoke_focus_search();
         dispatch_key(&ui, slint::platform::Key::DownArrow);
         dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
         assert_eq!(ui.get_nav_zone(), 3);
         ui.set_selected_index(-1);
         ui.set_selection_at_first(false);
@@ -4152,6 +4182,255 @@ mod tests {
 
         assert_eq!(ui.get_nav_zone(), 2);
         assert!(moved.borrow().is_empty());
+    }
+
+    #[test]
+    fn default_chip_index_prefers_the_active_chip_then_first() {
+        let chips = vec![
+            scope_chip_item("all", 3, false),
+            scope_chip_item("files", 2, true),
+        ];
+        assert_eq!(default_scope_chip_index(&chips), 1);
+        assert_eq!(
+            default_scope_chip_index(&[scope_chip_item("all", 0, false)]),
+            0
+        );
+        assert_eq!(default_scope_chip_index(&[]), 0);
+        // chip.empty survives the protocol -> view mapping.
+        assert!(scope_chip_item("web", 0, false).empty);
+    }
+
+    #[test]
+    fn tab_only_walks_the_primary_ring_and_wraps() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let primary = Rc::new(RefCell::new(Vec::new()));
+        let sub = Rc::new(RefCell::new(Vec::new()));
+        let primary_log = Rc::clone(&primary);
+        let sub_log = Rc::clone(&sub);
+        ui.on_cycle_primary_scope(move |delta| primary_log.borrow_mut().push(delta));
+        ui.on_cycle_scope(move |delta| sub_log.borrow_mut().push(delta));
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 2, false),
+            scope_chip("files", "files", 1, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            1,
+            true,
+        )])));
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::Tab);
+        assert_eq!(ui.get_nav_zone(), 0, "Tab must not move nav-zone");
+        assert_eq!(primary.borrow().as_slice(), [1]);
+        assert!(
+            sub.borrow().is_empty(),
+            "Tab walks the primary ring only, never the sub ring"
+        );
+
+        dispatch_key(&ui, slint::platform::Key::Tab);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(primary.borrow().as_slice(), [1, 1]);
+    }
+
+    #[test]
+    fn tab_then_enter_still_activates_the_selected_row() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let activated = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&activated);
+        ui.on_row_activated(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 2, false),
+        ])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.set_selected_index(0);
+        ui.set_selection_at_first(true);
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::Tab);
+        dispatch_key(&ui, slint::platform::Key::Return);
+
+        assert_eq!(
+            *activated.borrow(),
+            1,
+            "Tab keeps the search box active so Enter still activates the row"
+        );
+    }
+
+    #[test]
+    fn zone2_horizontal_arrows_only_cycle_the_sub_ring() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let primary = Rc::new(RefCell::new(Vec::new()));
+        let sub = Rc::new(RefCell::new(Vec::new()));
+        let primary_log = Rc::clone(&primary);
+        let sub_log = Rc::clone(&sub);
+        ui.on_cycle_primary_scope(move |delta| primary_log.borrow_mut().push(delta));
+        ui.on_cycle_scope(move |delta| sub_log.borrow_mut().push(delta));
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("files", "files", 2, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 2, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+
+        dispatch_key(&ui, slint::platform::Key::RightArrow);
+        dispatch_key(&ui, slint::platform::Key::LeftArrow);
+        assert_eq!(sub.borrow().as_slice(), [1, -1]);
+        assert!(
+            primary.borrow().is_empty(),
+            "zone 2 arrows must never switch a primary tab"
+        );
+    }
+
+    #[test]
+    fn normalize_nav_zone_falls_back_to_the_nearest_existing_zone() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "all", "all", 3, true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(Vec::<LauncherRow>::new())));
+        ui.invoke_focus_search();
+        ui.set_nav_zone(3);
+        assert!(
+            ui.get_scope_bars_visible(),
+            "scope bar visible before the move"
+        );
+        assert_eq!(ui.get_nav_zone(), 3);
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+
+        // Rows vanished: zone 3 falls back to the scope bar (1), not the input.
+        assert_eq!(ui.get_nav_zone(), 1);
+    }
+
+    #[test]
+    fn clearing_sub_scope_chips_never_leaves_nav_zone_on_the_sub_bar() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("files", "files", 2, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            2,
+            true,
+        )])));
+        ui.invoke_focus_search();
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(Vec::<SearchScopeChip>::new())));
+        ui.invoke_normalize_nav_zone();
+
+        assert_eq!(
+            ui.get_nav_zone(),
+            1,
+            "zone 2 must fall back to the primary bar"
+        );
+    }
+
+    #[test]
+    fn escape_inside_a_tab_zone_returns_to_the_search_box_before_closing() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let escaped = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&escaped);
+        ui.on_escape_pressed(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("files", "files", 2, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            2,
+            true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(
+            *escaped.borrow(),
+            0,
+            "Esc in zone 1 only returns to the input"
+        );
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(
+            *escaped.borrow(),
+            0,
+            "Esc in zone 2 only returns to the input"
+        );
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(
+            *escaped.borrow(),
+            1,
+            "Esc in zone 0 keeps the original semantics"
+        );
+    }
+
+    #[test]
+    fn enter_inside_a_tab_zone_returns_to_the_search_box_without_activating_a_row() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let activated = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&activated);
+        ui.on_row_activated(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "all", "all", 3, true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.set_selected_index(0);
+        ui.set_selection_at_first(true);
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch_key(&ui, slint::platform::Key::Return);
+
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(*activated.borrow(), 0, "Enter in a tab zone only confirms");
     }
 
     #[test]
