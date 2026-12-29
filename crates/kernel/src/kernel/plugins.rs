@@ -273,10 +273,17 @@ pub fn is_trusted_inline_plugin(installed: &plugin_packages::InstalledPlugin) ->
         && crate::bundled_plugins::bundled_policy_for(&installed.package.id).is_some()
 }
 
-fn inline_query_targets(state: &KernelState, query: &str) -> Vec<DynamicQueryRequest> {
+fn inline_query_targets(
+    state: &KernelState,
+    query: &str,
+    scope_filter: Option<(&str, &str)>,
+) -> Vec<DynamicQueryRequest> {
     let mut targets = Vec::new();
     for installed in &state.installed_plugins {
         if !is_trusted_inline_plugin(installed) {
+            continue;
+        }
+        if scope_filter.is_some_and(|(plugin_id, _)| installed.package.id != plugin_id) {
             continue;
         }
         if !matches!(
@@ -289,6 +296,9 @@ fn inline_query_targets(state: &KernelState, query: &str) -> Vec<DynamicQueryReq
             continue;
         }
         for scope in installed.package.scopes.iter().filter(|scope| scope.inline) {
+            if scope_filter.is_some_and(|(_, raw_scope)| scope.id != raw_scope) {
+                continue;
+            }
             if targets.len() >= MAX_INLINE_QUERY_SLOTS {
                 return targets;
             }
@@ -373,6 +383,27 @@ fn submit_inline_pending(state: &mut KernelState) {
 /// per-plugin batches; repeated evaluations for the same query keep the
 /// existing slots and in-flight request ids.
 pub fn update_inline_query(state: &mut KernelState, query: &str, mode: DynamicQueryMode) {
+    update_inline_query_matching(state, query, mode, None);
+}
+
+/// Updates only one trusted inline scope (used by the colon web-tool mode so
+/// it can query the browser-history scope without waking other plugins).
+pub fn update_inline_query_for_scope(
+    state: &mut KernelState,
+    plugin_id: &str,
+    raw_scope_id: &str,
+    query: &str,
+    mode: DynamicQueryMode,
+) {
+    update_inline_query_matching(state, query, mode, Some((plugin_id, raw_scope_id)));
+}
+
+fn update_inline_query_matching(
+    state: &mut KernelState,
+    query: &str,
+    mode: DynamicQueryMode,
+    scope_filter: Option<(&str, &str)>,
+) {
     let query = query.trim();
     if query.is_empty() || query.chars().count() < MIN_INLINE_QUERY_CHARS {
         state.dynamic_query_debounce.cancel();
@@ -380,7 +411,7 @@ pub fn update_inline_query(state: &mut KernelState, query: &str, mode: DynamicQu
         state.inline_query.reset();
         return;
     }
-    let targets = inline_query_targets(state, query);
+    let targets = inline_query_targets(state, query, scope_filter);
     let same_slots = state.inline_query.query == query
         && state.inline_query.slots.len() == targets.len()
         && state

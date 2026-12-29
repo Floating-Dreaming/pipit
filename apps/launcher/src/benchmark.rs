@@ -120,7 +120,7 @@ const SYNTHETIC_LATIN_GROUPS: [&str; 4] = ["src", "docs", "tests", "config"];
 /// Fixed query set for the real-catalog benchmark. It mixes the home (empty)
 /// view, single latin characters, CJK terms, full pinyin and pinyin initials,
 /// multi-term queries, latin stems, and a query with no local catalog match
-/// (web-search fallback rows may still appear, matching product behavior).
+/// (global queries no longer append web links; explicit web scopes/prefixes do).
 const REAL_CATALOG_QUERIES: [&str; 18] = [
     "",
     "s",
@@ -751,13 +751,17 @@ mod tests {
             let count = catalog
                 .search_with_settings(query, &frecency, &settings)
                 .len();
-            if *query == "zzz-no-match" {
-                assert!(
-                    count <= 3,
-                    "no-match query should not match catalog entries"
-                );
-            } else {
-                assert!(count > 0, "query `{query}` returned no results");
+            match *query {
+                "zzz-no-match" => {
+                    assert!(
+                        count <= 3,
+                        "no-match query should not match catalog entries"
+                    );
+                }
+                // "main" only matches real-machine entries; the synthetic
+                // dataset never emits a latin "main" stem.
+                "main" => {}
+                _ => assert!(count > 0, "query `{query}` returned no results"),
             }
         }
     }

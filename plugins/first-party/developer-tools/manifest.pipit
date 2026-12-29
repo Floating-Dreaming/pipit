@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.developer-tools
 name = 开发者工具
-version = 0.2.0
+version = 0.3.0
 author = Pipit
 description = 独立打包的本地开发者计算、转换、JSON 与 Diff 工具，不联网也不执行 Shell。
 icon = code
@@ -33,7 +33,7 @@ placeholder = 输入算式，例如 1+2*3 或 sqrt(9)…
 label = 换算
 inline = true
 parent = host:tools
-keywords = unit, convert, currency, 换算, hs
+keywords = unit, convert, currency, 换算, hs, exchange, 汇率, 汇率换算, 汇率转换, 外汇
 placeholder = 输入换算，例如 10 km to mi 或 20C to F…
 
 [scope.json]

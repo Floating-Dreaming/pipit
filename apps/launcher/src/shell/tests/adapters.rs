@@ -226,3 +226,108 @@ fn deferred_hide_is_skipped_when_unhandled_or_not_requested() {
     ));
     assert!(!hidden.get());
 }
+
+#[test]
+fn fill_query_colon_token_becomes_tool_prefix() {
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("g:"),
+        Some(("g:".to_owned(), "Google".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("b: "),
+        Some(("b:".to_owned(), "Bing".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("bd:"),
+        Some(("bd:".to_owned(), "百度".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("gh:"),
+        Some(("gh:".to_owned(), "GitHub".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("wiki:"),
+        Some(("wiki:".to_owned(), "维基百科".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("g："),
+        Some(("g:".to_owned(), "Google".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("base64 "),
+        Some(("base64 ".to_owned(), "base64".to_owned()))
+    );
+    assert_eq!(crate::shell::adapters::fill_query_tool_token("uuid"), None);
+    assert_eq!(crate::shell::adapters::fill_query_tool_token(":"), None);
+    assert_eq!(crate::shell::adapters::fill_query_tool_token("   "), None);
+}
+
+#[test]
+fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
+    let mut state = test_kernel_state();
+    let mut catalog = crate::commands::Catalog::new();
+    catalog.set_files(
+        (1..=8)
+            .map(|index| crate::commands::FileEntry {
+                id: 1000 + index,
+                name: format!("src_file_{index}.rs"),
+                path: std::path::PathBuf::from(format!("C:\\src\\src_file_{index}.rs")),
+                group: "src".into(),
+                is_directory: false,
+                icon: None,
+            })
+            .collect(),
+    );
+    catalog.set_windows(vec![crate::commands::WindowEntry {
+        hwnd: 77,
+        title: "src window".into(),
+        process_name: "code.exe".into(),
+    }]);
+    state.backend = SearchBackend::Commands(Box::new(catalog));
+    state.active_scope_id = "apps".into();
+
+    let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        super::compute_view_with_scope_fallback(
+            &mut state,
+            "src",
+            false,
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+
+    eprintln!(
+        "DEBUG active={} results={} chips={:?} label={:?}",
+        state.active_scope_id,
+        results.len(),
+        primary_chips
+            .iter()
+            .map(|c| (&c.key, c.count, c.active))
+            .collect::<Vec<_>>(),
+        active_label
+    );
+    assert_eq!(state.active_scope_id, "all");
+    assert!(
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "all" && chip.active)
+    );
+    assert!(
+        primary_chips
+            .iter()
+            .all(|chip| !(chip.key == "apps" && chip.active))
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.item.title.to_lowercase().contains("src_file")),
+        "fallback recompute must keep the new scope's rows: {:?}",
+        results
+            .iter()
+            .map(|result| result.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .any(|row| !row.is_header && row.title.to_lowercase().contains("src_file"))
+    );
+    assert_eq!(active_label, "");
+}

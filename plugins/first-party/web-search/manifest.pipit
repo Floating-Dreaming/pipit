@@ -1,0 +1,50 @@
+PIPIT-PLUGIN-V5
+[plugin]
+id = com.pipit.web-search
+name = 网页搜索
+version = 0.1.0
+author = Pipit
+description = 只读搜索本机浏览器历史记录，并按 Google、Bing、百度、GitHub 或维基百科打开网页搜索。
+icon = web
+runtime = native
+host_api = ^1
+
+[permissions]
+filesystem_read = ~/AppData/Local/Google/Chrome/User Data, ~/AppData/Local/Microsoft/Edge/User Data, ~/AppData/Local/BraveSoftware/Brave-Browser/User Data, ~/AppData/Local/Chromium/User Data, ~/AppData/Roaming/Mozilla/Firefox/Profiles, ~/Library/Safari, ~/Library/Application Support/Google/Chrome, ~/Library/Application Support/Microsoft Edge, ~/Library/Application Support/BraveSoftware/Brave-Browser, ~/Library/Application Support/Chromium, ~/Library/Application Support/Firefox/Profiles
+
+[scope.history]
+label = 浏览器历史
+parent = host:web
+inline = true
+keywords = history, his, ls, 历史, 浏览器历史, 浏览器记录, 网页历史
+placeholder = 搜索浏览器历史记录（标题或网址）…
+
+[scope.google]
+label = Google
+parent = host:web
+keywords = g, google, 谷歌, gg
+placeholder = 输入关键词并用 Google 搜索…
+
+[scope.bing]
+label = Bing
+parent = host:web
+keywords = b, bing, 必应
+placeholder = 输入关键词并用 Bing 搜索…
+
+[scope.baidu]
+label = 百度
+parent = host:web
+keywords = bd, baidu, 百度
+placeholder = 输入关键词并用百度搜索…
+
+[scope.github]
+label = GitHub
+parent = host:web
+keywords = gh, github
+placeholder = 输入关键词并搜索 GitHub…
+
+[scope.wiki]
+label = 维基百科
+parent = host:web
+keywords = wiki, 维基, 维基百科
+placeholder = 输入关键词并搜索维基百科…

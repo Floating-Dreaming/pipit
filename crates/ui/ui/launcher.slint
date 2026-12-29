@@ -531,8 +531,11 @@ export component LauncherUi inherits Window {
     property <bool> tool-token-active: !root.active-tool-prefix.is-empty;
     property <bool> search-field-focused: root.nav-zone == 0;
     property <bool> search-field-hovered: search-field-hover.has-hover || search-input-hover.has-hover || scope-dismiss-touch.has-hover || tool-dismiss-touch.has-hover || clear-touch.has-hover;
-    property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-text.is-empty || root.scope-active);
+    // 仅空格/换行/全角空格的查询按空查询处理（Slint 的 is-empty 不忽略空白）。
+    property <bool> query-blank: root.query-text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{3000}", "").is-empty;
+    property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-blank || root.scope-active) && root.scope-chips.length > 0;
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
+    out property <bool> scope-bars-visible: root.show-scope-bars;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
     in property <int> selected-index: -1;
     in-out property <bool> selection-at-first: true;
@@ -2688,7 +2691,7 @@ export component LauncherUi inherits Window {
 
             // Empty-query section caption
             Text {
-                visible: root.show-results && !root.page-open && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                visible: root.show-results && !root.page-open && root.query-blank && !root.scope-active && !root.tool-token-active;
                 x: 20px;
                 y: 66px;
                 width: 200px;
@@ -2702,7 +2705,7 @@ export component LauncherUi inherits Window {
             }
 
             Text {
-                visible: root.show-results && !root.page-open && root.query-text.is-empty && !root.scope-active && !root.tool-token-active;
+                visible: root.show-results && !root.page-open && root.query-blank && !root.scope-active && !root.tool-token-active;
                 x: parent.width - 120px;
                 y: 66px;
                 width: 100px;
@@ -2981,7 +2984,7 @@ export component LauncherUi inherits Window {
                             if !row.is-header : Text {
                                 x: 52px;
                                 y: 0;
-                                width: parent.width - (root.query-text.is-empty ? 202px : 132px);
+                                width: parent.width - (root.query-blank ? 202px : 132px);
                                 height: parent.height;
                                 text: row.title;
                                 color: Theme.text-primary;
@@ -2997,7 +3000,7 @@ export component LauncherUi inherits Window {
                                 y: 0;
                                 width: 120px;
                                 height: parent.height;
-                                text: root.query-text.is-empty ? row.subtitle : row.group;
+                                text: root.query-blank ? row.subtitle : row.group;
                                 color: Theme.text-muted;
                                 font-family: "Microsoft YaHei UI";
                                 font-size: 10px;
@@ -3040,13 +3043,13 @@ export component LauncherUi inherits Window {
                     ? 130px
                     : (root.show-scope-bars
                         ? 94px
-                        : (root.query-text.is-empty ? 88px : 94px));
+                        : (root.query-blank ? 88px : 94px));
                 width: parent.width - 20px;
                 height: parent.height - (root.show-sub-scopes
                     ? 172px
                     : (root.show-scope-bars
                         ? 136px
-                        : (root.query-text.is-empty ? 130px : 136px)));
+                        : (root.query-blank ? 130px : 136px)));
                 background: transparent;
 
                 SearchGlyph {
@@ -3061,7 +3064,7 @@ export component LauncherUi inherits Window {
                     y: parent.height / 2 - 6px;
                     width: parent.width;
                     height: 22px;
-                    text: root.query-text.is-empty && !root.tool-token-active
+                    text: root.query-blank && !root.tool-token-active
                         ? "输入以开始搜索"
                         : (root.tool-token-active ? "输入参数以执行工具" : "当前筛选下没有匹配结果");
                     color: Theme.text-secondary;
@@ -3077,7 +3080,7 @@ export component LauncherUi inherits Window {
                     y: parent.height / 2 + 20px;
                     width: parent.width;
                     height: 20px;
-                    text: root.query-text.is-empty
+                    text: root.query-blank
                         ? (root.tool-token-active
                             ? "按 Backspace 可一次性退出当前工具"
                             : "试试应用名、简写（wx / jqb），或输入 = 计算")

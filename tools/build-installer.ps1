@@ -28,6 +28,7 @@ $requiredFiles = @(
     "plugin-packages\com.pipit.developer-tools.pipitpkg",
     "plugin-packages\com.pipit.ide-projects.pipitpkg",
     "plugin-packages\com.pipit.system-tools.pipitpkg",
+    "plugin-packages\com.pipit.web-search.pipitpkg",
     "plugin-packages\com.pipit.translate.pipitpkg"
 )
 foreach ($relative in $requiredFiles) {

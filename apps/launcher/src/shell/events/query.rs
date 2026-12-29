@@ -291,14 +291,7 @@ pub(crate) fn on_escape_pressed(weak_view: &LauncherHandle, state: &Rc<RefCell<A
     if reset_scope {
         refresh_current_view(&view, state);
     } else {
-        let _ = view.hide();
-        #[cfg(windows)]
-        {
-            let hwnd = pipit_platform_windows::last_foreground_window();
-            if hwnd != 0 && !pipit_platform_windows::foreground_is_lock_screen() {
-                pipit_platform_windows::activate_window(hwnd);
-            }
-        }
+        let _ = view.hide_and_restore_foreground();
     }
 }
 

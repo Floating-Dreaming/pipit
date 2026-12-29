@@ -1917,6 +1917,14 @@ impl Catalog {
         if let Some(results) = self.plugin_prefix_search(query) {
             return results;
         }
+        if settings.plugins.web_search
+            && let Some(web) = parse_web_tool_query(query)
+        {
+            if web.argument.is_empty() {
+                return vec![web_tool_guide_result(&web)];
+            }
+            return vec![web_tool_search_result(&web)];
+        }
         if settings.plugins.web_search {
             if let Some(results) = self.quicklink_search(query) {
                 return results;
@@ -2139,23 +2147,6 @@ impl Catalog {
         if self.clipboard_enabled && query.chars().count() >= 2 {
             results.extend(self.clipboard_results(query, 5, true));
             results.truncate(MAX_RESULTS);
-        }
-        if settings.plugins.web_search && !query.is_empty() {
-            let web_rows = if settings.web_search.show_in_results {
-                enabled_web_search_results(query, &settings.web_search)
-            } else if results.is_empty() {
-                vec![web_search_result_with_id(
-                    u64::MAX - 200,
-                    query,
-                    "Edge (Bing)",
-                    "https://www.bing.com/search?q=",
-                    "默认网页搜索",
-                )]
-            } else {
-                Vec::new()
-            };
-            let remaining = MAX_RESULTS.saturating_sub(results.len());
-            results.extend(web_rows.into_iter().take(remaining));
         }
         results
     }
@@ -3301,52 +3292,169 @@ fn clipboard_result(entry: &ClipboardEntry, index: usize, pinned: bool) -> Searc
     }
 }
 
+/// Built-in web search engines addressed through colon prefixes (`g:`, `b:`…)
+/// and the web scope.
+pub struct WebEngineSpec {
+    pub token: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub description: &'static str,
+}
+
+pub const WEB_ENGINE_SPECS: &[WebEngineSpec] = &[
+    WebEngineSpec {
+        token: "g",
+        label: "Google",
+        base_url: "https://www.google.com/search?q=",
+        description: "Google 网页搜索",
+    },
+    WebEngineSpec {
+        token: "b",
+        label: "Bing",
+        base_url: "https://www.bing.com/search?q=",
+        description: "Bing 网页搜索",
+    },
+    WebEngineSpec {
+        token: "bd",
+        label: "百度",
+        base_url: "https://www.baidu.com/s?wd=",
+        description: "百度网页搜索",
+    },
+    WebEngineSpec {
+        token: "gh",
+        label: "GitHub",
+        base_url: "https://github.com/search?q=",
+        description: "GitHub 仓库搜索",
+    },
+    WebEngineSpec {
+        token: "wiki",
+        label: "维基百科",
+        base_url: "https://zh.wikipedia.org/w/index.php?search=",
+        description: "中文维基百科搜索",
+    },
+];
+
+pub fn web_engine_for_key(key: &str) -> Option<&'static WebEngineSpec> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "g" | "google" => Some(&WEB_ENGINE_SPECS[0]),
+        "b" | "bing" => Some(&WEB_ENGINE_SPECS[1]),
+        "bd" | "baidu" => Some(&WEB_ENGINE_SPECS[2]),
+        "gh" | "github" => Some(&WEB_ENGINE_SPECS[3]),
+        "wiki" | "w" => Some(&WEB_ENGINE_SPECS[4]),
+        _ => None,
+    }
+}
+
+/// Parsed colon-prefixed web tool query such as `g:`, `g:rust`, `g：ip` or
+/// `google:rust`. Both ASCII and full-width colons are accepted.
+pub struct WebToolQuery {
+    pub engine: &'static WebEngineSpec,
+    pub prefix: String,
+    pub argument: String,
+}
+
+pub fn parse_web_tool_query(raw: &str) -> Option<WebToolQuery> {
+    let trimmed = raw.trim();
+    let colon_pos = trimmed.find([':', '：'])?;
+    let key = &trimmed[..colon_pos];
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let engine = web_engine_for_key(key)?;
+    let colon_len = trimmed[colon_pos..]
+        .chars()
+        .next()
+        .map_or(1, char::len_utf8);
+    let argument = trimmed[colon_pos + colon_len..].trim().to_owned();
+    Some(WebToolQuery {
+        engine,
+        prefix: format!("{}:", engine.token),
+        argument,
+    })
+}
+
+/// Guide row shown while typing a colon engine prefix with no argument yet.
+pub fn web_tool_guide_result(web: &WebToolQuery) -> SearchResult {
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 300,
+            title: format!("用 {} 搜索", web.engine.label),
+            subtitle: format!(
+                "回车锁定 {} 前缀，再输入关键词回车直接浏览器搜索",
+                web.prefix
+            ),
+            description: format!(
+                "锁定 {} 前缀后再输入关键词，回车直接用默认浏览器打开 {} 搜索；下方只显示浏览器历史记录。",
+                web.prefix, web.engine.label
+            ),
+            group: "网页".to_owned(),
+            icon_text: "搜".to_owned(),
+            icon_kind: "web".to_owned(),
+            accent: 5,
+            shortcut: "Enter".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::FillQuery(web.prefix.clone()),
+        plugin_id: None,
+        telemetry_id: Some("builtin.web".to_owned()),
+        secondary_actions: Vec::new(),
+    }
+}
+
+/// First-row web search action for a colon-prefixed query with an argument.
+pub fn web_tool_search_result(web: &WebToolQuery) -> SearchResult {
+    let encoded = percent_encode(&web.argument);
+    SearchResult {
+        item: LauncherItem {
+            id: u64::MAX - 299,
+            title: format!("用 {} 搜索：{}", web.engine.label, web.argument),
+            subtitle: format!("{} · 使用默认浏览器", web.engine.description),
+            description: format!(
+                "在默认浏览器中打开 {} 搜索。查询只发送给你主动选择的搜索引擎。",
+                web.engine.label
+            ),
+            group: "网页".to_owned(),
+            icon_text: "搜".to_owned(),
+            icon_kind: "web".to_owned(),
+            accent: 5,
+            shortcut: "Enter".to_owned(),
+            icon: None,
+            is_header: false,
+        },
+        action: Action::OpenUri(format!("{}{encoded}", web.engine.base_url)),
+        plugin_id: None,
+        telemetry_id: Some("builtin.web".to_owned()),
+        secondary_actions: Vec::new(),
+    }
+}
+
 fn prefixed_web_search(query: &str) -> Option<SearchResult> {
     let (prefix, remainder) = query.split_once(char::is_whitespace)?;
     let query = remainder.trim();
     if query.is_empty() {
         return None;
     }
-
-    let (engine, base_url, description) = match prefix.to_ascii_lowercase().as_str() {
-        "g" => (
-            "Google",
-            "https://www.google.com/search?q=",
-            "Google 网页搜索",
-        ),
-        "b" => (
-            "Edge (Bing)",
-            "https://www.bing.com/search?q=",
-            "Bing 网页搜索",
-        ),
-        "bd" => ("百度", "https://www.baidu.com/s?wd=", "百度网页搜索"),
-        "gh" => (
-            "GitHub",
-            "https://github.com/search?type=repositories&q=",
-            "GitHub 仓库搜索",
-        ),
-        "yt" => (
+    if let Some(engine) = web_engine_for_key(prefix) {
+        return Some(web_tool_search_result(&WebToolQuery {
+            engine,
+            prefix: format!("{}:", engine.token),
+            argument: query.to_owned(),
+        }));
+    }
+    if prefix.eq_ignore_ascii_case("yt") {
+        return Some(web_search_result_with_id(
+            u64::MAX - 2,
+            query,
             "YouTube",
             "https://www.youtube.com/results?search_query=",
             "YouTube 视频搜索",
-        ),
-        "w" => (
-            "维基百科",
-            "https://zh.wikipedia.org/w/index.php?search=",
-            "中文维基百科搜索",
-        ),
-        _ => return None,
-    };
-    Some(web_search_result_with_id(
-        u64::MAX - 2,
-        query,
-        engine,
-        base_url,
-        description,
-    ))
+        ));
+    }
+    None
 }
 
-fn enabled_web_search_results(
+pub(crate) fn enabled_web_search_results(
     query: &str,
     web: &crate::settings::WebSearchSettings,
 ) -> Vec<SearchResult> {
@@ -3944,8 +4052,10 @@ mod tests {
             "system settings pages are no longer host catalog entries"
         );
         let fallback = catalog.search("蓝牙 记事本");
-        assert!(!fallback.is_empty());
-        assert!(fallback.iter().all(|item| item.item.group == "网页"));
+        assert!(
+            fallback.iter().all(|item| item.item.group != "网页"),
+            "global queries must not append web links: {fallback:?}"
+        );
     }
 
     #[test]
@@ -4423,20 +4533,50 @@ mod tests {
     }
 
     #[test]
-    fn web_search_rows_append_below_local_hits_when_enabled() {
+    fn web_search_rows_are_not_appended_to_global_queries() {
         let catalog = Catalog::new();
         let results = catalog.search("notepad");
         assert_eq!(results[0].item.title, "打开记事本");
         assert!(
-            results
-                .iter()
-                .any(|r| r.item.group == "网页" && r.item.title.contains("Edge (Bing)"))
+            results.iter().all(|r| r.item.group != "网页"),
+            "ordinary global queries must not append web links: {results:?}"
         );
-        assert!(
-            results
-                .iter()
-                .any(|r| r.item.group == "网页" && r.item.title.contains("Google"))
+    }
+
+    #[test]
+    fn colon_web_prefixes_show_guide_or_single_search_action() {
+        let catalog = Catalog::new();
+        let guides = [
+            ("g:", "g:", "用 Google 搜索"),
+            ("g：", "g:", "用 Google 搜索"),
+            ("google:", "g:", "用 Google 搜索"),
+            ("b:", "b:", "用 Bing 搜索"),
+            ("bd:", "bd:", "用 百度 搜索"),
+            ("gh:", "gh:", "用 GitHub 搜索"),
+            ("wiki:", "wiki:", "用 维基百科 搜索"),
+        ];
+        for (query, expected_prefix, expected_title) in guides {
+            let guide = catalog.search(query);
+            assert_eq!(guide.len(), 1, "query {query:?}");
+            assert_eq!(
+                guide[0].action,
+                Action::FillQuery(expected_prefix.to_owned()),
+                "query {query:?}"
+            );
+            assert_eq!(guide[0].item.title, expected_title, "query {query:?}");
+            assert!(guide[0].item.subtitle.contains("回车锁定"));
+        }
+        let google = catalog.search("g:rust");
+        assert_eq!(google.len(), 1);
+        assert_eq!(google[0].item.title, "用 Google 搜索：rust");
+        assert_eq!(
+            google[0].action,
+            Action::OpenUri("https://www.google.com/search?q=rust".into())
         );
+        let full_width = catalog.search("g：ip");
+        assert_eq!(full_width[0].item.title, "用 Google 搜索：ip");
+        let alias = catalog.search("google:rust");
+        assert_eq!(alias[0].item.title, "用 Google 搜索：rust");
     }
 
     #[test]

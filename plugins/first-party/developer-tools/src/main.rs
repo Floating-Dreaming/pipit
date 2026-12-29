@@ -14,6 +14,21 @@ impl PipitPlugin for DeveloperToolsPlugin {
         if query.is_empty() {
             return guide_items(&req.scope_id);
         }
+        if req.scope_id == "convert"
+            && let Some(guide) = units::currency_guide(query)
+        {
+            return vec![QueryItem {
+                id: "convert:currency-guide".to_owned(),
+                title: guide.title,
+                subtitle: guide.detail,
+                icon_kind: "code".to_owned(),
+                action_kind: "fill_query".to_owned(),
+                action_value: guide.example,
+                action_argument: String::new(),
+                secondary_actions: Vec::new(),
+                detail: None,
+            }];
+        }
         evaluate(&req.scope_id, query)
             .into_iter()
             .filter(|result| result.output.len() <= MAX_RESULT_BYTES)
@@ -144,7 +159,14 @@ fn guide_items(scope_id: &str) -> Vec<QueryItem> {
             ("color #ff8800", "颜色格式转换", "显示 HEX、RGB 与 HSL"),
         ],
         "calculate" => &[("1+2*3", "算术计算", "支持括号、幂、百分比与 sqrt/abs")],
-        "convert" => &[("10 km to mi", "单位与汇率换算", "本地计算，不发送网络请求")],
+        "convert" => &[
+            (
+                "汇率 美元",
+                "汇率换算",
+                "支持美元/欧元/日元/英镑/港币等，回车填入示例",
+            ),
+            ("10 km to mi", "单位换算", "本地计算，不发送网络请求"),
+        ],
         "json" => &[
             ("pretty ", "格式化 JSON", "保留键顺序并缩进"),
             ("compact ", "压缩 JSON", "移除多余空白"),
@@ -206,6 +228,32 @@ mod tests {
         assert!(result.output.contains("-old"));
         assert!(result.output.contains("+new"));
         assert_eq!(result.detail, "Diff · +1 -1");
+    }
+
+    #[test]
+    fn currency_queries_return_fill_query_guide() {
+        let items = DeveloperToolsPlugin.query(QueryRequest {
+            scope_id: "convert".into(),
+            query: "汇率".into(),
+            limit: 10,
+        });
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].action_kind, "fill_query");
+        assert_eq!(items[0].action_value, "100 美元 转 人民币");
+        assert!(items[0].title.contains("汇率"));
+
+        let usd = DeveloperToolsPlugin.query(QueryRequest {
+            scope_id: "convert".into(),
+            query: "美元".into(),
+            limit: 10,
+        });
+        assert_eq!(usd.len(), 1);
+        assert!(usd[0].title.contains("美元"));
+        assert!(usd[0].subtitle.contains("人民币"));
+        assert_eq!(usd[0].action_value, "100 美元 转 人民币");
+
+        // The filled example converts through the regular numeric path.
+        assert!(evaluate("convert", &usd[0].action_value).is_some());
     }
 
     #[test]

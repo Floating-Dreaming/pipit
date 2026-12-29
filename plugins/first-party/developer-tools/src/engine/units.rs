@@ -63,6 +63,97 @@ pub fn convert(query: &str) -> Option<Conversion> {
     })
 }
 
+/// A guiding result for bare currency intent such as 「汇率」「汇率 美元」 or
+/// 「exchange rate usd」 (without a leading amount). Enter fills the example
+/// query so the user can convert immediately.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurrencyGuide {
+    pub title: String,
+    pub detail: String,
+    pub example: String,
+}
+
+pub fn currency_guide(query: &str) -> Option<CurrencyGuide> {
+    if query.len() > MAX_QUERY_BYTES
+        || query.chars().count() > MAX_QUERY_CHARS
+        || query.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let input = query.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let normalized = normalize_query(input);
+    let rest = strip_currency_intent(&normalized);
+    let currency = match rest {
+        Some("") => None,
+        Some(rest) => match parse_unit(rest) {
+            Some(UnitId::Currency(code)) if code != CurrencyCode::Cny => Some(code),
+            _ => return None,
+        },
+        None => None,
+    };
+    if rest.is_none() {
+        // Bare currency name, e.g. the keyword-stripped 「汇率 美元」 arrives as 「美元」.
+        return match parse_unit(&normalized) {
+            Some(UnitId::Currency(code)) => {
+                build_currency_guide((code != CurrencyCode::Cny).then_some(code))
+            }
+            _ => None,
+        };
+    }
+
+    build_currency_guide(currency)
+}
+
+fn strip_currency_intent(normalized: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "汇率换算",
+        "汇率转换",
+        "汇率",
+        "exchange rate",
+        "exchange",
+        "外汇",
+    ];
+    for prefix in PREFIXES {
+        let Some(after) = normalized.strip_prefix(prefix) else {
+            continue;
+        };
+        if prefix.is_ascii()
+            && matches!(after.chars().next(), Some(character) if character.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        return Some(after.trim());
+    }
+    None
+}
+
+fn build_currency_guide(currency: Option<CurrencyCode>) -> Option<CurrencyGuide> {
+    let cny_per_eur = CurrencyCode::Cny.per_eur();
+    let Some(code) = currency else {
+        let rate = format_number(cny_per_eur / CurrencyCode::Usd.per_eur())?;
+        return Some(CurrencyGuide {
+            title: "汇率换算".to_owned(),
+            detail: format!(
+                "1 美元 ≈ {rate} 人民币 · 支持美元/欧元/日元/英镑/港币等 · 输入示例：100 美元 转 人民币 · ECB 参考汇率 2026-12-18 快照"
+            ),
+            example: "100 美元 转 人民币".to_owned(),
+        });
+    };
+    let rate = format_number(cny_per_eur / code.per_eur())?;
+    let name = code.chinese_name();
+    Some(CurrencyGuide {
+        title: format!("汇率换算 · {name} → 人民币"),
+        detail: format!(
+            "1 {name} ≈ {rate} 人民币 · 输入示例：100 {name} 转 人民币 · ECB 参考汇率 2026-12-18 快照 · 非实时交易价"
+        ),
+        example: format!("100 {name} 转 人民币"),
+    })
+}
+
 fn normalize_query(input: &str) -> String {
     let mut normalized = String::with_capacity(input.len());
     let mut pending_space = false;
@@ -378,6 +469,41 @@ impl CurrencyCode {
         }
     }
 
+    fn chinese_name(self) -> &'static str {
+        match self {
+            Self::Eur => "欧元",
+            Self::Usd => "美元",
+            Self::Jpy => "日元",
+            Self::Czk => "捷克克朗",
+            Self::Dkk => "丹麦克朗",
+            Self::Gbp => "英镑",
+            Self::Huf => "匈牙利福林",
+            Self::Pln => "波兰兹罗提",
+            Self::Ron => "罗马尼亚列伊",
+            Self::Sek => "瑞典克朗",
+            Self::Chf => "瑞士法郎",
+            Self::Isk => "冰岛克朗",
+            Self::Nok => "挪威克朗",
+            Self::Try => "土耳其里拉",
+            Self::Aud => "澳元",
+            Self::Brl => "巴西雷亚尔",
+            Self::Cad => "加元",
+            Self::Cny => "人民币",
+            Self::Hkd => "港币",
+            Self::Idr => "印尼盾",
+            Self::Ils => "以色列谢克尔",
+            Self::Inr => "印度卢比",
+            Self::Krw => "韩元",
+            Self::Mxn => "墨西哥比索",
+            Self::Myr => "马来西亚林吉特",
+            Self::Nzd => "新西兰元",
+            Self::Php => "菲律宾比索",
+            Self::Sgd => "新加坡元",
+            Self::Thb => "泰铢",
+            Self::Zar => "南非兰特",
+        }
+    }
+
     fn from_alias(key: &str) -> Option<Self> {
         Some(match key {
             "eur" | "€" | "欧元" => Self::Eur,
@@ -688,6 +814,26 @@ mod tests {
 
     fn output(query: &str) -> Option<String> {
         convert(query).map(|conversion| conversion.output)
+    }
+
+    #[test]
+    fn currency_guide_handles_bare_intent() {
+        let bare = currency_guide("汇率").unwrap();
+        assert!(bare.detail.contains("1 美元"));
+        assert_eq!(bare.example, "100 美元 转 人民币");
+        let usd = currency_guide("汇率 美元").unwrap();
+        assert!(usd.title.contains("美元"));
+        assert!(usd.detail.contains("1 美元 ≈"));
+        assert_eq!(usd.example, "100 美元 转 人民币");
+        let code = currency_guide("汇率 usd").unwrap();
+        assert!(code.detail.contains("1 美元 ≈"));
+        assert_eq!(code.example, "100 美元 转 人民币");
+        assert!(currency_guide("人民币").unwrap().title.contains("汇率换算"));
+        let english = currency_guide("exchange rate eur").unwrap();
+        assert!(english.title.contains("欧元"));
+        assert!(convert(&usd.example).is_some());
+        assert!(currency_guide("汇率 比特币").is_none());
+        assert!(currency_guide("10 km to mi").is_none());
     }
 
     #[test]

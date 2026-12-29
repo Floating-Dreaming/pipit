@@ -38,6 +38,12 @@ $packages = @(
         Binary = "pipit-plugin-system-tools.exe"
     },
     @{
+        Crate = "pipit-plugin-web-search"
+        Id = "com.pipit.web-search"
+        Source = "plugins\first-party\web-search"
+        Binary = "pipit-plugin-web-search.exe"
+    },
+    @{
         Crate = "pipit-plugin-translate"
         Id = "com.pipit.translate"
         Source = "plugins\first-party\translate"
@@ -279,6 +285,7 @@ try {
         Invoke-Smoke $pipit "com.pipit.developer-tools" "calculate" "1+2*3" 5 "7" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "json" 'compact { "a": 1 }' 5 "a" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "diff" "old || new" 5 "Diff" | Out-Null
+        Invoke-Smoke $pipit "com.pipit.web-search" "google" "rust" 5 "用 Google 搜索：rust" | Out-Null
 
         Invoke-Smoke $pipit "com.pipit.system-tools" "layouts" "left" 5 "layout:left" | Out-Null
         Invoke-Smoke $pipit "com.pipit.system-tools" "settings" "display" 5 "setting:" | Out-Null
