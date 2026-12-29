@@ -3932,6 +3932,57 @@ mod tests {
     }
 
     #[test]
+    fn results_area_starts_under_divider_when_no_scope_tabs_are_shown() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_scope_chips(ModelRc::new(VecModel::from(Vec::<SearchScopeChip>::new())));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(Vec::<SearchScopeChip>::new())));
+
+        // Non-blank query without scope tabs: results sit directly below the
+        // header divider (y=60), with height extended to keep the bottom fixed.
+        ui.invoke_set_query_with_cursor("wx".into(), 2);
+        assert!(!ui.get_scope_bars_visible());
+        assert_eq!(ui.get_results_area_top(), 60.0);
+        assert_eq!(
+            ui.get_results_area_top() + ui.get_results_area_height(),
+            424.0
+        );
+
+        // Blank query keeps room for the 66..84px "最近使用" caption.
+        ui.invoke_set_query_with_cursor("".into(), 0);
+        assert!(!ui.get_scope_bars_visible());
+        assert_eq!(ui.get_results_area_top(), 84.0);
+        assert_eq!(
+            ui.get_results_area_top() + ui.get_results_area_height(),
+            424.0
+        );
+
+        // With scope tabs (94) and sub-scope tabs (130) the offset is unchanged.
+        ui.invoke_set_query_with_cursor("wx".into(), 2);
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "全部", 5, true),
+            scope_chip("files", "文件", 2, false),
+        ])));
+        assert!(ui.get_scope_bars_visible());
+        assert_eq!(ui.get_results_area_top(), 94.0);
+        assert_eq!(
+            ui.get_results_area_top() + ui.get_results_area_height(),
+            424.0
+        );
+
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "名称", 2, true),
+            scope_chip("files:content", "内容", 1, false),
+        ])));
+        assert_eq!(ui.get_results_area_top(), 130.0);
+        assert_eq!(
+            ui.get_results_area_top() + ui.get_results_area_height(),
+            424.0
+        );
+    }
+
+    #[test]
     fn refocusing_the_search_box_does_not_reset_the_cursor() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();

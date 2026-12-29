@@ -331,3 +331,112 @@ fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
     );
     assert_eq!(active_label, "");
 }
+
+fn dynamic_scope_state(scope_id: &str) -> KernelState {
+    let package = crate::plugin_packages::parse_package(include_str!(
+        "../../../../../plugins/first-party/agent-sessions/manifest.pipit"
+    ))
+    .expect("valid agent-sessions manifest");
+    let installed = vec![crate::plugin_packages::InstalledPlugin {
+        package,
+        enabled: true,
+        bundled: true,
+        bundled_policy: None,
+    }];
+    let mut state = test_kernel_state();
+    let mut catalog = crate::commands::Catalog::new();
+    catalog.set_files(
+        (1..=8)
+            .map(|index| crate::commands::FileEntry {
+                id: 1000 + index,
+                name: format!("src_file_{index}.rs"),
+                path: std::path::PathBuf::from(format!("C:\\src\\src_file_{index}.rs")),
+                group: "src".into(),
+                is_directory: false,
+                icon: None,
+            })
+            .collect(),
+    );
+    catalog.set_windows(vec![crate::commands::WindowEntry {
+        hwnd: 77,
+        title: "src window".into(),
+        process_name: "code.exe".into(),
+    }]);
+    state.backend = SearchBackend::Commands(Box::new(catalog));
+    let registry = ScopeRegistry::build(&installed, &state.settings);
+    state.scope_registry = registry;
+    state.installed_plugins = installed;
+    state.active_scope_id = scope_id.to_owned();
+    state
+}
+
+#[test]
+fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
+    let scope_id = "com.pipit.agent-sessions:agent-sessions";
+
+    // Clicking a dynamic plugin tab submits immediately. The snapshot is
+    // cleared while the worker runs, so the base hit count is still >= 6 and
+    // the active scope momentarily has zero rows; it must not fall back to all
+    // (which would reset_snapshot and cancel the in-flight request).
+    let mut state = dynamic_scope_state(scope_id);
+    let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        super::compute_view_with_scope_fallback(
+            &mut state,
+            "src",
+            false,
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+    assert!(
+        state.full_results.len() >= 6,
+        "fixture must produce enough base hits to show scope tabs"
+    );
+    assert!(
+        primary_chips.iter().any(|chip| chip.key == "all"),
+        "scope chips must be populated so the fallback path is reachable"
+    );
+    assert!(
+        results.is_empty(),
+        "in-flight dynamic scope has no rows yet: {:?}",
+        rows.iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        state.active_scope_id, scope_id,
+        "dynamic scope must stay active while its query is in flight"
+    );
+    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert_eq!(active_label, "Agent 会话");
+
+    // Debounced (keystroke/background) dynamic queries schedule a pending
+    // request and clear the snapshot; the active tab must hold as well.
+    let mut state = dynamic_scope_state(scope_id);
+    let (_rows, results, _primary_chips, _sub_chips, active_label, _placeholder) =
+        super::compute_view_with_scope_fallback(
+            &mut state,
+            "src",
+            false,
+            crate::dynamic_query::DynamicQueryMode::Debounced,
+        );
+    assert!(results.is_empty());
+    assert_eq!(state.active_scope_id, scope_id);
+    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert!(
+        state
+            .dynamic_query_debounce
+            .pending()
+            .is_some_and(|pending| pending.request.resolved_scope_id == scope_id)
+    );
+    assert_eq!(active_label, "Agent 会话");
+
+    // Static scopes still fall back when they have no hits.
+    let mut state = dynamic_scope_state(scope_id);
+    state.active_scope_id = "apps".into();
+    super::compute_view_with_scope_fallback(
+        &mut state,
+        "src",
+        false,
+        crate::dynamic_query::DynamicQueryMode::Immediate,
+    );
+    assert_eq!(state.active_scope_id, "all");
+}
