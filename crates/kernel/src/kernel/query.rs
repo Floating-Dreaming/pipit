@@ -683,7 +683,9 @@ pub fn compute_scoped_view(
         );
     }
 
-    if state.settings.plugins.web_search
+    if resolved.scope_id == "all"
+        && !resolved.inline_triggered
+        && state.settings.plugins.web_search
         && let Some(web) = crate::commands::parse_web_tool_query(raw_query)
     {
         if !state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some() {

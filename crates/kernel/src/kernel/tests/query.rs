@@ -683,6 +683,85 @@ fn colon_web_tool_lists_search_row_first_then_browser_history_without_tabs() {
 }
 
 #[test]
+fn web_tool_shortcut_only_applies_to_unscoped_global_queries() {
+    // Locked web scope: `g:rust` must stay in the normal web-scope query path.
+    let mut state = web_search_state();
+    let resolved = state.scope_registry.parse_scoped_query("g:rust", "web");
+    assert_eq!(resolved.scope_id, "web");
+    assert!(!resolved.inline_triggered);
+    let (_rows, results, primary, _sub, ..) = compute_scoped_view(
+        &mut state,
+        "g:rust",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results.iter().any(|result| {
+            result.item.group == "网页"
+                && result.item.title.contains("Bing")
+                && result.item.title.contains("g:rust")
+        }),
+        "locked web scope must run the normal web-scope query path: {:?}",
+        results
+            .iter()
+            .map(|result| result.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(!primary.is_empty(), "normal scope keeps the tab bar");
+
+    // Inline keyword routing (trailing `history`) takes precedence over colon tool.
+    let mut state = web_search_state();
+    let query = "g:rust history";
+    let resolved = state.scope_registry.parse_scoped_query(query, "all");
+    assert_eq!(resolved.scope_id, format!("{WEB_SEARCH_PLUGIN_ID}:history"));
+    assert!(resolved.inline_triggered);
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results
+            .iter()
+            .all(|result| !result.item.title.starts_with("用 Google 搜索：")),
+        "inline-triggered query must not use colon web tool: {:?}",
+        results
+            .iter()
+            .map(|result| result.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        state.inline_query.slots.is_empty(),
+        "inline-triggered scoped query must not dispatch the colon tool history slot"
+    );
+
+    // Another locked scope: `g:rust` is an ordinary query inside apps.
+    let mut state = web_search_state();
+    let resolved = state.scope_registry.parse_scoped_query("g:rust", "apps");
+    assert_eq!(resolved.scope_id, "apps");
+    assert!(!resolved.inline_triggered);
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "g:rust",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results
+            .iter()
+            .all(|result| result.item.title != "用 Google 搜索：rust")
+    );
+    assert!(state.inline_query.slots.is_empty());
+}
+
+#[test]
 fn global_inline_history_results_use_browser_history_group() {
     use crate::kernel::plugins::{
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,

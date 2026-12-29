@@ -610,7 +610,7 @@ impl ScopeRegistry {
         all_results: &[SearchResult],
         active_scope_id: &str,
         count_overrides: &[(&str, usize)],
-        _hide_empty: bool,
+        hide_empty: bool,
     ) -> Vec<SearchScopeChipItem> {
         let active = self.normalize_scope_id(active_scope_id);
         let active_ancestor = self.active_ancestor_id(&active).unwrap_or("all");
@@ -626,35 +626,48 @@ impl ScopeRegistry {
             .map(|(_, count)| *count)
             .fold(all_count, usize::max);
 
-        // 没有命中的 scope 一律不显示：all、当前激活的 scope 以及插件导航
-        // 都不能豁免。`all` 是聚合入口，不参与「非空 scope 数」统计。
+        // all、已固定（pinned）的 scope、当前激活 scope（含其祖先）以及插件导航
+        // scope 始终保留，不受命中数为 0 影响；其它内置 scope 保留 hide-empty
+        // 意图：hide_empty 开启时隐藏空项，关闭时照常展示。`all` 是聚合入口，
+        // 不参与「非空 scope 数」统计。
         let mut chips = Vec::new();
         let mut non_empty_scopes = 0usize;
+        let mut has_pinned_or_plugin_chip = false;
         for scope in &self.scopes {
             if scope.parent_id.is_some() {
                 continue;
             }
+            let is_all = scope.id == "all";
+            let is_active = scope.id == active || scope.id == active_ancestor;
+            let is_plugin_nav = matches!(scope.source, ScopeSource::Plugin(_));
             let count = count_for(&scope.id);
-            if count == 0 {
+            let always_keep = is_all || scope.pinned || is_active || is_plugin_nav;
+            if !always_keep && hide_empty && count == 0 {
                 continue;
             }
-            if scope.id != "all" {
+            if !is_all && count > 0 {
                 non_empty_scopes += 1;
+            }
+            if scope.pinned || is_plugin_nav {
+                has_pinned_or_plugin_chip = true;
             }
             chips.push(SearchScopeChipItem {
                 key: scope.id.clone(),
                 label: scope.label.clone(),
                 count,
-                active: false,
+                active: is_active,
             });
         }
-        if !scope_bar_visible(total_hits, non_empty_scopes) {
+        // 只要存在 pinned/plugin 导航 chip，标签条必须显示，不被 <6 的阈值规则隐藏。
+        if !has_pinned_or_plugin_chip && !scope_bar_visible(total_hits, non_empty_scopes) {
             return Vec::new();
         }
-        // 记住的 active scope 仍非空时保持选中，否则回退到第一个非空 scope。
+        // 记住的 active scope 仍非空时保持选中，否则回退到 all（首个非空聚合项），
+        // 让调用方与上层视图同步到回退后的 scope 重新查询。
         let active_index = chips
             .iter()
-            .position(|chip| chip.key == active || chip.key == active_ancestor)
+            .position(|chip| chip.active && chip.count > 0)
+            .or_else(|| chips.iter().position(|chip| chip.key == "all"))
             .unwrap_or(0);
         for (index, chip) in chips.iter_mut().enumerate() {
             chip.active = index == active_index;
@@ -676,7 +689,7 @@ impl ScopeRegistry {
         all_results: &[SearchResult],
         active_scope_id: &str,
         count_overrides: &[(&str, usize)],
-        _hide_empty: bool,
+        hide_empty: bool,
     ) -> Vec<SearchScopeChipItem> {
         let Some(active) = self.get(active_scope_id) else {
             return Vec::new();
@@ -708,13 +721,29 @@ impl ScopeRegistry {
             .map(|(_, count)| *count)
             .fold(all_count, usize::max);
 
-        // 二级分类同样过滤 0 命中项，并复用同一个标签条可见性判断。
+        // 插件动态导航子 chip 与当前 active 子 chip 无条件保留；内置子 scope
+        // 在 hide_empty 开启时过滤 0 命中项。阈值规则只约束内置子 scope。
         let children: Vec<&ScopeDescriptor> = self
             .children_of(root_parent_id)
             .into_iter()
-            .filter(|child| count_for(&child.id) > 0)
+            .filter(|child| {
+                active_scope_id == child.id
+                    || matches!(child.source, ScopeSource::Plugin(_))
+                    || count_for(&child.id) > 0
+                    || !hide_empty
+            })
             .collect();
-        if !scope_bar_visible(total_hits, children.len()) {
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let has_plugin_or_active_child = children.iter().any(|child| {
+            active_scope_id == child.id || matches!(child.source, ScopeSource::Plugin(_))
+        });
+        let non_empty_children = children
+            .iter()
+            .filter(|child| count_for(&child.id) > 0)
+            .count();
+        if !has_plugin_or_active_child && !scope_bar_visible(total_hits, non_empty_children) {
             return Vec::new();
         }
 
@@ -1103,10 +1132,11 @@ value = codex:{query}
                 .any(|c| c.key == "com.example.agent:opencode")
         );
 
-        // 0 命中的二级分类（包括插件导航）同样被过滤掉。
-        let empty_children =
+        // 插件动态导航子 chip 使用静态元数据，0 命中时也必须保留。
+        let static_children =
             reg.sub_scope_chips_with_overrides(&[], "com.example.agent:agent", &[], true);
-        assert!(empty_children.is_empty());
+        assert_eq!(static_children.len(), 2);
+        assert!(static_children.iter().all(|chip| chip.count == 0));
     }
 
     #[test]
@@ -1300,7 +1330,8 @@ value = {setting.prefix} {query}
                 "tools",
                 "clipboard",
                 "system",
-                "web"
+                "web",
+                "com.example.agent:agent"
             ]
         );
         assert!(reg.sub_scope_chips(&[], "system").is_empty());
@@ -1431,8 +1462,9 @@ value = {setting.prefix} {query}
         assert_eq!(count_of("files"), Some(8));
         assert_eq!(count_of("tools"), Some(1));
         assert_eq!(count_of("clipboard"), Some(2));
-        assert_eq!(count_of("system"), None);
-        assert_eq!(count_of("web"), None);
+        // pinned 的 scope 即使 0 命中、即使 hide_empty 开启也始终保留。
+        assert_eq!(count_of("system"), Some(0));
+        assert_eq!(count_of("web"), Some(0));
         assert!(
             chips
                 .iter()
@@ -1440,7 +1472,6 @@ value = {setting.prefix} {query}
                 .is_some_and(|c| c.active)
         );
 
-        // 0 命中的分类无论 hide_empty 取值如何都不显示。
         let hidden = reg.primary_chips_with_overrides(
             &base,
             "tools",
@@ -1450,67 +1481,99 @@ value = {setting.prefix} {query}
         let hidden_keys: Vec<&str> = hidden.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             hidden_keys,
-            vec!["all", "apps", "files", "tools", "clipboard"]
+            vec![
+                "all",
+                "apps",
+                "files",
+                "tools",
+                "clipboard",
+                "system",
+                "web"
+            ]
         );
     }
 
     #[test]
-    fn scope_tabs_follow_empty_visibility_and_threshold_rules() {
+    fn pinned_scopes_keep_tab_bar_visible_and_active_scope_is_retained() {
         let reg = ScopeRegistry::default();
 
-        // 0 命中：没有任何标签。
+        // 0 命中：pinned/all 标签仍保留，标签条不被阈值规则清空。
+        let chips = reg.primary_chips_with_overrides(&[], "all", &[], true);
+        assert_eq!(chips.len(), 7);
+        assert!(chips.iter().all(|chip| chip.count == 0));
         assert!(
-            reg.primary_chips_with_overrides(&[], "all", &[], true)
-                .is_empty()
+            chips
+                .iter()
+                .find(|chip| chip.key == "all")
+                .is_some_and(|chip| chip.active)
         );
 
-        // 只有 1 个非空分类：即使命中很多也隐藏整条标签条。
+        // 只有 1 个非空分类：标签条保持可见并保留 active 选中项。
         let apps: Vec<SearchResult> = (0..8).map(|i| group_result(100 + i, "应用")).collect();
-        assert!(
-            reg.primary_chips_with_overrides(&apps, "all", &[], true)
-                .is_empty()
-        );
-        // 记住的 active scope 为空也不豁免。
-        assert!(
-            reg.primary_chips_with_overrides(&apps, "web", &[], true)
-                .is_empty()
-        );
-
-        // 命中总数 < SCOPE_TABS_MIN_RESULTS：即使有 2 个非空分类也隐藏。
-        let mut below: Vec<SearchResult> = (0..3).map(|i| group_result(200 + i, "应用")).collect();
-        below.extend((0..2).map(|i| group_result(300 + i, "文件")));
-        assert_eq!(below.len(), SCOPE_TABS_MIN_RESULTS - 1);
-        assert!(
-            reg.primary_chips_with_overrides(&below, "all", &[], true)
-                .is_empty()
+        let chips = reg.primary_chips_with_overrides(&apps, "all", &[], true);
+        assert_eq!(chips.len(), 7);
+        assert_eq!(
+            chips
+                .iter()
+                .find(|chip| chip.key == "apps")
+                .map(|chip| chip.count),
+            Some(8)
         );
 
-        // >= 6 且 >= 2 个非空分类：显示，0 命中的分类不出现。
-        let mut enough: Vec<SearchResult> = (0..3).map(|i| group_result(400 + i, "应用")).collect();
-        enough.extend((0..3).map(|i| group_result(500 + i, "文件")));
-        let chips = reg.primary_chips_with_overrides(&enough, "web", &[], true);
-        let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
-        assert_eq!(keys, vec!["all", "apps", "files"]);
-        // active scope 为空时回退到第一个非空 scope（all）。
-        let active: Vec<&str> = chips
+        // 记住的 active scope 即使 0 命中仍保留 chip，但选中态回退到 all。
+        let chips = reg.primary_chips_with_overrides(&apps, "web", &[], true);
+        let web = chips
             .iter()
-            .filter(|chip| chip.active)
-            .map(|chip| chip.key.as_str())
-            .collect();
-        assert_eq!(active, vec!["all"]);
+            .find(|chip| chip.key == "web")
+            .expect("active web chip retained");
+        assert_eq!(web.count, 0);
+        assert!(!web.active);
+        assert!(
+            chips
+                .iter()
+                .find(|chip| chip.key == "all")
+                .is_some_and(|chip| chip.active)
+        );
+        // active 子 scope 有命中时，通过其顶层祖先保持选中。
+        let files: Vec<SearchResult> = (0..2).map(|i| group_result(200 + i, "文件")).collect();
+        let chips = reg.primary_chips_with_overrides(&files, "files:content", &[], true);
+        assert!(
+            chips
+                .iter()
+                .find(|chip| chip.key == "files")
+                .is_some_and(|chip| chip.active)
+        );
 
-        // 记住的 active scope 仍非空时保持选中。
-        let chips = reg.primary_chips_with_overrides(&enough, "files", &[], true);
-        let active: Vec<&str> = chips
-            .iter()
-            .filter(|chip| chip.active)
-            .map(|chip| chip.key.as_str())
-            .collect();
-        assert_eq!(active, vec!["files"]);
+        // 阈值函数本身保留给没有 pinned/plugin 导航 chip 的场景。
+        assert!(!scope_bar_visible(SCOPE_TABS_MIN_RESULTS - 1, 2));
+        assert!(!scope_bar_visible(SCOPE_TABS_MIN_RESULTS, 1));
+        assert!(scope_bar_visible(SCOPE_TABS_MIN_RESULTS, 2));
     }
 
     #[test]
-    fn plugin_navigation_scope_hidden_when_empty_and_active_falls_back() {
+    fn unpinned_builtin_empty_scope_is_still_hidden() {
+        let mut settings = AppSettings::default();
+        settings.pinned_scopes.insert("web".into(), false);
+        settings.pinned_scopes.insert("system".into(), false);
+        let reg = ScopeRegistry::build(&[], &settings);
+        let results: Vec<SearchResult> = (0..2).map(|i| group_result(100 + i, "应用")).collect();
+
+        let chips = reg.primary_chips_with_overrides(&results, "all", &[], true);
+        let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
+        assert!(!keys.contains(&"web"));
+        assert!(!keys.contains(&"system"));
+        assert!(keys.contains(&"apps"));
+        assert!(keys.contains(&"all"));
+
+        // hide_empty 关闭时非 pinned 的空 scope 可展示。
+        let shown = reg.primary_chips_with_overrides(&results, "all", &[], false);
+        let shown_keys: Vec<&str> = shown.iter().map(|chip| chip.key.as_str()).collect();
+        assert!(shown_keys.contains(&"web"));
+        assert!(shown_keys.contains(&"system"));
+    }
+
+    #[test]
+    fn plugin_navigation_scope_kept_when_empty_and_active_falls_back() {
         let reg = agent_registry(false);
         let mut results: Vec<SearchResult> = (0..3).map(|i| group_result(1 + i, "应用")).collect();
         results.extend((0..3).map(|i| group_result(10 + i, "文件")));
@@ -1519,17 +1582,42 @@ value = {setting.prefix} {query}
             reg.primary_chips_with_overrides(&results, "com.example.agent:agent", &[], true);
         let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
         assert!(keys.contains(&"all"));
-        assert!(!keys.contains(&"com.example.agent:agent"));
-        let active: Vec<&str> = chips
+        assert!(keys.contains(&"com.example.agent:agent"));
+        let plugin_chip = chips
             .iter()
-            .filter(|chip| chip.active)
-            .map(|chip| chip.key.as_str())
-            .collect();
-        assert_eq!(active, vec!["all"]);
+            .find(|chip| chip.key == "com.example.agent:agent")
+            .expect("plugin navigation chip");
+        assert_eq!(plugin_chip.count, 0);
+        assert!(!plugin_chip.active);
+        assert!(
+            chips
+                .iter()
+                .find(|chip| chip.key == "all")
+                .is_some_and(|chip| chip.active)
+        );
+
+        // 进入插件子 scope 且有命中时，顶层插件导航 tab 通过祖先保持选中。
+        let mut plugin_results: Vec<SearchResult> =
+            (0..2).map(|i| group_result(100 + i, "插件")).collect();
+        for result in &mut plugin_results {
+            result.plugin_id = Some("com.example.agent".into());
+        }
+        let chips = reg.primary_chips_with_overrides(
+            &plugin_results,
+            "com.example.agent:opencode",
+            &[],
+            true,
+        );
+        assert!(
+            chips
+                .iter()
+                .find(|chip| chip.key == "com.example.agent:agent")
+                .is_some_and(|chip| chip.active)
+        );
     }
 
     #[test]
-    fn sub_scope_chips_filter_empty_and_require_multiple_non_empty() {
+    fn sub_scope_chips_keep_plugin_and_active_children_and_threshold_builtin_only() {
         let reg = ScopeRegistry::default();
         let chips = reg.sub_scope_chips_with_overrides(
             &[],
@@ -1557,6 +1645,119 @@ value = {setting.prefix} {query}
             true,
         );
         assert!(only_one.is_empty());
+
+        // 空的内置 active 子 chip 无条件保留。
+        let active = reg.sub_scope_chips_with_overrides(
+            &[],
+            "files:content",
+            &[
+                ("all", 0),
+                ("files:folders", 0),
+                ("files:names", 0),
+                ("files:content", 0),
+            ],
+            true,
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].key, "files:content");
+        assert!(active[0].active);
+
+        // 插件动态导航子 chip 不受 hide-empty 与阈值约束。
+        let plugin_reg = agent_registry(false);
+        let plugin_chips =
+            plugin_reg.sub_scope_chips_with_overrides(&[], "com.example.agent:agent", &[], true);
+        let plugin_keys: Vec<&str> = plugin_chips.iter().map(|chip| chip.key.as_str()).collect();
+        assert_eq!(
+            plugin_keys,
+            vec!["com.example.agent:opencode", "com.example.agent:codex"]
+        );
+        assert!(plugin_chips.iter().all(|chip| chip.count == 0));
+    }
+
+    fn first_party_agent_and_ide_registry(settings: &AppSettings) -> ScopeRegistry {
+        let installed = [
+            include_str!("../../../plugins/first-party/agent-sessions/manifest.pipit"),
+            include_str!("../../../plugins/first-party/ide-projects/manifest.pipit"),
+        ]
+        .into_iter()
+        .map(|manifest| InstalledPlugin {
+            package: parse_package(manifest).expect("valid first-party manifest"),
+            enabled: true,
+            bundled: true,
+            bundled_policy: None,
+        })
+        .collect::<Vec<_>>();
+        ScopeRegistry::build(&installed, settings)
+    }
+
+    #[test]
+    fn default_registry_with_agent_and_ide_plugins_keeps_pinned_tabs_on_short_queries() {
+        let reg = first_party_agent_and_ide_registry(&AppSettings::default());
+        let agent = "com.pipit.agent-sessions:agent-sessions";
+        let ide = "com.pipit.ide-projects:ide-projects";
+        assert!(reg.get(agent).is_some_and(|scope| scope.pinned));
+        assert!(reg.get(ide).is_some_and(|scope| scope.pinned));
+
+        // 只有 1-3 条 base 结果的全局查询：旧 f405bdb 会因
+        // total_hits < 6 / non_empty < 2 返回空 chip 向量，使 pinned 插件 tab 消失。
+        for count in 1..=3u64 {
+            let results: Vec<SearchResult> =
+                (0..count).map(|i| group_result(i + 1, "应用")).collect();
+            let chips = reg.primary_chips_with_overrides(&results, "all", &[], true);
+            assert!(!chips.is_empty(), "tab bar hidden for {count} base results");
+            for key in [agent, ide] {
+                let chip = chips
+                    .iter()
+                    .find(|chip| chip.key == key)
+                    .unwrap_or_else(|| {
+                        panic!("missing pinned plugin chip {key} for {count} base results")
+                    });
+                assert_eq!(chip.count, 0);
+            }
+            assert!(
+                chips
+                    .iter()
+                    .find(|chip| chip.key == "all")
+                    .is_some_and(|chip| chip.active)
+            );
+        }
+
+        // 插件二级导航子 chip 也不能因为 0 命中而被过滤。
+        let results: Vec<SearchResult> = (0..2).map(|i| group_result(20 + i, "应用")).collect();
+        let agent_subs = reg.sub_scope_chips_with_overrides(&results, agent, &[], true);
+        let agent_sub_keys: Vec<&str> = agent_subs.iter().map(|chip| chip.key.as_str()).collect();
+        assert_eq!(
+            agent_sub_keys,
+            vec![
+                "com.pipit.agent-sessions:codex",
+                "com.pipit.agent-sessions:claude",
+                "com.pipit.agent-sessions:opencode"
+            ]
+        );
+        let ide_subs = reg.sub_scope_chips_with_overrides(&results, ide, &[], true);
+        let ide_sub_keys: Vec<&str> = ide_subs.iter().map(|chip| chip.key.as_str()).collect();
+        assert_eq!(
+            ide_sub_keys,
+            vec![
+                "com.pipit.ide-projects:vscode",
+                "com.pipit.ide-projects:idea",
+                "com.pipit.ide-projects:jetbrains",
+                "com.pipit.ide-projects:zed",
+                "com.pipit.ide-projects:sublime"
+            ]
+        );
+
+        // 非 pinned 的纯内置空 scope 仍隐藏。
+        let mut settings = AppSettings::default();
+        settings.pinned_scopes.insert("web".into(), false);
+        settings.pinned_scopes.insert("system".into(), false);
+        let reg = first_party_agent_and_ide_registry(&settings);
+        let chips = reg.primary_chips_with_overrides(&results, "all", &[], true);
+        let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
+        assert!(keys.contains(&agent));
+        assert!(keys.contains(&ide));
+        assert!(!keys.contains(&"web"));
+        assert!(!keys.contains(&"system"));
     }
 
     #[test]
