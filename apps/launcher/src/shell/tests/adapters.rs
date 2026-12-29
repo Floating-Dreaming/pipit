@@ -263,7 +263,7 @@ fn fill_query_colon_token_becomes_tool_prefix() {
 }
 
 #[test]
-fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
+fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     let mut state = test_kernel_state();
     let mut catalog = crate::commands::Catalog::new();
     catalog.set_files(
@@ -271,7 +271,7 @@ fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
             .map(|index| crate::commands::FileEntry {
                 id: 1000 + index,
                 name: format!("src_file_{index}.rs"),
-                path: std::path::PathBuf::from(format!("C:\\src\\src_file_{index}.rs")),
+                path: std::path::PathBuf::from(format!(r"C:\src\src_file_{index}.rs")),
                 group: "src".into(),
                 is_directory: false,
                 icon: None,
@@ -284,8 +284,9 @@ fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
         process_name: "code.exe".into(),
     }]);
     state.backend = SearchBackend::Commands(Box::new(catalog));
-    state.active_scope_id = "apps".into();
 
+    // K3′：0 命中不触发回落，active 保留并标 empty。
+    state.active_scope_id = "apps".into();
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         super::compute_view_with_scope_fallback(
             &mut state,
@@ -293,37 +294,44 @@ fn fallback_active_scope_recomputes_rows_chips_and_label_together() {
             false,
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
-
-    eprintln!(
-        "DEBUG active={} results={} chips={:?} label={:?}",
-        state.active_scope_id,
-        results.len(),
+    assert_eq!(state.active_scope_id, "apps");
+    assert_eq!(active_label, "应用");
+    assert!(results.is_empty());
+    let apps_chip = primary_chips
+        .iter()
+        .find(|chip| chip.key == "apps")
+        .expect("active apps chip kept");
+    assert!(apps_chip.active && apps_chip.empty);
+    assert!(
         primary_chips
             .iter()
-            .map(|c| (&c.key, c.count, c.active))
-            .collect::<Vec<_>>(),
-        active_label
+            .all(|chip| !(chip.key == "all" && chip.active))
     );
+    assert!(
+        rows.iter()
+            .all(|row| !row.title.to_lowercase().contains("src_file"))
+    );
+
+    // 不可用 scope（clipboard 默认关闭）→ 回写 all 并同步 label。
+    state.active_scope_id = "clipboard".into();
+    let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        super::compute_view_with_scope_fallback(
+            &mut state,
+            "src",
+            false,
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
     assert_eq!(state.active_scope_id, "all");
     assert!(
         primary_chips
             .iter()
             .any(|chip| chip.key == "all" && chip.active)
     );
-    assert!(
-        primary_chips
-            .iter()
-            .all(|chip| !(chip.key == "apps" && chip.active))
-    );
+    assert!(primary_chips.iter().all(|chip| chip.key != "clipboard"));
     assert!(
         results
             .iter()
-            .any(|result| result.item.title.to_lowercase().contains("src_file")),
-        "fallback recompute must keep the new scope's rows: {:?}",
-        results
-            .iter()
-            .map(|result| result.item.title.as_str())
-            .collect::<Vec<_>>()
+            .any(|result| result.item.title.to_lowercase().contains("src_file"))
     );
     assert!(
         rows.iter()
@@ -429,14 +437,22 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     );
     assert_eq!(active_label, "Agent 会话");
 
-    // Static scopes still fall back when they have no hits.
+    // Static scopes with zero hits keep the active tab (marked empty) instead of falling back.
     let mut state = dynamic_scope_state(scope_id);
     state.active_scope_id = "apps".into();
-    super::compute_view_with_scope_fallback(
-        &mut state,
-        "src",
-        false,
-        crate::dynamic_query::DynamicQueryMode::Immediate,
-    );
-    assert_eq!(state.active_scope_id, "all");
+    let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        super::compute_view_with_scope_fallback(
+            &mut state,
+            "src",
+            false,
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+    assert_eq!(state.active_scope_id, "apps");
+    assert_eq!(active_label, "应用");
+    assert!(results.is_empty());
+    let apps_chip = primary_chips
+        .iter()
+        .find(|chip| chip.key == "apps")
+        .expect("active apps chip kept");
+    assert!(apps_chip.active && apps_chip.empty);
 }

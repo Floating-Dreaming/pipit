@@ -974,6 +974,7 @@ fn scoped_history_lists_only_history_and_is_selectable_as_sub_chip() {
 
     let google_scope = format!("{WEB_SEARCH_PLUGIN_ID}:google");
     let chips = state.scope_registry.sub_scope_chips_with_overrides(
+        &state.settings,
         &[],
         "web",
         &[
@@ -982,7 +983,7 @@ fn scoped_history_lists_only_history_and_is_selectable_as_sub_chip() {
             (history_scope.as_str(), 3),
             (google_scope.as_str(), 2),
         ],
-        true,
+        false,
     );
     let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
     assert!(keys.contains(&history_scope.as_str()), "chips: {keys:?}");
@@ -1034,4 +1035,62 @@ fn scoped_dynamic_results_keep_plugin_group_outside_web_history() {
         .find(|result| result.item.title == "Found")
         .expect("scoped dynamic result");
     assert_eq!(found.item.group, "插件");
+}
+
+#[test]
+fn scope_view_active_migration_writes_back_state_and_label() {
+    let mut state = test_kernel_state();
+    state.active_scope_id = "clipboard".into();
+    let resolved = state.scope_registry.parse_scoped_query("abc", "clipboard");
+    assert_eq!(resolved.scope_id, "clipboard");
+    let (_rows, _results, primary, sub, label, _placeholder) = compute_scoped_view(
+        &mut state,
+        "abc",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    // clipboard 未启用（默认）：不在可见集 → 回写 all 并同步 label 与状态栏。
+    assert_eq!(state.active_scope_id, "all");
+    assert_eq!(label, "");
+    assert_eq!(state.status_hint, "已切回 全部");
+    assert!(primary.iter().any(|chip| chip.key == "all" && chip.active));
+    assert!(!primary.iter().any(|chip| chip.key == "clipboard"));
+    assert_eq!(
+        state.visible_primary_scope_ids,
+        primary
+            .iter()
+            .map(|chip| chip.key.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(sub.is_empty());
+}
+
+#[test]
+fn zero_hit_active_scope_stays_active_with_empty_chip() {
+    let mut state = test_kernel_state();
+    state.active_scope_id = "system".into();
+    let resolved = state.scope_registry.parse_scoped_query("abc", "system");
+    let (_rows, _results, primary, _sub, label, _placeholder) = compute_scoped_view(
+        &mut state,
+        "abc",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(state.active_scope_id, "system");
+    assert_eq!(label, "系统工具");
+    let active = primary
+        .iter()
+        .find(|chip| chip.key == "system")
+        .expect("active system chip kept");
+    assert!(active.active && active.empty && active.count == 0);
+    assert_eq!(primary.iter().filter(|chip| chip.active).count(), 1);
+    assert!(
+        state
+            .visible_primary_scope_ids
+            .contains(&"system".to_owned())
+    );
 }

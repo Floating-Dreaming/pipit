@@ -632,6 +632,19 @@ pub fn scope_count_overrides<'a>(
     overrides
 }
 
+fn write_scope_view(state: &mut KernelState, view: &scopes::ScopeView) {
+    state.visible_primary_scope_ids = view.primary.iter().map(|chip| chip.key.clone()).collect();
+    state.visible_sub_scope_ids = view.sub.iter().map(|chip| chip.key.clone()).collect();
+}
+
+fn active_fallback_status(registry: &scopes::ScopeRegistry, scope_id: &str) -> String {
+    if scope_id == "all" {
+        "已切回 全部".to_owned()
+    } else {
+        format!("已切回 {}", registry.display_label(scope_id))
+    }
+}
+
 pub fn compute_scoped_view(
     state: &mut KernelState,
     raw_query: &str,
@@ -639,6 +652,33 @@ pub fn compute_scoped_view(
     show_home: bool,
     reuse_cached_base: bool,
     dynamic_query_mode: DynamicQueryMode,
+) -> (
+    Vec<LauncherItem>,
+    Vec<SearchResult>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    String,
+    String,
+) {
+    compute_scoped_view_inner(
+        state,
+        raw_query,
+        resolved,
+        show_home,
+        reuse_cached_base,
+        dynamic_query_mode,
+        true,
+    )
+}
+
+fn compute_scoped_view_inner(
+    state: &mut KernelState,
+    raw_query: &str,
+    resolved: &scopes::ResolvedQuery,
+    show_home: bool,
+    reuse_cached_base: bool,
+    dynamic_query_mode: DynamicQueryMode,
+    allow_fallback: bool,
 ) -> (
     Vec<LauncherItem>,
     Vec<SearchResult>,
@@ -1053,23 +1093,43 @@ pub fn compute_scoped_view(
             count_overrides.push(("web", base_web + history_inline_count));
         }
     }
-    let primary_chips = state.scope_registry.primary_chips_with_overrides(
+    let query_blank = raw_query.trim().is_empty();
+    let scope_view = scopes::ScopeView::compute(
+        &state.scope_registry,
+        &state.settings,
         &base_results,
-        &resolved.scope_id,
         &count_overrides,
-        state.settings.hide_empty_tabs,
-    );
-    state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-    let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
-        &base_results,
         &resolved.scope_id,
-        &count_overrides,
-        state.settings.hide_empty_tabs,
+        query_blank,
     );
-    state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
-    let scope_desc = state.scope_registry.get(&resolved.scope_id);
-    let active_label = if resolved.scope_id != "all" {
-        state.scope_registry.display_label(&resolved.scope_id)
+    if scope_view.active_changed {
+        state.active_scope_id = scope_view.active_scope_id.clone();
+        state.status_hint =
+            active_fallback_status(&state.scope_registry, &scope_view.active_scope_id);
+        if allow_fallback && scope_view.active_scope_id != resolved.scope_id {
+            let fallback = scopes::ResolvedQuery {
+                scope_id: scope_view.active_scope_id.clone(),
+                effective_query: resolved.effective_query.clone(),
+                inline_triggered: resolved.inline_triggered,
+            };
+            let fallback_home = raw_query.trim().is_empty() && fallback.scope_id == "all";
+            return compute_scoped_view_inner(
+                state,
+                raw_query,
+                &fallback,
+                fallback_home,
+                reuse_cached_base,
+                dynamic_query_mode,
+                false,
+            );
+        }
+    }
+    write_scope_view(state, &scope_view);
+    let scope_desc = state.scope_registry.get(&scope_view.active_scope_id);
+    let active_label = if scope_view.active_scope_id != "all" {
+        state
+            .scope_registry
+            .display_label(&scope_view.active_scope_id)
     } else {
         String::new()
     };
@@ -1091,8 +1151,8 @@ pub fn compute_scoped_view(
     (
         rows,
         filtered,
-        primary_chips,
-        sub_chips,
+        scope_view.primary,
+        scope_view.sub,
         active_label,
         scope_placeholder,
     )
@@ -1186,26 +1246,33 @@ pub fn prepare_explicit_content_search(
     state.more_scopes.clear();
     state.source_hints.clear();
     let count_overrides = scope_count_overrides(state, &needle, None);
-    let primary_chips = state.scope_registry.primary_chips_with_overrides(
+    let query_blank = needle.trim().is_empty();
+    let scope_view = scopes::ScopeView::compute(
+        &state.scope_registry,
+        &state.settings,
         &state.full_results,
-        "files:content",
         &count_overrides,
-        state.settings.hide_empty_tabs,
-    );
-    state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-    let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
-        &state.full_results,
         "files:content",
-        &count_overrides,
-        state.settings.hide_empty_tabs,
+        query_blank,
     );
-    state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
+    if scope_view.active_changed {
+        state.active_scope_id = scope_view.active_scope_id.clone();
+        state.status_hint =
+            active_fallback_status(&state.scope_registry, &scope_view.active_scope_id);
+    }
+    write_scope_view(state, &scope_view);
     let scope_placeholder = state
         .scope_registry
-        .get("files:content")
+        .get(&scope_view.active_scope_id)
         .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
         .to_owned();
-    let active_label = state.scope_registry.display_label("files:content");
+    let active_label = if scope_view.active_scope_id != "all" {
+        state
+            .scope_registry
+            .display_label(&scope_view.active_scope_id)
+    } else {
+        String::new()
+    };
     let too_short = needle.chars().count() < 2;
     let should_spawn_worker = !too_short && state.settings.plugins.files;
     ExplicitContentPlan {
@@ -1215,8 +1282,8 @@ pub fn prepare_explicit_content_search(
         should_spawn_worker,
         rows,
         selected_key,
-        primary_chips,
-        sub_chips,
+        primary_chips: scope_view.primary,
+        sub_chips: scope_view.sub,
         active_label,
         scope_placeholder,
         too_short,
@@ -1291,30 +1358,34 @@ pub fn apply_content_hits(
     let scoped_override =
         (active_scope_id == "files:content").then_some(("files:content", content_results.len()));
     let count_overrides = scope_count_overrides(state, &needle, scoped_override);
-    let primary_chips = state.scope_registry.primary_chips_with_overrides(
+    let scope_view = scopes::ScopeView::compute(
+        &state.scope_registry,
+        &state.settings,
         &state.full_results,
-        active_scope_id,
         &count_overrides,
-        state.settings.hide_empty_tabs,
-    );
-    state.visible_primary_scope_ids = primary_chips.iter().map(|c| c.key.clone()).collect();
-    let sub_chips = state.scope_registry.sub_scope_chips_with_overrides(
-        &state.full_results,
         active_scope_id,
-        &count_overrides,
-        state.settings.hide_empty_tabs,
+        query.trim().is_empty(),
     );
-    state.visible_sub_scope_ids = sub_chips.iter().map(|c| c.key.clone()).collect();
+    if scope_view.active_changed {
+        state.active_scope_id = scope_view.active_scope_id.clone();
+        state.status_hint =
+            active_fallback_status(&state.scope_registry, &scope_view.active_scope_id);
+    }
+    write_scope_view(state, &scope_view);
     let scope_placeholder = state
         .scope_registry
-        .get(active_scope_id)
+        .get(&scope_view.active_scope_id)
         .map_or(scopes::DEFAULT_PLACEHOLDER, |s| s.placeholder.as_str())
         .to_owned();
-    let active_label = if explicit_content.is_some() || active_scope_id != "all" {
-        state.scope_registry.display_label(active_scope_id)
+    let active_label = if explicit_content.is_some() || scope_view.active_scope_id != "all" {
+        state
+            .scope_registry
+            .display_label(&scope_view.active_scope_id)
     } else {
         String::new()
     };
+    let primary_chips = scope_view.primary;
+    let sub_chips = scope_view.sub;
     if explicit_content.is_some() && content_results.is_empty() {
         let item = LauncherItem {
             id: u64::MAX - 61,
