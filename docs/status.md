@@ -1,5 +1,19 @@
 # 项目状态
 
+## v0.13.2 真机验收缺陷修复（2026-12-30，基准 `b11b03a`，分支 `fix/acceptance-v0.13.2`）
+
+- 主题明暗（`crates/kernel/src/theme.rs`）：「明暗外观」现在对所有主题生效——已安装主题插件在 `base` 与当前模式一致时完整覆盖，不一致时仅保留 accent / glass_tint / 圆角并改用所选亮/暗底；内置 `builtin.warm-paper` 新增暗色变体（炭褐底 + 琥珀强调）。更新 `installed_theme_plugin_overrides_palette_and_enforces_opacity_floor` 语义并新增 `warm_paper_and_builtin_themes_follow_dark_and_light_modes`。
+- 设置页间距（`crates/ui/ui/settings.slint`）：删除「常规」「搜索」子 tab 之间残留的外层 spacer（非激活 section 仍占位，导致「空白页与建议」顶部多 28px、「结果与排序」多 42px）；各子页统一从 20px padding 开始。
+- 搜索框 / 标签条与列表复位（`crates/ui/ui/launcher.slint`、`crates/ui/src/lib.rs`）：一级 / 二级标签条统一 32px 高、圆角 12 / 8、4px 内边距、6px 间距（results-top 94→100、130→138）；新增 `reset-rows-scroll()`，scope 切换时重置列表滚动并把选中项回落为首行（修复 Esc 清 scope 后跳到旧索引、顶部被裁）；更新 `results_area_top` 测试。
+- 关于页主题化（`crates/ui/ui/launcher.slint`）：`PipitAbout` / `AboutButton` 硬编码亮色改为 `Theme.*` token（暗色主题下不再白底）。
+- 自动更新过期文案（`crates/ui/ui/settings.slint`）：设置「启动时自动检查更新」开关改为非交互信息行「自动更新 … 已停用」，与「自动更新暂不可用」一致；更新 ui 契约测试。
+- 确认框不可见（`crates/platform-windows/src/lib.rs`、`apps/launcher/src/shell/host.rs`、`crates/ui/src/lib.rs`）：`confirm_message` 以 Pipit 主窗口为 owner 并去掉 `MB_TOPMOST | MB_SETFOREGROUND`；`ShellHost::confirm` / `ShellActionEffects::confirm` 接入 native-dialog 抑制（新增外部 native-dialog 计数，`can_auto_hide` 在其激活期间不隐藏窗口）。
+- 内联结果重复（`plugins/first-party/developer-tools/src/main.rs`）：`generate` scope 不再响应 encode/decode 前缀（`base64` / `b64` / `url…` / `hex ` 等），只由 `encode` scope 回答；新增 `generate_scope_does_not_duplicate_encode_prefix_answers`。
+- 浏览器历史恒 0 条（`plugins/first-party/web-search/src/main.rs`）：`discover_history_sources` 改为两级浅层枚举（根目录 depth 0 → `Default` / `Profile N` 等候选档案目录 depth 0 → 历史库文件），不再对整棵 User Data 深度 3 遍历被 Cache / ZxcvbnData 等占满 400 条上限；新增 `profile_dir_candidate` / `is_history_file` 单测。
+- 示例包（`plugins/examples/wasm-hello/manifest.pipit`、根 `Cargo.toml`）：`parent = tools` → `host:tools`；`[workspace] exclude` 加入 `plugins/examples/wasm-hello`，原目录可直接 `cargo build --release --target wasm32-unknown-unknown`。
+- 验证（Windows 11 x64，worktree `D:/code/pipit-wt/fix-acceptance`，C 盘临时 target）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1111 passed / 0 failed / 2 ignored**。
+- 未验证边界：仅单测与静态门禁；确认框可见性、主题亮/暗切换、设置间距、列表复位、重复结果消失、浏览器历史真实数据读取需重新 release 构建后真机复验；未重跑 20k 基准（未改搜索热路径）。已知未处理：`ts` 等短查询仍可能被 Agent 会话内联结果占满首屏；汇率引导副标题在非空查询列表行不显示（列表行仅显示标题 + 右侧分组）；D5 剪贴板图片捕获未复核。
+
 ## 导航 / tab 体系：N4 tab 栏显示门槛 + 计数不变式合入 main（2026-12-29，基准 `86cf55d`）
 
 - 合并：`feat/nav-gate`（`96eec36` + 修复 `e726ab6` / `322739d` / `c2d0e0f` / `034c94a`，base `86cf55d`）以 `--no-ff` 合入 origin/main `86cf55d`，merge commit `aa6f939` + `87ab10c`；在独立 worktree `D:/code/pipit-wt/merge-nav-inline` 完成（未碰本地 main 上未推送的 visual-redesign 提交）。

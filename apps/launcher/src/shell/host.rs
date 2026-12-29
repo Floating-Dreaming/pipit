@@ -312,7 +312,13 @@ impl KernelHost for ShellHost {
     }
 
     fn confirm(&self, title: &str, message: &str) -> bool {
-        platform::confirm(title, message)
+        // Plugin-triggered confirmations run on the plugin service thread; keep
+        // the launcher's focus-loss auto-hide out of the way while the native
+        // dialog is open.
+        pipit_ui::begin_external_native_dialog();
+        let confirmed = platform::confirm(title, message);
+        pipit_ui::end_external_native_dialog();
+        confirmed
     }
 
     fn lock_workstation(&self) -> Result<(), String> {
@@ -393,7 +399,12 @@ impl ActionEffects for ShellActionEffects<'_> {
     }
 
     fn confirm(&mut self, title: &str, message: &str) -> bool {
-        platform::confirm(title, message)
+        // Suppress focus-loss auto-hide and re-activate the launcher after the
+        // native confirmation dialog closes (same guard as file pickers).
+        self.view.begin_native_dialog();
+        let confirmed = platform::confirm(title, message);
+        self.view.finish_native_dialog();
+        confirmed
     }
 
     fn open_file(&mut self, path: &Path) -> Result<(), String> {

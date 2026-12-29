@@ -401,6 +401,43 @@ fn apply_spec_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec, glass: b
     p.text_secondary = ensure_readable_contrast(p.text_secondary, p.panel_bg, p.is_light, 3.0);
 }
 
+/// Mode-independent part of a theme plugin (accent family, glass tint, radii)
+/// used when the active 亮色/暗色 mode differs from the theme's declared base.
+/// Surface and text overrides belong to the theme's own base and are skipped so
+/// the requested light/dark base stays coherent.
+fn apply_spec_mode_overrides(p: &mut UiThemePalette, spec: &PluginThemeSpec) {
+    if let Some(hex) = &spec.accent
+        && let Some(c) = parse_hex_argb(hex)
+    {
+        p.accent = c;
+        p.accent_hover = if p.is_light {
+            blend_rgb(c, 0x000000, 0.12)
+        } else {
+            blend_rgb(c, 0xFFFFFF, 0.14)
+        };
+        p.accent_text = if p.is_light {
+            blend_rgb(c, 0x000000, 0.14)
+        } else {
+            blend_rgb(c, 0xFFFFFF, 0.24)
+        };
+        p.pill_active_border = with_alpha(c, if p.is_light { 0x48 } else { 0x5C });
+        p.pill_active_bg = with_alpha(c, if p.is_light { 0x1A } else { 0x26 });
+        p.accent_soft = with_alpha(c, if p.is_light { 0x14 } else { 0x20 });
+        p.row_selected = with_alpha(c, if p.is_light { 0x16 } else { 0x26 });
+    }
+    if let Some(hex) = &spec.glass_tint
+        && let Some(c) = parse_hex_argb(hex)
+    {
+        p.glass_sheen = c;
+    }
+    if let Some(radius) = spec.panel_radius {
+        p.panel_radius = f32::from(radius.clamp(10, 20));
+    }
+    if let Some(radius) = spec.row_radius {
+        p.row_radius = f32::from(radius.clamp(4, 14));
+    }
+}
+
 pub fn resolve_theme(
     color_mode: ColorMode,
     liquid_glass: bool,
@@ -416,19 +453,28 @@ pub fn resolve_theme(
         ColorMode::System => system_light,
     };
 
-    // Check installed theme plugin first.
+    // Check installed theme plugin first. The 明暗外观 (color mode) decides the
+    // base palette for every theme; a plugin theme keeps its full palette when
+    // its declared base matches the active mode and falls back to its accent,
+    // tint and geometry on the requested base when they differ, so 亮色/暗色
+    // works for every theme instead of being pinned to the plugin base.
     if let Some(plugin) = installed_plugins
         .iter()
         .find(|p| p.enabled && p.package.id == active_theme_id && p.package.theme.is_some())
     {
         let spec = plugin.package.theme.as_ref().expect("checked");
         let use_glass = liquid_glass && spec.liquid_glass.unwrap_or(true);
-        let mut p = if spec.base == ThemeBase::Light {
+        let spec_light = spec.base == ThemeBase::Light;
+        let mut p = if want_light {
             light_base(use_glass)
         } else {
             dark_base(use_glass)
         };
-        apply_spec_overrides(&mut p, spec, use_glass);
+        if spec_light == want_light {
+            apply_spec_overrides(&mut p, spec, use_glass);
+        } else {
+            apply_spec_mode_overrides(&mut p, spec);
+        }
         finish_surface_options(&mut p, frosted, shadow);
         return p;
     }
@@ -501,29 +547,62 @@ pub fn resolve_theme(
             p.row_selected = with_alpha(p.accent, if want_light { 0x16 } else { 0x26 });
         }
         "builtin.warm-paper" => {
-            let mut paper = light_base(liquid_glass);
-            paper.panel_bg = with_alpha(0xFAF6F0, if liquid_glass { 0xFA } else { 0xFF });
-            paper.panel_bg_bottom = with_alpha(0xF3EDE3, if liquid_glass { 0xFD } else { 0xFF });
-            derive_surfaces_from_panel(&mut paper, 0xFFFAF6F0);
-            paper.sidebar_bg = 0xFFF2ECE2;
-            paper.card_bg = 0xFFFFFDFA;
-            paper.card_hover = 0xFFF6F1E9;
-            paper.card_border = 0x101C1917;
-            paper.input_border = 0x1A1C1917;
-            paper.divider = 0x0C1C1917;
-            paper.panel_border = 0x181C1917;
-            paper.glass_sheen = 0x22FEF3C7;
-            paper.text_primary = 0xFF1C1917;
-            paper.text_secondary = 0xFF57534E;
-            paper.text_muted = 0xFF78716C;
-            paper.accent = 0xFFD97706;
-            paper.accent_hover = 0xFFB45309;
-            paper.accent_text = 0xFFB45309;
-            paper.pill_active_border = 0x4CD97706;
-            paper.pill_active_bg = 0x1CD97706;
-            paper.accent_soft = 0x14D97706;
-            paper.row_selected = 0x18D97706;
-            p = paper;
+            if want_light {
+                let mut paper = light_base(liquid_glass);
+                paper.panel_bg = with_alpha(0xFAF6F0, if liquid_glass { 0xFA } else { 0xFF });
+                paper.panel_bg_bottom =
+                    with_alpha(0xF3EDE3, if liquid_glass { 0xFD } else { 0xFF });
+                derive_surfaces_from_panel(&mut paper, 0xFFFAF6F0);
+                paper.sidebar_bg = 0xFFF2ECE2;
+                paper.card_bg = 0xFFFFFDFA;
+                paper.card_hover = 0xFFF6F1E9;
+                paper.card_border = 0x101C1917;
+                paper.input_border = 0x1A1C1917;
+                paper.divider = 0x0C1C1917;
+                paper.panel_border = 0x181C1917;
+                paper.glass_sheen = 0x22FEF3C7;
+                paper.text_primary = 0xFF1C1917;
+                paper.text_secondary = 0xFF57534E;
+                paper.text_muted = 0xFF78716C;
+                paper.accent = 0xFFD97706;
+                paper.accent_hover = 0xFFB45309;
+                paper.accent_text = 0xFFB45309;
+                paper.pill_active_border = 0x4CD97706;
+                paper.pill_active_bg = 0x1CD97706;
+                paper.accent_soft = 0x14D97706;
+                paper.row_selected = 0x18D97706;
+                p = paper;
+            } else {
+                // 暗色暖纸：炭褐底 + 琥珀强调，与亮色版共享同一组语义 token。
+                let mut night = dark_base(liquid_glass);
+                night.panel_bg = with_alpha(0x1C1917, if liquid_glass { 0xF8 } else { 0xFF });
+                night.panel_bg_bottom =
+                    with_alpha(0x14110E, if liquid_glass { 0xFC } else { 0xFF });
+                derive_surfaces_from_panel(&mut night, 0xFF1C1917);
+                night.sidebar_bg = 0xFF171411;
+                night.header_bg = 0xFF1C1917;
+                night.footer_bg = 0xFF15120F;
+                night.card_bg = 0xFF26221D;
+                night.card_hover = 0xFF2E2923;
+                night.card_border = 0x14F5EFE6;
+                night.input_bg = 0xFF2A2520;
+                night.input_border = 0x1FF5EFE6;
+                night.popup_bg = 0xFF26221D;
+                night.panel_border = if liquid_glass { 0x24F5EFE6 } else { 0x18F5EFE6 };
+                night.divider = 0x0FF5EFE6;
+                night.glass_sheen = 0x16F59E0B;
+                night.text_primary = 0xFFF5EFE6;
+                night.text_secondary = 0xFFC9BFB1;
+                night.text_muted = 0xFF9A8F80;
+                night.accent = 0xFFF59E0B;
+                night.accent_hover = 0xFFFBBF24;
+                night.accent_text = 0xFFFBBF24;
+                night.pill_active_border = 0x66F59E0B;
+                night.pill_active_bg = 0x26F59E0B;
+                night.accent_soft = 0x24F59E0B;
+                night.row_selected = 0x29F59E0B;
+                p = night;
+            }
         }
         _ => {}
     }
@@ -623,7 +702,7 @@ mod tests {
             bundled_policy: None,
         }];
         let p = resolve_theme(
-            ColorMode::Dark,
+            ColorMode::Light,
             true,
             true,
             true,
@@ -635,6 +714,67 @@ mod tests {
         assert_eq!(p.accent, 0xFFE11D48);
         assert_eq!(p.panel_radius, 20.0);
         assert!((p.panel_bg >> 24) as u8 >= MIN_READABLE_PANEL_ALPHA);
+
+        // 明暗外观 wins over the plugin's declared base: dark mode gets the
+        // dark base palette while the theme accent / radius still apply.
+        let dark = resolve_theme(
+            ColorMode::Dark,
+            true,
+            true,
+            true,
+            "com.test.rose",
+            &installed,
+            false,
+        );
+        assert!(!dark.is_light);
+        assert_eq!(dark.accent, 0xFFE11D48);
+        assert_eq!(dark.panel_radius, 20.0);
+        assert_ne!(dark.panel_bg, p.panel_bg);
+        assert!(
+            contrast_ratio(dark.text_primary, dark.panel_bg) >= 4.5,
+            "dark fallback keeps readable text"
+        );
+    }
+
+    #[test]
+    fn warm_paper_and_builtin_themes_follow_dark_and_light_modes() {
+        for id in [
+            "builtin.default",
+            "builtin.liquid-ice",
+            "builtin.midnight-iris",
+            "builtin.warm-paper",
+        ] {
+            let dark = resolve_theme(ColorMode::Dark, true, true, true, id, &[], false);
+            let light = resolve_theme(ColorMode::Light, true, true, true, id, &[], true);
+            assert!(!dark.is_light, "{id} dark mode must use the dark base");
+            assert!(light.is_light, "{id} light mode must use the light base");
+            assert_ne!(
+                dark.panel_bg, light.panel_bg,
+                "{id} must change palette between dark and light"
+            );
+            assert!(contrast_ratio(dark.text_primary, dark.panel_bg) >= 4.5);
+            assert!(contrast_ratio(light.text_primary, light.panel_bg) >= 4.5);
+        }
+        let paper_dark = resolve_theme(
+            ColorMode::Dark,
+            true,
+            true,
+            true,
+            "builtin.warm-paper",
+            &[],
+            false,
+        );
+        assert_eq!(paper_dark.accent, 0xFFF59E0B);
+        let paper_light = resolve_theme(
+            ColorMode::Light,
+            true,
+            true,
+            true,
+            "builtin.warm-paper",
+            &[],
+            true,
+        );
+        assert_eq!(paper_light.accent, 0xFFD97706);
     }
 
     #[test]

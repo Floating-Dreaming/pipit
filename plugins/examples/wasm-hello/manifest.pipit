@@ -23,7 +23,7 @@ value = greet
 
 [scope.wasmhello]
 label = WASM 示例
-parent = tools
+parent = host:tools
 keywords = wh, wasmhello
 placeholder = 输入名称体验动态 WASM 搜索…
 pinned = false

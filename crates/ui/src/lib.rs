@@ -2,7 +2,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -522,6 +525,7 @@ enum FocusSuppression {
 struct FocusHideState {
     armed: bool,
     suppressions: HashMap<FocusSuppression, usize>,
+    reset_scroll_pending: bool,
 }
 
 impl FocusHideState {
@@ -556,6 +560,35 @@ impl FocusHideState {
     fn is_suppressed(&self) -> bool {
         !self.suppressions.is_empty()
     }
+
+    fn request_scroll_reset(&mut self) {
+        self.reset_scroll_pending = true;
+    }
+
+    fn take_scroll_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_scroll_pending)
+    }
+}
+
+/// Native confirmation dialogs opened through `ShellHost::confirm` (plugin
+/// system actions) have no `LauncherWindow` handle; this counter lets the
+/// launcher's focus-loss auto-hide stay out of their way while they are open.
+static EXTERNAL_NATIVE_DIALOGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks the start of a native dialog opened outside `LauncherWindow` methods.
+pub fn begin_external_native_dialog() {
+    EXTERNAL_NATIVE_DIALOGS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Marks the end of a native dialog opened outside `LauncherWindow` methods.
+pub fn end_external_native_dialog() {
+    let _ = EXTERNAL_NATIVE_DIALOGS.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        Some(count.saturating_sub(1))
+    });
+}
+
+fn external_native_dialog_active() -> bool {
+    EXTERNAL_NATIVE_DIALOGS.load(Ordering::SeqCst) > 0
 }
 
 struct LauncherState {
@@ -1595,6 +1628,18 @@ impl LauncherWindow {
     }
 
     pub fn set_rows(&self, rows: Vec<LauncherItem>, selected: Option<u64>) {
+        // Switching scope resets both the selection and the scroll position so
+        // the new list opens at its first row instead of jumping to whatever
+        // old row index happened to stay selected.
+        let reset_scroll = self.state.focus.borrow_mut().take_scroll_reset();
+        let selected = if reset_scroll {
+            rows.iter()
+                .find(|item| !item.is_header)
+                .map(|item| item.id)
+                .or(selected)
+        } else {
+            selected
+        };
         let previous_selected = self.state.rows.borrow().selected_item().map(|item| item.id);
         let next_selected = selected
             .filter(|id| rows.iter().any(|item| !item.is_header && item.id == *id))
@@ -1611,6 +1656,9 @@ impl LauncherWindow {
         }
         self.refresh_rows();
         self.refresh_selected_preview();
+        if reset_scroll {
+            self.ui.invoke_reset_rows_scroll();
+        }
         sync_launcher_window_size(&self.ui);
     }
 
@@ -1694,6 +1742,9 @@ impl LauncherWindow {
         primary_chips: Vec<SearchScopeChipItem>,
         sub_chips: Vec<SearchScopeChipItem>,
     ) {
+        if self.ui.get_active_scope_label().as_str() != active_label {
+            self.state.focus.borrow_mut().request_scroll_reset();
+        }
         self.ui.set_active_scope_label(active_label.into());
         self.ui.set_search_placeholder(placeholder.into());
         self.set_scope_chips(primary_chips);
@@ -2580,6 +2631,7 @@ fn can_auto_hide(ui: &LauncherUi, state: &LauncherState, allow_auto_hide: bool) 
         && !ui.get_page_open()
         && !ui.get_hotkey_recording()
         && !state.focus.borrow().is_suppressed()
+        && !external_native_dialog_active()
 }
 
 fn wire_activation_callback(ui: &LauncherUi, state: &Rc<LauncherState>) {
@@ -3990,7 +4042,7 @@ mod tests {
             424.0
         );
 
-        // With scope tabs (94) and sub-scope tabs (130) the offset is unchanged.
+        // With scope tabs (100) and sub-scope tabs (138) the offset is unchanged.
         ui.invoke_set_query_with_cursor("wx".into(), 2);
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             scope_chip("all", "全部", 5, true),
@@ -3998,7 +4050,7 @@ mod tests {
             scope_chip("files", "文件", 2, false),
         ])));
         assert!(ui.get_scope_bars_visible());
-        assert_eq!(ui.get_results_area_top(), 94.0);
+        assert_eq!(ui.get_results_area_top(), 100.0);
         assert_eq!(
             ui.get_results_area_top() + ui.get_results_area_height(),
             424.0
@@ -4008,7 +4060,7 @@ mod tests {
             scope_chip("files:names", "名称", 2, true),
             scope_chip("files:content", "内容", 1, false),
         ])));
-        assert_eq!(ui.get_results_area_top(), 130.0);
+        assert_eq!(ui.get_results_area_top(), 138.0);
         assert_eq!(
             ui.get_results_area_top() + ui.get_results_area_height(),
             424.0
@@ -5153,7 +5205,11 @@ mod tests {
         assert!(launcher.contains("\"检查更新\""));
         assert!(launcher.contains("\"下载并安装\""));
         assert!(launcher.contains("\"重启以更新\""));
-        assert!(settings.contains("\"启动时自动检查更新\""));
+        // The retired in-app updater is shown as a non-interactive info row so
+        // the copy matches the disabled updater instead of offering a dead toggle.
+        assert!(settings.contains("本版自动更新暂不可用"));
+        assert!(settings.contains("已停用"));
+        assert!(!settings.contains("\"启动时自动检查更新\""));
         assert!(settings.contains("toggle-update-auto-check"));
         assert!(launcher.contains("settings-toggle-update-auto-check"));
         assert!(settings.contains("\"关于 Pipit · 有新版本\""));

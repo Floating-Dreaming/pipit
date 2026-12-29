@@ -519,10 +519,10 @@ component AboutButton inherits Rectangle {
     border-radius: 8px;
     opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled
-        ? #e5e7eb
+        ? Theme.pill-bg
         : (button-touch.has-hover
-            ? (root.primary ? #2563eb : #e3e5ea)
-            : (root.primary ? #3b82f6 : #eef0f4));
+            ? (root.primary ? Theme.accent-hover : Theme.card-hover)
+            : (root.primary ? Theme.accent : Theme.card-bg));
 
     button-text := Text {
         x: 0;
@@ -530,7 +530,7 @@ component AboutButton inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: root.primary ? #ffffff : #191a1f;
+        color: root.primary ? #ffffff : Theme.text-primary;
         font-family: "Microsoft YaHei UI";
         font-size: 12px;
         font-weight: 500;
@@ -548,7 +548,7 @@ component AboutButton inherits Rectangle {
 component PipitAbout inherits Rectangle {
     width: 100%;
     height: 100%;
-    background: #f4f4f6;
+    background: Theme.panel-bg-bottom;
 
     in property <string> app-version: "";
     in property <string> update-status: "";
@@ -591,7 +591,7 @@ component PipitAbout inherits Rectangle {
             y: 0;
             width: parent.width;
             height: parent.height;
-            background: #f4f4f6;
+            background: Theme.panel-bg-bottom;
 
             WindowMoveArea {
                 x: 0;
@@ -606,7 +606,7 @@ component PipitAbout inherits Rectangle {
                 width: parent.width - 56px;
                 height: 28px;
                 text: "Pipit";
-                color: #191a1f;
+                color: Theme.text-primary;
                 font-family: "Microsoft YaHei UI";
                 font-size: 21px;
                 font-weight: 700;
@@ -619,7 +619,7 @@ component PipitAbout inherits Rectangle {
                 width: parent.width - 56px;
                 height: 20px;
                 text: "轻快一步，即刻抵达。 · v\{root.app-version}";
-                color: #6b6e78;
+                color: Theme.text-muted;
                 font-family: "Microsoft YaHei UI";
                 font-size: 12px;
                 vertical-alignment: center;
@@ -631,9 +631,9 @@ component PipitAbout inherits Rectangle {
                 width: parent.width - 56px;
                 height: 104px;
                 border-radius: 12px;
-                background: #ffffff;
+                background: Theme.card-bg;
                 border-width: 1px;
-                border-color: #e2e3e8;
+                border-color: Theme.card-border;
 
                 Text {
                     x: 14px;
@@ -641,7 +641,7 @@ component PipitAbout inherits Rectangle {
                     width: parent.width - 28px;
                     height: 36px;
                     text: root.update-status;
-                    color: root.update-error ? #c0392b : #3f424c;
+                    color: root.update-error ? Theme.danger-text : Theme.text-secondary;
                     font-family: "Microsoft YaHei UI";
                     font-size: 12px;
                     vertical-alignment: center;
@@ -679,7 +679,7 @@ component PipitAbout inherits Rectangle {
 
                     if root.update-downloading : Text {
                         text: "请保持网络连接，完成后即可重启生效";
-                        color: #8b8e98;
+                        color: Theme.text-muted;
                         font-family: "Microsoft YaHei UI";
                         font-size: 11px;
                         vertical-alignment: center;
@@ -693,9 +693,9 @@ component PipitAbout inherits Rectangle {
                 width: parent.width - 56px;
                 height: parent.height - 236px;
                 border-radius: 12px;
-                background: #ffffff;
+                background: Theme.card-bg;
                 border-width: 1px;
-                border-color: #e2e3e8;
+                border-color: Theme.card-border;
 
                 AboutSlint {
                     x: 10px;
@@ -711,7 +711,7 @@ component PipitAbout inherits Rectangle {
                 width: parent.width - 56px;
                 height: 20px;
                 text: "点击上方 Slint 标识可访问 slint.dev";
-                color: #8b8e98;
+                color: Theme.text-muted;
                 font-family: "Microsoft YaHei UI";
                 font-size: 11px;
                 horizontal-alignment: center;
@@ -773,9 +773,9 @@ export component LauncherUi inherits Window {
     // 结果区与空状态共用的纵向布局：头部/分隔线在 55px 结束；无标签条且非空查询时
     // 结果紧贴分隔线下方（60px）。空查询保留 66..84px 的「最近使用」标题区（84px）。
     property <length> results-top: root.show-sub-scopes
-        ? 130px
+        ? 138px
         : (root.show-scope-bars
-            ? 94px
+            ? 100px
             : (root.query-blank ? 84px : 60px));
     property <length> results-bottom-inset: 42px;
     out property <length> results-area-top: root.results-top;
@@ -1213,6 +1213,10 @@ export component LauncherUi inherits Window {
                 page-rows-flick.content-y = -((index + 1) * 48px - page-rows-flick.height);
             }
         }
+    }
+
+    public function reset-rows-scroll() {
+        rows-flick.content-y = 0px;
     }
 
     public function scroll-selection-into-view() {
@@ -2822,10 +2826,10 @@ export component LauncherUi inherits Window {
             // Primary scope track
             if root.show-scope-bars : Rectangle {
                 x: 16px;
-                y: 60px;
+                y: 62px;
                 width: parent.width - 32px;
-                height: 30px;
-                border-radius: 10px;
+                height: 32px;
+                border-radius: 12px;
                 clip: true;
                 background: root.nav-zone == 1
                     ? Theme.accent.with-alpha(0.11)
@@ -2838,9 +2842,9 @@ export component LauncherUi inherits Window {
                 animate border-color { duration: 110ms; }
 
                 Flickable {
-                    x: 3px;
-                    y: 3px;
-                    width: parent.width - 6px;
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
                     height: 24px;
                     interactive: true;
                     content-width: max(self.width, scope-chips-row.preferred-width);
@@ -2854,9 +2858,9 @@ export component LauncherUi inherits Window {
 
                         for chip[index] in root.scope-chips : Rectangle {
                             property <bool> nav-selected: root.nav-zone == 1 && index == root.nav-primary-chip-index;
-                            width: chip-text.preferred-width + 18px;
+                            width: chip-text.preferred-width + 20px;
                             height: 24px;
-                            border-radius: 7px;
+                            border-radius: 8px;
                             background: chip.active
                                 ? Theme.card-bg
                                 : (chip-touch.has-hover
@@ -2877,7 +2881,7 @@ export component LauncherUi inherits Window {
                                     ? Theme.text-muted
                                     : (chip.active ? Theme.accent-text : Theme.text-secondary);
                                 font-family: "Microsoft YaHei UI";
-                                font-size: 10.5px;
+                                font-size: 11px;
                                 font-weight: chip.active ? 600 : 400;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -2899,10 +2903,10 @@ export component LauncherUi inherits Window {
             // Secondary scope track
             if root.show-sub-scopes : Rectangle {
                 x: 16px;
-                y: 94px;
+                y: 100px;
                 width: parent.width - 32px;
                 height: 32px;
-                border-radius: 10px;
+                border-radius: 12px;
                 clip: true;
                 background: root.nav-zone == 2
                     ? Theme.accent.with-alpha(0.11)
@@ -2915,9 +2919,9 @@ export component LauncherUi inherits Window {
                 animate border-color { duration: 110ms; }
 
                 Flickable {
-                    x: 3px;
+                    x: 4px;
                     y: 3px;
-                    width: parent.width - 6px;
+                    width: parent.width - 8px;
                     height: 26px;
                     interactive: true;
                     content-width: max(self.width, sub-chips-row.preferred-width);
@@ -2934,7 +2938,7 @@ export component LauncherUi inherits Window {
                             width: sub-label.preferred-width
                                 + (sub.count > 0 ? sub-count.preferred-width + 20px : 18px);
                             height: 26px;
-                            border-radius: 7px;
+                            border-radius: 8px;
                             background: sub.active
                                 ? Theme.card-bg
                                 : (sub-touch.has-hover

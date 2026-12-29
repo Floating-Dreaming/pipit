@@ -13,7 +13,6 @@ const MAX_QUERY_CHARS: usize = 128;
 const MAX_HISTORY_RESULTS: usize = 10;
 const PER_DB_LIMIT: usize = 12;
 const MAX_SQL_SCAN_ROWS: usize = 240;
-const MAX_LIST_DEPTH: u8 = 3;
 const MAX_LIST_ENTRIES: u16 = 400;
 const MAX_SOURCES: usize = 48;
 const DB_BUSY_TIMEOUT_MS: u64 = 80;
@@ -204,28 +203,73 @@ fn search_history(query: &str, limit: usize) -> Vec<QueryItem> {
     history_items(hits, limit)
 }
 
+/// Chromium keeps its history in `<root>/Default/History` or
+/// `<root>/Profile N/History`; Firefox/Safari profile folders are arbitrary.
+fn profile_dir_candidate(kind: DbKind, name: &str) -> bool {
+    match kind {
+        DbKind::Chromium => {
+            name.eq_ignore_ascii_case("Default")
+                || name
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Profile "))
+        }
+        DbKind::Firefox | DbKind::Safari => true,
+    }
+}
+
+fn is_history_file(kind: DbKind, path: &str, is_directory: bool) -> bool {
+    if is_directory {
+        return false;
+    }
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(kind.file_name()))
+}
+
 fn discover_history_sources() -> Vec<(DbKind, String)> {
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
     for (root, kind) in HISTORY_ROOTS {
-        let Ok(entries) = host::list_files(root, MAX_LIST_DEPTH, MAX_LIST_ENTRIES) else {
+        // 只浅层列出根目录，再逐个候选档案目录浅层查找历史库。此前对整棵
+        // User Data 做深度 3 的遍历会被 Cache / component 等目录耗尽条目上限
+        // （按名称倒序先进入 ZxcvbnData 等目录），真实机器上永远找不到
+        // Default\History，历史搜索恒为 0 条。
+        let Ok(entries) = host::list_files(root, 0, MAX_LIST_ENTRIES) else {
             continue;
         };
-        for entry in entries {
-            if entry.is_directory {
+        for entry in &entries {
+            if is_history_file(*kind, &entry.path, entry.is_directory)
+                && seen.insert(entry.path.clone())
+            {
+                sources.push((*kind, entry.path.clone()));
+                if sources.len() >= MAX_SOURCES {
+                    return sources;
+                }
+            }
+        }
+        for entry in &entries {
+            if !entry.is_directory {
                 continue;
             }
             let name = Path::new(&entry.path)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            if !name.eq_ignore_ascii_case(kind.file_name()) {
+            if !profile_dir_candidate(*kind, name) {
                 continue;
             }
-            if seen.insert(entry.path.clone()) {
-                sources.push((*kind, entry.path.clone()));
-                if sources.len() >= MAX_SOURCES {
-                    return sources;
+            let Ok(inner) = host::list_files(&entry.path, 0, MAX_LIST_ENTRIES) else {
+                continue;
+            };
+            for file in inner {
+                if is_history_file(*kind, &file.path, file.is_directory)
+                    && seen.insert(file.path.clone())
+                {
+                    sources.push((*kind, file.path.clone()));
+                    if sources.len() >= MAX_SOURCES {
+                        return sources;
+                    }
                 }
             }
         }
@@ -516,6 +560,44 @@ mod tests {
         assert_eq!(hits[0].url, "https://example.com/rust-guide");
         assert_eq!(hits[1].title, "Rust Programming Language");
         assert!(hits.iter().all(|hit| is_http_url(&hit.url)));
+    }
+
+    #[test]
+    fn history_discovery_targets_profile_dirs_and_history_files() {
+        assert!(profile_dir_candidate(DbKind::Chromium, "Default"));
+        assert!(profile_dir_candidate(DbKind::Chromium, "Profile 1"));
+        assert!(profile_dir_candidate(DbKind::Chromium, "profile 12"));
+        assert!(!profile_dir_candidate(DbKind::Chromium, "ZxcvbnData"));
+        assert!(!profile_dir_candidate(DbKind::Chromium, "Cache"));
+        assert!(profile_dir_candidate(
+            DbKind::Firefox,
+            "abcd.default-release"
+        ));
+        assert!(is_history_file(
+            DbKind::Chromium,
+            "C:/x/Default/History",
+            false
+        ));
+        assert!(!is_history_file(
+            DbKind::Chromium,
+            "C:/x/Default/History",
+            true
+        ));
+        assert!(!is_history_file(
+            DbKind::Chromium,
+            "C:/x/Default/History-journal",
+            false
+        ));
+        assert!(is_history_file(
+            DbKind::Firefox,
+            "C:/x/Profiles/a/places.sqlite",
+            false
+        ));
+        assert!(is_history_file(
+            DbKind::Safari,
+            "C:/x/Safari/History.db",
+            false
+        ));
     }
 
     #[test]

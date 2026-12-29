@@ -22,6 +22,10 @@ members = [
     "sdk/rust",
     "workers/plugin-host",
 ]
+# Example crate with its own standalone build (wasm32-unknown-unknown, see
+# plugins/examples/wasm-hello/README.md); keep it out of the root workspace so
+# `cargo build --manifest-path plugins/examples/wasm-hello/Cargo.toml` works.
+exclude = ["plugins/examples/wasm-hello"]
 
 [workspace.package]
 version = "0.13.2"

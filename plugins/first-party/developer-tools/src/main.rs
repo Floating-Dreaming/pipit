@@ -66,11 +66,7 @@ struct ToolResult {
 fn evaluate(scope_id: &str, query: &str) -> Option<ToolResult> {
     match scope_id {
         "encode" => evaluate_encode(query),
-        "generate" => transform_tools::evaluate(query).map(|(output, detail, _)| ToolResult {
-            id: "generated",
-            output,
-            detail,
-        }),
+        "generate" => evaluate_generate(query),
         "calculate" => calculator::evaluate(query).map(|calculation| ToolResult {
             id: "calculation",
             output: calculation.value,
@@ -87,12 +83,12 @@ fn evaluate(scope_id: &str, query: &str) -> Option<ToolResult> {
     }
 }
 
-fn evaluate_encode(query: &str) -> Option<ToolResult> {
-    // The `encode` scope also runs as a global inline provider, so it must
-    // only answer explicit encode/decode prefixes instead of base64-encoding
-    // every unrelated global query.
+/// Encode/decode prefixes owned by the `encode` scope. They are matched
+/// case-insensitively and may be followed directly by the payload (`b64d `,
+/// `base64 `, `urlencode `, `hex ` ...).
+fn is_encode_query(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
-    if lower.starts_with("base64")
+    lower.starts_with("base64")
         || lower.starts_with("b64")
         || lower.starts_with("unbase64")
         || lower.starts_with("url")
@@ -100,14 +96,35 @@ fn evaluate_encode(query: &str) -> Option<ToolResult> {
         || lower.starts_with("decodeuri")
         || lower.starts_with("hex ")
         || lower.starts_with("unhex ")
-    {
-        return transform_tools::evaluate(query).map(|(output, detail, _)| ToolResult {
-            id: "encoded",
-            output,
-            detail,
-        });
+}
+
+fn evaluate_encode(query: &str) -> Option<ToolResult> {
+    // The `encode` scope also runs as a global inline provider, so it must
+    // only answer explicit encode/decode prefixes instead of base64-encoding
+    // every unrelated global query.
+    if !is_encode_query(query) {
+        return None;
     }
-    None
+    transform_tools::evaluate(query).map(|(output, detail, _)| ToolResult {
+        id: "encoded",
+        output,
+        detail,
+    })
+}
+
+fn evaluate_generate(query: &str) -> Option<ToolResult> {
+    // The `generate` scope runs as a global inline provider next to `encode`.
+    // Encode/decode prefixes belong to `encode` only, otherwise the same
+    // answer (`base64 hello`, `b64d ...`, `urlencode ...`, `hex ...`) would be
+    // returned from both scopes and appear twice in 全部.
+    if is_encode_query(query) {
+        return None;
+    }
+    transform_tools::evaluate(query).map(|(output, detail, _)| ToolResult {
+        id: "generated",
+        output,
+        detail,
+    })
 }
 
 fn evaluate_json(query: &str) -> Option<ToolResult> {
@@ -228,6 +245,29 @@ mod tests {
         assert!(result.output.contains("-old"));
         assert!(result.output.contains("+new"));
         assert_eq!(result.detail, "Diff · +1 -1");
+    }
+
+    #[test]
+    fn generate_scope_does_not_duplicate_encode_prefix_answers() {
+        for query in [
+            "base64 hello",
+            "b64d aGVsbG8=",
+            "urlencode a b",
+            "hex hi",
+            "unhex 6869",
+        ] {
+            assert!(
+                evaluate("encode", query).is_some(),
+                "encode scope must answer {query}"
+            );
+            assert!(
+                evaluate("generate", query).is_none(),
+                "generate scope must not duplicate encode answer for {query}"
+            );
+        }
+        assert!(evaluate("generate", "uuid").is_some());
+        assert!(evaluate("generate", "ts").is_some());
+        assert!(evaluate("generate", "color #ff8800").is_some());
     }
 
     #[test]

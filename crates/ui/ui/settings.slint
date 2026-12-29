@@ -282,6 +282,69 @@ component SettingToggleRow inherits Rectangle {
     }
 }
 
+// Non-interactive settings row for options that are fixed / unavailable in
+// this build (e.g. the retired in-app updater) so the copy stays truthful
+// instead of offering a toggle that cannot take effect.
+component SettingInfoRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> badge: "";
+
+    height: 56px;
+    border-radius: 14px;
+    background: Theme.card-bg.with-alpha(Theme.is-light ? 0.72 : 0.52);
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    Text {
+        x: 14px;
+        y: 9px;
+        width: parent.width - 110px;
+        height: 18px;
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 12.5px;
+        font-weight: 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 14px;
+        y: 29px;
+        width: parent.width - 28px;
+        height: 16px;
+        text: root.subtitle;
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if !root.badge.is-empty : Rectangle {
+        x: parent.width - 68px;
+        y: 19px;
+        width: badge-text.preferred-width + 16px;
+        height: 18px;
+        border-radius: 6px;
+        background: Theme.pill-bg;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        badge-text := Text {
+            text: root.badge;
+            color: Theme.text-muted;
+            font-family: "Microsoft YaHei UI";
+            font-size: 9.5px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
@@ -1536,11 +1599,10 @@ export component PipitSettings inherits Rectangle {
                             toggled(value) => { root.toggle-auto-start(value); }
                         }
 
-                        SettingToggleRow {
-                            title: "启动时自动检查更新";
-                            subtitle: "启动后在后台检查 GitHub Releases；发现新版本时仅在「关于 Pipit」中提示，不会自动安装";
-                            checked: root.update-auto-check;
-                            toggled(value) => { root.toggle-update-auto-check(value); }
+                        SettingInfoRow {
+                            title: "自动更新";
+                            subtitle: "本版自动更新暂不可用，请到 GitHub Releases 下载安装程序；启动时不会联网检查更新";
+                            badge: "已停用";
                         }
 
                         SettingToggleRow {
@@ -1552,8 +1614,6 @@ export component PipitSettings inherits Rectangle {
                             toggled(value) => { root.toggle-hide-empty-tabs(value); }
                         }
                         }
-
-                        Rectangle { height: 4px; background: transparent; }
 
                         if root.general-section == 1 : VerticalLayout {
                             spacing: 10px;
@@ -1702,8 +1762,6 @@ export component PipitSettings inherits Rectangle {
                         }
                         }
 
-                        Rectangle { height: 4px; background: transparent; }
-
                         if root.general-section == 2 : VerticalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -1759,8 +1817,6 @@ export component PipitSettings inherits Rectangle {
                             PillButton { label: "15"; active: root.suggestion-limit == 15; clicked => { root.set-suggestion-limit(15); } }
                         }
                         }
-
-                        Rectangle { height: 2px; background: transparent; }
 
                         if root.general-section == 3 : VerticalLayout {
                             spacing: 10px;
@@ -2581,8 +2637,6 @@ export component PipitSettings inherits Rectangle {
                         }
                         }
 
-                        Rectangle { height: 4px; background: transparent; }
-
                         if root.search-section == 1 : VerticalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -2618,8 +2672,6 @@ export component PipitSettings inherits Rectangle {
                         }
                         }
 
-                        Rectangle { height: 4px; background: transparent; }
-
                         if root.search-section == 2 : VerticalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -2630,8 +2682,6 @@ export component PipitSettings inherits Rectangle {
                         LaunchRuleCard { title: "QQ"; subtitle: "已运行 QQ 时，回车是切换已有窗口还是重开应用"; focus-existing: root.qq-focus-existing; selected(b) => { root.set-launch-behavior("qq", b); } }
                         LaunchRuleCard { title: "其他应用默认策略"; subtitle: "未单独配置的应用均遵循此启动规则"; focus-existing: root.default-focus-existing; selected(b) => { root.set-launch-behavior("default", b); } }
                         }
-
-                        Rectangle { height: 4px; background: transparent; }
 
                         if root.search-section == 3 : VerticalLayout {
                             spacing: 10px;

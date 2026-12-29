@@ -78,19 +78,19 @@ mod windows {
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::{
-        Foundation::{GetLastError, HWND},
+        Foundation::{GetLastError, HWND, LPARAM},
         Graphics::Dwm::{
             DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         },
-        System::Threading::GetCurrentThreadId,
+        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::{
             Shell::ShellExecuteW,
             WindowsAndMessaging::{
-                BringWindowToTop, GetMessageW, IDYES, IsWindow, MB_ICONQUESTION, MB_SETFOREGROUND,
-                MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, PM_NOREMOVE, PeekMessageW,
-                PostThreadMessageW, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-                WM_HOTKEY, WM_QUIT,
+                BringWindowToTop, EnumWindows, GetClassNameW, GetMessageW,
+                GetWindowThreadProcessId, IDYES, IsWindow, IsWindowVisible, MB_ICONQUESTION,
+                MB_YESNO, MSG, MessageBoxW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_SHOW,
+                SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_HOTKEY, WM_QUIT,
             },
         },
     };
@@ -731,17 +731,62 @@ mod windows {
         }
     }
 
+    /// Finds the visible launcher window of this process so native dialogs can
+    /// be owned by it (owned dialogs reliably stay above the launcher and are
+    /// activated together with it, without forcing MB_TOPMOST).
+    fn owner_window_for_current_process() -> HWND {
+        struct Search {
+            pid: u32,
+            hwnd: HWND,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+            // SAFETY: `lparam` is the live `&mut Search` passed by the caller.
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            let mut pid = 0u32;
+            // SAFETY: `hwnd` comes from EnumWindows; the out-pointer is valid.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            // SAFETY: `hwnd` is a live top-level window handle.
+            if pid != search.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let mut class = [0u16; 32];
+            // SAFETY: `class` is a writable buffer of `class.len()` UTF-16 units.
+            let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+            let len = usize::try_from(len.max(0)).unwrap_or(0).min(class.len());
+            if String::from_utf16_lossy(&class[..len]) == "Window Class" {
+                search.hwnd = hwnd;
+                return 0;
+            }
+            1
+        }
+        let mut search = Search {
+            // SAFETY: GetCurrentProcessId takes no arguments and always succeeds.
+            pid: unsafe { GetCurrentProcessId() },
+            hwnd: null_mut(),
+        };
+        // SAFETY: the callback only reads the live `search` pointer during this call.
+        unsafe {
+            EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+        }
+        search.hwnd
+    }
+
     pub(super) fn confirm_message(title: &str, message: &str) -> bool {
         let title = wide_null(title);
         let message = wide_null(message);
-        // SAFETY: Both UTF-16 buffers are live and NUL-terminated. A null owner
-        // is valid and gives the dialog a normal desktop-owned message box.
+        let owner = owner_window_for_current_process();
+        // SAFETY: Both UTF-16 buffers are live and NUL-terminated. `owner` is
+        // either this process's live launcher window or null (desktop-owned).
+        // No MB_TOPMOST / MB_SETFOREGROUND: the dialog is owned by the launcher
+        // so it stays above it without fighting the foreground lock.
         unsafe {
             MessageBoxW(
-                null_mut(),
+                owner,
                 message.as_ptr(),
                 title.as_ptr(),
-                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+                MB_YESNO | MB_ICONQUESTION,
             ) == IDYES
         }
     }
