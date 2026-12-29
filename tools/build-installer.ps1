@@ -42,8 +42,8 @@ if (-not (Test-Path -LiteralPath $licensesDir -PathType Container)) {
     throw "Staged package is missing LICENSES directory: $licensesDir"
 }
 $packages = @(Get-ChildItem -LiteralPath (Join-Path $packageDir "plugin-packages") -Filter "*.pipitpkg" -File)
-if ($packages.Count -ne 5) {
-    throw "Staged package must contain exactly 5 first-party plugin packages (found $($packages.Count)) in $packageDir\plugin-packages"
+if ($packages.Count -ne 6) {
+    throw "Staged package must contain exactly 6 first-party plugin packages (found $($packages.Count)) in $packageDir\plugin-packages"
 }
 
 $script = Join-Path $repo "installer\pipit.iss"

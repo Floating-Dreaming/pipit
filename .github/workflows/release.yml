@@ -355,7 +355,7 @@ jobs:
                   throw "$Label missing LICENSES directory"
               }
               $packages = @(Get-ChildItem -LiteralPath (Join-Path $InstallDir "plugin-packages") -Filter "*.pipitpkg" -File)
-              if ($packages.Count -ne 5) { throw "$Label expected 5 plugin packages, found $($packages.Count)" }
+              if ($packages.Count -ne 6) { throw "$Label expected 6 plugin packages, found $($packages.Count)" }
           }
           try {
               $env:LOCALAPPDATA = Join-Path $root "local"

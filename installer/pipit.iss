@@ -6,7 +6,7 @@
 ;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DTag=v0.12.0 installer\pipit.iss
 ;
 ; The staged package directory dist\Pipit-<tag>-windows-x64 must contain
-; pipit.exe, pipit-plugin-host.exe, plugin-packages\*.pipitpkg (5 packages),
+; pipit.exe, pipit-plugin-host.exe, plugin-packages\*.pipitpkg (6 packages),
 ; README.md, THIRD_PARTY_NOTICES.md, LICENSES\, plugin-sdk-guide.md and
 ; plugin-package-spec.md. The release workflow stages it from the release build
 ; before compiling (and also zips the same directory as the portable/update bundle).
