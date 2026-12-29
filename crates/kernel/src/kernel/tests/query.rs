@@ -848,3 +848,43 @@ fn scoped_history_lists_only_history_and_is_selectable_as_sub_chip() {
         "浏览器历史"
     );
 }
+
+#[test]
+fn scoped_dynamic_results_keep_plugin_group_outside_web_history() {
+    let package = crate::plugin_packages::parse_package(
+        "PIPIT-PLUGIN-V5\n[plugin]\nid = com.example.dyn\nname = 动态\nversion = 1.0.0\nruntime = native\n[scope.find]\nlabel = 查找\n",
+    )
+    .expect("valid test package");
+    let plugin = crate::plugin_packages::InstalledPlugin {
+        package,
+        enabled: true,
+        bundled: false,
+        bundled_policy: None,
+    };
+    let mut state = test_kernel_state();
+    state.scope_registry =
+        crate::scopes::ScopeRegistry::build(std::slice::from_ref(&plugin), &AppSettings::default());
+    state.installed_plugins = vec![plugin.clone()];
+    state.backend = crate::kernel::state::SearchBackend::Commands(Box::default());
+    state.dynamic_plugin_owner = Some(std::sync::Arc::new(plugin));
+    state.dynamic_plugin_scope_id = "com.example.dyn:find".into();
+    state.dynamic_plugin_query = "abc".into();
+    state.dynamic_plugin_items = vec![dynamic_item("x", "Found")];
+
+    let resolved = state
+        .scope_registry
+        .parse_scoped_query("abc", "com.example.dyn:find");
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "abc",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    let found = results
+        .iter()
+        .find(|result| result.item.title == "Found")
+        .expect("scoped dynamic result");
+    assert_eq!(found.item.group, "插件");
+}

@@ -2929,6 +2929,80 @@ pub(crate) fn refresh_current_view_debounced(view: &LauncherWindow, state: &Rc<R
     arm_dynamic_query_debounce(&mut state_ref, &state_owner);
 }
 
+/// When the remembered active scope has no hits, chip building falls back to
+/// the first non-empty scope. Returns the scope key apps should switch to so
+/// chips, rows and labels can be recomputed from the same source.
+fn fallback_active_scope(
+    registry: &scopes::ScopeRegistry,
+    active_scope_id: &str,
+    primary_chips: &[pipit_protocol::view::SearchScopeChipItem],
+) -> Option<String> {
+    let active_chip = primary_chips.iter().find(|chip| chip.active)?;
+    let normalized = registry.normalize_scope_id(active_scope_id);
+    let same_branch = registry
+        .active_ancestor_id(&normalized)
+        .is_some_and(|ancestor| ancestor == active_chip.key);
+    (!same_branch && active_scope_id != active_chip.key).then(|| active_chip.key.clone())
+}
+
+fn resolved_query_for_state(
+    state: &crate::kernel::state::KernelState,
+    query: &str,
+) -> scopes::ResolvedQuery {
+    if state.active_tool.is_some() {
+        scopes::ResolvedQuery {
+            scope_id: "all".to_owned(),
+            effective_query: query.to_owned(),
+            inline_triggered: false,
+        }
+    } else {
+        state
+            .scope_registry
+            .parse_scoped_query(query, &state.active_scope_id)
+    }
+}
+
+/// Computes the scoped view and, if the active scope has no hits, syncs the
+/// fallback scope before recomputing once so chips/rows/label stay consistent.
+fn compute_view_with_scope_fallback(
+    state: &mut crate::kernel::state::KernelState,
+    query: &str,
+    reuse_cached_base: bool,
+    dynamic_query_mode: DynamicQueryMode,
+) -> (
+    Vec<pipit_protocol::LauncherItem>,
+    Vec<crate::commands::SearchResult>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    String,
+    String,
+) {
+    let mut resolved = resolved_query_for_state(state, query);
+    let mut show_home = query.trim().is_empty() && state.active_scope_id == "all";
+    for attempt in 0..2 {
+        let computed = compute_scoped_view(
+            state,
+            query,
+            &resolved,
+            show_home,
+            reuse_cached_base,
+            dynamic_query_mode,
+        );
+        if attempt == 1 {
+            return computed;
+        }
+        let Some(next) =
+            fallback_active_scope(&state.scope_registry, &state.active_scope_id, &computed.2)
+        else {
+            return computed;
+        };
+        state.active_scope_id = next;
+        resolved = resolved_query_for_state(state, query);
+        show_home = query.trim().is_empty() && state.active_scope_id == "all";
+    }
+    unreachable!("scope fallback recomputes at most once")
+}
+
 pub(crate) fn refresh_current_view_with_mode(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
@@ -2939,41 +3013,13 @@ pub(crate) fn refresh_current_view_with_mode(
         let mut state = state.borrow_mut();
         invalidate_action_panel(Some(view), &mut state);
         let query = state.query.clone();
-        let resolved = if state.active_tool.is_some() {
-            scopes::ResolvedQuery {
-                scope_id: "all".to_owned(),
-                effective_query: query.clone(),
-                inline_triggered: false,
-            }
-        } else {
-            state
-                .scope_registry
-                .parse_scoped_query(&query, &state.active_scope_id)
-        };
-        let show_home = query.trim().is_empty() && state.active_scope_id == "all";
         let (rows, results, primary_chips, sub_chips, active_label, scope_placeholder) =
-            compute_scoped_view(
+            compute_view_with_scope_fallback(
                 &mut state,
                 &query,
-                &resolved,
-                show_home,
                 reuse_cached_base,
                 dynamic_query_mode,
             );
-        // When the remembered active scope has no hits, chip building falls
-        // back to the first non-empty scope; keep apps state in sync with it.
-        if let Some(active_chip) = primary_chips.iter().find(|chip| chip.active) {
-            let normalized = state
-                .scope_registry
-                .normalize_scope_id(&state.active_scope_id);
-            let same_branch = state
-                .scope_registry
-                .active_ancestor_id(&normalized)
-                .is_some_and(|ancestor| ancestor == active_chip.key);
-            if !same_branch && state.active_scope_id != active_chip.key {
-                state.active_scope_id = active_chip.key.clone();
-            }
-        }
         stop_stale_dynamic_query_timer(&state);
         let selected = if query.trim().is_empty() {
             default_selection_for_rows(&rows, &state.source_hints)

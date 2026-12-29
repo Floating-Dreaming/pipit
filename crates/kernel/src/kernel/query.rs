@@ -901,7 +901,14 @@ pub fn compute_scoped_view(
                 Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
                 _ => resolved.scope_id.clone(),
             };
-            let result_group = inline_result_group(&plugin.package.id, &raw_scope_id);
+            // Scoped dynamic results keep their historical "插件" group;
+            // only the web-search history scope gets its dedicated group.
+            let result_group =
+                if inline_result_group(&plugin.package.id, &raw_scope_id) == HISTORY_GROUP {
+                    HISTORY_GROUP
+                } else {
+                    "插件"
+                };
             let request = DynamicQueryRequest::new(
                 plugin.package.id.clone(),
                 resolved.scope_id.clone(),
