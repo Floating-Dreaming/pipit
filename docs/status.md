@@ -10,7 +10,7 @@
   - **K2⁗-A 内容扫描归查询层**：查询文本变化（trim 后非空、长度 ≥2、files 启用）时 debounce 300ms 启动内容扫描，与 active scope 无关；`select_scope` / `cycle_visible_scope` 不启动、不取消、不重启扫描；`content_hits` 到达时所有 tab 计数同步更新；仅在 `query_key` 变化或 files 插件关闭时清空。
 - 审查：`gtask_39d68154f7` FAIL（「全部」count/rows 不同源、count 未按 `results.limit` 截断）→ `e726ab6`；`gtask_cd3a63dd35` FAIL（`e726ab6` 引入的锁定 files 关键词回归、content 路径旧计数）→ `322739d` / `c2d0e0f` PASS → `034c94a`（K2⁗-A，真机预验发现点「文件」tab 使计数 19→50）复审 PASS（1108 passed）。
 - 合并后门禁（Windows 11 x64，`87ab10c`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1108 passed / 0 failed / 2 ignored**。
-- 真机复验：待 operator 在合并后 SHA 上跑 `diag-tabcounts`（切 tab 计数不变、chip 数 == 行数、9 条无栏 / 10 条有栏、单类 21 条无栏、设置改 3 即时生效）。
+- 真机复验（operator，`c533025` release 构建 `app-n4final/pipit.exe`，报告 `artifacts/accept-nav/n4/REPORT.md`、截图 `n4/shots/`）：**PASS** —— `code` 下切 6 次 tab chips 逐项相等（全部 50 · 应用 2 · 文件 50 · 系统工具 5 · Agent 会话 20 · IDE 项目 5）；内容命中在 all 阶段已并入「文件」（无 19→50）；`全部` 不超 `results.limit`（50）；rows == count（应用 2→2 行、系统工具 5→5 行、文件 50→共 50 项）；阈值边界 `codex` 命中 25：min=25 显示 / min=26 隐藏 / min=1 显示；单类 21 条（临时禁用 agent-sessions+system-tools 查 `剪贴板`）无 tab 栏；0 命中分类不出 chip。未在真机点：设置页 pill 点击即时重算（`cargo test -p pipit-ui` 覆盖、配置键生效已由阈值组验到）、锁定 clipboard 单类时无栏但 label/placeholder 保留（kernel 单测覆盖）。
 - 发版：由 pipit-builder 自动发版 routine 扫 origin/main 后打 tag。
 
 ## 导航 / tab 体系：N3 首方 inline + 剪贴板直出合入 main（2026-12-29，基准 `2ec1588`）
