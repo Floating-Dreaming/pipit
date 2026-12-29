@@ -1,5 +1,12 @@
 # 项目状态
 
+## v0.12.2 发布准备（2026-12-29）
+
+- 版本收口：根 `Cargo.toml` `[workspace.package] version` `0.12.1 → 0.12.2`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.12.2；`README.md` 下载文件名与版本说明链接更新到 v0.12.2。
+- 新增 `docs/release-notes/v0.12.2.md`：运行事件日志 v2 + `pipit logs export`、agent-sessions 0.4.0（按 agent 选打开方式 + 每条结果临时切换 + 桌面端识别修正）、macOS Ghostty/WezTerm 命令启动与 `PIPIT_TERMINAL`、验证与未验证边界（macOS 无真机）；保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 工作流替换。
+- 本机门禁（v0.12.2 工作区，Windows 11 x64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` **986 passed / 0 failed / 2 ignored** 通过。
+- 发布动作：commit → 推 `main` → 打 annotated tag `v0.12.2` 并推送，触发 `Release package`；产物核对见后续收口记录。
+
 ## agent-sessions 0.4.0 与 macOS 终端命令启动合入 main（2026-12-29）
 
 - T1 `feat/agent-sessions-host` @ `56df476`（审查 PASS gtask_3ec476218b）merge `d11ac24`：`crates/platform-macos` 新增 `command_launch`（Ghostty `open -na <bundle> --args --working-directory=<cwd> -e <program> <args…>`、WezTerm `<bundle>/Contents/MacOS/wezterm start --cwd <cwd> -- <program> <args…>`；Terminal/iTerm 沿用 AppleScript；Warp 命令模式明确报错），`COMMAND_ORDER = [Iterm, Ghostty, WezTerm, Terminal]`，`PIPIT_TERMINAL` 校验与报错文案同步，无新依赖、无新增 unsafe。
