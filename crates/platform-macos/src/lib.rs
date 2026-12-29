@@ -66,6 +66,11 @@ pub mod plugin_launch;
 /// directly.
 pub mod terminal;
 
+/// Clipboard image capture helpers. The PNG IHDR parser and Swift `ImageSink`
+/// kind mapping are pure and compile on every target so they can be unit
+/// tested; the PNG codec and staging pipeline are macOS-only.
+pub mod clipboard_image;
+
 #[cfg(target_os = "macos")]
 pub mod activation;
 #[cfg(target_os = "macos")]
@@ -110,7 +115,9 @@ pub use apps::{
 #[cfg(target_os = "macos")]
 pub use autostart::{is_auto_start_enabled, set_auto_start_enabled};
 #[cfg(target_os = "macos")]
-pub use clipboard::{ClipboardText, ClipboardWatcher, start as start_clipboard_watcher};
+pub use clipboard::{
+    ClipboardCapture, ClipboardText, ClipboardWatcher, start as start_clipboard_watcher,
+};
 #[cfg(target_os = "macos")]
 pub use clipboard_store::{
     StoredClipboardEntry, clear as clear_clipboard_store, load as load_clipboard_store,

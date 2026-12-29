@@ -1,15 +1,27 @@
 //! C ABI boundary for the statically linked AppKit and Accessibility adapters.
-use crate::{clipboard::ClipboardText, icons::IconRaster, windows_shell::WindowInfo};
+use crate::{
+    clipboard::{ClipboardCapture, ClipboardText},
+    clipboard_image::{self, CapturedImageKind},
+    icons::IconRaster,
+    windows_shell::WindowInfo,
+};
+use pipit_protocol::view::ClipboardSkipReason;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
 };
 
 type TextSink = extern "C" fn(*mut c_void, isize, *const c_char);
+type ImageSink = extern "C" fn(*mut c_void, isize, i32, *const u8, usize);
 type WindowSink = extern "C" fn(*mut c_void, isize, i32, *const c_char, *const c_char);
 unsafe extern "C" {
     fn pipit_icon(path: *const c_char, pixels: *mut u8, side: usize) -> bool;
-    fn pipit_watch(context: *mut c_void, sink: TextSink) -> *mut c_void;
+    fn pipit_watch(context: *mut c_void, sink: TextSink, image_sink: ImageSink) -> *mut c_void;
     fn pipit_unwatch(handle: *mut c_void);
     fn pipit_protect(input: *const u8, len: usize, out: *mut u8, cap: usize, seal: bool) -> isize;
     fn pipit_windows(context: *mut c_void, limit: usize, sink: WindowSink);
@@ -47,46 +59,149 @@ pub fn extract_icon_raster(path: &Path) -> Result<IconRaster, String> {
     })
 }
 
-type Callback = Box<dyn Fn(ClipboardText) + Send>;
+type CallbackFn = Box<dyn Fn(ClipboardCapture) + Send>;
+type Callback = Arc<std::sync::Mutex<CallbackFn>>;
+
+/// One clipboard image handed over by Swift's background image queue. The raw
+/// bytes were already copied out of the pasteboard callback's lifetime.
+enum ImageJob {
+    Png { sequence: u64, bytes: Vec<u8> },
+    Skipped(ClipboardSkipReason),
+}
+
+struct WatchContext {
+    callback: Callback,
+    images: SyncSender<ImageJob>,
+}
+
+fn invoke_callback(callback: &Callback, capture: ClipboardCapture) {
+    // A panic must never unwind across a Swift callback boundary or kill the
+    // image worker.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Ok(callback) = callback.lock() {
+            callback(capture);
+        }
+    }));
+}
+
 pub struct ClipboardWatcher {
     handle: *mut c_void,
-    _context: Box<Callback>,
+    context: Option<Box<WatchContext>>,
+    worker: Option<JoinHandle<()>>,
 }
 impl Drop for ClipboardWatcher {
     fn drop(&mut self) {
-        // SAFETY: The non-Send guard invalidates the main run-loop timer before
-        // the callback allocation is released. Swift owns the opaque handle.
+        // SAFETY: The non-Send guard invalidates the main run-loop timer and
+        // drains Swift's image queue before the callback allocation is
+        // released. Swift owns the opaque handle.
         unsafe {
             pipit_unwatch(self.handle);
+        }
+        // Closing the image channel lets the worker finish the in-flight job
+        // and exit before the callback allocation is released.
+        self.context = None;
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
         }
     }
 }
 extern "C" fn changed(context: *mut c_void, sequence: isize, text: *const c_char) {
     // SAFETY: Swift invokes synchronously on the main thread with a live
     // context and a temporary NUL-terminated UTF-8 string.
-    let (callback, text) = unsafe { (&*context.cast::<Callback>(), CStr::from_ptr(text)) };
+    let (context, text) = unsafe { (&*context.cast::<WatchContext>(), CStr::from_ptr(text)) };
     if let Ok(text) = text.to_str() {
-        // A panic must never unwind across the Swift run-loop callback.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            callback(ClipboardText {
+        invoke_callback(
+            &context.callback,
+            ClipboardCapture::Text(ClipboardText {
                 sequence: sequence as u64,
                 text: text.to_owned(),
-            });
-        }));
+            }),
+        );
     }
 }
-pub fn start(
-    callback: impl Fn(ClipboardText) + Send + 'static,
-) -> Result<ClipboardWatcher, String> {
-    let mut context: Box<Callback> = Box::new(Box::new(callback));
+extern "C" fn changed_image(
+    context: *mut c_void,
+    version: isize,
+    kind: i32,
+    bytes: *const u8,
+    len: usize,
+) {
+    // SAFETY: Swift invokes this from its background image queue (any thread)
+    // with a live context and either a null pointer with a zero length or a
+    // buffer of `len` readable bytes valid for the duration of this call. The
+    // bounded copy below finishes before returning; the pointer never escapes.
+    let context = unsafe { &*context.cast::<WatchContext>() };
+    // A panic must never unwind across the Swift dispatch queue callback.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let job = build_image_job(version, kind, bytes, len);
+        let _ = context.images.try_send(job);
+    }));
+}
+fn build_image_job(version: isize, kind: i32, bytes: *const u8, len: usize) -> ImageJob {
+    match clipboard_image::decode_image_kind(kind) {
+        CapturedImageKind::Png => {
+            if len > clipboard_image::MAX_IMAGE_DECODE_BYTES {
+                return ImageJob::Skipped(ClipboardSkipReason::TooLarge);
+            }
+            if len == 0 || bytes.is_null() {
+                return ImageJob::Skipped(ClipboardSkipReason::Unsupported);
+            }
+            // SAFETY: `bytes` is non-null and points to `len` readable bytes
+            // for this call; `len` is bounded by MAX_IMAGE_DECODE_BYTES above.
+            let copy = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
+            ImageJob::Png {
+                sequence: version as u64,
+                bytes: copy,
+            }
+        }
+        CapturedImageKind::TooLarge => ImageJob::Skipped(ClipboardSkipReason::TooLarge),
+        CapturedImageKind::Unsupported => ImageJob::Skipped(ClipboardSkipReason::Unsupported),
+    }
+}
+fn image_worker(receiver: Receiver<ImageJob>, callback: Callback) {
+    while let Ok(job) = receiver.recv() {
+        // One failed job must never stop the worker from draining the channel.
+        let capture = match job {
+            ImageJob::Png { sequence, bytes } => {
+                match clipboard_image::stage_captured_image(sequence, &bytes) {
+                    Ok(info) => ClipboardCapture::Image(info),
+                    Err(reason) => ClipboardCapture::Skipped(reason),
+                }
+            }
+            ImageJob::Skipped(reason) => ClipboardCapture::Skipped(reason),
+        };
+        invoke_callback(&callback, capture);
+    }
+}
+pub fn start<F>(callback: F) -> Result<ClipboardWatcher, String>
+where
+    F: Fn(ClipboardCapture) + Send + 'static,
+{
+    let callback_fn: CallbackFn = Box::new(callback);
+    let callback: Callback = Arc::new(std::sync::Mutex::new(callback_fn));
+    let (sender, receiver) = mpsc::sync_channel::<ImageJob>(1);
+    let worker_callback = Arc::clone(&callback);
+    let worker = thread::Builder::new()
+        .name("pipit-clipboard-image".to_owned())
+        .spawn(move || image_worker(receiver, worker_callback))
+        .map_err(|error| format!("failed to start clipboard image worker thread: {error}"))?;
+    let mut context: Box<WatchContext> = Box::new(WatchContext {
+        callback,
+        images: sender,
+    });
     // SAFETY: The allocation remains stable for the entire timer lifetime.
-    let handle = unsafe { pipit_watch((&raw mut *context).cast(), changed) };
+    let handle = unsafe { pipit_watch((&raw mut *context).cast(), changed, changed_image) };
     if handle.is_null() {
+        drop(context);
+        let _ = worker.join();
         return Err("请允许 Pipit 访问粘贴板，再重新开启历史".into());
     }
     Ok(ClipboardWatcher {
         handle,
-        _context: context,
+        context: Some(context),
+        worker: Some(worker),
     })
 }
 
@@ -229,4 +344,88 @@ pub fn mac_sample() -> Option<[u64; 6]> {
 pub fn mac_fd_count() -> u32 {
     // SAFETY: proc_pidinfo always queries this process.
     unsafe { pipit_fd_count() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard_image::{IMAGE_SINK_TOO_LARGE, IMAGE_SINK_UNSUPPORTED};
+
+    #[test]
+    fn image_job_enforces_the_raw_byte_bound_and_kind_flags() {
+        let raw = [1_u8, 2, 3];
+        match build_image_job(9, clipboard_image::IMAGE_SINK_PNG, raw.as_ptr(), raw.len()) {
+            ImageJob::Png { sequence, bytes } => {
+                assert_eq!(sequence, 9);
+                assert_eq!(bytes, raw);
+            }
+            ImageJob::Skipped(_) => panic!("valid png bytes must build a png job"),
+        }
+
+        let max = vec![0_u8; clipboard_image::MAX_IMAGE_DECODE_BYTES];
+        match build_image_job(1, clipboard_image::IMAGE_SINK_PNG, max.as_ptr(), max.len()) {
+            ImageJob::Png { bytes, .. } => {
+                assert_eq!(bytes.len(), clipboard_image::MAX_IMAGE_DECODE_BYTES);
+            }
+            ImageJob::Skipped(_) => panic!("48 MiB of raw bytes must be accepted"),
+        }
+
+        match build_image_job(
+            9,
+            clipboard_image::IMAGE_SINK_PNG,
+            raw.as_ptr(),
+            clipboard_image::MAX_IMAGE_DECODE_BYTES + 1,
+        ) {
+            ImageJob::Skipped(ClipboardSkipReason::TooLarge) => {}
+            _ => panic!("oversized raw bytes must map to TooLarge before copying"),
+        }
+
+        match build_image_job(9, clipboard_image::IMAGE_SINK_PNG, std::ptr::null(), 0) {
+            ImageJob::Skipped(ClipboardSkipReason::Unsupported) => {}
+            _ => panic!("an empty payload must map to Unsupported"),
+        }
+        assert!(matches!(
+            build_image_job(9, IMAGE_SINK_TOO_LARGE, std::ptr::null(), 0),
+            ImageJob::Skipped(ClipboardSkipReason::TooLarge)
+        ));
+        assert!(matches!(
+            build_image_job(9, IMAGE_SINK_UNSUPPORTED, std::ptr::null(), 0),
+            ImageJob::Skipped(ClipboardSkipReason::Unsupported)
+        ));
+        assert!(matches!(
+            build_image_job(9, 99, std::ptr::null(), 0),
+            ImageJob::Skipped(ClipboardSkipReason::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn image_worker_reports_skipped_events_without_touching_the_pasteboard() {
+        let (sender, receiver) = mpsc::sync_channel::<ImageJob>(1);
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let callback_fn: CallbackFn = Box::new(move |capture: ClipboardCapture| {
+            sink.lock().unwrap().push(capture);
+        });
+        let callback: Callback = Arc::new(std::sync::Mutex::new(callback_fn));
+        let worker = thread::spawn(move || image_worker(receiver, callback));
+        sender
+            .send(ImageJob::Png {
+                sequence: 1,
+                bytes: b"not a png".to_vec(),
+            })
+            .unwrap();
+        sender
+            .send(ImageJob::Skipped(ClipboardSkipReason::TooLarge))
+            .unwrap();
+        drop(sender);
+        worker.join().unwrap();
+        let events = received.lock().unwrap();
+        assert_eq!(
+            events.as_slice(),
+            [
+                ClipboardCapture::Skipped(ClipboardSkipReason::Unsupported),
+                ClipboardCapture::Skipped(ClipboardSkipReason::TooLarge),
+            ]
+        );
+    }
 }

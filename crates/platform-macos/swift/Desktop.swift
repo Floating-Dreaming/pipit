@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import ImageIO
 import Security
 
 // NSWorkspace supplies the system's current icon, including modern .app assets.
@@ -40,38 +41,142 @@ func safeText(_ board: NSPasteboard, version: Int) -> String? {
 }
 
 typealias TextSink = @convention(c) (UnsafeMutableRawPointer, Int, UnsafePointer<CChar>) -> Void
+typealias ImageSink = @convention(c) (UnsafeMutableRawPointer, Int, Int32, UnsafePointer<UInt8>?, Int) -> Void
+
+// Raw clipboard image bytes above this bound are reported as TooLarge without
+// copying them into Swift buffers or decoding.
+private let maxClipboardImageBytes = 48 * 1024 * 1024
+
+// The timer callback only inspects types and changeCount; bytes are read on
+// the image queue. Text wins when the pasteboard offers both, and sensitive
+// types drop the whole capture before any image is considered.
+private func imageTypesAvailable(_ board: NSPasteboard, version: Int) -> Bool {
+    guard board.changeCount == version, let types = board.types,
+          !types.contains(.string),
+          !types.contains(where: { excludedTypes.contains($0.rawValue) }),
+          let items = board.pasteboardItems, items.count == 1,
+          !items[0].types.contains(where: { excludedTypes.contains($0.rawValue) })
+    else { return false }
+    return types.contains(.png) || types.contains(.tiff)
+}
+
+private enum ImagePayload {
+    case none
+    case png(Data)
+    case tooLarge
+    case unsupported
+}
+
+// Runs on the serial image queue, never in the main run-loop timer callback.
+private func readImagePayload(_ board: NSPasteboard, version: Int) -> ImagePayload {
+    guard board.changeCount == version, let types = board.types,
+          !types.contains(.string),
+          !types.contains(where: { excludedTypes.contains($0.rawValue) })
+    else { return .none }
+    if types.contains(.png), let data = board.data(forType: .png) {
+        return data.count > maxClipboardImageBytes ? .tooLarge : .png(data)
+    }
+    if types.contains(.tiff), let data = board.data(forType: .tiff) {
+        if data.count > maxClipboardImageBytes { return .tooLarge }
+        guard let png = tiffToPng(data) else { return .unsupported }
+        return png.count > maxClipboardImageBytes ? .tooLarge : .png(png)
+    }
+    return .unsupported
+}
+
+private func tiffToPng(_ data: Data) -> Data? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else { return nil }
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(
+        output as CFMutableData, "public.png" as CFString, 1, nil)
+    else { return nil }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return output as Data
+}
 
 final class ClipboardMonitor {
     var timer: Timer?
     private var version: Int
     private let board: NSPasteboard
-    init(_ board: NSPasteboard, _ receive: @escaping (Int, String) -> Void) {
+    private let receiveText: (Int, String) -> Void
+    private let receiveImage: (Int, Int32, Data?) -> Void
+    private let imageQueue = DispatchQueue(label: "com.pipit.clipboard.image", qos: .utility,
+                                           target: DispatchQueue.global(qos: .utility))
+    private var imageInFlight = false
+    init(_ board: NSPasteboard, _ receiveText: @escaping (Int, String) -> Void,
+         _ receiveImage: @escaping (Int, Int32, Data?) -> Void) {
         self.board = board
+        self.receiveText = receiveText
+        self.receiveImage = receiveImage
         version = board.changeCount
         let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.timer != nil else { return }
             let current = self.board.changeCount
             guard current != self.version else { return }
+            if let text = safeText(self.board, version: current) {
+                self.version = current
+                self.receiveText(current, text)
+                return
+            }
+            guard imageTypesAvailable(self.board, version: current) else {
+                self.version = current
+                return
+            }
+            // One image conversion at a time; the next tick retries if busy.
+            guard !self.imageInFlight else { return }
             self.version = current
-            if let text = safeText(self.board, version: current), self.timer != nil {
-                receive(current, text)
+            self.imageInFlight = true
+            let board = self.board
+            self.imageQueue.async { [weak self] in
+                let payload = readImagePayload(board, version: current)
+                DispatchQueue.main.async { self?.imageInFlight = false }
+                guard let self else { return }
+                switch payload {
+                case .none:
+                    break
+                case .png(let data):
+                    self.receiveImage(current, 0, data)
+                case .tooLarge:
+                    self.receiveImage(current, 1, nil)
+                case .unsupported:
+                    self.receiveImage(current, 2, nil)
+                }
             }
         }
         timer.tolerance = 0.08
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        // Wait for an in-flight conversion so no sink call outlives unwatch.
+        imageQueue.sync {}
+    }
 }
 
 @_cdecl("pipit_watch")
-func watch(_ context: UnsafeMutableRawPointer, _ sink: @escaping TextSink) -> UnsafeMutableRawPointer? {
+func watch(_ context: UnsafeMutableRawPointer, _ sink: @escaping TextSink,
+           _ imageSink: @escaping ImageSink) -> UnsafeMutableRawPointer? {
     guard Thread.isMainThread else { return nil }
     let board = NSPasteboard.general
     if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return nil }
-    let monitor = ClipboardMonitor(board) { version, text in
-        text.withCString { sink(context, version, $0) }
-    }
+    let monitor = ClipboardMonitor(
+        board,
+        { version, text in text.withCString { sink(context, version, $0) } },
+        { version, kind, data in
+            guard let data else {
+                imageSink(context, version, kind, nil, 0)
+                return
+            }
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                imageSink(context, version, kind,
+                          raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+            }
+        })
     return Unmanaged.passRetained(monitor).toOpaque()
 }
 
