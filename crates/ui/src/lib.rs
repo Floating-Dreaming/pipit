@@ -5693,6 +5693,138 @@ mod tests {
         buffer
     }
 
+    /// Expected absolute card rect (x, y, width, height) of the clipboard preview at
+    /// a given window width, mirroring the launcher.slint two-column formula.
+    fn clipboard_preview_geometry(window_width: u32) -> (usize, usize, usize, usize) {
+        let width = window_width as f32;
+        let left = ((width - 68.0) * 0.42).clamp(176.0, 480.0);
+        (
+            (40.0 + left).round() as usize,
+            118,
+            (width - 68.0 - left).floor() as usize,
+            306,
+        )
+    }
+
+    fn count_dark_pixels(
+        buffer: &[PremultipliedRgbaColor],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pixel = buffer[y * width + x];
+                let luminance = (0.2126 * f32::from(pixel.red)
+                    + 0.7152 * f32::from(pixel.green)
+                    + 0.0722 * f32::from(pixel.blue))
+                    / 255.0;
+                if pixel.alpha == 255 && luminance < 0.6 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn is_opaque_card_white(pixel: PremultipliedRgbaColor) -> bool {
+        pixel.alpha == 255 && pixel.red >= 250 && pixel.green >= 250 && pixel.blue >= 250
+    }
+
+    fn render_clipboard_preview_checks(
+        ui: &LauncherUi,
+        window: &MinimalSoftwareWindow,
+        clock: &Rc<Cell<Duration>>,
+    ) {
+        const HEIGHT: u32 = 490;
+        for width in [420u32, 720, 1100] {
+            window.set_size(slint::PhysicalSize::new(width, HEIGHT));
+            let (card_x, card_y, card_w, card_h) = clipboard_preview_geometry(width);
+            let region_x0 = card_x + 16;
+            let region_x1 = card_x + card_w - 16;
+            let region_y0 = card_y + 12;
+            let region_y1 = card_y + 12 + 90;
+            // Gap between the list card and the preview card.
+            let gap_x = card_x - 6;
+
+            // Text item: 摘要 + 全文预览 render inside the right-hand preview card.
+            let text_page =
+                clipboard_page_with_blocks(clipboard_text_blocks(), vec![clipboard_row(true)]);
+            apply_page_to_ui(ui, &text_page, true);
+            ui.set_page_open(true);
+            assert!(ui.get_clipboard_preview_visible());
+            let frame = render_test_frame(window, clock, width, HEIGHT);
+            assert!(
+                count_dark_pixels(
+                    &frame,
+                    width as usize,
+                    region_x0,
+                    region_y0,
+                    region_x1,
+                    region_y1
+                ) >= 20,
+                "width={width}: text clipboard preview must render block text"
+            );
+            // Preview card corner keeps the card background.
+            assert_pixel(
+                &frame,
+                width as usize,
+                card_x + card_w - 20,
+                card_y + card_h - 20,
+                (255, 255, 255),
+            );
+            // The column gap shows the panel background, not the list card.
+            let gap_pixel = frame[300 * width as usize + gap_x];
+            assert!(
+                !is_opaque_card_white(gap_pixel),
+                "width={width}: column gap must not be covered by a card: {gap_pixel:?}"
+            );
+
+            // Image item: 尺寸 / 大小 / 说明 render in the same preview card.
+            let image_page =
+                clipboard_page_with_blocks(clipboard_image_blocks(), vec![clipboard_row(true)]);
+            apply_page_to_ui(ui, &image_page, false);
+            let frame = render_test_frame(window, clock, width, HEIGHT);
+            assert!(
+                count_dark_pixels(
+                    &frame,
+                    width as usize,
+                    region_x0,
+                    region_y0,
+                    region_x1,
+                    region_y1
+                ) >= 20,
+                "width={width}: image clipboard preview must render block text"
+            );
+
+            // Empty list: no preview card, no placeholder, list returns to full width.
+            let empty_page = clipboard_page_with_blocks(Vec::new(), Vec::new());
+            apply_page_to_ui(ui, &empty_page, false);
+            assert!(!ui.get_clipboard_preview_visible());
+            let frame = render_test_frame(window, clock, width, HEIGHT);
+            assert_eq!(
+                count_dark_pixels(
+                    &frame,
+                    width as usize,
+                    region_x0,
+                    region_y0,
+                    region_x1,
+                    region_y1
+                ),
+                0,
+                "width={width}: empty clipboard page must not render preview blocks or placeholder"
+            );
+            let gap_pixel = frame[300 * width as usize + gap_x];
+            assert!(
+                is_opaque_card_white(gap_pixel),
+                "width={width}: empty clipboard list must span the full width: {gap_pixel:?}"
+            );
+        }
+    }
+
     #[test]
     fn search_field_component_keeps_single_surface_one_pixel_border_and_controlled_states() {
         let source = include_str!("../ui/search_field.slint");
@@ -6011,6 +6143,11 @@ mod tests {
                 button: slint::platform::PointerEventButton::Left,
             });
         assert_eq!(ui.get_query_text().as_str(), "");
+
+        // Reuse the single software-render platform installed above to check the
+        // clipboard page preview card geometry and pixels at 420/720/1100 widths.
+        apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(true));
+        render_clipboard_preview_checks(&ui, &window, &clock);
     }
 
     #[test]
@@ -6309,6 +6446,227 @@ mod tests {
         assert_eq!(route.current(), &AppRoute::SettingsRoot { tab: 3 });
         assert!(route.back());
         assert!(route.is_search());
+    }
+
+    fn clipboard_page_with_blocks(
+        blocks: Vec<LauncherPageBlock>,
+        rows: Vec<PageRowItem>,
+    ) -> LauncherPage {
+        let selected_row = if rows.is_empty() { -1 } else { 0 };
+        LauncherPage {
+            kind: "clipboard".into(),
+            title: "剪贴板历史".into(),
+            subtitle: "内置剪贴板插件 · 1 条文本 · 1 张图片".into(),
+            status: "共 1 条 · Enter 复制 · 右键固定或取消固定".into(),
+            rows,
+            blocks,
+            selected_row,
+            ..Default::default()
+        }
+    }
+
+    fn clipboard_row(selected: bool) -> PageRowItem {
+        PageRowItem {
+            id: 7,
+            title: "第一行 第二行预览正文".into(),
+            subtitle: "12 字符 · 2 行".into(),
+            icon_kind: "clipboard".into(),
+            icon_text: "剪".into(),
+            accent: 4,
+            selected,
+            pinned: false,
+            icon: None,
+        }
+    }
+
+    fn clipboard_text_blocks() -> Vec<LauncherPageBlock> {
+        vec![
+            LauncherPageBlock {
+                kind: "key_value".into(),
+                label: "摘要".into(),
+                text: "12 字符 · 2 行".into(),
+                ..Default::default()
+            },
+            LauncherPageBlock {
+                kind: "paragraph".into(),
+                label: "全文预览".into(),
+                text: "第一行\n第二行预览正文".into(),
+                copyable: true,
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn clipboard_image_blocks() -> Vec<LauncherPageBlock> {
+        vec![
+            LauncherPageBlock {
+                kind: "key_value".into(),
+                label: "尺寸".into(),
+                text: "640 × 480".into(),
+                ..Default::default()
+            },
+            LauncherPageBlock {
+                kind: "key_value".into(),
+                label: "大小".into(),
+                text: "12.0 KB".into(),
+                ..Default::default()
+            },
+            LauncherPageBlock {
+                kind: "paragraph".into(),
+                label: "说明".into(),
+                text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".into(),
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn launcher_slint_renders_clipboard_preview_with_shared_blocks_card() {
+        let launcher = include_str!("../ui/launcher.slint");
+
+        // Preview visibility is guarded by both the clipboard page kind and non-empty blocks.
+        assert!(launcher.contains(
+            "out property <bool> clipboard-preview-visible: root.page-kind == \"clipboard\" && root.page-blocks.length > 0;"
+        ));
+        // Two-column widths stay proportional with bounds so 420px keeps both columns usable.
+        assert!(launcher.contains("max(176px, min(480px, (root.width - 68px) * 0.42))"));
+        assert!(launcher.contains(
+            "width: root.clipboard-preview-visible ? root.clipboard-left-width : 308px;"
+        ));
+        assert!(launcher.contains(
+            "width: root.page-kind == \"clipboard\" ? root.clipboard-left-width : parent.width - 32px;"
+        ));
+        assert!(
+            launcher
+                .contains("x: root.clipboard-preview-visible ? root.clipboard-preview-x : 334px;")
+        );
+        assert!(launcher.contains(
+            "width: root.clipboard-preview-visible ? root.clipboard-preview-width : parent.width - 350px;"
+        ));
+
+        // Shared card component renders all six host block kinds with the copy callback.
+        assert!(launcher.contains("component PageBlocksCard inherits Rectangle {"));
+        let card_start = launcher.find("component PageBlocksCard").unwrap();
+        let card_end = card_start
+            + launcher[card_start..]
+                .find("component AboutButton")
+                .unwrap();
+        let card = &launcher[card_start..card_end];
+        assert!(card.contains("in property <[PageBlock]> blocks;"));
+        assert!(card.contains("in property <bool> show-empty-placeholder: true;"));
+        assert!(
+            card.contains("if root.show-empty-placeholder && root.blocks.length == 0 : Text {")
+        );
+        assert!(card.contains("root.copy-requested(index)"));
+        assert!(card.contains("FloatingScrollbar"));
+        for kind in [
+            "heading",
+            "paragraph",
+            "key_value",
+            "list",
+            "copyable",
+            "notice",
+        ] {
+            assert!(
+                card.contains(&format!("block.kind == \"{kind}\"")),
+                "PageBlocksCard must render {kind} blocks"
+            );
+        }
+        // Clipboard paragraph blocks carry a label (全文预览 / 说明); plugin detail
+        // paragraph blocks have an empty label and stay visually unchanged.
+        assert!(card.contains("if !block.label.is-empty : Text {"));
+
+        // Clipboard instance: visible only when blocks exist, no empty placeholder,
+        // same y/height as the list card.
+        let clipboard_start = launcher.find("// Clipboard selected-item preview").unwrap();
+        let clipboard_end = clipboard_start
+            + launcher[clipboard_start..]
+                .find("// Declarative Plugin Detail Page")
+                .unwrap();
+        let clipboard_preview = &launcher[clipboard_start..clipboard_end];
+        assert!(clipboard_preview.contains("visible: root.clipboard-preview-visible;"));
+        assert!(clipboard_preview.contains("x: root.clipboard-preview-x;"));
+        assert!(clipboard_preview.contains("y: 108px;"));
+        assert!(clipboard_preview.contains("width: root.clipboard-preview-width;"));
+        assert!(clipboard_preview.contains("height: parent.height - 122px;"));
+        assert!(clipboard_preview.contains("blocks: root.page-blocks;"));
+        assert!(clipboard_preview.contains("show-empty-placeholder: false;"));
+        assert!(
+            clipboard_preview.contains("copy-requested(index) => { root.page-block-copy(index); }")
+        );
+
+        // Plugin dynamic detail keeps its exact visibility and default empty placeholder.
+        let detail_start = launcher.find("// V5 dynamic detail page").unwrap();
+        let detail = &launcher[detail_start..];
+        assert!(detail.contains("detail-blocks-card := PageBlocksCard {"));
+        assert!(detail.contains("visible: root.page-kind == \"plugin_dynamic_detail\";"));
+        assert!(detail.contains("blocks: root.page-blocks;"));
+        assert!(!detail.contains("show-empty-placeholder: false;"));
+        assert_eq!(launcher.matches("PageBlocksCard {").count(), 2);
+    }
+
+    #[test]
+    fn clipboard_page_preview_blocks_follow_selection_and_hide_when_empty() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.set_page_open(true);
+
+        // Text item selected: 摘要 key/value + 全文预览 paragraph (with newline preserved).
+        let text_page =
+            clipboard_page_with_blocks(clipboard_text_blocks(), vec![clipboard_row(true)]);
+        apply_page_to_ui(&ui, &text_page, true);
+        assert_eq!(ui.get_page_kind().as_str(), "clipboard");
+        assert_eq!(ui.get_page_selected_row(), 0);
+        assert!(ui.get_clipboard_preview_visible());
+        let blocks = ui.get_page_blocks();
+        assert_eq!(blocks.row_count(), 2);
+        let summary = blocks.row_data(0).unwrap();
+        assert_eq!(summary.kind, "key_value");
+        assert_eq!(summary.label, "摘要");
+        assert_eq!(summary.text, "12 字符 · 2 行");
+        let body = blocks.row_data(1).unwrap();
+        assert_eq!(body.kind, "paragraph");
+        assert_eq!(body.label, "全文预览");
+        assert_eq!(body.text, "第一行\n第二行预览正文");
+        assert!(body.copyable);
+
+        // Moving the selection (dynamic refresh keeps page inputs) swaps in image blocks.
+        let image_page =
+            clipboard_page_with_blocks(clipboard_image_blocks(), vec![clipboard_row(true)]);
+        apply_page_to_ui(&ui, &image_page, false);
+        assert_eq!(ui.get_page_kind().as_str(), "clipboard");
+        assert!(ui.get_clipboard_preview_visible());
+        let blocks = ui.get_page_blocks();
+        assert_eq!(blocks.row_count(), 3);
+        let labels: Vec<String> = (0..blocks.row_count())
+            .map(|index| blocks.row_data(index).unwrap().label.to_string())
+            .collect();
+        assert_eq!(labels, ["尺寸", "大小", "说明"]);
+        assert_eq!(blocks.row_data(0).unwrap().kind, "key_value");
+        assert_eq!(blocks.row_data(0).unwrap().text, "640 × 480");
+        assert_eq!(blocks.row_data(1).unwrap().kind, "key_value");
+        assert_eq!(blocks.row_data(1).unwrap().text, "12.0 KB");
+        assert_eq!(blocks.row_data(2).unwrap().kind, "paragraph");
+        assert_eq!(
+            blocks.row_data(2).unwrap().text,
+            "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。"
+        );
+
+        // Empty list / filter without matches: no blocks, no preview card, no dynamic-detail placeholder.
+        let empty_page = clipboard_page_with_blocks(Vec::new(), Vec::new());
+        apply_page_to_ui(&ui, &empty_page, false);
+        assert_eq!(ui.get_page_blocks().row_count(), 0);
+        assert!(!ui.get_clipboard_preview_visible());
+
+        // Blocks on another page kind must never light up the clipboard preview.
+        let detail_page = LauncherPage {
+            kind: "plugin_dynamic_detail".into(),
+            blocks: clipboard_text_blocks(),
+            ..Default::default()
+        };
+        apply_page_to_ui(&ui, &detail_page, true);
+        assert_eq!(ui.get_page_blocks().row_count(), 2);
+        assert!(!ui.get_clipboard_preview_visible());
     }
 
     #[test]
