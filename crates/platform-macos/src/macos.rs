@@ -1,7 +1,7 @@
 //! C ABI boundary for the statically linked AppKit and Accessibility adapters.
 use crate::{
     clipboard::{ClipboardCapture, ClipboardText},
-    clipboard_image::{self, CapturedImageKind},
+    clipboard_image::{self, ImageKindAction},
     icons::IconRaster,
     windows_shell::WindowInfo,
 };
@@ -140,24 +140,24 @@ extern "C" fn changed_image(
     }));
 }
 fn build_image_job(version: isize, kind: i32, bytes: *const u8, len: usize) -> ImageJob {
-    match clipboard_image::decode_image_kind(kind) {
-        CapturedImageKind::Png => {
-            if len > clipboard_image::MAX_IMAGE_DECODE_BYTES {
+    match clipboard_image::image_kind_action(kind) {
+        ImageKindAction::StagePng => {
+            if len > clipboard_image::MAX_SWIFT_IMAGE_BYTES {
                 return ImageJob::Skipped(ClipboardSkipReason::TooLarge);
             }
             if len == 0 || bytes.is_null() {
                 return ImageJob::Skipped(ClipboardSkipReason::Unsupported);
             }
             // SAFETY: `bytes` is non-null and points to `len` readable bytes
-            // for this call; `len` is bounded by MAX_IMAGE_DECODE_BYTES above.
+            // for this call; `len` is bounded by MAX_SWIFT_IMAGE_BYTES above.
             let copy = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
             ImageJob::Png {
                 sequence: version as u64,
                 bytes: copy,
             }
         }
-        CapturedImageKind::TooLarge => ImageJob::Skipped(ClipboardSkipReason::TooLarge),
-        CapturedImageKind::Unsupported => ImageJob::Skipped(ClipboardSkipReason::Unsupported),
+        ImageKindAction::SkipTooLarge => ImageJob::Skipped(ClipboardSkipReason::TooLarge),
+        ImageKindAction::SkipUnsupported => ImageJob::Skipped(ClipboardSkipReason::Unsupported),
     }
 }
 fn image_worker(receiver: Receiver<ImageJob>, callback: Callback) {

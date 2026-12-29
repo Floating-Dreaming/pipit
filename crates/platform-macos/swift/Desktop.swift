@@ -81,7 +81,8 @@ private func readImagePayload(_ board: NSPasteboard, version: Int) -> ImagePaylo
         guard let png = tiffToPng(data) else { return .unsupported }
         return png.count > maxClipboardImageBytes ? .tooLarge : .png(png)
     }
-    return .unsupported
+    // No readable image bytes: skip silently like the Windows capture path.
+    return .none
 }
 
 private func tiffToPng(_ data: Data) -> Data? {
