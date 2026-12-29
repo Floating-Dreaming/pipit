@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "pipit-plugin-developer-tools"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pipit-plugin-sdk",
 ]
