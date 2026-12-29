@@ -555,6 +555,74 @@ fn web_search_state() -> KernelState {
 }
 
 #[test]
+fn web_search_aliases_do_not_hijack_host_prefix_or_global_queries() {
+    let state = web_search_state();
+    // Short web-search aliases collide with the host's synchronous web-prefix
+    // routing (`prefixed_web_search` / `parse_web_tool_query`), so the
+    // web-search plugin must not claim them as scope keywords.
+    for query in [
+        "ls foo",
+        "g rust",
+        "b 站",
+        "gh rust",
+        "wiki rust",
+        "bd 百度一下",
+        "his foo",
+    ] {
+        let resolved = state.scope_registry.parse_scoped_query(query, "all");
+        assert_eq!(
+            resolved.scope_id, "all",
+            "`{query}` must stay in the host all scope"
+        );
+        assert_eq!(resolved.effective_query, query);
+        assert!(!resolved.inline_triggered);
+    }
+    // The github scope stays reachable by tab navigation even without keywords.
+    let github = state
+        .scope_registry
+        .get("com.pipit.web-search:github")
+        .expect("github scope still registered");
+    assert!(github.keywords.is_empty());
+
+    // Host still answers `g rust` / `g:rust` synchronously from the backend.
+    for query in ["g rust", "g:rust"] {
+        let resolved = state.scope_registry.parse_scoped_query(query, "all");
+        assert_eq!(resolved.scope_id, "all", "`{query}` resolves in all");
+        let (_, results) = search_backend_with_home(
+            &state.backend,
+            &state.frecency,
+            &state.search_history,
+            &state.settings,
+            query,
+            false,
+        );
+        assert_eq!(results[0].item.title, "用 Google 搜索：rust");
+        assert_eq!(
+            results[0].action,
+            Action::OpenUri("https://www.google.com/search?q=rust".into())
+        );
+    }
+}
+
+#[test]
+fn web_search_remaining_keywords_still_route_to_plugin_scopes() {
+    let state = web_search_state();
+    for (query, scope, effective) in [
+        ("history rust", "com.pipit.web-search:history", "rust"),
+        ("历史 xxx", "com.pipit.web-search:history", "xxx"),
+        ("维基 rust", "com.pipit.web-search:wiki", "rust"),
+        ("gg foo", "com.pipit.web-search:google", "foo"),
+        ("必应 foo", "com.pipit.web-search:bing", "foo"),
+        ("百度 foo", "com.pipit.web-search:baidu", "foo"),
+    ] {
+        let resolved = state.scope_registry.parse_scoped_query(query, "all");
+        assert_eq!(resolved.scope_id, scope, "`{query}` routes to {scope}");
+        assert_eq!(resolved.effective_query, effective);
+        assert!(resolved.inline_triggered);
+    }
+}
+
+#[test]
 fn colon_prefix_labels_map_to_friendly_engine_names() {
     assert_eq!(tool_prefix_label("g:"), Some("Google"));
     assert_eq!(tool_prefix_label("google:"), Some("Google"));
