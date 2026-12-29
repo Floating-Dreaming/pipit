@@ -113,6 +113,9 @@ pub(crate) fn handle_ui_event(
         UiEvent::SettingsSetSectionLimit(limit) => {
             settings::on_settings_set_section_limit(weak_view, state, limit)
         }
+        UiEvent::SettingsSetScopeTabsMinResults(limit) => {
+            settings::on_settings_set_scope_tabs_min_results(weak_view, state, limit)
+        }
         UiEvent::SettingsToggleBehavior { key, enabled } => {
             settings::on_settings_toggle_behavior(weak_view, state, key, enabled)
         }

@@ -16,8 +16,8 @@ use pipit_protocol::view::LauncherItem;
 
 use crate::commands::{Action, SearchResult};
 use crate::dynamic_query::{
-    DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, MAX_INLINE_RESULTS_PER_SCOPE,
-    decide_dynamic_query,
+    DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, InlineQuerySlot,
+    MAX_INLINE_RESULTS_PER_SCOPE, decide_dynamic_query,
 };
 use crate::frecency::Frecency;
 use crate::plugin_packages;
@@ -92,28 +92,6 @@ fn plugin_result_for_item(
 
 fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
     build_inline_results_filtered(state, None)
-}
-
-/// Per inline-scope hit counts for the current inline query, keyed by the
-/// "<plugin_id>:<raw_scope_id>" scope id used by the scope chips.
-fn inline_scope_hit_counts(state: &KernelState) -> Vec<(String, usize)> {
-    let current = state.inline_query.query.as_str();
-    if current.is_empty() {
-        return Vec::new();
-    }
-    state
-        .inline_query
-        .slots
-        .iter()
-        .filter(|slot| slot.request.query == current)
-        .map(|slot| {
-            (
-                format!("{}:{}", slot.request.plugin_id, slot.request.raw_scope_id),
-                slot.items.len().min(MAX_INLINE_RESULTS_PER_SCOPE),
-            )
-        })
-        .filter(|(_, count)| *count > 0)
-        .collect()
 }
 
 fn build_inline_results_filtered(
@@ -621,6 +599,191 @@ pub fn content_search_placeholder(needle: &str) -> SearchResult {
     }
 }
 
+/// K2⁗: one query-scoped base snapshot. Chip counts and rows are both derived
+/// from it, never from the active tab or a previous query's results.
+struct ScopeBase<'a> {
+    state: &'a KernelState,
+    registry: &'a scopes::ScopeRegistry,
+    local: &'a [SearchResult],
+    inline: &'a [SearchResult],
+    web_links: &'a [SearchResult],
+    clipboard: &'a [SearchResult],
+    effective_query: &'a str,
+    limit: usize,
+}
+
+fn inline_scope_slot<'a>(state: &'a KernelState, scope_id: &str) -> Option<&'a InlineQuerySlot> {
+    if state.inline_query.query.is_empty() {
+        return None;
+    }
+    state.inline_query.slots.iter().find(|slot| {
+        slot.request.query == state.inline_query.query && slot.request.resolved_scope_id == scope_id
+    })
+}
+
+fn inline_scope_is_enabled(state: &KernelState, scope_id: &str) -> bool {
+    state.installed_plugins.iter().any(|installed| {
+        is_trusted_inline_plugin(installed)
+            && installed.package.scopes.iter().any(|scope| {
+                scope.inline && format!("{}:{}", installed.package.id, scope.id) == scope_id
+            })
+    })
+}
+
+fn inline_slot_rows(state: &KernelState, slot: &InlineQuerySlot) -> Vec<SearchResult> {
+    build_inline_results_filtered(
+        state,
+        Some((
+            slot.request.plugin_id.as_str(),
+            slot.request.raw_scope_id.as_str(),
+        )),
+    )
+}
+
+fn inline_slot_count(slot: &InlineQuerySlot) -> usize {
+    slot.items.len().min(MAX_INLINE_RESULTS_PER_SCOPE)
+}
+
+fn descendant_inline_slots<'a>(
+    state: &'a KernelState,
+    registry: &scopes::ScopeRegistry,
+    scope_id: &str,
+) -> Vec<&'a InlineQuerySlot> {
+    if state.inline_query.query.is_empty() {
+        return Vec::new();
+    }
+    state
+        .inline_query
+        .slots
+        .iter()
+        .filter(|slot| {
+            slot.request.query == state.inline_query.query
+                && slot.request.resolved_scope_id != scope_id
+                && registry.active_ancestor_id(&slot.request.resolved_scope_id) == Some(scope_id)
+        })
+        .collect()
+}
+
+/// Clipboard rows the 剪贴板 scope shows for this query (page entry + bounded
+/// history on a bare keyword, filtered text-only hits otherwise).
+fn clipboard_scope_rows(state: &KernelState, effective_query: &str) -> Vec<SearchResult> {
+    if !state.settings.plugins.clipboard {
+        return Vec::new();
+    }
+    let trimmed = effective_query.trim();
+    let needle = if trimmed.is_empty() {
+        "clip ".to_owned()
+    } else if crate::commands::is_clipboard_keyword(trimmed) {
+        trimmed.to_owned()
+    } else {
+        format!("clip {trimmed}")
+    };
+    let (_, rows) = search_backend_with_home(
+        &state.backend,
+        &state.frecency,
+        &state.search_history,
+        &state.settings,
+        &needle,
+        false,
+    );
+    rows
+}
+
+/// Web engine search links belong to the 网页 scope for every query text; they
+/// are only generated when the bundled web-search plugin is installed/enabled.
+fn scoped_web_links(state: &KernelState, effective_query: &str) -> Vec<SearchResult> {
+    let installed = state
+        .installed_plugins
+        .iter()
+        .any(|plugin| plugin.enabled && plugin.package.id == WEB_SEARCH_PLUGIN_ID);
+    if !installed
+        || !state.settings.plugins.web_search
+        || !state.settings.web_search.show_in_results
+        || effective_query.trim().is_empty()
+    {
+        return Vec::new();
+    }
+    crate::commands::enabled_web_search_results(effective_query.trim(), &state.settings.web_search)
+}
+
+fn scope_row_count(base: &ScopeBase<'_>, scope_id: &str) -> usize {
+    if scope_id == "all" {
+        return base.inline.len() + base.local.len() + base.state.content_hits.len();
+    }
+    if scope_id == "clipboard" {
+        return base.clipboard.len().min(base.limit);
+    }
+    if let Some(slot) = inline_scope_slot(base.state, scope_id) {
+        return inline_slot_count(slot).min(base.limit);
+    }
+    let mut count = base
+        .local
+        .iter()
+        .filter(|result| base.registry.result_matches_scope(scope_id, result))
+        .count();
+    if scope_id == "web" {
+        count += base.web_links.len();
+    }
+    if scope_id == "files" || scope_id == "files:content" {
+        count += base.state.content_hits.len();
+    }
+    for slot in descendant_inline_slots(base.state, base.registry, scope_id) {
+        count += inline_slot_count(slot);
+    }
+    if matches!(
+        base.registry.get(scope_id).map(|scope| &scope.provider),
+        Some(scopes::ScopeProvider::PluginScoped { .. })
+    ) {
+        count += base
+            .registry
+            .build_plugin_scope_results(scope_id, base.effective_query)
+            .len();
+    }
+    count.min(base.limit)
+}
+
+fn scope_rows_for(base: &ScopeBase<'_>, scope_id: &str) -> Vec<SearchResult> {
+    if scope_id == "all" {
+        let mut rows = base.inline.to_vec();
+        rows.extend(base.local.iter().cloned());
+        return rows;
+    }
+    if scope_id == "clipboard" {
+        return base.clipboard.to_vec();
+    }
+    if let Some(slot) = inline_scope_slot(base.state, scope_id) {
+        return inline_slot_rows(base.state, slot);
+    }
+    let mut rows: Vec<SearchResult> = base
+        .local
+        .iter()
+        .filter(|result| base.registry.result_matches_scope(scope_id, result))
+        .cloned()
+        .collect();
+    if scope_id == "web" {
+        rows.extend(base.web_links.iter().cloned());
+    }
+    if scope_id == "files" || scope_id == "files:content" {
+        rows.extend(base.state.content_hits.iter().cloned());
+    }
+    for slot in descendant_inline_slots(base.state, base.registry, scope_id) {
+        rows.extend(inline_slot_rows(base.state, slot));
+    }
+    if matches!(
+        base.registry.get(scope_id).map(|scope| &scope.provider),
+        Some(scopes::ScopeProvider::PluginScoped { .. })
+    ) {
+        let plugin_scoped = base
+            .registry
+            .build_plugin_scope_results(scope_id, base.effective_query);
+        for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
+            res.item.id = u64::MAX - 200 - idx as u64;
+            rows.push(res);
+        }
+    }
+    rows
+}
+
 pub fn scope_count_overrides<'a>(
     state: &KernelState,
     effective_query: &str,
@@ -825,122 +988,110 @@ fn compute_scoped_view_inner(
         );
     }
 
+    // K2⁗: the cache key is the trimmed raw query text, not the scoped needle;
+    // select/cycle reuse this base snapshot without touching full_results.
+    let query_key = raw_query.trim();
     let base_query = if resolved.inline_triggered || resolved.scope_id != "all" {
         resolved.effective_query.as_str()
     } else {
-        raw_query
+        query_key
     };
     // A non-empty query with zero local hits is still a valid cached base;
     // otherwise inline completions would re-run the catalog search each time.
     let can_reuse = reuse_cached_base
-        && state.full_results_query == base_query
-        && (!base_query.is_empty() || !state.full_results.is_empty());
-    let mut base_results = if can_reuse {
+        && state.full_results_query == query_key
+        && (!query_key.is_empty() || !state.full_results.is_empty());
+    let clipboard_blank_lock = resolved.scope_id == "clipboard" && base_query.trim().is_empty();
+    let base_results = if can_reuse {
         state.full_results.clone()
     } else {
-        let (_, all_results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            base_query,
-            false,
-        );
-        if state.full_results_query != base_query {
+        let all_results = if clipboard_blank_lock {
+            Vec::new()
+        } else {
+            let (_, all_results) = search_backend_with_home(
+                &state.backend,
+                &state.frecency,
+                &state.search_history,
+                &state.settings,
+                base_query,
+                false,
+            );
+            all_results
+        };
+        // K2⁗: content hits are cleared only when the query text changes.
+        if state.full_results_query != query_key {
             state.content_hit_count = 0;
             state.content_hits.clear();
         }
         state.full_results = all_results.clone();
-        state.full_results_query = base_query.to_owned();
+        state.full_results_query = query_key.to_owned();
         all_results
     };
-    // Web search links only appear inside the built-in web scope (or via an
-    // explicit colon prefix / prefixed query), never on ordinary global queries.
-    if resolved.scope_id == "web"
-        && state.settings.plugins.web_search
-        && state.settings.web_search.show_in_results
-        && !base_query.trim().is_empty()
+
+    let query_blank = query_key.is_empty();
+    // K2⁗: inline results belong to the query text, never to the selected tab.
+    // They are evaluated unless the query is blank, a tool token is active, or
+    // an explicit keyword already routed to an inline-enabled plugin scope.
+    if resolved.scope_id == "all"
+        && (!state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some())
     {
-        base_results.extend(crate::commands::enabled_web_search_results(
-            base_query.trim(),
-            &state.settings.web_search,
-        ));
+        dynamic_query_fields(state).reset_snapshot();
     }
-
-    let (mut filtered, mut scoped_override) = if resolved.scope_id == "clipboard" {
-        let clip_query = format!("clip {}", resolved.effective_query);
-        let (_, results) = search_backend_with_home(
-            &state.backend,
-            &state.frecency,
-            &state.search_history,
-            &state.settings,
-            &clip_query,
-            false,
-        );
-        let count = results.len();
-        (results, Some(("clipboard", count)))
-    } else if resolved.scope_id == "files" || resolved.scope_id == "files:content" {
-        let mut combined = if resolved.scope_id == "files:content" {
-            Vec::new()
-        } else {
-            state.scope_registry.filter_results(&base_results, "files")
-        };
-        combined.extend(state.content_hits.clone());
-        let count = combined.len();
-        let scope_id = if resolved.scope_id == "files:content" {
-            "files:content"
-        } else {
-            "files"
-        };
-        (combined, Some((scope_id, count)))
-    } else {
-        (
-            state
-                .scope_registry
-                .filter_results(&base_results, &resolved.scope_id),
-            None,
-        )
-    };
-
-    let plugin_scoped = state
-        .scope_registry
-        .build_plugin_scope_results(&resolved.scope_id, &resolved.effective_query);
-    for (idx, mut res) in plugin_scoped.into_iter().enumerate() {
-        res.item.id = u64::MAX - 200 - idx as u64;
-        filtered.push(res);
-    }
-
-    let mut history_inline_count = 0usize;
-    let mut inline_scope_counts: Vec<(String, usize)> = Vec::new();
-    if resolved.scope_id == "all" {
-        // Leaving a scoped dynamic snapshot cancels its pending debounce;
-        // inline slots are managed below for the global query.
-        if !state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some() {
-            dynamic_query_fields(state).reset_snapshot();
-        }
-        if state.active_tool.is_some() || resolved.effective_query.trim().is_empty() {
+    let mut inline_results: Vec<SearchResult> = Vec::new();
+    if can_reuse && (state.active_tool.is_some() || state.inline_query.is_active()) {
+        // K2⁗: select/cycle reuse the query's cached base snapshot; the inline
+        // lane is not reset or re-targeted for the same raw query text.
+        if state.active_tool.is_some() {
             state.dynamic_query_debounce.cancel();
             cancel_inline_batches_for_state(state);
             state.inline_query.reset();
         } else {
-            update_inline_query(state, &resolved.effective_query, dynamic_query_mode);
-            inline_scope_counts = inline_scope_hit_counts(state);
-            let inline_results = build_inline_results(state);
-            history_inline_count = inline_results
-                .iter()
-                .filter(|result| result.item.group == HISTORY_GROUP)
-                .count();
-            if !inline_results.is_empty() {
-                let mut combined = inline_results;
-                combined.extend(filtered);
-                filtered = combined;
-            }
+            inline_results = build_inline_results(state);
         }
     } else {
-        if state.inline_query.is_active() {
-            let mut fields = dynamic_query_fields(state);
-            fields.reset_inline();
+        let inline_text = resolved.effective_query.trim();
+        let skip_inline_for_inline_scope =
+            resolved.inline_triggered && inline_scope_is_enabled(state, &resolved.scope_id);
+        if state.active_tool.is_some() || inline_text.is_empty() || skip_inline_for_inline_scope {
+            if state.inline_query.is_active() {
+                state.dynamic_query_debounce.cancel();
+                cancel_inline_batches_for_state(state);
+                state.inline_query.reset();
+            }
+        } else {
+            update_inline_query(state, &resolved.effective_query, dynamic_query_mode);
+            inline_results = build_inline_results(state);
         }
+    }
+    let web_links = scoped_web_links(state, &resolved.effective_query);
+    let clipboard_rows = clipboard_scope_rows(state, &resolved.effective_query);
+    // K2⁗: rows and counts come from one base snapshot keyed by the query text.
+    let (mut filtered, owned_counts) = {
+        let base_ctx = ScopeBase {
+            state,
+            registry: &state.scope_registry,
+            local: &base_results,
+            inline: &inline_results,
+            web_links: &web_links,
+            clipboard: &clipboard_rows,
+            effective_query: &resolved.effective_query,
+            limit: state.settings.results.limit,
+        };
+        let rows = scope_rows_for(&base_ctx, &resolved.scope_id);
+        let counts = state
+            .scope_registry
+            .scope_ids()
+            .into_iter()
+            .map(|id| {
+                let count = scope_row_count(&base_ctx, &id);
+                (id, count)
+            })
+            .collect::<Vec<_>>();
+        (rows, counts)
+    };
+    let resolved_inline_slot = inline_scope_slot(state, &resolved.scope_id).is_some();
+
+    if resolved.scope_id != "all" && !resolved_inline_slot {
         let dynamic_owner_id = Some(
             state
                 .installed_plugins
@@ -1086,24 +1237,6 @@ fn compute_scoped_view_inner(
         }
     }
 
-    // The web scope also surfaces browser history hits below its search links.
-    if resolved.scope_id == "web"
-        && state.settings.plugins.web_search
-        && !resolved.effective_query.trim().is_empty()
-    {
-        crate::kernel::plugins::update_inline_query_for_scope(
-            state,
-            WEB_SEARCH_PLUGIN_ID,
-            "history",
-            &resolved.effective_query,
-            dynamic_query_mode,
-        );
-        let history_results =
-            build_inline_results_filtered(state, Some((WEB_SEARCH_PLUGIN_ID, "history")));
-        history_inline_count = history_results.len();
-        filtered.extend(history_results);
-    }
-
     // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
     for res in &mut filtered {
         if res.item.icon.is_none()
@@ -1114,37 +1247,21 @@ fn compute_scoped_view_inner(
         }
     }
 
-    if !state.dynamic_plugin_scope_id.is_empty() {
-        scoped_override = Some((resolved.scope_id.as_str(), filtered.len()));
-    }
-    let mut count_overrides = scope_count_overrides(state, base_query, scoped_override);
-    // K6': give every inline plugin scope its real hit count so its chip shows
-    // the live number instead of 0. The web-search history entry keeps its
-    // dedicated handling below (it also rolls into the aggregate `web` count).
-    for (key, count) in &inline_scope_counts {
-        if key == "com.pipit.web-search:history" {
-            continue;
-        }
-        count_overrides.push((key.as_str(), *count));
-    }
-    if history_inline_count > 0 {
-        count_overrides.push(("com.pipit.web-search:history", history_inline_count));
-        if let Some(existing) = count_overrides.iter_mut().find(|(key, _)| *key == "web") {
-            existing.1 += history_inline_count;
-        } else {
-            let base_web = state.scope_registry.count_for_scope(&base_results, "web");
-            count_overrides.push(("web", base_web + history_inline_count));
-        }
-    }
-    let query_blank = raw_query.trim().is_empty();
+    // K2⁗: the counts snapshot keyed by this query text drives the chip bar;
+    // every scope's count is the row count that selecting that scope shows.
+    let count_overrides: Vec<(&str, usize)> = owned_counts
+        .iter()
+        .map(|(id, count)| (id.as_str(), *count))
+        .collect();
     let scope_view = scopes::ScopeView::compute(
         &state.scope_registry,
         &state.settings,
-        &base_results,
+        &[],
         &count_overrides,
         &resolved.scope_id,
         query_blank,
     );
+
     if scope_view.active_changed {
         state.active_scope_id = scope_view.active_scope_id.clone();
         state.status_hint =

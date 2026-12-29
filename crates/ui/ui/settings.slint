@@ -821,6 +821,7 @@ export component PipitSettings inherits Rectangle {
     in property <int> suggestion-limit: 10;
     in property <int> result-limit: 50;
     in property <int> section-limit: 5;
+    in property <int> scope-tabs-min-results: 10;
 
     // Native search: apps, files, web
     in property <bool> apps-enabled: true;
@@ -901,6 +902,7 @@ export component PipitSettings inherits Rectangle {
     callback set-suggestion-limit(limit: int);
     callback set-result-limit(limit: int);
     callback set-section-limit(limit: int);
+    callback set-scope-tabs-min-results(limit: int);
     callback toggle-behavior(key: string, enabled: bool);
     callback toggle-auto-start(enabled: bool);
     callback toggle-tray-item(id: string, enabled: bool);
@@ -1797,6 +1799,18 @@ export component PipitSettings inherits Rectangle {
                             PillButton { label: "5"; active: root.section-limit == 5; clicked => { root.set-section-limit(5); } }
                             PillButton { label: "8"; active: root.section-limit == 8; clicked => { root.set-section-limit(8); } }
                             PillButton { label: "10"; active: root.section-limit == 10; clicked => { root.set-section-limit(10); } }
+                        }
+
+                        // K2‴: the tab bar shows only with at least two hit categories and
+                        // at least this many total hits (default 10, range 1..=100).
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: "标签条最少结果数："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
+                            PillButton { label: "5"; active: root.scope-tabs-min-results == 5; clicked => { root.set-scope-tabs-min-results(5); } }
+                            PillButton { label: "10"; active: root.scope-tabs-min-results == 10; clicked => { root.set-scope-tabs-min-results(10); } }
+                            PillButton { label: "15"; active: root.scope-tabs-min-results == 15; clicked => { root.set-scope-tabs-min-results(15); } }
+                            PillButton { label: "20"; active: root.scope-tabs-min-results == 20; clicked => { root.set-scope-tabs-min-results(20); } }
                         }
 
                         Rectangle { height: 4px; background: transparent; }
