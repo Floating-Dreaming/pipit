@@ -8,12 +8,12 @@ use std::{
 
 use detect::{Detection, Platform, ProgramDetector, RealProbe, SystemProbe, program_label};
 use pipit_plugin_sdk::detail::{
-    MAX_DETAIL_ITEMS_PER_QUERY, MAX_DETAIL_NOTICE_BYTES, MAX_DETAIL_SUBTITLE_BYTES,
-    MAX_DETAIL_TITLE_BYTES, MAX_DETAIL_VALUE_BYTES,
+    MAX_DETAIL_BYTES, MAX_DETAIL_ITEMS_PER_QUERY, MAX_DETAIL_NOTICE_BYTES,
+    MAX_DETAIL_SUBTITLE_BYTES, MAX_DETAIL_TITLE_BYTES, MAX_DETAIL_VALUE_BYTES,
 };
 use pipit_plugin_sdk::{
-    ActionRequest, ActionResponse, DetailBlock, DynamicDetail, NoticeTone, PipitPlugin, QueryItem,
-    QueryRequest, host,
+    ActionRequest, ActionResponse, DetailBlock, DynamicActionSpec, DynamicDetail,
+    DynamicDetailAction, NoticeTone, PipitPlugin, QueryItem, QueryRequest, host,
 };
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,10 @@ struct SessionReference {
     agent: String,
     id: String,
     working_directory: String,
+    /// Per-action mode override (`terminal`, `ide` or `desktop`). Older
+    /// action arguments omit it and use the agent-level `*_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,7 +154,7 @@ impl PluginSettings {
             opencode_program: value("opencode_program", "opencode"),
             codex_desktop_program: value("codex_desktop_program", "codex"),
             claude_desktop_program: value("claude_desktop_program", "claude"),
-            opencode_desktop_program: value("opencode_desktop_program", "opencode"),
+            opencode_desktop_program: value("opencode_desktop_program", "opencode-desktop"),
             ide_program: value("ide_program", "auto"),
         }
     }
@@ -196,10 +200,26 @@ enum Mode {
 }
 
 fn parse_mode(value: &str) -> Mode {
+    parse_mode_override(value).unwrap_or(Mode::Terminal)
+}
+
+/// Strict parser for a per-action `SessionReference.mode`. Only `terminal`,
+/// `ide` and `desktop` (case-insensitive) are accepted; any other value means
+/// "no override" and keeps the agent-level `*_mode`.
+fn parse_mode_override(value: &str) -> Option<Mode> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "ide" => Mode::Ide,
-        "desktop" => Mode::Desktop,
-        _ => Mode::Terminal,
+        "terminal" => Some(Mode::Terminal),
+        "ide" => Some(Mode::Ide),
+        "desktop" => Some(Mode::Desktop),
+        _ => None,
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Terminal => "terminal",
+        Mode::Ide => "ide",
+        Mode::Desktop => "desktop",
     }
 }
 
@@ -301,12 +321,26 @@ impl AgentLaunchState {
         platform: Platform,
         probe: &dyn SystemProbe,
     ) -> Self {
+        let preferred_mode = parse_mode(settings.mode(agent));
+        let mut state =
+            Self::resolve_for_mode(agent, preferred_mode, settings, detection, platform, probe);
+        state.preferred_mode = settings.mode(agent).trim().to_ascii_lowercase();
+        state
+    }
+
+    fn resolve_for_mode(
+        agent: Agent,
+        preferred_mode: Mode,
+        settings: &PluginSettings,
+        detection: &Detection,
+        platform: Platform,
+        probe: &dyn SystemProbe,
+    ) -> Self {
         let detector = ProgramDetector::new(platform, probe);
         let cli_program = settings.cli_program(agent).to_owned();
         let cli_detected = detector.resolve_cli(&cli_program).is_some();
         let desktop_program = settings.desktop_program(agent).to_owned();
-        let desktop_detected = detector.resolve_program(&desktop_program, true).is_some();
-        let preferred_mode = parse_mode(settings.mode(agent));
+        let desktop_detected = detector.resolve_desktop(&desktop_program).is_some();
         let attempt = |mode: Mode| -> Result<(LaunchTarget, Option<String>), String> {
             match mode {
                 Mode::Terminal => {
@@ -353,10 +387,29 @@ impl AgentLaunchState {
         };
         Self {
             resolution,
-            preferred_mode: settings.mode(agent).trim().to_ascii_lowercase(),
+            preferred_mode: mode_name(preferred_mode).to_owned(),
             cli_program,
             cli_detected,
         }
+    }
+}
+
+/// Resolves the launch state for one action argument. A recognized `mode`
+/// overrides the agent-level `*_mode`; a missing or unrecognized value keeps
+/// the agent default.
+fn launch_state_for_reference(
+    agent: Agent,
+    reference: &SessionReference,
+    settings: &PluginSettings,
+    detection: &Detection,
+    platform: Platform,
+    probe: &dyn SystemProbe,
+) -> AgentLaunchState {
+    match reference.mode.as_deref().and_then(parse_mode_override) {
+        Some(mode) => {
+            AgentLaunchState::resolve_for_mode(agent, mode, settings, detection, platform, probe)
+        }
+        None => AgentLaunchState::resolve(agent, settings, detection, platform, probe),
     }
 }
 
@@ -397,7 +450,10 @@ fn resolve_terminal_target(
             Platform::Windows => {
                 "未检测到可用终端（Windows Terminal / PowerShell / 命令提示符）".to_owned()
             }
-            Platform::MacOs => "未检测到可用终端（Terminal.app / iTerm.app）".to_owned(),
+            Platform::MacOs => {
+                "未检测到可用终端（iTerm.app / Ghostty.app / WezTerm.app / Terminal.app）"
+                    .to_owned()
+            }
         });
     }
     if !cli_detected {
@@ -490,7 +546,7 @@ fn desktop_label(program: &str) -> &str {
     match program.to_ascii_lowercase().as_str() {
         "codex" => "Codex",
         "claude" => "Claude",
-        "opencode" => "OpenCode",
+        "opencode" | "opencode-desktop" => "OpenCode",
         _ => program,
     }
 }
@@ -673,8 +729,15 @@ impl PipitPlugin for AgentSessionsPlugin {
             reference.working_directory.clear();
         }
         let profile = self.profile(true);
-        let state = profile.state(agent);
-        let plan = match build_launch_plan(agent, &reference, state) {
+        let state = launch_state_for_reference(
+            agent,
+            &reference,
+            &profile.settings,
+            &profile.detection,
+            Platform::current(),
+            &RealProbe,
+        );
+        let plan = match build_launch_plan(agent, &reference, &state) {
             Ok(plan) => plan,
             Err(message) => {
                 return ActionResponse {
@@ -747,14 +810,17 @@ fn query_item(
         agent: session.agent.id().to_owned(),
         id: session.id.clone(),
         working_directory: session.working_directory.clone(),
+        mode: None,
     };
     let action_argument = serde_json::to_string(&reference).ok()?;
     if action_argument.len() > MAX_ACTION_ARGUMENT_BYTES {
         return None;
     }
+    let secondary_actions = secondary_actions_for(session, profile);
     let project = session_project(session);
     let state = profile.state(session.agent);
-    let detail = include_detail.then(|| build_session_detail(session, project, profile, state));
+    let detail = include_detail
+        .then(|| build_session_detail(session, project, profile, state, &secondary_actions));
     Some(QueryItem {
         id: truncate_utf8(
             &format!("{}:{}", session.agent.id(), session.id),
@@ -775,9 +841,47 @@ fn query_item(
         action_kind: "plugin_command".to_owned(),
         action_value: "open".to_owned(),
         action_argument,
-        secondary_actions: Vec::new(),
+        secondary_actions,
         detail,
     })
+}
+
+fn mode_action_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Terminal => "在终端中恢复会话",
+        Mode::Ide => "在 IDE 中打开项目",
+        Mode::Desktop => "启动桌面端",
+    }
+}
+
+fn mode_action_spec(session: &Session, mode: Mode) -> Option<DynamicActionSpec> {
+    let reference = SessionReference {
+        agent: session.agent.id().to_owned(),
+        id: session.id.clone(),
+        working_directory: session.working_directory.clone(),
+        mode: Some(mode_name(mode).to_owned()),
+    };
+    let action_argument = serde_json::to_string(&reference).ok()?;
+    if action_argument.len() > MAX_ACTION_ARGUMENT_BYTES {
+        return None;
+    }
+    Some(DynamicActionSpec {
+        label: mode_action_label(mode).to_owned(),
+        action_kind: "plugin_command".to_owned(),
+        action_value: "open".to_owned(),
+        action_argument,
+    })
+}
+
+/// Every result offers the two modes other than the agent's configured
+/// default; the primary action keeps using the default.
+fn secondary_actions_for(session: &Session, profile: &QueryProfile) -> Vec<DynamicActionSpec> {
+    let default_mode = parse_mode(profile.settings.mode(session.agent));
+    [Mode::Terminal, Mode::Ide, Mode::Desktop]
+        .into_iter()
+        .filter(|mode| *mode != default_mode)
+        .filter_map(|mode| mode_action_spec(session, mode))
+        .collect()
 }
 
 fn session_project(session: &Session) -> &str {
@@ -793,11 +897,20 @@ fn build_session_detail(
     project: &str,
     profile: &QueryProfile,
     state: &AgentLaunchState,
+    secondary_actions: &[DynamicActionSpec],
 ) -> DynamicDetail {
     let mut blocks = vec![
         DetailBlock::KeyValue {
             key: "打开方式".to_owned(),
             value: truncate_utf8(&state.resolution.detail_value(), MAX_DETAIL_VALUE_BYTES),
+            copyable: false,
+        },
+        DetailBlock::KeyValue {
+            key: "当前终端".to_owned(),
+            value: truncate_utf8(
+                &profile.detection.current_terminal_summary(),
+                MAX_DETAIL_VALUE_BYTES,
+            ),
             copyable: false,
         },
         DetailBlock::KeyValue {
@@ -850,15 +963,25 @@ fn build_session_detail(
             text: truncate_utf8(&note, MAX_DETAIL_NOTICE_BYTES),
         });
     }
-    DynamicDetail {
+    let mut detail = DynamicDetail {
         title: truncate_utf8(&session.title, MAX_DETAIL_TITLE_BYTES),
         subtitle: truncate_utf8(
             &format!("{} · {}", session.agent.label(), project),
             MAX_DETAIL_SUBTITLE_BYTES,
         ),
         blocks,
-        actions: Vec::new(),
+        actions: secondary_actions
+            .iter()
+            .map(|spec| DynamicDetailAction {
+                spec: spec.clone(),
+                primary: false,
+            })
+            .collect(),
+    };
+    if detail.encoded_bytes() > MAX_DETAIL_BYTES {
+        detail.actions.clear();
     }
+    detail
 }
 
 #[cfg(test)]
@@ -1379,6 +1502,7 @@ mod tests {
 
     /// Deterministic in-memory probe so Windows and macOS detection rules can
     /// be exercised on any build host.
+    #[derive(Clone)]
     struct FakeProbe {
         platform: Platform,
         env: HashMap<String, String>,
@@ -1737,6 +1861,7 @@ mod tests {
             agent: "codex".into(),
             id: "session-1".into(),
             working_directory: r"D:\work\demo".into(),
+            mode: None,
         };
         assert_eq!(
             launch_working_directory(&reference, |path| path == Path::new(r"D:\work\demo")),
@@ -1801,6 +1926,7 @@ mod tests {
             agent: "codex".into(),
             id: "session-123".into(),
             working_directory: r"D:\work\demo".into(),
+            mode: None,
         };
         let probe = windows_workstation();
         let profile = profile_with(Platform::Windows, &probe, &[]);
@@ -1819,6 +1945,7 @@ mod tests {
             agent: "claude".into(),
             id: "session-9".into(),
             working_directory: r"D:\work\demo".into(),
+            mode: None,
         };
         let probe = windows_workstation();
         let profile = profile_with(
@@ -1838,8 +1965,10 @@ mod tests {
             agent: "claude".into(),
             id: "session-123".into(),
             working_directory: r"D:\work\demo".into(),
+            mode: None,
         };
-        let probe = windows_workstation();
+        let probe = windows_workstation()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\claude\claude.exe");
         let profile = profile_with(
             Platform::Windows,
             &probe,
@@ -1878,6 +2007,7 @@ mod tests {
             agent: "codex".into(),
             id: "session-123".into(),
             working_directory: r"D:\work\demo".into(),
+            mode: None,
         };
         let plan = build_launch_plan(Agent::Codex, &reference, state).expect("plan");
         assert_eq!(plan.program, "code");
@@ -1959,6 +2089,7 @@ mod tests {
             agent: "codex".into(),
             id: "session-123".into(),
             working_directory: String::new(),
+            mode: None,
         };
         assert_eq!(
             build_launch_plan(Agent::Codex, &reference, state),
@@ -1997,6 +2128,538 @@ mod tests {
         assert_eq!(Agent::Codex.mode_setting(), "codex_mode");
         assert_eq!(Agent::Claude.mode_setting(), "claude_mode");
         assert_eq!(Agent::OpenCode.mode_setting(), "opencode_mode");
+    }
+
+    #[test]
+    fn settings_keep_old_keys_and_default_new_desktop_program() {
+        let legacy = settings_with(&[
+            ("codex_mode", "ide"),
+            ("claude_mode", "desktop"),
+            ("opencode_mode", "terminal"),
+            ("codex_program", "codex-custom"),
+            ("claude_desktop_program", "Claude Custom"),
+            ("ide_program", "cursor"),
+        ]);
+        assert_eq!(legacy.codex_mode, "ide");
+        assert_eq!(legacy.claude_mode, "desktop");
+        assert_eq!(legacy.opencode_mode, "terminal");
+        assert_eq!(legacy.codex_program, "codex-custom");
+        assert_eq!(legacy.claude_desktop_program, "Claude Custom");
+        assert_eq!(legacy.ide_program, "cursor");
+        // Old configs that never saved opencode_desktop_program use the new default.
+        assert_eq!(legacy.opencode_desktop_program, "opencode-desktop");
+        assert_eq!(legacy.claude_program, "claude");
+        assert_eq!(legacy.codex_desktop_program, "codex");
+
+        let explicit = settings_with(&[("opencode_desktop_program", "opencode")]);
+        assert_eq!(explicit.opencode_desktop_program, "opencode");
+        // Unknown agent-level mode values still map to terminal.
+        assert_eq!(parse_mode("bogus"), Mode::Terminal);
+        assert_eq!(parse_mode_override("bogus"), None);
+        assert_eq!(parse_mode_override(" Desktop "), Some(Mode::Desktop));
+    }
+
+    #[test]
+    fn windows_desktop_resolution_rejects_cli_shims_and_accepts_only_exe() {
+        let probe = FakeProbe::new(Platform::Windows)
+            .with_env("LOCALAPPDATA", r"C:\Users\Me\AppData\Local")
+            .with_env("APPDATA", r"C:\Users\Me\AppData\Roaming")
+            .with_env("USERPROFILE", r"C:\Users\Me")
+            .with_env("PATH", r#"D:\tools;C:\Users\Me\AppData\Roaming\npm"#)
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\codex.cmd")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\opencode.cmd")
+            .with_file(r"C:\Users\Me\AppData\Roaming\npm\opencode-desktop.cmd")
+            .with_file(r"D:\tools\codex")
+            .with_file(r"D:\tools\codex.ps1")
+            .with_file(r"D:\tools\codex.bat");
+        let detector = ProgramDetector::new(Platform::Windows, &probe);
+        assert!(detector.resolve_cli("codex").is_some());
+        assert!(detector.resolve_desktop("codex").is_none());
+        assert!(detector.resolve_desktop("codex.cmd").is_none());
+        assert!(detector.resolve_desktop("codex.ps1").is_none());
+        assert!(detector.resolve_desktop("codex.bat").is_none());
+        assert!(detector.resolve_desktop("opencode").is_none());
+        assert!(detector.resolve_desktop("opencode-desktop").is_none());
+
+        let with_exe = probe
+            .clone()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\opencode-desktop.exe")
+            .with_file(r"D:\tools\custom-desktop.exe");
+        let detector = ProgramDetector::new(Platform::Windows, &with_exe);
+        assert_eq!(
+            detector.resolve_desktop("opencode-desktop"),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Me\AppData\Local\Programs\opencode-desktop.exe"
+            ))
+        );
+        assert_eq!(
+            detector.resolve_desktop("custom-desktop"),
+            Some(std::path::PathBuf::from(r"D:\tools\custom-desktop.exe"))
+        );
+
+        let dir_layout = probe
+            .clone()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\codex\codex.exe");
+        let detector = ProgramDetector::new(Platform::Windows, &dir_layout);
+        assert_eq!(
+            detector.resolve_desktop("codex"),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Me\AppData\Local\Programs\codex\codex.exe"
+            ))
+        );
+    }
+
+    #[test]
+    fn desktop_defaults_and_manifest_cover_opencode_desktop() {
+        let manifest = include_str!("../manifest.pipit");
+        assert!(manifest.contains("version = 0.4.0"));
+        let process_spawn = manifest
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("process_spawn ="))
+            .expect("process_spawn permission line");
+        let programs: Vec<&str> = process_spawn
+            .split_once('=')
+            .expect("permission assignment")
+            .1
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert!(programs.contains(&"opencode-desktop"));
+        assert!(programs.contains(&"opencode"));
+        assert!(
+            manifest.contains("default = opencode-desktop"),
+            "manifest default for opencode_desktop_program"
+        );
+
+        let probe = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_app_bundle("/Applications/OpenCode.app");
+        let detector = ProgramDetector::new(Platform::MacOs, &probe);
+        assert_eq!(
+            detector.resolve_desktop("opencode-desktop"),
+            Some(std::path::PathBuf::from("/Applications/OpenCode.app"))
+        );
+        assert_eq!(
+            detector.resolve_desktop("opencode"),
+            Some(std::path::PathBuf::from("/Applications/OpenCode.app"))
+        );
+    }
+
+    #[test]
+    fn windows_desktop_mode_never_launches_cli_shims() {
+        let probe = windows_workstation();
+        let profile = profile_with(Platform::Windows, &probe, &[("codex_mode", "desktop")]);
+        let state = profile.state(Agent::Codex);
+        let TargetResolution::Available { target, fallback } = &state.resolution else {
+            panic!("expected a fallback target");
+        };
+        assert!(matches!(target, LaunchTarget::Terminal { .. }));
+        let note = fallback.as_deref().expect("fallback note");
+        assert!(note.contains("未检测到桌面端程序（codex）"));
+        assert!(note.contains("终端（Windows Terminal）"));
+        assert_eq!(
+            state.resolution.detail_value(),
+            "终端（Windows Terminal）运行 Codex CLI"
+        );
+    }
+
+    #[test]
+    fn windows_desktop_mode_uses_detected_exe() {
+        let probe = windows_workstation()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\opencode-desktop.exe");
+        let profile = profile_with(Platform::Windows, &probe, &[("opencode_mode", "desktop")]);
+        let state = profile.state(Agent::OpenCode);
+        assert_eq!(state.resolution.detail_value(), "桌面端（OpenCode）");
+        let reference = SessionReference {
+            agent: "opencode".into(),
+            id: "ses-1".into(),
+            working_directory: r"D:\work\demo".into(),
+            mode: None,
+        };
+        let plan = build_launch_plan(Agent::OpenCode, &reference, state).expect("plan");
+        assert_eq!(plan.program, "opencode-desktop");
+        assert!(plan.args.is_empty());
+        assert!(!plan.terminal);
+        assert!(plan.status.contains("桌面端（OpenCode）"));
+    }
+
+    #[test]
+    fn macos_detection_orders_ghostty_wezterm_before_terminal() {
+        let probe = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app")
+            .with_app_bundle("/Applications/WezTerm.app")
+            .with_app_bundle("/Users/me/Applications/Ghostty.app")
+            .with_app_bundle("/Applications/Warp.app");
+        let detection = Detection::detect(Platform::MacOs, &probe);
+        let programs: Vec<_> = detection
+            .terminals
+            .iter()
+            .map(|terminal| terminal.program.as_str())
+            .collect();
+        assert_eq!(programs, ["ghostty.app", "wezterm.app", "terminal.app"]);
+        assert_eq!(
+            detection.terminal_summary(),
+            "Ghostty.app、WezTerm.app、Terminal.app"
+        );
+        assert_eq!(detection.terminal_label().as_deref(), Some("Ghostty.app"));
+        assert_eq!(
+            detection.current_terminal_summary(),
+            "Ghostty.app（自动检测）"
+        );
+
+        let with_iterm = probe.with_app_bundle("/Applications/iTerm.app");
+        let detection = Detection::detect(Platform::MacOs, &with_iterm);
+        let programs: Vec<_> = detection
+            .terminals
+            .iter()
+            .map(|terminal| terminal.program.as_str())
+            .collect();
+        assert_eq!(
+            programs,
+            ["iterm.app", "ghostty.app", "wezterm.app", "terminal.app"]
+        );
+        assert_eq!(detection.terminal_label().as_deref(), Some("iTerm.app"));
+    }
+
+    #[test]
+    fn macos_pipit_terminal_override_follows_host_rules() {
+        let base = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app")
+            .with_app_bundle("/Applications/iTerm.app")
+            .with_app_bundle("/Applications/WezTerm.app")
+            .with_app_bundle("/Applications/Ghostty.app");
+
+        let named = base.clone().with_env("PIPIT_TERMINAL", "WezTerm");
+        let detection = Detection::detect(Platform::MacOs, &named);
+        assert_eq!(detection.terminal_label().as_deref(), Some("WezTerm.app"));
+        assert_eq!(
+            detection.current_terminal_summary(),
+            "WezTerm.app（PIPIT_TERMINAL）"
+        );
+        let programs: Vec<_> = detection
+            .terminals
+            .iter()
+            .map(|terminal| terminal.program.as_str())
+            .collect();
+        assert_eq!(
+            programs,
+            ["iterm.app", "ghostty.app", "wezterm.app", "terminal.app"]
+        );
+
+        let path_probe = base
+            .clone()
+            .with_app_bundle("/Users/me/Applications/Ghostty.app")
+            .with_env("PIPIT_TERMINAL", "/Users/me/Applications/Ghostty.app");
+        let detection = Detection::detect(Platform::MacOs, &path_probe);
+        assert_eq!(detection.terminal_label().as_deref(), Some("Ghostty.app"));
+        assert_eq!(
+            detection.current_terminal_summary(),
+            "Ghostty.app（PIPIT_TERMINAL）"
+        );
+
+        let tilde_probe = base
+            .clone()
+            .with_app_bundle("/Users/me/Applications/Ghostty.app")
+            .with_env("PIPIT_TERMINAL", "~/Applications/Ghostty.app");
+        assert_eq!(
+            Detection::detect(Platform::MacOs, &tilde_probe)
+                .terminal_label()
+                .as_deref(),
+            Some("Ghostty.app")
+        );
+
+        // Warp only opens directories, so it can never be chosen for commands.
+        let warp_override = base
+            .clone()
+            .with_app_bundle("/Applications/Warp.app")
+            .with_env("PIPIT_TERMINAL", "Warp");
+        let detection = Detection::detect(Platform::MacOs, &warp_override);
+        assert_eq!(detection.terminal_label().as_deref(), Some("iTerm.app"));
+        assert_eq!(
+            detection.current_terminal_summary(),
+            "iTerm.app（自动检测）"
+        );
+
+        // Uninstalled or unknown overrides fall back to the first installed.
+        let missing = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_env("PIPIT_TERMINAL", "Ghostty")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app")
+            .with_app_bundle("/Applications/iTerm.app");
+        let detection = Detection::detect(Platform::MacOs, &missing);
+        assert_eq!(detection.terminal_label().as_deref(), Some("iTerm.app"));
+        assert_eq!(
+            detection.current_terminal_summary(),
+            "iTerm.app（自动检测）"
+        );
+        let unknown = missing.clone().with_env("PIPIT_TERMINAL", "Alacritty");
+        assert_eq!(
+            Detection::detect(Platform::MacOs, &unknown)
+                .terminal_label()
+                .as_deref(),
+            Some("iTerm.app")
+        );
+
+        let warp_only = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_env("PIPIT_TERMINAL", "Warp")
+            .with_app_bundle("/Applications/Warp.app");
+        let detection = Detection::detect(Platform::MacOs, &warp_only);
+        assert!(detection.terminals.is_empty());
+        assert_eq!(detection.terminal_summary(), "未检测到");
+        assert_eq!(detection.current_terminal_summary(), "未检测到");
+        assert_eq!(detection.terminal_label(), None);
+        let error =
+            resolve_terminal_target(Agent::Codex, "codex", true, &detection, Platform::MacOs)
+                .expect_err("no command-capable terminal");
+        assert!(
+            error.contains(
+                "未检测到可用终端（iTerm.app / Ghostty.app / WezTerm.app / Terminal.app）"
+            )
+        );
+    }
+
+    #[test]
+    fn macos_detail_shows_current_terminal_and_source() {
+        let probe = FakeProbe::new(Platform::MacOs)
+            .with_env("HOME", "/Users/me")
+            .with_env("PIPIT_TERMINAL", "Ghostty")
+            .with_env("PATH", "/opt/homebrew/bin")
+            .with_file("/opt/homebrew/bin/codex")
+            .with_app_bundle("/Applications/Ghostty.app")
+            .with_app_bundle("/System/Applications/Utilities/Terminal.app");
+        let profile = profile_with(Platform::MacOs, &probe, &[("codex_mode", "terminal")]);
+        let session = sample_session(Agent::Codex, "session-mac", 5);
+        let item = query_item(&session, &profile, true).expect("item");
+        pipit_plugin_sdk::detail::validate_query_items(std::slice::from_ref(&item))
+            .expect("valid query item");
+        let rendered = format!("{:?}", item.detail.as_ref().expect("detail"));
+        assert!(rendered.contains("当前终端"));
+        assert!(rendered.contains("Ghostty.app（PIPIT_TERMINAL）"));
+        assert!(rendered.contains("Ghostty.app、Terminal.app"));
+        assert!(item.subtitle.contains("终端 ·"));
+
+        let reference = SessionReference {
+            agent: "codex".into(),
+            id: "session-mac".into(),
+            working_directory: r"D:\work\demo".into(),
+            mode: None,
+        };
+        let state = launch_state_for_reference(
+            Agent::Codex,
+            &reference,
+            &profile.settings,
+            &profile.detection,
+            Platform::MacOs,
+            &probe,
+        );
+        let plan = build_launch_plan(Agent::Codex, &reference, &state).expect("plan");
+        assert!(plan.terminal);
+        assert!(plan.status.contains("终端（Ghostty.app）"));
+    }
+
+    #[test]
+    fn reference_mode_overrides_agent_default_and_invalid_mode_uses_default() {
+        let probe = windows_workstation()
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\codex.exe")
+            .with_file(r"C:\Users\Me\AppData\Local\Programs\Microsoft VS Code\Code.exe");
+        let settings = settings_with(&[("codex_mode", "terminal"), ("ide_program", "code")]);
+        let detection = Detection::detect(Platform::Windows, &probe);
+        let make_reference = |mode: Option<&str>| SessionReference {
+            agent: "codex".into(),
+            id: "session-123".into(),
+            working_directory: r"D:\work\demo".into(),
+            mode: mode.map(str::to_owned),
+        };
+        let plan_for = |reference: &SessionReference| {
+            let state = launch_state_for_reference(
+                Agent::Codex,
+                reference,
+                &settings,
+                &detection,
+                Platform::Windows,
+                &probe,
+            );
+            build_launch_plan(Agent::Codex, reference, &state).expect("plan")
+        };
+        let default_reference = make_reference(None);
+        let default_plan = plan_for(&default_reference);
+        assert_eq!(default_plan.program, "codex");
+        assert_eq!(default_plan.args, ["resume", "session-123"]);
+        assert!(default_plan.terminal);
+
+        for mode in ["ide", " IDE "] {
+            let reference = make_reference(Some(mode));
+            let plan = plan_for(&reference);
+            assert_eq!(plan.program, "code");
+            assert_eq!(plan.args, ["--reuse-window", r"D:\work\demo"]);
+            assert!(!plan.terminal);
+        }
+
+        let desktop_reference = make_reference(Some("desktop"));
+        let desktop_plan = plan_for(&desktop_reference);
+        assert_eq!(desktop_plan.program, "codex");
+        assert!(desktop_plan.args.is_empty());
+        assert!(!desktop_plan.terminal);
+        assert!(desktop_plan.status.contains("桌面端（Codex）"));
+
+        // Unrecognized values keep the agent default instead of forcing a mode.
+        for invalid in ["", "bogus", " terminal-ish "] {
+            let reference = make_reference(Some(invalid));
+            let plan = plan_for(&reference);
+            assert_eq!(plan.program, default_plan.program);
+            assert_eq!(plan.args, default_plan.args);
+            assert_eq!(plan.terminal, default_plan.terminal);
+            assert_eq!(plan.status, default_plan.status);
+        }
+
+        // The override also wins when the agent default is another mode.
+        let ide_default = settings_with(&[("codex_mode", "ide"), ("ide_program", "code")]);
+        let reference = make_reference(Some("terminal"));
+        let state = launch_state_for_reference(
+            Agent::Codex,
+            &reference,
+            &ide_default,
+            &detection,
+            Platform::Windows,
+            &probe,
+        );
+        let plan = build_launch_plan(Agent::Codex, &reference, &state).expect("plan");
+        assert_eq!(plan.program, "codex");
+        assert_eq!(plan.args, ["resume", "session-123"]);
+        assert!(plan.terminal);
+    }
+
+    #[test]
+    fn legacy_action_arguments_without_mode_keep_working() {
+        let legacy = r#"{"agent":"codex","id":"session-1","working_directory":"D:\\work\\demo"}"#;
+        let reference: SessionReference = serde_json::from_str(legacy).expect("legacy reference");
+        assert_eq!(reference.agent, "codex");
+        assert_eq!(reference.id, "session-1");
+        assert_eq!(reference.working_directory, r"D:\work\demo");
+        assert!(reference.mode.is_none());
+
+        // Primary action arguments keep the legacy shape without a mode field.
+        let serialized = serde_json::to_string(&reference).expect("serialize");
+        assert_eq!(serialized, legacy);
+
+        let with_mode: SessionReference = serde_json::from_str(
+            r#"{"agent":"codex","id":"session-1","working_directory":"D:\\work\\demo","mode":"desktop"}"#,
+        )
+        .expect("reference with mode");
+        assert_eq!(with_mode.mode.as_deref(), Some("desktop"));
+        assert!(
+            serde_json::to_string(&with_mode)
+                .expect("serialize mode")
+                .contains(r#""mode":"desktop""#)
+        );
+
+        let probe = windows_workstation();
+        let settings = settings_with(&[("codex_mode", "ide"), ("ide_program", "code")]);
+        let detection = Detection::detect(Platform::Windows, &probe);
+        let state = launch_state_for_reference(
+            Agent::Codex,
+            &reference,
+            &settings,
+            &detection,
+            Platform::Windows,
+            &probe,
+        );
+        let plan = build_launch_plan(Agent::Codex, &reference, &state).expect("plan");
+        assert_eq!(plan.program, "code");
+        assert_eq!(plan.args, ["--reuse-window", r"D:\work\demo"]);
+    }
+
+    #[test]
+    fn query_items_offer_the_two_other_modes_as_secondary_and_detail_actions() {
+        let probe =
+            windows_workstation().with_file(r"C:\Users\Me\AppData\Local\Programs\codex.exe");
+        let profile = profile_with(Platform::Windows, &probe, &[]);
+        let session = sample_session(Agent::Codex, "session-42", 100);
+        let item = query_item(&session, &profile, true).expect("item");
+        pipit_plugin_sdk::detail::validate_query_items(std::slice::from_ref(&item))
+            .expect("valid query item");
+        assert_eq!(item.secondary_actions.len(), 2);
+        let modes: Vec<String> = item
+            .secondary_actions
+            .iter()
+            .map(|spec| {
+                assert!(spec.label.chars().count() <= 64);
+                assert!(
+                    spec.label.chars().count()
+                        <= pipit_plugin_sdk::detail::MAX_DYNAMIC_ACTION_LABEL_CHARS
+                );
+                assert!(
+                    spec.label.len() <= pipit_plugin_sdk::detail::MAX_DYNAMIC_ACTION_LABEL_BYTES
+                );
+                assert_eq!(spec.action_kind, "plugin_command");
+                assert_eq!(spec.action_value, "open");
+                let reference: SessionReference =
+                    serde_json::from_str(&spec.action_argument).expect("argument");
+                assert_eq!(reference.agent, "codex");
+                assert_eq!(reference.id, "session-42");
+                assert_eq!(reference.working_directory, session.working_directory);
+                reference.mode.expect("mode override")
+            })
+            .collect();
+        assert_eq!(modes, ["ide", "desktop"]);
+
+        // Each secondary action argument launches through the execute path.
+        for spec in &item.secondary_actions {
+            let reference: SessionReference =
+                serde_json::from_str(&spec.action_argument).expect("argument");
+            let state = launch_state_for_reference(
+                Agent::Codex,
+                &reference,
+                &profile.settings,
+                &profile.detection,
+                Platform::Windows,
+                &probe,
+            );
+            let plan = build_launch_plan(Agent::Codex, &reference, &state).expect("plan");
+            match reference.mode.as_deref() {
+                Some("ide") => {
+                    assert_eq!(plan.program, "code");
+                    assert_eq!(plan.args, ["--reuse-window", r"D:\work\demo"]);
+                    assert!(!plan.terminal);
+                }
+                Some("desktop") => {
+                    assert_eq!(plan.program, "codex");
+                    assert!(plan.args.is_empty());
+                    assert!(!plan.terminal);
+                    assert!(plan.status.contains("桌面端（Codex）"));
+                }
+                other => panic!("unexpected mode {other:?}"),
+            }
+        }
+
+        let detail = item.detail.as_ref().expect("detail");
+        assert_eq!(detail.actions.len(), item.secondary_actions.len());
+        for (action, spec) in detail.actions.iter().zip(&item.secondary_actions) {
+            assert!(!action.primary);
+            assert_eq!(&action.spec, spec);
+        }
+        let rendered = format!("{detail:?}");
+        assert!(rendered.contains("当前终端"));
+        assert!(rendered.contains("Windows Terminal（自动检测）"));
+
+        // When the agent default is IDE, the offered modes are terminal and desktop.
+        let ide_profile = profile_with(Platform::Windows, &probe, &[("codex_mode", "ide")]);
+        let item = query_item(&session, &ide_profile, true).expect("item");
+        let modes: Vec<String> = item
+            .secondary_actions
+            .iter()
+            .map(|spec| {
+                serde_json::from_str::<SessionReference>(&spec.action_argument)
+                    .expect("argument")
+                    .mode
+                    .expect("mode")
+            })
+            .collect();
+        assert_eq!(modes, ["terminal", "desktop"]);
     }
 
     mod opencode_sqlite_tests {

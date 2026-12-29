@@ -2,7 +2,7 @@ PIPIT-PLUGIN-V3
 [plugin]
 id = com.pipit.agent-sessions
 name = Agent 会话
-version = 0.3.0
+version = 0.4.0
 author = Pipit
 description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端；自动检测本机已安装的终端、IDE 与 CLI，缺少首选目标时回退或给出明确提示。
 icon = code
@@ -12,7 +12,7 @@ host_api = ^1
 [permissions]
 storage = true
 filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/.local/share/opencode/storage/session, ~/.local/share/opencode/opencode.db
-process_spawn = codex, claude, opencode, code, cursor, wt
+process_spawn = codex, claude, opencode, opencode-desktop, code, cursor, wt
 
 [setting.codex_mode]
 label = Codex 打开方式
@@ -62,8 +62,8 @@ default = claude
 
 [setting.opencode_desktop_program]
 label = OpenCode 桌面端程序
-description = OpenCode 使用桌面端模式时启动的程序名。
-default = opencode
+description = OpenCode 使用桌面端模式时启动的程序名（Windows 只匹配 .exe 程序，不会拉起 CLI 脚本垫片）。
+default = opencode-desktop
 
 [setting.ide_program]
 label = IDE 程序

@@ -30,15 +30,103 @@ const MACOS_HOME_DIRS: &[&str] = &[
     ".claude/local",
 ];
 
-/// Terminal.app locations on modern and legacy macOS installs.
-const MACOS_TERMINAL_BUNDLES: &[&str] = &[
-    "/System/Applications/Utilities/Terminal.app",
-    "/Applications/Utilities/Terminal.app",
-    "/System/Applications/Terminal.app",
+/// macOS terminals that can run a command in a new window, in the host's
+/// command-launch order. Warp stays directory-only and is never selected for
+/// terminal-mode commands.
+const MACOS_COMMAND_TERMINALS: &[MacTerminalKind] = &[
+    MacTerminalKind::Iterm,
+    MacTerminalKind::Ghostty,
+    MacTerminalKind::WezTerm,
+    MacTerminalKind::Terminal,
 ];
 
-/// iTerm bundle names under `/Applications` and `~/Applications`.
-const MACOS_ITERM_BUNDLES: &[&str] = &["iTerm.app", "iTerm2.app"];
+const MAX_MACOS_BUNDLE_CANDIDATES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacTerminalKind {
+    Iterm,
+    Ghostty,
+    WezTerm,
+    Terminal,
+    Warp,
+}
+
+impl MacTerminalKind {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Iterm => "iterm.app",
+            Self::Ghostty => "ghostty.app",
+            Self::WezTerm => "wezterm.app",
+            Self::Terminal => "terminal.app",
+            Self::Warp => "warp.app",
+        }
+    }
+
+    fn bundle_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Iterm => &["iTerm.app", "iTerm2.app"],
+            Self::Ghostty => &["Ghostty.app"],
+            Self::WezTerm => &["WezTerm.app"],
+            Self::Terminal => &["Terminal.app"],
+            Self::Warp => &["Warp.app"],
+        }
+    }
+
+    /// Terminal.app lives under system utilities on modern macOS; those
+    /// locations are checked before `/Applications`.
+    fn system_roots(self) -> &'static [&'static str] {
+        match self {
+            Self::Terminal => &[
+                "/System/Applications/Utilities",
+                "/Applications/Utilities",
+                "/System/Applications",
+            ],
+            Self::Iterm | Self::Ghostty | Self::WezTerm | Self::Warp => &[],
+        }
+    }
+
+    fn can_run_commands(self) -> bool {
+        !matches!(self, Self::Warp)
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.strip_suffix(".app").unwrap_or(&lower) {
+            "terminal" => Some(Self::Terminal),
+            "iterm" | "iterm2" => Some(Self::Iterm),
+            "ghostty" => Some(Self::Ghostty),
+            "wezterm" => Some(Self::WezTerm),
+            "warp" => Some(Self::Warp),
+            _ => None,
+        }
+    }
+
+    fn candidate_bundles(self, home: Option<&Path>) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut push_root = |root: PathBuf| {
+            if roots.len() < MAX_MACOS_BUNDLE_CANDIDATES && !roots.contains(&root) {
+                roots.push(root);
+            }
+        };
+        for root in self.system_roots() {
+            push_root(PathBuf::from(root));
+        }
+        push_root(PathBuf::from("/Applications"));
+        if let Some(home) = home {
+            push_root(home.join("Applications"));
+        }
+        let mut bundles = Vec::new();
+        for root in roots {
+            for name in self.bundle_names() {
+                let path = root.join(name);
+                if bundles.len() < MAX_MACOS_BUNDLE_CANDIDATES && !bundles.contains(&path) {
+                    bundles.push(path);
+                }
+            }
+        }
+        bundles
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Platform {
@@ -108,28 +196,70 @@ impl DetectedProgram {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalSource {
+    Auto,
+    Env,
+}
+
+impl TerminalSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动检测",
+            Self::Env => "PIPIT_TERMINAL",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CurrentTerminal {
+    pub(crate) label: String,
+    pub(crate) source: TerminalSource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Detection {
     pub(crate) terminals: Vec<DetectedProgram>,
     pub(crate) ides: Vec<DetectedProgram>,
+    current_terminal: Option<CurrentTerminal>,
 }
 
 impl Detection {
     pub(crate) fn detect(platform: Platform, probe: &dyn SystemProbe) -> Self {
         let detector = ProgramDetector::new(platform, probe);
-        let terminals = match platform {
-            Platform::Windows => ["wt", "pwsh", "powershell", "cmd"]
-                .into_iter()
-                .filter_map(|program| {
-                    detector
-                        .resolve_windows(program)
-                        .map(|path| DetectedProgram {
-                            program: program.to_owned(),
-                            path,
-                        })
-                })
-                .collect(),
-            Platform::MacOs => macos_terminals(probe),
+        let (terminals, current_terminal) = match platform {
+            Platform::Windows => {
+                let terminals: Vec<DetectedProgram> = ["wt", "pwsh", "powershell", "cmd"]
+                    .into_iter()
+                    .filter_map(|program| {
+                        detector
+                            .resolve_windows(program)
+                            .map(|path| DetectedProgram {
+                                program: program.to_owned(),
+                                path,
+                            })
+                    })
+                    .collect();
+                let current = terminals.first().map(|terminal| CurrentTerminal {
+                    label: terminal.label(),
+                    source: TerminalSource::Auto,
+                });
+                (terminals, current)
+            }
+            Platform::MacOs => {
+                let terminals = macos_terminals(probe);
+                let current = match macos_terminal_override(probe) {
+                    Some(terminal) => Some(CurrentTerminal {
+                        label: terminal.label(),
+                        source: TerminalSource::Env,
+                    }),
+                    None => terminals.first().map(|terminal| CurrentTerminal {
+                        label: terminal.label(),
+                        source: TerminalSource::Auto,
+                    }),
+                };
+                (terminals, current)
+            }
         };
         let ides = ["code", "cursor"]
             .into_iter()
@@ -142,11 +272,26 @@ impl Detection {
                     })
             })
             .collect();
-        Self { terminals, ides }
+        Self {
+            terminals,
+            ides,
+            current_terminal,
+        }
     }
 
+    /// Label of the terminal the host would use for a command launch,
+    /// including a valid `PIPIT_TERMINAL` override.
     pub(crate) fn terminal_label(&self) -> Option<String> {
-        self.terminals.first().map(DetectedProgram::label)
+        self.current_terminal
+            .as_ref()
+            .map(|terminal| terminal.label.clone())
+    }
+
+    pub(crate) fn current_terminal_summary(&self) -> String {
+        match &self.current_terminal {
+            Some(terminal) => format!("{}（{}）", terminal.label, terminal.source.label()),
+            None => "未检测到".to_owned(),
+        }
     }
 
     pub(crate) fn terminal_summary(&self) -> String {
@@ -170,41 +315,78 @@ fn summary_of(programs: &[DetectedProgram]) -> String {
     }
 }
 
-/// Detects AppleScript-capable macOS terminals in the host's preference
-/// order: iTerm first (when installed), then Terminal.app as the system
-/// fallback. Mirrors `pipit_platform_macos::terminal::select_terminal` for
-/// command launches; Warp/WezTerm/Ghostty are directory-only terminals.
-fn macos_terminals(probe: &dyn SystemProbe) -> Vec<DetectedProgram> {
-    let mut terminals = Vec::new();
-    let mut app_roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = probe.env("HOME").filter(|home| home.starts_with('/')) {
-        app_roots.push(PathBuf::from(home).join("Applications"));
-    }
-    if let Some(found) = MACOS_ITERM_BUNDLES.iter().find_map(|name| {
-        app_roots.iter().find_map(|root| {
-            let path = root.join(name);
-            (probe.is_dir(&path) && probe.is_file(&path.join("Contents/Info.plist"))).then(|| {
-                DetectedProgram {
-                    program: "iterm.app".to_owned(),
-                    path,
-                }
-            })
-        })
-    }) {
-        terminals.push(found);
-    }
-    if let Some(found) = MACOS_TERMINAL_BUNDLES
-        .iter()
-        .map(Path::new)
-        .find(|path| probe.is_dir(path) && probe.is_file(&path.join("Contents/Info.plist")))
+fn macos_home(probe: &dyn SystemProbe) -> Option<PathBuf> {
+    probe
+        .env("HOME")
+        .filter(|home| home.starts_with('/'))
+        .map(PathBuf::from)
+}
+
+fn is_macos_bundle(probe: &dyn SystemProbe, path: &Path) -> bool {
+    probe.is_dir(path) && probe.is_file(&path.join("Contents/Info.plist"))
+}
+
+fn installed_macos_bundle(
+    probe: &dyn SystemProbe,
+    kind: MacTerminalKind,
+) -> Option<DetectedProgram> {
+    let home = macos_home(probe);
+    kind.candidate_bundles(home.as_deref())
+        .into_iter()
+        .find(|path| is_macos_bundle(probe, path))
         .map(|path| DetectedProgram {
-            program: "terminal.app".to_owned(),
-            path: path.to_path_buf(),
+            program: kind.program().to_owned(),
+            path,
         })
-    {
-        terminals.push(found);
+}
+
+/// Mirrors `pipit_platform_macos::terminal::select_terminal(.., require_command
+/// = true)`: a `PIPIT_TERMINAL` value (terminal name or absolute `.app`
+/// path) wins when it points to an installed terminal that can run commands;
+/// otherwise the first installed terminal in iTerm → Ghostty → WezTerm →
+/// Terminal.app order is used. Warp only opens directories.
+fn macos_terminal_override(probe: &dyn SystemProbe) -> Option<DetectedProgram> {
+    let value = probe.env("PIPIT_TERMINAL")?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
     }
-    terminals
+    if value.contains('/') || value.contains('\\') {
+        let expanded = if let Some(rest) = value.strip_prefix("~/") {
+            let home = macos_home(probe)?;
+            format!("{}/{rest}", home.to_string_lossy().trim_end_matches('/'))
+        } else {
+            value.to_owned()
+        };
+        if !expanded.starts_with('/') {
+            return None;
+        }
+        let path = PathBuf::from(expanded);
+        let kind = MacTerminalKind::from_name(path.file_stem()?.to_str()?)?;
+        if !kind.can_run_commands() || !is_macos_bundle(probe, &path) {
+            return None;
+        }
+        Some(DetectedProgram {
+            program: kind.program().to_owned(),
+            path,
+        })
+    } else {
+        let kind = MacTerminalKind::from_name(value)?;
+        if !kind.can_run_commands() {
+            return None;
+        }
+        installed_macos_bundle(probe, kind)
+    }
+}
+
+/// Detects macOS terminals that can run a command in a new window, in the
+/// host's command-launch order: iTerm → Ghostty → WezTerm → Terminal.app.
+/// Scanning roots and the `Contents/Info.plist` check match the host.
+fn macos_terminals(probe: &dyn SystemProbe) -> Vec<DetectedProgram> {
+    MACOS_COMMAND_TERMINALS
+        .iter()
+        .filter_map(|kind| installed_macos_bundle(probe, *kind))
+        .collect()
 }
 
 /// Resolves program names against the installations of one platform.
@@ -247,6 +429,52 @@ impl<'a> ProgramDetector<'a> {
                     .or_else(|| self.resolve_app_bundle(program))
             }
         }
+    }
+
+    /// Resolves a desktop application program. macOS prefers `.app` bundles;
+    /// Windows accepts only `.exe` targets so CLI shims (`.cmd`, `.bat`,
+    /// `.ps1` or extension-less wrappers) are never launched as a desktop app.
+    pub(crate) fn resolve_desktop(&self, program: &str) -> Option<PathBuf> {
+        let program = validate_program_name(program)?;
+        match self.platform {
+            Platform::Windows => self.resolve_windows_desktop(program),
+            Platform::MacOs => self.resolve_program(program, true),
+        }
+    }
+
+    fn resolve_windows_desktop(&self, program: &str) -> Option<PathBuf> {
+        let trimmed = program.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let exe_name = if lower.ends_with(".exe") {
+            trimmed.to_owned()
+        } else if Path::new(trimmed).extension().is_some() {
+            return None;
+        } else {
+            format!("{trimmed}.exe")
+        };
+        if let Some(path) = self.probe.env("PATH") {
+            for directory in path
+                .split(';')
+                .map(str::trim)
+                .map(|directory| directory.trim_matches('"'))
+                .filter(|directory| !directory.is_empty())
+                .take(MAX_PATH_ENTRIES)
+            {
+                let candidate = Path::new(directory).join(&exe_name);
+                if self.probe.is_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        known_windows_program_candidates(trimmed, |key| self.probe.env(key))
+            .into_iter()
+            .filter(|candidate| {
+                candidate
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            })
+            .find(|candidate| self.probe.is_file(candidate))
     }
 
     fn resolve_windows(&self, program: &str) -> Option<PathBuf> {
@@ -358,7 +586,7 @@ fn known_macos_app_bundles(program: &str) -> &'static [&'static str] {
         "cursor" => &["Cursor.app"],
         "codex" => &["Codex.app"],
         "claude" => &["Claude.app"],
-        "opencode" => &["OpenCode.app"],
+        "opencode" | "opencode-desktop" => &["OpenCode.app"],
         _ => &[],
     }
 }
@@ -494,6 +722,9 @@ pub(crate) fn program_label(program: &str) -> &str {
         "cmd" | "cmd.exe" => "命令提示符",
         "terminal.app" => "Terminal.app",
         "iterm.app" | "iterm2.app" => "iTerm.app",
+        "ghostty.app" => "Ghostty.app",
+        "wezterm.app" => "WezTerm.app",
+        "warp.app" => "Warp.app",
         "code" | "code.exe" => "VS Code",
         "code-insiders" => "VS Code Insiders",
         "codium" => "VSCodium",
