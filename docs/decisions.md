@@ -2,7 +2,7 @@
 
 ## ADR-0066：launcher 导航 / tab 体系——ScopeView 单一事实源、可见性与 Tab 环、分区导航状态机
 
-**状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收待 operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 回填）。
+**状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收 `f203b37` 按 `artifacts/accept-nav/CHECKLIST.md` A–G 通过（operator 报告 `artifacts/accept-nav/REPORT.md`，92 张截图；G4 单实例 / G5 图片贴回沿用前轮 accept-w1 结果，本轮未复测））。
 
 **背景：** 用户报 4 条导航缺陷（Tab 切到第三个失效、空分类 tab 仍显示、全局搜不到 Agent 会话、上下键无默认选中），勘察发现根因是「可见 tab 集」「active 选中」在两处各算一遍：`primary_chips_with_overrides` 对 pinned 一律 always_keep（默认 7 个内置 scope 全 pinned，阈值规则从未生效），且 `active_index` 要求 `count>0` 否则回落 `all`，与 `state.active_scope_id` 分叉；`cycle_visible_scope` 还有第三套环；`agent-sessions`/`ide-projects` 未声明 `inline`，全局永不查询；剪贴板默认 opt-in 关闭但 tab 因 pinned 常驻、锁 scope 后关键词被当过滤词。
 

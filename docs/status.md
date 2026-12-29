@@ -8,7 +8,8 @@
 - 验证：worker 报 fmt/clippy 通过、`cargo test --workspace --locked` **1083 passed / 0 failed / 2 ignored**、`scripts/validate-first-party-plugins.ps1` EXIT=0、benchmark 前后各 3 次 P95 4.86–4.97 → 5.07–5.31 ms（`docs/benchmarks/2026-12-29-nav-inline-windows.md`）。
 - 版本：main 上 `Cargo.toml` 仍为 `0.13.2`（v0.13.2 tag / Release 尚未创建，v0.13.2 将包含导航 / tab 三项重构）；`docs/release-notes/v0.13.2.md` 已补导航 / tab 章节。
 - 合并后门禁（Windows 11 x64，`e055368`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1091 passed / 0 failed / 2 ignored**。
-- 后续：operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 真机验收；发版由 pipit-builder 自动发版 routine 打 tag。
+- 真机验收（operator，`f203b37` + 隔离 `LOCALAPPDATA` 的 release 构建，bundled 6 包 0.5.0）：A Tab 环、B 可见性、C active 迁移、D 分区导航、E 剪贴板（含关闭时无引导条）、F inline 全局可见均 PASS；G 回归除 G4 单实例 / G5 图片贴回沿用前轮 accept-w1 结果外复测通过。报告 `artifacts/accept-nav/REPORT.md`、截图 92 张。
+- 发版：由 pipit-builder 自动发版 routine 扫 origin/main 后打 tag。
 
 ## 导航 / tab 体系：N2 ui 分区导航状态机合入 main（2026-12-29，基准 `efc13b8`）
 
