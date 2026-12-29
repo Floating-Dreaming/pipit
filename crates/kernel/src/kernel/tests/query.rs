@@ -1322,6 +1322,36 @@ fn tab_counts_are_stable_when_locking_clipboard_and_files() {
 }
 
 #[test]
+fn all_chip_count_equals_all_rows_with_content_hits() {
+    let mut state = clipboard_state(true);
+    let mut results: Vec<SearchResult> = (0..6).map(|i| group_result(1 + i, "应用")).collect();
+    results.extend((0..6).map(|i| group_result(20 + i, "文件")));
+    state.full_results = results;
+    state.full_results_query = "abc".into();
+    state.content_hits = vec![group_result(900, "文件内容"), group_result(901, "文件内容")];
+    state.content_hit_count = 2;
+    let resolved = state.scope_registry.parse_scoped_query("abc", "all");
+    let (_, rows, chips, ..) = compute_scoped_view(
+        &mut state,
+        "abc",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    let all = chips
+        .iter()
+        .find(|chip| chip.key == "all")
+        .expect("all chip");
+    assert_eq!(all.count, 14, "all count includes local + content hits");
+    assert_eq!(
+        rows.len(),
+        all.count,
+        "all rows must include the content hits counted by the all chip"
+    );
+}
+
+#[test]
 fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
     let mut state = clipboard_state(true);
     let query = "zzzz-not-in-clipboard";

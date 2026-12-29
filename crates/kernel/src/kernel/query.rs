@@ -746,6 +746,7 @@ fn scope_rows_for(base: &ScopeBase<'_>, scope_id: &str) -> Vec<SearchResult> {
     if scope_id == "all" {
         let mut rows = base.inline.to_vec();
         rows.extend(base.local.iter().cloned());
+        rows.extend(base.state.content_hits.iter().cloned());
         return rows;
     }
     if scope_id == "clipboard" {
@@ -991,10 +992,17 @@ fn compute_scoped_view_inner(
     // K2⁗: the cache key is the trimmed raw query text, not the scoped needle;
     // select/cycle reuse this base snapshot without touching full_results.
     let query_key = raw_query.trim();
-    let base_query = if resolved.inline_triggered || resolved.scope_id != "all" {
+    // K2: the backend needle is derived from the raw query text alone so the
+    // same text yields the same base set regardless of the active tab; only
+    // the clipboard scope keeps its K7 keyword-stripping semantics.
+    let global_needle = state
+        .scope_registry
+        .parse_scoped_query(raw_query, "all")
+        .effective_query;
+    let base_query = if resolved.scope_id == "clipboard" {
         resolved.effective_query.as_str()
     } else {
-        query_key
+        global_needle.as_str()
     };
     // A non-empty query with zero local hits is still a valid cached base;
     // otherwise inline completions would re-run the catalog search each time.
