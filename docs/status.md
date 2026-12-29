@@ -1,5 +1,19 @@
 # 项目状态
 
+## 剪贴板图片历史 macOS 侧实现（W2，2026-12-29，分支 `feat/clipboard-images-macos`）
+
+- 范围（ADR-0063 macOS 采集/写回部分，gtask_f5aa1a2323，base main `58d0d91`，含 W1 `c6596f9`）：
+  - Swift 薄层 `crates/platform-macos/swift/Desktop.swift`：`ClipboardMonitor` 保留 0.4s `changeCount` 轮询与 `safeText`（文本 ≤64 KiB 不变）；`pipit_watch(context, sink, image_sink)` 新增 `ImageSink(context, version, kind, ptr, len)`（kind：0=PNG、1=TooLarge、2=Unsupported）。timer 回调只做 changeCount/类型判定并派发到串行后台队列（in-flight 标志保证一次只有一个转换任务，忙时下个 tick 重试，不读字节）；后台任务复核 `changeCount == version` 后读取原始字节：`.png` 优先、`.tiff` 其次，原始字节 >48 MiB 报 TooLarge；TIFF 用 ImageIO（`CGImageSourceCreateWithData` → `CGImageDestinationCreateWithData("public.png")`）转 PNG；png/tiff 均无可读数据时不回调（与 Windows 一致）；敏感类型（`excludedTypes`，含 `public.file-url`/`NSFilenamesPboardType`）整条丢弃，`.string` 存在时只走文本；`stop()` 排空图片队列后再返回，避免 `pipit_unwatch` 后仍有 sink 调用。
+  - Rust 侧 `crates/platform-macos/src/clipboard_image.rs`：复用 `pipit-platform-api::clipboard_image` 的常量（8 张 / 8 MiB 单文件 / 32 MiB 总量 / 8192 边长 / 12M px / 48 MiB 解码字节 / 96px 缩略图）、`check_dimensions`、`image_fingerprint`、`make_thumbnail`、`stage_image`（`.tmp`+rename 落 `<data_dir>/clipboard-images/<seq>.png`）；PNG 先读 IHDR 再经 `image::Limits` 有界解码，编码后 PNG >8 MiB 直接 TooLarge；`load_png_rgba(path)` 供 launcher 在非 UI 线程贴回；`png_dimensions`、`check_dimensions`/`check_png_capture`（编码字节与尺寸上限）与 FFI kind 映射 `decode_image_kind`/`image_kind_action` 为纯函数（Windows 与 mac 均可编译单测，mac 上另断言纯函数常量与校验结果和共享 pipeline 一致）。
+  - `crates/platform-macos/src/macos.rs`：`changed_image` 仅做有界 memcpy（≤48 MiB，先判上限再拷贝）+ `catch_unwind` + `sync_channel(1).try_send`；`start()` 内 `pipit-clipboard-image` 线程解码/校验/指纹/缩略图/落盘并经 `ClipboardCapture::{Text, Image, Skipped}` 回调（与 Windows 同形）；Drop 时先 `pipit_unwatch` 再关通道并 join worker；文本仍走原同步路径。
+  - `crates/platform/src/lib.rs`（facade）：macOS 直接 `pub use adapter::start_clipboard_watcher`（移除仅文本包装），`load_clipboard_png_rgba` 在 macOS 转发 `adapter::clipboard_image::load_png_rgba`；launcher 的自回写抑制（1.5s 同尺寸窗口）、淘汰/清理、UI 事件与贴回代码复用 W1，未改 launcher。
+  - 未改 `Cargo.toml`/`Cargo.lock`、未改 Windows 侧实现/测试、未新增第三方依赖或权限；图片内容不进日志。
+- 验证：
+  - Windows 11 x64 本机（worktree `D:/code/pipit-wt/clipboard-images-macos`，base `58d0d91`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1046 passed / 0 failed / 2 ignored**。
+  - `cargo test -p pipit-platform-macos --locked` 33 passed：新增 `png_dimensions`（真实最小 1×1 PNG、截断/非 PNG/0 宽高）、`check_png_capture`（>8 MiB 拒绝、10000×10000 与超像素上限 → TooLarge、边界 8 MiB 接受）、`bounds_constants_match_the_shared_pipeline_values`（常量与 FFI kind 对齐）、`decode_image_kind`、`image_kind_action`（kind 0/1/2 → StagePng/SkipTooLarge/SkipUnsupported）共 5 项纯函数单测在 Windows 上运行；`decode_png_rgba` / `stage_captured_image` / `load_png_rgba` / 纯校验与共享 pipeline 一致性 / `build_image_job`（48 MiB 边界与 kind 映射）/ `image_worker`（Skipped 事件）为 `cfg(target_os = "macos")` 单测，由 mac CI 编译运行，不碰真实 `NSPasteboard.general`。
+  - macOS 目标交叉检查：`cargo check --target aarch64-apple-darwin -p pipit-platform-macos -p pipit-platform -p pipit-kernel --all-targets --locked` 通过；`cargo clippy --target aarch64-apple-darwin -p pipit-platform-macos -p pipit-platform -p pipit-kernel --all-targets --locked -- -D warnings` 无问题。
+- 未验证边界：**macOS 图片采集/贴回/退出清理/隐藏内存未真机验证**，仅单测 + `aarch64-apple-darwin` 交叉 check + macos-arm64 CI（Swift 只在 mac CI 编译，`build.rs` 在 host≠target 时跳过；本机无法检查 Swift 语法/C ABI）；不碰真实 `NSPasteboard.general`，无窗口 CI runner 上的读写与定时器行为未实测；release notes 由 operator 编写。
+
 ## v0.13.0 发布准备（2026-12-29）
 
 - 合并：`legion/charlie`（`975f351`，含 `1a286e3` 并入的 echo-r4/delta：网页搜索重做 + 首方插件 `com.pipit.web-search`、作用域过滤与阈值 6、`g:` 等冒号前缀锁定、唤出位置/前台焦点与 macOS 台前调度、汇率裸查询、空白查询布局、搜索历史记选中项）以 `--no-ff` 合入 main 为 `432eed1`；此前 main 已含剪贴板 W1（`c6596f9`，剪贴板直出列表 + Windows 图片采集，origin/main 尚未推送，随本版一并发布）。唯一冲突 `crates/kernel/src/commands.rs`：main 的剪贴板重做移除了 `truncate_chars`，解决为保留 charlie 新增的网页搜索/冒号前缀代码并删除已不再使用的旧 `truncate_chars`。
