@@ -134,7 +134,8 @@ pub fn stage_image(
         return Err(ClipboardSkipReason::TooLarge);
     }
     let dir = images_dir().ok_or(ClipboardSkipReason::Unsupported)?;
-    let file = write_staged_png(&dir, sequence, png).map_err(|_| ClipboardSkipReason::Unsupported)?;
+    let file =
+        write_staged_png(&dir, sequence, png).map_err(|_| ClipboardSkipReason::Unsupported)?;
     Ok(ClipboardImageInfo {
         file,
         width,
@@ -159,6 +160,40 @@ pub fn write_staged_png(dir: &Path, sequence: u64, png: &[u8]) -> Result<PathBuf
             .map_err(|error| format!("unable to replace {}: {error}", destination.display()))?;
     }
     Ok(destination)
+}
+
+/// Removes staged files last modified before `cutoff`, used on a background
+/// thread at startup to clear leftovers from a previous run without racing
+/// fresh captures.
+pub fn clear_stale_files(cutoff: std::time::SystemTime) {
+    let Some(dir) = images_dir() else {
+        return;
+    };
+    clear_stale_files_in(&dir, cutoff);
+}
+
+/// Directory-scoped form of [clear_stale_files].
+pub fn clear_stale_files_in(dir: &Path, cutoff: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if modified >= cutoff {
+            continue;
+        }
+        let path = entry.path();
+        if metadata.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,11 +228,20 @@ mod tests {
     #[test]
     fn fingerprint_is_stable_and_sensitive_to_pixels() {
         let rgba = vec![1u8, 2, 3, 255];
-        assert_eq!(image_fingerprint(1, 1, &rgba), image_fingerprint(1, 1, &rgba));
+        assert_eq!(
+            image_fingerprint(1, 1, &rgba),
+            image_fingerprint(1, 1, &rgba)
+        );
         let mut other = rgba.clone();
         other[0] = 9;
-        assert_ne!(image_fingerprint(1, 1, &rgba), image_fingerprint(1, 1, &other));
-        assert_ne!(image_fingerprint(2, 1, &rgba), image_fingerprint(1, 1, &rgba));
+        assert_ne!(
+            image_fingerprint(1, 1, &rgba),
+            image_fingerprint(1, 1, &other)
+        );
+        assert_ne!(
+            image_fingerprint(2, 1, &rgba),
+            image_fingerprint(1, 1, &rgba)
+        );
     }
 
     #[test]
@@ -224,10 +268,8 @@ mod tests {
 
     #[test]
     fn staged_png_is_written_through_temp_and_rename() {
-        let dir = std::env::temp_dir().join(format!(
-            "pipit-clipboard-image-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pipit-clipboard-image-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = write_staged_png(&dir, 7, b"png-bytes").unwrap();
         assert_eq!(path, dir.join("7.png"));
@@ -246,5 +288,24 @@ mod tests {
             stage_image(1, &png, 4, 4, &[0u8; 64]).err(),
             Some(ClipboardSkipReason::TooLarge)
         );
+    }
+
+    #[test]
+    fn stale_cleanup_removes_only_files_older_than_the_cutoff() {
+        let dir =
+            std::env::temp_dir().join(format!("pipit-clipboard-stale-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stale = write_staged_png(&dir, 1, b"old").unwrap();
+        let fresh_cutoff = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let fresh = write_staged_png(&dir, 2, b"new").unwrap();
+        clear_stale_files_in(&dir, fresh_cutoff);
+        assert!(!stale.exists(), "files older than the cutoff are removed");
+        assert!(fresh.exists(), "files written after the cutoff are kept");
+        clear_staged_files_in_test(&dir);
+    }
+
+    fn clear_staged_files_in_test(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1,27 +1,10 @@
-//! Opt-in clipboard text monitoring via Win32 messages.
+//! Opt-in clipboard monitoring via Win32 messages.
 //!
 //! This module never writes to the clipboard and never logs or persists its
 //! contents. Applications must opt in before starting a watcher.
 
-use pipit_protocol::view::{ClipboardImageInfo, ClipboardSkipReason};
-
-/// One committed clipboard text update.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClipboardText {
-    pub sequence: u64,
-    pub text: String,
-}
-
-/// One committed clipboard capture handed to the application.
-///
-/// Images are staged under the bounded session image directory; `Skipped`
-/// reports a rejected image without carrying pixels or paths.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClipboardCapture {
-    Text(ClipboardText),
-    Image(ClipboardImageInfo),
-    Skipped(ClipboardSkipReason),
-}
+use pipit_protocol::view::ClipboardSkipReason;
+pub use pipit_protocol::view::{ClipboardCapture, ClipboardText};
 
 #[cfg(windows)]
 const CF_UNICODETEXT_FORMAT: u32 = 13;
@@ -116,7 +99,7 @@ mod windows {
     };
 
     use super::{
-        CF_DIBV5_FORMAT, CF_DIB_FORMAT, CF_UNICODETEXT_FORMAT, ClipboardCapture,
+        CF_DIB_FORMAT, CF_DIBV5_FORMAT, CF_UNICODETEXT_FORMAT, ClipboardCapture,
         ClipboardSkipReason, ClipboardText, decode_clipboard_text_bytes, history_dword_allows,
         sensitive_formats_block,
     };
@@ -470,11 +453,7 @@ mod windows {
         // First available image format wins: registered PNG, CF_DIBV5, CF_DIB.
         let mut skipped = None;
         for (format, kind, max_bytes) in [
-            (
-                formats.png,
-                ClipboardImageKind::Png,
-                MAX_PNG_SOURCE_BYTES,
-            ),
+            (formats.png, ClipboardImageKind::Png, MAX_PNG_SOURCE_BYTES),
             (
                 CF_DIBV5_FORMAT,
                 ClipboardImageKind::Dib,

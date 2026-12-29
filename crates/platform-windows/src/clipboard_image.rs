@@ -145,7 +145,11 @@ pub fn decode_dib_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ClipboardSki
                 return Err(ClipboardSkipReason::Unsupported);
             }
             let masks: [u32; 4] = [
-                u32::from_le_bytes(bytes[masks_start..masks_start + 4].try_into().unwrap_or([0; 4])),
+                u32::from_le_bytes(
+                    bytes[masks_start..masks_start + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ),
                 u32::from_le_bytes(
                     bytes[masks_start + 4..masks_start + 8]
                         .try_into()
@@ -217,11 +221,7 @@ pub fn decode_dib_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ClipboardSki
             .any(|row| row[..row_bytes].chunks_exact(4).any(|pixel| pixel[3] != 0));
 
     for y in 0..height_usize {
-        let source_y = if top_down {
-            y
-        } else {
-            height_usize - 1 - y
-        };
+        let source_y = if top_down { y } else { height_usize - 1 - y };
         let source = &pixels[source_y * stride..source_y * stride + row_bytes];
         let target = &mut rgba[y * width_usize * 4..(y + 1) * width_usize * 4];
         for (x, pixel) in source.chunks_exact(depth).enumerate() {
@@ -383,13 +383,22 @@ mod tests {
         let pixel = vec![0u8; 16];
         let mut bytes = dib(2, 2, 24, &pixel);
         bytes[16..20].copy_from_slice(&1u32.to_le_bytes()); // RLE8
-        assert_eq!(decode_dib_rgba(&bytes), Err(ClipboardSkipReason::Unsupported));
+        assert_eq!(
+            decode_dib_rgba(&bytes),
+            Err(ClipboardSkipReason::Unsupported)
+        );
         let mut bytes = dib(2, 2, 24, &pixel);
         bytes[14..16].copy_from_slice(&16u16.to_le_bytes());
-        assert_eq!(decode_dib_rgba(&bytes), Err(ClipboardSkipReason::Unsupported));
+        assert_eq!(
+            decode_dib_rgba(&bytes),
+            Err(ClipboardSkipReason::Unsupported)
+        );
         let mut bytes = dib(2, 2, 24, &pixel);
         bytes[14..16].copy_from_slice(&8u16.to_le_bytes());
-        assert_eq!(decode_dib_rgba(&bytes), Err(ClipboardSkipReason::Unsupported));
+        assert_eq!(
+            decode_dib_rgba(&bytes),
+            Err(ClipboardSkipReason::Unsupported)
+        );
         let bytes = dib(2, 2, 24, &pixel);
         assert_eq!(
             decode_dib_rgba(&bytes[..40 + 4]),

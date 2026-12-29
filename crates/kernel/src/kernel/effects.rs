@@ -328,15 +328,21 @@ pub fn execute_effect_action(
         },
         Action::Unsupported(message) => effects.show_error(message),
         Action::CopyClipboardEntry(sequence) => {
-            let text = state
+            let Some(entry) = state
                 .clipboard_entries
                 .iter()
                 .find(|entry| entry.sequence == sequence)
-                .map(|entry| entry.text.clone());
-            let Some(text) = text else {
+            else {
                 effects.show_error("该剪贴板条目已不存在".to_owned());
                 return true;
             };
+            let pipit_protocol::view::ClipboardPayload::Text { text } = &entry.payload else {
+                // Image entries are pasted back by the shell: it decodes the
+                // staged PNG off the UI thread, writes it to the OS clipboard,
+                // and suppresses the self-triggered clipboard update.
+                return false;
+            };
+            let text = text.clone();
             match effects.copy_text(&text) {
                 Ok(()) => {
                     history::record_successful_action(state, key);

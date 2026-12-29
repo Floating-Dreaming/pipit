@@ -38,7 +38,6 @@ use pipit_platform_windows as adapter;
 #[cfg(target_os = "macos")]
 use pipit_platform_macos as adapter;
 
-
 /// Loads a staged clipboard PNG back to RGBA for paste-back. Runs off the UI
 /// thread; bounds are enforced before decoding.
 #[cfg(windows)]
@@ -48,9 +47,7 @@ pub fn load_clipboard_png_rgba(path: &std::path::Path) -> Result<(u32, u32, Vec<
 
 /// Loads a staged clipboard PNG back to RGBA for paste-back.
 #[cfg(not(windows))]
-pub fn load_clipboard_png_rgba(
-    _path: &std::path::Path,
-) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn load_clipboard_png_rgba(_path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
     Err("clipboard image paste-back is not available on this platform yet".to_owned())
 }
 
@@ -87,8 +84,27 @@ pub use adapter::{confirm, pick_pipitpkg_file, pick_text_file, system_uses_light
 #[cfg(any(windows, target_os = "macos"))]
 pub use adapter::{
     ClipboardWatcher, StoredClipboardEntry, clear_clipboard_store, clipboard_store,
-    load_clipboard_store, persist_clipboard_store, start_clipboard_watcher,
+    load_clipboard_store, persist_clipboard_store,
 };
+pub use pipit_protocol::view::{ClipboardCapture, ClipboardText};
+
+#[cfg(windows)]
+pub use adapter::start_clipboard_watcher;
+
+/// Adapts the macOS text-only watcher to the shared capture event shape until
+/// the macOS image capture path lands.
+#[cfg(target_os = "macos")]
+pub fn start_clipboard_watcher<F>(callback: F) -> Result<adapter::ClipboardWatcher, String>
+where
+    F: Fn(ClipboardCapture) + Send + 'static,
+{
+    adapter::start_clipboard_watcher(move |text: adapter::ClipboardText| {
+        callback(ClipboardCapture::Text(ClipboardText {
+            sequence: text.sequence,
+            text: text.text,
+        }));
+    })
+}
 
 /// Icon extraction and host secret protection.
 #[cfg(any(windows, target_os = "macos"))]

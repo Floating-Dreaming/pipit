@@ -203,6 +203,9 @@ pub enum UiEvent {
     ClipboardCaptured(String),
     ClipboardImageCaptured(pipit_protocol::view::ClipboardImageInfo),
     ClipboardImageSkipped(pipit_protocol::view::ClipboardSkipReason),
+    ClipboardImageCopied {
+        error: Option<String>,
+    },
     FilesReady {
         files: Vec<FileHit>,
         finished: bool,
@@ -957,6 +960,11 @@ impl LauncherClipboardHandle {
 
     pub fn report_image_skipped(&self, reason: pipit_protocol::view::ClipboardSkipReason) {
         self.report_event(UiEvent::ClipboardImageSkipped(reason));
+    }
+
+    /// Reports the outcome of an asynchronous paste-back of a clipboard image.
+    pub fn report_image_copied(&self, error: Option<String>) {
+        self.report_event(UiEvent::ClipboardImageCopied { error });
     }
 
     fn report_event(&self, event: UiEvent) {

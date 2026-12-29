@@ -37,6 +37,34 @@ pub enum ClipboardSkipReason {
     Unsupported,
 }
 
+impl ClipboardSkipReason {
+    /// Status-bar text shown when an image capture is skipped.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooLarge => "图片过大，未记录",
+            Self::Unsupported => "图片格式不支持，未记录",
+        }
+    }
+}
+
+/// One committed clipboard text update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardText {
+    pub sequence: u64,
+    pub text: String,
+}
+
+/// One committed clipboard capture handed to the application.
+///
+/// Images are staged under the bounded session image directory; `Skipped`
+/// reports a rejected image without carrying pixels or paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardCapture {
+    Text(ClipboardText),
+    Image(ClipboardImageInfo),
+    Skipped(ClipboardSkipReason),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherItem {
     pub id: u64,

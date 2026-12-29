@@ -197,6 +197,8 @@ fn main() -> ExitCode {
 
 fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     shell::host::install();
+    // Clears staged clipboard images from a previous run on a background thread.
+    shell::adapters::spawn_clipboard_image_cleanup();
     let cli = match cli::parse(env::args().skip(1)).map_err(invalid_input)? {
         ParseOutcome::Help => {
             print!("{}", cli::HELP);
@@ -908,6 +910,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         s.idle_reap_timer.take();
         s.plugin_service.shutdown();
     }
+    // Clipboard images are session-only: clear the staged directory on exit.
+    pipit_platform_windows::clipboard_image::clear_staged_images();
 
     if let Some(recorder) = &recorder {
         recorder.borrow_mut().record_memory("after_event_loop")?;
