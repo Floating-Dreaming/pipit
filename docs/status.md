@@ -1,5 +1,13 @@
 # 项目状态
 
+## v0.13.1 收口（2026-12-29，仅提交，暂不打 tag / 不打包）
+
+- 版本号：根 `Cargo.toml` `[workspace.package] version` `0.13.0 → 0.13.1`，`Cargo.lock` 中 14 个 workspace 成员同步；`README.md` 下载文件名/版本说明链接更新到 v0.13.1；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.13.1；新增 `docs/release-notes/v0.13.1.md`（保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 在 tag 上替换）。
+- 相对 v0.13.0（`6bb2f95`）的内容：W2 macOS 剪贴板图片采集与写回（`92f07fc`，含 `9073dcc` 补充测试）+ 缺陷 A 剪贴板页选中项预览区渲染（`964c68f`，`9592200`）+ ADR-0063 验证段回填与文档更正。
+- 合并后门禁（main `964c68f`，Windows 11 x64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1048 passed / 0 failed / 2 ignored**。
+- mac CI（`macos-package.yml`）：run 52465960307（`92f07fc`）`Check formatting and lints`、`Run tests` 通过，Swift 经 `swiftc` 编译、`Pipit.app` 打包签名并生成 dmg，仅在最后 `hdiutil verify` 因 runner 资源错误失败；合并后 `964c68f` 的 mac CI 仍待绿。
+- 未做：**未打 `v0.13.1` tag、未触发 `Release package`、未打包**（bro 2026-12-29 15:29 指示「先 commit，先不要打包」）；macOS 真机验收仍为已知边界。
+
 ## 剪贴板图片历史 macOS 侧实现（W2，2026-12-29，分支 `feat/clipboard-images-macos`）
 
 - 范围（ADR-0063 macOS 采集/写回部分，gtask_f5aa1a2323，base main `58d0d91`，含 W1 `c6596f9`）：
@@ -22,7 +30,7 @@
 - 合并后门禁（`432eed1`，Windows 11 x64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1041 passed / 0 failed / 2 ignored**（1014 为 charlie 复核数，另含剪贴板 W1 的 27 项测试）。
 - 发布预验证：`cargo build --release --locked -p pipit -p pipit-plugin-host` 通过；`scripts/validate-first-party-plugins.ps1` 在 Windows PowerShell 5.1 与 PowerShell 7 下全套通过（`VALIDATED: 6 first-party packages packed, installed, queried, and uninstalled in isolation.`，含 `com.pipit.web-search` 0.1.0 的 pack/validate/install/query/uninstall）。为兼容 Windows PowerShell 5.1 读取无 BOM UTF-8 脚本，`google` scope 的中文断言改为正则 `\u` 转义（`\u7528 Google \u641c\u7d22\uff1arust`）。
 - 发布前门禁（v0.13.0 工作区，Windows 11 x64）：`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过、`cargo test --workspace --locked` **1041 passed / 0 failed / 2 ignored**。
-- 发布动作：commit `Prepare v0.13.0 release` → 推 `main` → 打 annotated tag `v0.13.0` 并推送，触发 `Release package`；出现资产/CI 结果后补正式收口记录。已知边界：ADR-0063 描述「随 v0.12.4」且声称 macOS 图片采集已实现，但本次代码中 macOS 剪贴板仍仅文本、图片采集仅 Windows，发布说明按实际实现书写。
+- 发布动作：commit `Prepare v0.13.0 release` → 推 `main` → 打 annotated tag `v0.13.0` 并推送，触发 `Release package`；后续 `v0.13.0` tag 指向 `6bb2f95`（`W1` + 1 行 mac clippy 修复 + 5→6 打包修复），Release run 52461297059 成功并发布两个资产（`Pipit-v0.13.0-windows-x64-Setup.exe` 9,872,307 B、`Pipit-v0.13.0-macOS-arm64.dmg` 15,985,475 B）。已知边界（仅指 v0.13.0）：该版本 macOS 剪贴板仍仅文本、图片采集仅 Windows；v0.13.1 由 W2 `92f07fc` 补齐 macOS 剪贴板图片采集与写回，ADR-0063 状态行同步更正为「随 v0.13.1」。
 
 ## 汇率意图与 web-search 首方插件（2026-12-29）
 

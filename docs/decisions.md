@@ -2,7 +2,7 @@
 
 ## ADR-0063：剪贴板历史支持图片与搜索直出（有界磁盘暂存、内存只留缩略图、会话内不持久化、敏感格式优先拦截）
 
-**状态：** 已接受（2026-12-29，随 v0.12.4；bro 提出「搜索剪贴板时下面直接展示历史」「复制图片不进历史」，当日追加「Windows 和 mac 的图片都要进入历史」）。Windows 与 macOS 均生效；macOS 侧仅有单测与交叉检查，无 Mac 真机验证。
+**状态：** 已接受（2026-12-29，随 v0.13.1；bro 提出「搜索剪贴板时下面直接展示历史」「复制图片不进历史」，当日追加「Windows 和 mac 的图片都要进入历史」）。Windows 与 macOS 均生效；macOS 侧仅有单测与交叉检查，无 Mac 真机验证。
 
 **背景：** v1 采集只读 `CF_UNICODETEXT`（64 KiB 上限），`ClipboardEntry` 只有 `sequence` + `text`，复制图片（`CF_DIB`/`CF_BITMAP`/PNG）时整条被跳过；搜索侧只有 `clip|clipboard|jqb|jtb|剪贴板|剪切板|剪切` 前缀把历史列进结果（最多 100 条），普通搜索只在结果不足时补 5 条。图片若常驻内存（截图每张 1–5 MB）会挤占隐藏主进程 ≤35 MB 预算；若随 `clipboard_persist` 落盘则突破「加密保存只文本、敏感格式不进历史」的既有边界。
 
@@ -19,7 +19,11 @@
 - **淘汰**：`push_clipboard_entry` 返回本次应删除的文件路径 `Vec<PathBuf>`（被替换的同指纹旧文件 + 淘汰/超总量挤出的图片），由 shell 删除。文本 100 条 / 512 KiB 只统计文本条目，图片按 8 张 / 32 MiB 单独统计、互不挤占；固定只是排序标记，不豁免淘汰。
 - **搜索与展示**：精确关键词 `clip|clipboard|jqb|jtb|剪贴板|剪切板|剪切` 给 `[打开剪贴板历史(如启用)] + 前 20 条`（固定优先、新→旧，含文本+图片；图片仅在无 filter 或 filter 命中 `图片|img|图` 时出现）；`clip <关键词>` 带参前缀行为不变（只匹配文本，上限 100）；普通搜索补 5 条保持现状、不并进 frecency 主排序；`clipboard_page_enabled = false` 仍给历史。文本行 title = 首行折叠 ≤72 字符、多行尾加 `⏎`，subtitle 放固定/字符数/行数（不做相对时间，不引入时钟源）；图片行 title = `图片 W×H`、`item.icon` = 缩略图，动作与文本相同（复制/固定/删除）。剪贴板页 `clipboard_page_model` 复用既有 `paragraph` + `key_value` 两种 block kind 显示选中项预览（文本前 500 字符、保留换行、`copyable: true`）与元信息；页副标题含文本条数与图片张数。
 
-**验证：** 【W1 交付后回填】fmt / clippy `--workspace --all-targets --locked -- -D warnings` / `cargo test --workspace --locked` 全绿；Windows 真机（operator）：复制图片进入历史并显示缩略图行、Enter 贴回、退出后 `clipboard-images/` 为空、`--hidden-idle-ms` 复测不破 35 MB、5K/8K 被拒并提示；macOS 仅纯函数单测（字节/尺寸上限校验、缩略图、指纹、`Skipped` 映射、与 Windows 共用同一套常量；**不碰真实 `NSPasteboard.general`**，无窗口 CI runner 上读写与定时器不保证可靠）+ `cargo check --target aarch64-apple-darwin --all-targets --locked` + mac CI 构建/测试（`build.rs` 在 host≠target 时跳过 Swift，Swift 仅由 mac CI 编译；推 v0.12.4 tag 前 operator 先 `workflow_dispatch` 跑一轮 `macos-package.yml` 验 `swiftc` 与 mac 测试）；无真机验收：复制图片进历史、贴回、退出清理未实机验证，作为已知边界写入 release notes 与 `docs/status.md`。
+**验证：**（architect 2026-12-29 回填，PM 2026-12-29 15:30 补齐 W2 mac CI 与缺陷 A 数字）
+- W1（合入 main `c6596f9`，审查 PASS `ca05b3a`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` → 1013 passed / 0 failed；Windows 真机验收 + 6k 内存复测见 `artifacts/accept-w1/REPORT.md`（4K 单张峰值按 B 口径：watcher 原始 DIB 拷贝 ~31.6 MiB + 解码 RGBA ~31.6 MiB ≈ 63 MiB，可接受；~31.5 MiB 为剪贴板 HGLOBAL 映射，换剪贴板即回落、非 pipit 分配，不计预算）；5K/8K 拒收并提示「图片过大，未记录」；退出后 `clipboard-images/` 为空。
+- W2（分支 HEAD `9073dcc` = `e8f92d1` + 补充测试，合入 main `92f07fc`，7 文件 +799/−53，无 `Cargo.toml`/`Cargo.lock` 改动）：`fmt` / `clippy -D warnings` / `cargo test --workspace --locked` → 1046 passed / 0 failed / 2 ignored（`pipit-platform-macos` 33 passed）；`aarch64-apple-darwin` 交叉 check + clippy 在 `pipit-platform-macos`/`pipit-platform`/`pipit-kernel` 上 exit 0；mac CI `macos-package.yml`（run 52465960307，`92f07fc`）：`Check formatting and lints`、`Run tests` 均通过，Swift 经 `swiftc` 编译成功、`Pipit.app` 打包并签名、生成 dmg；仅最后 `hdiutil verify` 因 runner 资源错误（`Resource temporarily unavailable`）失败，属 runner 偶发。合并后 main `964c68f` 的 mac CI 尚未绿（排队中），macOS 真机验收仍为已知边界。
+- 已知边界：macOS 真机（复制图片进历史、Enter 贴回、退出清理）未实机验证，Swift 侧仅由 mac CI 编译；`-p pipit` 的 aarch64 交叉 check 受 slint skia 限制未跑。
+- 缺陷 A（剪贴板页选中项预览区不渲染，`gtask_8eba540c1e`）：修复分支 `fix/clipboard-preview` @ `9592200`（只改 `crates/ui/ui/launcher.slint` 与 `crates/ui/src/lib.rs` 测试，2 文件 +618/−211），审查 PASS（`gtask_d0b22c34fe`），合入 main `964c68f`；`9592200` 上 `cargo test --workspace --locked` 1043 passed / 0 failed / 2 ignored（`pipit-ui` 70 passed）、`cargo clippy --target aarch64-apple-darwin -p pipit-ui -p pipit-platform -p pipit-kernel --all-targets --locked -- -D warnings` exit 0；合并后 `964c68f` 上 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0、`cargo test --workspace --locked` **1048 passed / 0 failed / 2 ignored**。
 
 ## ADR-0062：发布资产精简为仅安装文件并暂时停用应用内自动更新
 
