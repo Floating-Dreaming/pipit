@@ -37,7 +37,7 @@ const HOME_PROGRAM_DIRS: &[&str] = &[
     ".claude/local",
 ];
 
-use crate::terminal::{TerminalSelection, select_installed_terminal, terminal_command_script};
+use crate::terminal::{TerminalSelection, command_launch, select_installed_terminal};
 
 /// A fully structured process invocation. Arguments are passed as `argv`
 /// without a shell on the non-terminal path.
@@ -407,14 +407,15 @@ pub fn quote_shell_token(token: &str) -> Result<String, String> {
 /// Builds the `osascript` invocation that runs the target command in
 /// `working_directory` using the detected or configured terminal.
 ///
-/// The terminal is selected with the same rules as `open_in_terminal`; only
-/// AppleScript-capable terminals (Terminal.app, iTerm) can run commands, and
-/// a missing or unsupported configured terminal returns a clear error instead
-/// of being silently replaced.
+/// The terminal is selected with the same rules as `open_in_terminal`; iTerm,
+/// Ghostty, WezTerm and Terminal.app can run commands (Warp only opens
+/// directories), and a missing or unsupported configured terminal returns a
+/// clear error instead of being silently replaced.
 ///
-/// Every plugin-controlled token is single-quoted for the POSIX shell and the
-/// command itself is passed to AppleScript as `argv`, never interpolated into
-/// the AppleScript source.
+/// For Terminal.app and iTerm every plugin-controlled token is single-quoted
+/// for the POSIX shell and the command itself is passed to AppleScript as
+/// `argv`, never interpolated into the AppleScript source. Ghostty and WezTerm
+/// receive a structured argv with no shell involved.
 pub fn build_terminal_invocation(
     executable: &Path,
     args: &[String],
@@ -431,27 +432,14 @@ fn build_terminal_invocation_for(
     working_directory: Option<&str>,
 ) -> Result<PluginInvocation, String> {
     let launch = build_invocation(executable, args)?;
-    let mut command = String::new();
-    if let Some(directory) = working_directory.filter(|directory| !directory.is_empty()) {
-        command.push_str("cd -- ");
-        command.push_str(&quote_shell_token(directory)?);
-        command.push_str(" && ");
-    }
-    let program = launch
-        .program
-        .to_str()
-        .ok_or_else(|| "terminal program path is not valid UTF-8".to_owned())?;
-    command.push_str("exec ");
-    command.push_str(&quote_shell_token(program)?);
-    for arg in &launch.args {
-        command.push(' ');
-        command.push_str(&quote_shell_token(arg)?);
-    }
-    let script = terminal_command_script(selection.kind)?;
-    Ok(PluginInvocation {
-        program: PathBuf::from(OSASCRIPT_PROGRAM),
-        args: vec!["-e".to_owned(), script.to_owned(), command],
-    })
+    let (program, args) = command_launch(
+        selection.kind,
+        &selection.bundle,
+        working_directory,
+        &launch.program,
+        &launch.args,
+    )?;
+    Ok(PluginInvocation { program, args })
 }
 
 #[cfg(test)]
@@ -890,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_invocation_uses_iterm_script_and_rejects_other_terminals() {
+    fn terminal_invocation_uses_iterm_script_and_rejects_warp_commands() {
         let iterm = build_terminal_invocation_for(
             &terminal_selection(TerminalKind::Iterm),
             Path::new("/opt/homebrew/bin/codex"),
@@ -906,21 +894,75 @@ mod tests {
             "exec '/opt/homebrew/bin/codex' 'resume'"
         );
 
-        for kind in [
-            TerminalKind::Warp,
-            TerminalKind::WezTerm,
-            TerminalKind::Ghostty,
-        ] {
-            assert!(
-                build_terminal_invocation_for(
-                    &terminal_selection(kind),
-                    Path::new("/opt/homebrew/bin/codex"),
-                    &[],
-                    None,
-                )
-                .is_err(),
-                "{kind:?} cannot run plugin commands"
-            );
-        }
+        let warp = build_terminal_invocation_for(
+            &terminal_selection(TerminalKind::Warp),
+            Path::new("/opt/homebrew/bin/codex"),
+            &["resume".to_owned()],
+            None,
+        )
+        .unwrap_err();
+        assert!(warp.contains("Warp.app"));
+        assert!(!warp.contains("use Terminal.app or iTerm.app"));
+    }
+
+    #[test]
+    fn terminal_invocation_launches_ghostty_and_wezterm_commands() {
+        let ghostty = build_terminal_invocation_for(
+            &TerminalSelection {
+                kind: TerminalKind::Ghostty,
+                bundle: PathBuf::from("/Applications/Ghostty.app"),
+            },
+            Path::new("/opt/homebrew/bin/codex"),
+            &["resume".to_owned(), "session id".to_owned()],
+            Some("/Users/fixture/My Project"),
+        )
+        .unwrap();
+        assert_eq!(ghostty.program, PathBuf::from("/usr/bin/open"));
+        assert_eq!(
+            ghostty.args,
+            vec![
+                "-na",
+                "/Applications/Ghostty.app",
+                "--args",
+                "--working-directory=/Users/fixture/My Project",
+                "-e",
+                "/opt/homebrew/bin/codex",
+                "resume",
+                "session id",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+
+        let wezterm = build_terminal_invocation_for(
+            &TerminalSelection {
+                kind: TerminalKind::WezTerm,
+                bundle: PathBuf::from("/Applications/WezTerm.app"),
+            },
+            Path::new("/opt/homebrew/bin/claude"),
+            &["--resume".to_owned(), "abc".to_owned()],
+            Some("/Users/fixture/My Project"),
+        )
+        .unwrap();
+        assert_eq!(
+            wezterm.program,
+            PathBuf::from("/Applications/WezTerm.app/Contents/MacOS/wezterm")
+        );
+        assert_eq!(
+            wezterm.args,
+            vec![
+                "start",
+                "--cwd",
+                "/Users/fixture/My Project",
+                "--",
+                "/opt/homebrew/bin/claude",
+                "--resume",
+                "abc",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
     }
 }
