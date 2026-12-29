@@ -68,6 +68,23 @@ fn test_kernel_state() -> KernelState {
     }
 }
 
+fn compute_view_via_kernel(
+    state: &mut KernelState,
+    query: &str,
+    mode: crate::dynamic_query::DynamicQueryMode,
+) -> (
+    Vec<pipit_protocol::LauncherItem>,
+    Vec<crate::commands::SearchResult>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    Vec<pipit_protocol::view::SearchScopeChipItem>,
+    String,
+    String,
+) {
+    let resolved = super::resolved_query_for_state(state, query);
+    let show_home = query.trim().is_empty() && state.active_scope_id == "all";
+    super::compute_scoped_view(state, query, &resolved, show_home, false, mode)
+}
+
 #[test]
 fn clipboard_capture_clears_stale_more_scopes_and_source_hints() {
     let mut state = test_kernel_state();
@@ -288,10 +305,9 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     // K3′：0 命中不触发回落，active 保留并标 empty。
     state.active_scope_id = "apps".into();
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
-        super::compute_view_with_scope_fallback(
+        compute_view_via_kernel(
             &mut state,
             "src",
-            false,
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert_eq!(state.active_scope_id, "apps");
@@ -315,10 +331,9 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     // 不可用 scope（clipboard 默认关闭）→ 回写 all 并同步 label。
     state.active_scope_id = "clipboard".into();
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
-        super::compute_view_with_scope_fallback(
+        compute_view_via_kernel(
             &mut state,
             "src",
-            false,
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert_eq!(state.active_scope_id, "all");
@@ -388,10 +403,9 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     // (which would reset_snapshot and cancel the in-flight request).
     let mut state = dynamic_scope_state(scope_id);
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
-        super::compute_view_with_scope_fallback(
+        compute_view_via_kernel(
             &mut state,
             "src",
-            false,
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert!(
@@ -420,10 +434,9 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     // request and clear the snapshot; the active tab must hold as well.
     let mut state = dynamic_scope_state(scope_id);
     let (_rows, results, _primary_chips, _sub_chips, active_label, _placeholder) =
-        super::compute_view_with_scope_fallback(
+        compute_view_via_kernel(
             &mut state,
             "src",
-            false,
             crate::dynamic_query::DynamicQueryMode::Debounced,
         );
     assert!(results.is_empty());
@@ -441,10 +454,9 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     let mut state = dynamic_scope_state(scope_id);
     state.active_scope_id = "apps".into();
     let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
-        super::compute_view_with_scope_fallback(
+        compute_view_via_kernel(
             &mut state,
             "src",
-            false,
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert_eq!(state.active_scope_id, "apps");
@@ -455,4 +467,95 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
         .find(|chip| chip.key == "apps")
         .expect("active apps chip kept");
     assert!(apps_chip.active && apps_chip.empty);
+}
+
+#[test]
+fn clipboard_keyword_zero_hits_does_not_lock_query() {
+    let mut state = test_kernel_state();
+    state.settings.plugins.clipboard = true;
+
+    // 「剪贴板 zzz」关键词触发 clipboard 且 0 命中：active 保留（empty），
+    // state.active_scope_id 不被写回 clipboard（否则下一轮会被 locked 分支锁死）。
+    let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        compute_view_via_kernel(
+            &mut state,
+            "剪贴板 zzz",
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+    assert!(results.is_empty());
+    assert!(rows.iter().all(|row| !row.title.contains("zzz")));
+    assert_eq!(state.active_scope_id, "all");
+    assert_eq!(active_label, "剪贴板");
+    let clip_chip = primary_chips
+        .iter()
+        .find(|chip| chip.key == "clipboard")
+        .expect("clipboard chip shown while active");
+    assert!(clip_chip.active && clip_chip.empty);
+
+    // 继续输入：关键词仍被剥离，effective_query 只剩 "zzz2"。
+    let resolved = state
+        .scope_registry
+        .parse_scoped_query("剪贴板 zzz2", &state.active_scope_id);
+    assert_eq!(resolved.scope_id, "clipboard");
+    assert_eq!(resolved.effective_query, "zzz2");
+    assert!(resolved.inline_triggered);
+
+    let (_rows, results, _primary_chips, _sub_chips, active_label, _placeholder) =
+        compute_view_via_kernel(
+            &mut state,
+            "剪贴板 zzz2",
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+    assert!(results.is_empty());
+    assert_eq!(state.active_scope_id, "all");
+    assert_eq!(active_label, "剪贴板");
+
+    // 用户主动切到 clipboard tab 后 0 命中：active 保持 clipboard 并标 empty。
+    state.active_scope_id = "clipboard".into();
+    let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
+        compute_view_via_kernel(
+            &mut state,
+            "zzz",
+            crate::dynamic_query::DynamicQueryMode::Immediate,
+        );
+    assert!(results.is_empty());
+    assert_eq!(state.active_scope_id, "clipboard");
+    assert_eq!(active_label, "剪贴板");
+    let clip_chip = primary_chips
+        .iter()
+        .find(|chip| chip.key == "clipboard")
+        .expect("active clipboard chip kept");
+    assert!(clip_chip.active && clip_chip.empty);
+}
+
+#[test]
+fn sub_scope_cycle_without_sub_ring_never_switches_primary_tab() {
+    let mut state = test_kernel_state();
+    state.active_scope_id = "all".into();
+    state.visible_primary_scope_ids = vec!["all".into(), "apps".into(), "files".into()];
+    state.visible_sub_scope_ids.clear();
+
+    // 输入框光标两端 ←/→ 走 cycle-scope（primary_only=false）：二级环为空即 no-op。
+    assert_eq!(super::cycle_scope_target(&state, false, 1), "all");
+    assert_eq!(super::cycle_scope_target(&state, false, -1), "all");
+
+    // Tab / Shift+Tab / Alt+←→ 才走一级环。
+    assert_eq!(super::cycle_scope_target(&state, true, 1), "apps");
+    assert_eq!(super::cycle_scope_target(&state, true, -1), "files");
+
+    // 二级环只有一个可见项也是 no-op，不回落一级环。
+    state.active_scope_id = "files".into();
+    state.visible_primary_scope_ids = vec!["all".into(), "files".into()];
+    state.visible_sub_scope_ids = vec!["files:folders".into()];
+    assert_eq!(super::cycle_scope_target(&state, false, 1), "files");
+
+    // 二级环有多个可见项时只在二级内循环；primary_only 从子 scope 回一级环。
+    state.active_scope_id = "files:folders".into();
+    state.visible_sub_scope_ids = vec!["files:folders".into(), "files:content".into()];
+    assert_eq!(super::cycle_scope_target(&state, false, 1), "files:content");
+    assert_eq!(
+        super::cycle_scope_target(&state, false, -1),
+        "files:content"
+    );
+    assert_eq!(super::cycle_scope_target(&state, true, 1), "all");
 }
