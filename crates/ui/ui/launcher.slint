@@ -280,6 +280,233 @@ component PageTextEdit inherits Rectangle {
     }
 }
 
+// Shared host-rendered block card: V5 plugin dynamic detail and clipboard preview.
+component PageBlocksCard inherits Rectangle {
+    in property <[PageBlock]> blocks;
+    in property <bool> show-empty-placeholder: true;
+    in-out property <length> scroll-y <=> blocks-flick.content-y;
+    out property <length> viewport-height: blocks-flick.height;
+    out property <length> content-height: blocks-flick.content-height;
+    callback copy-requested(index: int);
+
+    border-radius: 10px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    clip: true;
+
+    blocks-flick := Flickable {
+        x: 14px;
+        y: 10px;
+        width: parent.width - 28px;
+        height: parent.height - 20px;
+        interactive: true;
+        content-width: self.width;
+        content-height: max(self.height, blocks-col.preferred-height);
+
+        blocks-col := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: blocks-flick.width;
+            alignment: start;
+            spacing: 10px;
+
+            if root.show-empty-placeholder && root.blocks.length == 0 : Text {
+                width: blocks-col.width;
+                text: "（此详情暂无内容）";
+                color: Theme.text-muted;
+                font-family: "Microsoft YaHei UI";
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+
+            for block[index] in root.blocks : VerticalLayout {
+                width: blocks-col.width;
+                spacing: 4px;
+
+                if (block.kind == "heading") : Text {
+                    width: parent.width;
+                    text: block.text;
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 11px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+
+                if (block.kind == "paragraph") : VerticalLayout {
+                    width: parent.width;
+                    spacing: 4px;
+
+                    if !block.label.is-empty : Text {
+                        width: parent.width;
+                        text: block.label;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        width: parent.width;
+                        text: block.text;
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if (block.kind == "key_value") : VerticalLayout {
+                    width: parent.width;
+                    spacing: 2px;
+
+                    Text {
+                        width: parent.width;
+                        text: block.label;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        width: parent.width;
+                        text: block.text;
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if (block.kind == "list") : VerticalLayout {
+                    width: parent.width;
+                    spacing: 2px;
+
+                    if !block.title.is-empty : Text {
+                        width: parent.width;
+                        text: block.title;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    for entry in block.items : Text {
+                        width: parent.width;
+                        text: "• " + entry;
+                        color: Theme.text-primary;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if (block.kind == "copyable") : VerticalLayout {
+                    width: parent.width;
+                    spacing: 4px;
+
+                    Text {
+                        width: parent.width;
+                        text: block.label;
+                        color: Theme.text-muted;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        width: parent.width;
+                        height: copyable-text.preferred-height + 20px;
+                        border-radius: 8px;
+                        background: Theme.pill-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+
+                        copyable-text := Text {
+                            x: 10px;
+                            y: 10px;
+                            width: parent.width - 86px;
+                            text: block.text;
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            x: parent.width - 66px;
+                            y: 10px;
+                            width: 56px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: copyable-copy-touch.has-hover ? Theme.card-hover : Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            Text {
+                                text: "复制";
+                                color: copyable-copy-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10.5px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            copyable-copy-touch := TouchArea {
+                                clicked => { root.copy-requested(index); }
+                            }
+                        }
+                    }
+                }
+
+                if (block.kind == "notice") : Rectangle {
+                    width: parent.width;
+                    height: notice-text.preferred-height + 18px;
+                    border-radius: 8px;
+                    background: block.tone == "error"
+                        ? Theme.danger-bg
+                        : (block.tone == "warning" ? Theme.pill-bg : Theme.accent-soft);
+                    border-width: 1px;
+                    border-color: block.tone == "error"
+                        ? Theme.danger-border
+                        : (block.tone == "warning"
+                            ? Theme.warning-text.with-alpha(0.35)
+                            : Theme.accent.with-alpha(0.35));
+
+                    notice-text := Text {
+                        x: 10px;
+                        y: 9px;
+                        width: parent.width - 20px;
+                        text: block.text;
+                        color: block.tone == "error"
+                            ? Theme.danger-text
+                            : (block.tone == "warning" ? Theme.warning-text : Theme.accent-text);
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    FloatingScrollbar {
+        x: parent.width - self.width;
+        y: 10px;
+        height: parent.height - 20px;
+        maximum: max(0px, blocks-flick.content-height - blocks-flick.height);
+        page-size: blocks-flick.height;
+        value <=> blocks-flick.content-y;
+    }
+}
+
 component AboutButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
@@ -537,6 +764,14 @@ export component LauncherUi inherits Window {
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
     out property <bool> scope-bars-visible: root.show-scope-bars;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
+    // Clipboard page shows the selected item's preview blocks when any exist.
+    // Panel width is root.width - 24px; page content keeps 16px side margins and a 12px column gap.
+    out property <bool> clipboard-preview-visible: root.page-kind == "clipboard" && root.page-blocks.length > 0;
+    property <length> clipboard-left-width: root.clipboard-preview-visible
+        ? max(176px, min(480px, (root.width - 68px) * 0.42))
+        : root.width - 56px;
+    property <length> clipboard-preview-x: 16px + root.clipboard-left-width + 12px;
+    property <length> clipboard-preview-width: max(0px, root.width - 68px - root.clipboard-left-width);
     in property <int> selected-index: -1;
     in-out property <bool> selection-at-first: true;
     in property <length> selected-offset-y: 0px;
@@ -545,9 +780,9 @@ export component LauncherUi inherits Window {
     out property <length> action-scroll-offset: -action-list-flick.content-y;
     out property <length> action-list-viewport-height: action-list-flick.height;
     out property <length> action-content-height: action-list-flick.content-height;
-    out property <length> page-detail-scroll-offset: -blocks-flick.content-y;
-    out property <length> page-detail-viewport-height: blocks-flick.height;
-    out property <length> page-detail-content-height: blocks-flick.content-height;
+    out property <length> page-detail-scroll-offset: -detail-blocks-card.scroll-y;
+    out property <length> page-detail-viewport-height: detail-blocks-card.viewport-height;
+    out property <length> page-detail-content-height: detail-blocks-card.content-height;
     in property <string> status-text: "";
     in property <bool> has-selection;
     in property <string> selected-title;
@@ -928,9 +1163,9 @@ export component LauncherUi inherits Window {
     }
 
     public function set-page-detail-scroll-offset(offset: length) {
-        blocks-flick.content-y = -min(
+        detail-blocks-card.scroll-y = -min(
             max(0px, offset),
-            max(0px, blocks-flick.content-height - blocks-flick.height)
+            max(0px, detail-blocks-card.content-height - detail-blocks-card.viewport-height)
         );
     }
 
@@ -1755,9 +1990,9 @@ export component LauncherUi inherits Window {
                 // Clipboard inline actions on the filter row (right side)
                 HorizontalLayout {
                     visible: root.page-kind == "clipboard";
-                    x: 334px;
+                    x: root.clipboard-preview-visible ? root.clipboard-preview-x : 334px;
                     y: 64px;
-                    width: parent.width - 350px;
+                    width: root.clipboard-preview-visible ? root.clipboard-preview-width : parent.width - 350px;
                     height: 34px;
                     spacing: 6px;
                     alignment: end;
@@ -2235,7 +2470,7 @@ export component LauncherUi inherits Window {
                         : root.page-kind == "plugin_list"
                             ? (root.page-actions.length > 0 ? 104px : 64px)
                             : 104px;
-                    width: 308px;
+                    width: root.clipboard-preview-visible ? root.clipboard-left-width : 308px;
                     height: 34px;
                     border-radius: 9px;
                     background: Theme.input-bg;
@@ -2288,7 +2523,7 @@ export component LauncherUi inherits Window {
                         : root.page-kind == "plugin_list"
                             ? (root.page-actions.length > 0 ? 148px : 108px)
                             : 148px;
-                    width: parent.width - 32px;
+                    width: root.page-kind == "clipboard" ? root.clipboard-left-width : parent.width - 32px;
                     height: root.page-kind == "clipboard"
                         ? parent.height - 122px
                         : root.page-kind == "plugin_list"
@@ -2434,6 +2669,19 @@ export component LauncherUi inherits Window {
                     }
                 }
 
+                // Clipboard selected-item preview: same block card as plugin dynamic detail,
+                // but only rendered when a selected item produced blocks (no empty placeholder).
+                PageBlocksCard {
+                    visible: root.clipboard-preview-visible;
+                    x: root.clipboard-preview-x;
+                    y: 108px;
+                    width: root.clipboard-preview-width;
+                    height: parent.height - 122px;
+                    blocks: root.page-blocks;
+                    show-empty-placeholder: false;
+                    copy-requested(index) => { root.page-block-copy(index); }
+                }
+
                 // Declarative Plugin Detail Page
                 Rectangle {
                     visible: root.page-kind == "plugin_detail";
@@ -2470,213 +2718,14 @@ export component LauncherUi inherits Window {
                 }
 
                 // V5 dynamic detail page: host-rendered text blocks from a plugin detail
-                Rectangle {
+                detail-blocks-card := PageBlocksCard {
                     visible: root.page-kind == "plugin_dynamic_detail";
                     x: 16px;
                     y: root.page-actions.length > 0 ? 104px : 64px;
                     width: parent.width - 32px;
                     height: root.page-actions.length > 0 ? parent.height - 120px : parent.height - 80px;
-                    border-radius: 10px;
-                    background: Theme.card-bg;
-                    border-width: 1px;
-                    border-color: Theme.card-border;
-                    clip: true;
-
-                    blocks-flick := Flickable {
-                        x: 14px;
-                        y: 10px;
-                        width: parent.width - 28px;
-                        height: parent.height - 20px;
-                        interactive: true;
-                        content-width: self.width;
-                        content-height: max(self.height, blocks-col.preferred-height);
-
-                        blocks-col := VerticalLayout {
-                            x: 0;
-                            y: 0;
-                            width: blocks-flick.width;
-                            alignment: start;
-                            spacing: 10px;
-
-                            if root.page-blocks.length == 0 : Text {
-                                width: blocks-col.width;
-                                text: "（此详情暂无内容）";
-                                color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                            }
-
-                            for block[index] in root.page-blocks : VerticalLayout {
-                                width: blocks-col.width;
-                                spacing: 4px;
-
-                                if (block.kind == "heading") : Text {
-                                    width: parent.width;
-                                    text: block.text;
-                                    color: Theme.text-muted;
-                                    font-family: "Microsoft YaHei UI";
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    wrap: word-wrap;
-                                }
-
-                                if (block.kind == "paragraph") : Text {
-                                    width: parent.width;
-                                    text: block.text;
-                                    color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-
-                                if (block.kind == "key_value") : VerticalLayout {
-                                    width: parent.width;
-                                    spacing: 2px;
-
-                                    Text {
-                                        width: parent.width;
-                                        text: block.label;
-                                        color: Theme.text-muted;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 10.5px;
-                                        font-weight: 600;
-                                        wrap: word-wrap;
-                                    }
-
-                                    Text {
-                                        width: parent.width;
-                                        text: block.text;
-                                        color: Theme.text-primary;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                }
-
-                                if (block.kind == "list") : VerticalLayout {
-                                    width: parent.width;
-                                    spacing: 2px;
-
-                                    if !block.title.is-empty : Text {
-                                        width: parent.width;
-                                        text: block.title;
-                                        color: Theme.text-muted;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 10.5px;
-                                        font-weight: 600;
-                                        wrap: word-wrap;
-                                    }
-
-                                    for entry in block.items : Text {
-                                        width: parent.width;
-                                        text: "• " + entry;
-                                        color: Theme.text-primary;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                }
-
-                                if (block.kind == "copyable") : VerticalLayout {
-                                    width: parent.width;
-                                    spacing: 4px;
-
-                                    Text {
-                                        width: parent.width;
-                                        text: block.label;
-                                        color: Theme.text-muted;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 10.5px;
-                                        font-weight: 600;
-                                        wrap: word-wrap;
-                                    }
-
-                                    Rectangle {
-                                        width: parent.width;
-                                        height: copyable-text.preferred-height + 20px;
-                                        border-radius: 8px;
-                                        background: Theme.pill-bg;
-                                        border-width: 1px;
-                                        border-color: Theme.card-border;
-
-                                        copyable-text := Text {
-                                            x: 10px;
-                                            y: 10px;
-                                            width: parent.width - 86px;
-                                            text: block.text;
-                                            color: Theme.text-primary;
-                                            font-family: "Microsoft YaHei UI";
-                                            font-size: 12px;
-                                            wrap: word-wrap;
-                                        }
-
-                                        Rectangle {
-                                            x: parent.width - 66px;
-                                            y: 10px;
-                                            width: 56px;
-                                            height: 24px;
-                                            border-radius: 6px;
-                                            background: copyable-copy-touch.has-hover ? Theme.card-hover : Theme.card-bg;
-                                            border-width: 1px;
-                                            border-color: Theme.card-border;
-
-                                            Text {
-                                                text: "复制";
-                                                color: copyable-copy-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
-                                                font-family: "Microsoft YaHei UI";
-                                                font-size: 10.5px;
-                                                font-weight: 500;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-
-                                            copyable-copy-touch := TouchArea {
-                                                clicked => { root.page-block-copy(index); }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (block.kind == "notice") : Rectangle {
-                                    width: parent.width;
-                                    height: notice-text.preferred-height + 18px;
-                                    border-radius: 8px;
-                                    background: block.tone == "error"
-                                        ? Theme.danger-bg
-                                        : (block.tone == "warning" ? Theme.pill-bg : Theme.accent-soft);
-                                    border-width: 1px;
-                                    border-color: block.tone == "error"
-                                        ? Theme.danger-border
-                                        : (block.tone == "warning"
-                                            ? Theme.warning-text.with-alpha(0.35)
-                                            : Theme.accent.with-alpha(0.35));
-
-                                    notice-text := Text {
-                                        x: 10px;
-                                        y: 9px;
-                                        width: parent.width - 20px;
-                                        text: block.text;
-                                        color: block.tone == "error"
-                                            ? Theme.danger-text
-                                            : (block.tone == "warning" ? Theme.warning-text : Theme.accent-text);
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 11.5px;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    FloatingScrollbar {
-                        x: parent.width - self.width;
-                        y: 10px;
-                        height: parent.height - 20px;
-                        maximum: max(0px, blocks-flick.content-height - blocks-flick.height);
-                        page-size: blocks-flick.height;
-                        value <=> blocks-flick.content-y;
-                    }
+                    blocks: root.page-blocks;
+                    copy-requested(index) => { root.page-block-copy(index); }
                 }
             }
 
