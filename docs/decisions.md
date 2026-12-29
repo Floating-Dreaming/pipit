@@ -1,5 +1,23 @@
 # 架构决策记录
 
+## ADR-0066：launcher 导航 / tab 体系——ScopeView 单一事实源、可见性与 Tab 环、分区导航状态机
+
+**状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收待 operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 回填）。
+
+**背景：** 用户报 4 条导航缺陷（Tab 切到第三个失效、空分类 tab 仍显示、全局搜不到 Agent 会话、上下键无默认选中），勘察发现根因是「可见 tab 集」「active 选中」在两处各算一遍：`primary_chips_with_overrides` 对 pinned 一律 always_keep（默认 7 个内置 scope 全 pinned，阈值规则从未生效），且 `active_index` 要求 `count>0` 否则回落 `all`，与 `state.active_scope_id` 分叉；`cycle_visible_scope` 还有第三套环；`agent-sessions`/`ide-projects` 未声明 `inline`，全局永不查询；剪贴板默认 opt-in 关闭但 tab 因 pinned 常驻、锁 scope 后关键词被当过滤词。
+
+**决策：**
+
+- **ScopeView 单一事实源（kernel）**：`ScopeView::compute(registry, settings, results, count_overrides, active_scope_id, query_blank)` 一次算出 primary/sub chip；`SearchScopeChipItem` 增 `empty` 字段；chip 的 `active` 只由传入的 `active_scope_id` 决定，函数内不改写；`visible_primary_scope_ids` / `visible_sub_scope_ids` 在此一次写回。候选集按可用性：`clipboard` 仅当 `clipboard_enabled`、`files` 仅当 `plugins.files`、`web` 仅当 web/quicklink 启用、插件 scope 仅当启用且非 declarative。
+- **可见性**：非空查询 = `count > 0 ∪ {active}`（active 0 命中保留并标 `empty`）；空查询 = pinned ∪ `{active}`（`all` 恒第一）；`hide_empty_tabs = false` 时全候选灰显、仍可点、仍进环。阈值规则只约束非 active 内置 scope，pinned 不再短路；插件导航 scope 只在空查询或命中时出现。
+- **active 迁移唯一落点**：kernel `compute_scoped_view` 写回 `state.active_scope_id` 并给出 `fell_back_from`（状态栏提示「已切回 全部」）；launcher 删除 `fallback_active_scope` / `compute_view_with_scope_fallback` / `dynamic_query_pending_for_scope`，适配层只读结果。
+- **Tab 环**：环 = `ScopeView.primary` 的 key 序列（回绕）；`Tab` / `Shift+Tab` / `Alt+←→` 一律只走一级环且不改 `nav-zone`；二级只由 zone 2 内 `←/→`、点击、输入框光标两端 `←/→` 触发（`cycle_scope_target` 主/子环分开，空或单元素环 no-op）；去掉空查询 gating。
+- **分区导航状态机（ui）**：`nav-primary-chip-index` / `nav-sub-chip-index` 默认 = 该区 active chip，否则第 0 个；选中 chip 用 accent 描边、`empty` 用 `Theme.text-muted` 灰显；`↓` 输入框 → zone1 → zone2 → 结果（跳过不存在的区），`↑` 反向；`set_scope_state` 重置并 clamp 两级下标并调用 `normalize-nav-zone()`（二级清空时 zone2 降到 1/0、zone3 无行降 1/2）；zone 1/2 内 `←/→` 即时生效；zone 1/2 内 `Enter` 与 `Esc` 只回输入框（Esc 不发 `escape-pressed`，zone 0 才清 scope / 关窗）。
+- **首方 inline（K6′）**：`agent-sessions`、`ide-projects` 升 `PIPIT-PLUGIN-V5`（0.5.0）、仅顶层 scope `inline = true`；进 inline 候选四条件：`is_trusted_inline_plugin` ∧ manifest `inline=true` ∧ `dynamic_scope_preflight == Query` ∧ scope 所需权限已授予（缺失静默跳过）；沿用既有防抖/ generation/每插件 1 in-flight/≤20 条/缓存；冷启动扫描在 worker 线程，超时后按 scope 的 `warming_up` 门控（有界 64，完成一次成功查询后解除）；inline 命中数写 `count_overrides`；第三方插件仍不进全局 inline。
+- **剪贴板直出兼容（K7）**：未启用时 `clipboard` 不进候选集、关键词族 0 结果、**无引导条**；启用时 all 下裸关键词直出 20 条不被 `section_limit` 截断、chip 计数=条目总数；选择/循环切到 clipboard 且整串为剪贴板关键词族时清空查询（`plan_scope_selection` / `cycle_visible_scope`）；锁定 clipboard 后剥离自身关键词只对 clipboard 生效（files/apps/tools/web/插件 scope 恢复 `effective_query = trimmed`）。
+
+**后果：** 可见 tab 集与 active 只有一份实现（kernel），launcher 适配与 ui 只消费；Tab / 箭头 / Enter / Esc 的语义有行为级测试与真机验收清单；全局搜索多首方两条 inline 异步查询（有缓存与门控，benchmark keystroke→next-frame P95 5.07–5.31 ms ≤ 16 ms）。
+
 ## ADR-0063：剪贴板历史支持图片与搜索直出（有界磁盘暂存、内存只留缩略图、会话内不持久化、敏感格式优先拦截）
 
 **状态：** 已接受（2026-12-29，随 v0.13.1；bro 提出「搜索剪贴板时下面直接展示历史」「复制图片不进历史」，当日追加「Windows 和 mac 的图片都要进入历史」）。Windows 与 macOS 均生效；macOS 侧仅有单测与交叉检查，无 Mac 真机验证。
