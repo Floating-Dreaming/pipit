@@ -64,7 +64,7 @@ link remove docs   删除自定义快捷入口
 
 **推荐：用安装程序**
 
-1. 到 GitHub Release 下载 `Pipit-v0.13.0-windows-x64-Setup.exe`（约 10 MB）。
+1. 到 GitHub Release 下载 `Pipit-v0.13.1-windows-x64-Setup.exe`（约 10 MB）。
 2. 双击运行，跟着中文安装向导一步步操作：只为你当前的 Windows 用户安装，不需要管理员权限；默认装到 `%LOCALAPPDATA%\Programs\Pipit\`，并创建开始菜单快捷方式。向导里可以勾选是否创建桌面快捷方式、是否开机自动启动（默认开启），以及装完后是否立即运行 Pipit。
 3. 装好后按 `Alt + Space` 唤起，开始输入。
 
@@ -84,11 +84,11 @@ Windows 版目前没有代码签名，第一次运行安装程序时 SmartScreen
 
 ### macOS Apple Silicon（实验性）
 
-到 GitHub Release 下载 `Pipit-v0.13.0-macOS-arm64.dmg`（发布说明中列出其 SHA-256，可用 `shasum -a 256` 核对）。DMG 打开后把 `Pipit.app` 拖进「应用程序」文件夹，然后用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新暂不支持（更新时手动下载新版 DMG 覆盖 `Pipit.app`）。配置和记录保存在 `~/Library/Application Support/Pipit`。
+到 GitHub Release 下载 `Pipit-v0.13.1-macOS-arm64.dmg`（发布说明中列出其 SHA-256，可用 `shasum -a 256` 核对）。DMG 打开后把 `Pipit.app` 拖进「应用程序」文件夹，然后用 `Option + Space` 唤起。macOS 版目前是实验性的：只做了临时签名、没有经过苹果公证，第一次打开可能需要在“隐私与安全性”里允许；功能上暂未随附翻译插件，自动更新暂不支持（更新时手动下载新版 DMG 覆盖 `Pipit.app`）。配置和记录保存在 `~/Library/Application Support/Pipit`。
 
 ## 更新
 
-从 v0.12.0 起，发布页只提供 Windows 安装程序（`Pipit-v0.13.0-windows-x64-Setup.exe`）和 macOS 磁盘映像（`Pipit-v0.13.0-macOS-arm64.dmg`），不再发布更新清单与便携更新包，因此**应用内自动更新在本版暂时停用**：
+从 v0.12.0 起，发布页只提供 Windows 安装程序（`Pipit-v0.13.1-windows-x64-Setup.exe`）和 macOS 磁盘映像（`Pipit-v0.13.1-macOS-arm64.dmg`），不再发布更新清单与便携更新包，因此**应用内自动更新在本版暂时停用**：
 
 - 「关于 Pipit」里会显示「自动更新暂不可用，请到 GitHub Releases 下载安装程序」，检查/下载按钮禁用；启动时不再自动联网检查更新。
 - 命令行 `pipit update check` / `pipit update install` 在本版返回同样的提示。
@@ -132,7 +132,7 @@ Pipit 可以用插件扩展能力：在「设置 → 插件」里管理，开关
 - 架构与设计：[docs/architecture-and-mvp.md](docs/architecture-and-mvp.md)
 - 当前状态与决策记录：[docs/status.md](docs/status.md)、[docs/decisions.md](docs/decisions.md)
 - 性能测试数据（含原始记录）：[docs/benchmarks/](docs/benchmarks/)
-- 版本更新说明：[docs/release-notes/](docs/release-notes/)（本版见 [v0.13.0](docs/release-notes/v0.13.0.md)）
+- 版本更新说明：[docs/release-notes/](docs/release-notes/)（本版见 [v0.13.1](docs/release-notes/v0.13.1.md)）
 - 插件开发：[docs/plugin-sdk-guide.md](docs/plugin-sdk-guide.md)、[docs/plugin-package-spec.md](docs/plugin-package-spec.md)
 
 **从源码构建（Windows）**：需要 Rust 1.100.1 的 `x86_64-pc-windows-gnu` 目标，以及 MinGW-w64 的 `dlltool.exe` / `windres.exe`。在仓库根目录运行：
