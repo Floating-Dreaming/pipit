@@ -1373,6 +1373,10 @@ export component LauncherUi inherits Window {
                 return reject;
             }
             if (event.text == Key.Escape) {
+                if (root.nav-zone == 1 || root.nav-zone == 2) {
+                    root.focus-search();
+                    return accept;
+                }
                 root.nav-zone = 0;
                 root.escape-pressed();
                 return accept;
@@ -1764,6 +1768,10 @@ export component LauncherUi inherits Window {
                                         return reject;
                                     }
                                     if (event.text == Key.Escape) {
+                                        if (root.nav-zone == 1 || root.nav-zone == 2) {
+                                            root.focus-search();
+                                            return accept;
+                                        }
                                         root.nav-zone = 0;
                                         root.escape-pressed();
                                         return accept;

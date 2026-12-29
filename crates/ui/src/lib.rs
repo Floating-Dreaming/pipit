@@ -4358,6 +4358,57 @@ mod tests {
     }
 
     #[test]
+    fn escape_inside_a_tab_zone_returns_to_the_search_box_before_closing() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let escaped = Rc::new(RefCell::new(0));
+        let counter = Rc::clone(&escaped);
+        ui.on_escape_pressed(move || *counter.borrow_mut() += 1);
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("files", "files", 2, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "files:names",
+            "names",
+            2,
+            true,
+        )])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.invoke_focus_search();
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(
+            *escaped.borrow(),
+            0,
+            "Esc in zone 1 only returns to the input"
+        );
+
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 2);
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(ui.get_nav_zone(), 0);
+        assert_eq!(
+            *escaped.borrow(),
+            0,
+            "Esc in zone 2 only returns to the input"
+        );
+
+        dispatch_key(&ui, slint::platform::Key::Escape);
+        assert_eq!(
+            *escaped.borrow(),
+            1,
+            "Esc in zone 0 keeps the original semantics"
+        );
+    }
+
+    #[test]
     fn enter_inside_a_tab_zone_returns_to_the_search_box_without_activating_a_row() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
