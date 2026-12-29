@@ -1,5 +1,16 @@
 # 项目状态
 
+## agent-sessions 0.4.0：桌面端识别修正、每条结果临时切换与 macOS 终端检测（2026-12-29）
+
+- 分支 `feat/agent-sessions-plugin`（base main `919f9c8`，T2 `gtask_ff0bc18c8f`）：
+  - 版本 `0.3.0 → 0.4.0`（`manifest.pipit`、`Cargo.toml`、`Cargo.lock` 版本行）；设置键与值域全保留，老配置缺字段走默认，`opencode_desktop_program` 默认值改为 `opencode-desktop`，manifest `process_spawn` 增加 `opencode-desktop`。
+  - 桌面端识别：新增 `ProgramDetector::resolve_desktop`——Windows 只接受 `.exe`（PATH、`%LOCALAPPDATA%\Programs\<name>.exe`、`%LOCALAPPDATA%\Programs\<name>\<name>.exe` 与用户配置名），拒绝 `.cmd`/`.bat`/`.ps1` 与无扩展名 CLI 垫片；macOS 仍优先 `.app` bundle，`known_macos_app_bundles` 增加 `opencode-desktop → OpenCode.app`。
+  - 每条结果临时切换：`SessionReference` 增加 `#[serde(default, skip_serializing_if = "Option::is_none")] mode: Option<String>`（`terminal|ide|desktop`，大小写不敏感；缺省或无法识别时走该 agent 的 `*_mode` 默认值）；旧 action_argument（无 mode）原样可用，primary action_argument 序列化形状不变；`execute` 统一按 `mode.unwrap_or(agent 默认)` 解析并复用现有回退链，不新增配置键、不持久化单条选择。
+  - 每条结果多动作：`secondary_actions` 与 `detail.actions`（`primary=false`）各列「另两种方式」（排除该 agent 默认 mode；label ≤64 字符，argument 为带 `mode` 的 SessionReference）；detail 区块新增「当前终端」行（`<终端>（PIPIT_TERMINAL）` 或 `<终端>（自动检测）`，无则 `未检测到`）。
+  - macOS 终端检测：`macos_terminals` 与宿主同集合、同顺序、同判断规则（iTerm → Ghostty → WezTerm → Terminal.app；扫描 `/Applications`、`~/Applications`，Terminal.app 另查 `/System/Applications/Utilities`、`/Applications/Utilities`、`/System/Applications`；命中条件为目录存在且 `Contents/Info.plist` 是文件）；`terminal_label()` 在 `PIPIT_TERMINAL`（名称或绝对/`~/` `.app` 路径）已安装且可跑命令时取它（来源 `PIPIT_TERMINAL`），否则取同序首个已安装（来源 `自动检测`）；Warp 仅目录型不参与命令选择；「未检测到终端」文案更新为 `iTerm.app / Ghostty.app / WezTerm.app / Terminal.app`。
+  - 文档：`docs/decisions.md` ADR-0058 的 macOS 终端决策句更新为新命令顺序与 Ghostty/WezTerm 命令启动能力（不新增 ADR）。
+  - 验证（Windows，本工作区）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test -p pipit-plugin-agent-sessions --locked` **48 passed / 0 failed**（新增 11 项：Windows 桌面端拒绝 `.cmd/.bat/.ps1`/无扩展名垫片、桌面端默认与 manifest 权限、桌面端回退与 .exe 命中、macOS 终端顺序与 `PIPIT_TERMINAL` 覆盖/未安装/仅 Warp 回退、detail 当前终端来源、`mode` 覆盖/无效值走默认、旧 action_argument 兼容与序列化形状、secondary/detail actions 数量/标签/参数可执行、老配置向后兼容）；`cargo test --workspace --locked` **982 passed / 0 failed / 2 ignored**（33 个测试目标）；`scripts/validate-first-party-plugins.ps1` 全套通过（`VALIDATED: 5 first-party packages packed, installed, queried, and uninstalled in isolation.`，`com.pipit.agent-sessions` v0.4.0 的 `process.spawn` 含 `opencode-desktop`）；`git diff --check` 通过。未在 macOS 真机验证 Ghostty/WezTerm 命令启动与插件检测，仅单测覆盖。
+
 ## 日志 v2 合入 main：最小运行事件日志 + `pipit logs export`（2026-12-28）
 
 - `feat/runtime-events` @ `250270d`（审查 PASS gtask_b63f91321c，merge `01aa3ac`）：
