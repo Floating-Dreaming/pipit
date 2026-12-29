@@ -1,5 +1,18 @@
 # 项目状态
 
+## 导航 / tab 体系：N4 tab 栏显示门槛 + 计数不变式合入 main（2026-12-29，基准 `86cf55d`）
+
+- 合并：`feat/nav-gate`（`96eec36` + 修复 `e726ab6` / `322739d` / `c2d0e0f` / `034c94a`，base `86cf55d`）以 `--no-ff` 合入 origin/main `86cf55d`，merge commit `aa6f939` + `87ab10c`；在独立 worktree `D:/code/pipit-wt/merge-nav-inline` 完成（未碰本地 main 上未推送的 visual-redesign 提交）。
+- 内容（契约 K2‴ / K2⁴ / K2⁗ / K2⁗-A，ADR-0066 追加条文）：
+  - **K2‴ 显示门槛**：一级 / 二级 tab 栏仅在「候选中有命中的非 `all` 分类 ≥ 2」且「空查询 或 命中总数 ≥ `search.scope_tabs_min_results`」时渲染；阈值默认 **10**、范围 1..=100（0→1 / 999→100 / 非数字保留默认）；命中总数 = `all` 计数（含 inline + content，按 `results.limit` 截断）；`hide_empty_tabs=false` 不豁免；门槛不满足时 kernel 返回空 primary/sub，`active_scope_id` / label / placeholder 不变；删除旧常量 `SCOPE_TABS_MIN_RESULTS = 6`。设置链路：`kernel/settings.rs` → `SettingsSnapshot` → `UiEvent::SettingsSetScopeTabsMinResults` → `launcher.slint` → `settings.slint` PillButton 5/10/15/20（默认 10），改动即时重算当前视图。
+  - **K2⁴ 只发 count>0 的 chip**：0 命中分类一律不发（无 active / 插件 / hide_empty 豁免）；ui `show-scope-bars` 要求 chips > 2、`show-sub-scopes` 要求 sub > 1。
+  - **K2⁗ 计数只由查询决定**：`chip.count = f(raw_query, 数据快照)`，与 `active_scope_id` 无关；缓存键 `trim(raw_query)`；select / cycle / Tab 环 / Esc 复用 full_results + inline 快照，不重算、不归零；显示与计数同源（`ScopeBase` 快照 + `scope_rows_for` / `scope_row_count`，`count == rows.len()`；`all` 含 inline + content 且按 `results.limit` 截断，inline 并入 `all` 且 web history 不重复）；`prepare_explicit_content_search` / `apply_content_hits` 统一走 `ScopeBase`，旧 `scope_count_overrides` 删除。
+  - **K2⁗-A 内容扫描归查询层**：查询文本变化（trim 后非空、长度 ≥2、files 启用）时 debounce 300ms 启动内容扫描，与 active scope 无关；`select_scope` / `cycle_visible_scope` 不启动、不取消、不重启扫描；`content_hits` 到达时所有 tab 计数同步更新；仅在 `query_key` 变化或 files 插件关闭时清空。
+- 审查：`gtask_39d68154f7` FAIL（「全部」count/rows 不同源、count 未按 `results.limit` 截断）→ `e726ab6`；`gtask_cd3a63dd35` FAIL（`e726ab6` 引入的锁定 files 关键词回归、content 路径旧计数）→ `322739d` / `c2d0e0f` PASS → `034c94a`（K2⁗-A，真机预验发现点「文件」tab 使计数 19→50）复审 PASS（1108 passed）。
+- 合并后门禁（Windows 11 x64，`87ab10c`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1108 passed / 0 failed / 2 ignored**。
+- 真机复验：待 operator 在合并后 SHA 上跑 `diag-tabcounts`（切 tab 计数不变、chip 数 == 行数、9 条无栏 / 10 条有栏、单类 21 条无栏、设置改 3 即时生效）。
+- 发版：由 pipit-builder 自动发版 routine 扫 origin/main 后打 tag。
+
 ## 导航 / tab 体系：N3 首方 inline + 剪贴板直出合入 main（2026-12-29，基准 `2ec1588`）
 
 - 合并：`feat/nav-inline`（`1ec59cb` + 修复 `0981c88` / `ed80217`，base `efc13b8`）以 `--no-ff` 合入 origin/main `2ec1588`，merge commit `1a7349b`（修复并入 `49925ec`）；在独立 worktree `D:/code/pipit-wt/merge-nav-inline` 完成。
