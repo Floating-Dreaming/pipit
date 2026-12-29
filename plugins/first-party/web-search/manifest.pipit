@@ -16,35 +16,34 @@ filesystem_read = ~/AppData/Local/Google/Chrome/User Data, ~/AppData/Local/Micro
 label = 浏览器历史
 parent = host:web
 inline = true
-keywords = history, his, ls, 历史, 浏览器历史, 浏览器记录, 网页历史
+keywords = history, 历史, 浏览器历史, 浏览器记录, 网页历史
 placeholder = 搜索浏览器历史记录（标题或网址）…
 
 [scope.google]
 label = Google
 parent = host:web
-keywords = g, google, 谷歌, gg
+keywords = 谷歌, gg
 placeholder = 输入关键词并用 Google 搜索…
 
 [scope.bing]
 label = Bing
 parent = host:web
-keywords = b, bing, 必应
+keywords = 必应
 placeholder = 输入关键词并用 Bing 搜索…
 
 [scope.baidu]
 label = 百度
 parent = host:web
-keywords = bd, baidu, 百度
+keywords = 百度
 placeholder = 输入关键词并用百度搜索…
 
 [scope.github]
 label = GitHub
 parent = host:web
-keywords = gh, github
 placeholder = 输入关键词并搜索 GitHub…
 
 [scope.wiki]
 label = 维基百科
 parent = host:web
-keywords = wiki, 维基, 维基百科
+keywords = 维基, 维基百科
 placeholder = 输入关键词并搜索维基百科…
