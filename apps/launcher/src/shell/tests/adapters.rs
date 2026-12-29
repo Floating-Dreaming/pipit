@@ -302,7 +302,8 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     }]);
     state.backend = SearchBackend::Commands(Box::new(catalog));
 
-    // K3′：0 命中不触发回落，active 保留并标 empty。
+    // K2‴/K2⁴：0 命中不回落，active 保留；9 条命中低于默认阈值 10，整条 tab 栏隐藏，
+    // 且 0 命中的 active scope 不发 chip。
     state.active_scope_id = "apps".into();
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -313,15 +314,13 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     assert_eq!(state.active_scope_id, "apps");
     assert_eq!(active_label, "应用");
     assert!(results.is_empty());
-    let apps_chip = primary_chips
-        .iter()
-        .find(|chip| chip.key == "apps")
-        .expect("active apps chip kept");
-    assert!(apps_chip.active && apps_chip.empty);
     assert!(
+        primary_chips.is_empty(),
+        "below-threshold bar hides and zero-hit scope emits no chip: {:?}",
         primary_chips
             .iter()
-            .all(|chip| !(chip.key == "all" && chip.active))
+            .map(|chip| chip.key.as_str())
+            .collect::<Vec<_>>()
     );
     assert!(
         rows.iter()
@@ -337,11 +336,7 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert_eq!(state.active_scope_id, "all");
-    assert!(
-        primary_chips
-            .iter()
-            .any(|chip| chip.key == "all" && chip.active)
-    );
+    assert!(primary_chips.is_empty(), "9 hits stay below threshold 10");
     assert!(primary_chips.iter().all(|chip| chip.key != "clipboard"));
     assert!(
         results
@@ -394,13 +389,12 @@ fn dynamic_scope_state(scope_id: &str) -> KernelState {
 }
 
 #[test]
-fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
+fn inline_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     let scope_id = "com.pipit.agent-sessions:agent-sessions";
 
-    // Clicking a dynamic plugin tab submits immediately. The snapshot is
-    // cleared while the worker runs, so the base hit count is still >= 6 and
-    // the active scope momentarily has zero rows; it must not fall back to all
-    // (which would reset_snapshot and cancel the in-flight request).
+    // K2⁗: an inline-enabled tab reuses the query's inline lane instead of
+    // issuing a second scoped dynamic query; while the slot is in flight the
+    // active tab stays active with zero rows (no fallback to all).
     let mut state = dynamic_scope_state(scope_id);
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -409,29 +403,42 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert!(
-        state.full_results.len() >= 6,
-        "fixture must produce enough base hits to show scope tabs"
-    );
-    assert!(
-        primary_chips.iter().any(|chip| chip.key == "all"),
-        "scope chips must be populated so the fallback path is reachable"
-    );
-    assert!(
         results.is_empty(),
-        "in-flight dynamic scope has no rows yet: {:?}",
+        "in-flight inline scope has no rows yet: {:?}",
         rows.iter()
             .map(|row| row.title.as_str())
             .collect::<Vec<_>>()
     );
     assert_eq!(
         state.active_scope_id, scope_id,
-        "dynamic scope must stay active while its query is in flight"
+        "inline scope must stay active while its query is in flight"
     );
-    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert!(
+        state.dynamic_plugin_scope_id.is_empty(),
+        "inline scope must not submit a scoped dynamic query"
+    );
+    let slot = state
+        .inline_query
+        .slots
+        .iter()
+        .find(|slot| slot.request.resolved_scope_id == scope_id)
+        .expect("inline slot for the selected scope");
+    assert_eq!(slot.request.query, "src");
+    assert!(
+        slot.request_id.is_some(),
+        "immediate mode submits the inline slot request"
+    );
     assert_eq!(active_label, "Agent 会话");
+    assert!(
+        primary_chips.is_empty(),
+        "9 base hits stay below default threshold 10: {:?}",
+        primary_chips
+            .iter()
+            .map(|chip| chip.key.as_str())
+            .collect::<Vec<_>>()
+    );
 
-    // Debounced (keystroke/background) dynamic queries schedule a pending
-    // request and clear the snapshot; the active tab must hold as well.
+    // Debounced mode schedules the inline slot request; the active tab holds.
     let mut state = dynamic_scope_state(scope_id);
     let (_rows, results, _primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -441,7 +448,7 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
         );
     assert!(results.is_empty());
     assert_eq!(state.active_scope_id, scope_id);
-    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert!(state.dynamic_plugin_scope_id.is_empty());
     assert!(
         state
             .dynamic_query_debounce
@@ -450,7 +457,7 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     );
     assert_eq!(active_label, "Agent 会话");
 
-    // Static scopes with zero hits keep the active tab (marked empty) instead of falling back.
+    // Static scopes with zero hits keep the active tab instead of falling back.
     let mut state = dynamic_scope_state(scope_id);
     state.active_scope_id = "apps".into();
     let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
@@ -462,11 +469,10 @@ fn dynamic_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     assert_eq!(state.active_scope_id, "apps");
     assert_eq!(active_label, "应用");
     assert!(results.is_empty());
-    let apps_chip = primary_chips
-        .iter()
-        .find(|chip| chip.key == "apps")
-        .expect("active apps chip kept");
-    assert!(apps_chip.active && apps_chip.empty);
+    assert!(
+        primary_chips.iter().all(|chip| chip.key != "apps"),
+        "zero-hit active scope emits no chip"
+    );
 }
 
 #[test]
@@ -486,11 +492,14 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert!(rows.iter().all(|row| !row.title.contains("zzz")));
     assert_eq!(state.active_scope_id, "all");
     assert_eq!(active_label, "剪贴板");
-    let clip_chip = primary_chips
-        .iter()
-        .find(|chip| chip.key == "clipboard")
-        .expect("clipboard chip shown while active");
-    assert!(clip_chip.active && clip_chip.empty);
+    assert!(
+        primary_chips.is_empty(),
+        "zero-hit scope emits no chip: {:?}",
+        primary_chips
+            .iter()
+            .map(|chip| chip.key.as_str())
+            .collect::<Vec<_>>()
+    );
 
     // 继续输入：关键词仍被剥离，effective_query 只剩 "zzz2"。
     let resolved = state
@@ -510,7 +519,7 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert_eq!(state.active_scope_id, "all");
     assert_eq!(active_label, "剪贴板");
 
-    // 用户主动切到 clipboard tab 后 0 命中：active 保持 clipboard 并标 empty。
+    // 用户主动切到 clipboard tab 后 0 命中：active 保持 clipboard 且不发 chip。
     state.active_scope_id = "clipboard".into();
     let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -521,11 +530,14 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert!(results.is_empty());
     assert_eq!(state.active_scope_id, "clipboard");
     assert_eq!(active_label, "剪贴板");
-    let clip_chip = primary_chips
-        .iter()
-        .find(|chip| chip.key == "clipboard")
-        .expect("active clipboard chip kept");
-    assert!(clip_chip.active && clip_chip.empty);
+    assert!(
+        primary_chips.is_empty(),
+        "zero-hit locked clipboard emits no chip: {:?}",
+        primary_chips
+            .iter()
+            .map(|chip| chip.key.as_str())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

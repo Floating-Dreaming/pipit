@@ -23,6 +23,10 @@ pub const MIN_RESULT_LIMIT: usize = 10;
 pub const MAX_RESULT_LIMIT: usize = 50;
 pub const MIN_SECTION_LIMIT: usize = 3;
 pub const MAX_SECTION_LIMIT: usize = 10;
+/// K2‴：tab 条显示门槛——总命中数低于该值不显示 tab 条（可配置，默认 10）。
+pub const DEFAULT_SCOPE_TABS_MIN_RESULTS: usize = 10;
+pub const MIN_SCOPE_TABS_MIN_RESULTS: usize = 1;
+pub const MAX_SCOPE_TABS_MIN_RESULTS: usize = 100;
 pub const MAX_PINNED_SCOPE_OVERRIDES: usize = 64;
 pub const MAX_SCOPE_ORDER: usize = 64;
 pub const MAX_SCOPE_HOTKEYS: usize = 16;
@@ -328,6 +332,8 @@ pub struct AppSettings {
     pub preserve_session: bool,
     pub search_history_enabled: bool,
     pub hide_empty_tabs: bool,
+    /// K2‴: tab bar hidden while total hits are below this threshold.
+    pub scope_tabs_min_results: usize,
     pub source_hints: bool,
     /// Check GitHub Releases in the background shortly after startup.
     pub update_auto_check: bool,
@@ -378,6 +384,7 @@ impl Default for AppSettings {
             preserve_session: true,
             search_history_enabled: true,
             hide_empty_tabs: true,
+            scope_tabs_min_results: DEFAULT_SCOPE_TABS_MIN_RESULTS,
             source_hints: true,
             update_auto_check: true,
             default_launch_behavior: LaunchBehavior::FocusExisting,
@@ -676,6 +683,12 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
                     settings.hide_empty_tabs = flag;
                 }
             }
+            "search.scope_tabs_min_results" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    settings.scope_tabs_min_results =
+                        limit.clamp(MIN_SCOPE_TABS_MIN_RESULTS, MAX_SCOPE_TABS_MIN_RESULTS);
+                }
+            }
             "search.source_hints" => {
                 if let Some(flag) = parse_bool(value) {
                     settings.source_hints = flag;
@@ -931,6 +944,10 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
             settings.search_history_enabled
         ),
         format!("search.hide_empty_tabs={}", settings.hide_empty_tabs),
+        format!(
+            "search.scope_tabs_min_results={}",
+            settings.scope_tabs_min_results
+        ),
         format!("search.source_hints={}", settings.source_hints),
         format!("update.auto_check={}", settings.update_auto_check),
         format!(
@@ -1129,6 +1146,24 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn scope_tabs_min_results_defaults_clamps_and_round_trips() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.scope_tabs_min_results, 10);
+
+        let parsed = parse("search.scope_tabs_min_results=0\n");
+        assert_eq!(parsed.scope_tabs_min_results, MIN_SCOPE_TABS_MIN_RESULTS);
+        let parsed = parse("search.scope_tabs_min_results=999\n");
+        assert_eq!(parsed.scope_tabs_min_results, MAX_SCOPE_TABS_MIN_RESULTS);
+        let parsed = parse("search.scope_tabs_min_results=not-a-number\n");
+        assert_eq!(parsed.scope_tabs_min_results, 10);
+        let parsed = parse("search.scope_tabs_min_results=15\n");
+        assert_eq!(parsed.scope_tabs_min_results, 15);
+        let text = serialize(&parsed);
+        assert!(text.contains("search.scope_tabs_min_results=15"));
+        assert_eq!(parse(&text).scope_tabs_min_results, 15);
     }
 
     #[test]

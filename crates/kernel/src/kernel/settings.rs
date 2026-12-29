@@ -303,6 +303,7 @@ pub fn build_settings_snapshot_for(
             },
             result_limit: state.settings.results.limit,
             section_limit: state.settings.results.section_limit,
+            scope_tabs_min_results: state.settings.scope_tabs_min_results,
             match_priority: state
                 .settings
                 .match_priority

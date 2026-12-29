@@ -124,6 +124,10 @@ impl PipitSettings {
         self.ui.set_settings_hide_empty_tabs(value);
     }
 
+    pub fn set_scope_tabs_min_results(&self, value: i32) {
+        self.ui.set_settings_scope_tabs_min_results(value);
+    }
+
     pub fn set_source_hints(&self, value: bool) {
         self.ui.set_settings_source_hints(value);
     }
@@ -242,6 +246,7 @@ pub enum UiEvent {
     SettingsSetSuggestionLimit(usize),
     SettingsSetResultLimit(usize),
     SettingsSetSectionLimit(usize),
+    SettingsSetScopeTabsMinResults(usize),
     SettingsToggleBehavior {
         key: String,
         enabled: bool,
@@ -3154,6 +3159,9 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
     ui.on_settings_set_section_limit(emit_event!(state, |limit| {
         UiEvent::SettingsSetSectionLimit(limit.max(1) as usize)
     }));
+    ui.on_settings_set_scope_tabs_min_results(emit_event!(state, |limit| {
+        UiEvent::SettingsSetScopeTabsMinResults(limit.max(1) as usize)
+    }));
     ui.on_settings_toggle_behavior(emit_event!(state, |key, enabled| {
         UiEvent::SettingsToggleBehavior {
             key: key.to_string(),
@@ -3355,6 +3363,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
     ui.set_settings_suggestion_limit(snapshot.suggestions.limit as i32);
     ui.set_settings_result_limit(snapshot.result_limit as i32);
     ui.set_settings_section_limit(snapshot.section_limit as i32);
+    ui.set_settings_scope_tabs_min_results(snapshot.scope_tabs_min_results as i32);
     ui.set_settings_single_click_open(snapshot.single_click_open);
     ui.set_settings_hide_on_focus_lost(snapshot.hide_on_focus_lost);
     ui.set_settings_preserve_session(snapshot.preserve_session);
@@ -3936,9 +3945,11 @@ mod tests {
         assert_eq!(ui.invoke_compose_query("".into()).as_str(), "g:");
 
         // Tool-token mode hides both scope bars even if chips are populated.
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "web", "网页", 3, true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "全部", 9, false),
+            scope_chip("apps", "应用", 3, false),
+            scope_chip("web", "网页", 3, true),
+        ])));
         ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
             "com.pipit.web-search:history",
             "浏览器历史",
@@ -3983,6 +3994,7 @@ mod tests {
         ui.invoke_set_query_with_cursor("wx".into(), 2);
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             scope_chip("all", "全部", 5, true),
+            scope_chip("apps", "应用", 1, false),
             scope_chip("files", "文件", 2, false),
         ])));
         assert!(ui.get_scope_bars_visible());
@@ -4025,20 +4037,45 @@ mod tests {
         let ui = LauncherUi::new().unwrap();
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![SearchScopeChip {
-            key: "all".into(),
-            label: "all".into(),
-            count: 3,
-            active: true,
-            empty: false,
-        }])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![SearchScopeChip {
-            key: "files:folders".into(),
-            label: "folders".into(),
-            count: 1,
-            active: true,
-            empty: false,
-        }])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            SearchScopeChip {
+                key: "all".into(),
+                label: "all".into(),
+                count: 3,
+                active: true,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "apps".into(),
+                label: "apps".into(),
+                count: 2,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "files".into(),
+                label: "files".into(),
+                count: 1,
+                active: false,
+                empty: false,
+            },
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            SearchScopeChip {
+                key: "files:folders".into(),
+                label: "folders".into(),
+                count: 1,
+                active: true,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "files:content".into(),
+                label: "content".into(),
+                count: 0,
+                active: false,
+                empty: false,
+            },
+        ])));
         ui.invoke_focus_search();
         assert_eq!(ui.get_nav_zone(), 0);
 
@@ -4067,15 +4104,15 @@ mod tests {
         ui.on_move_selection(move |delta| moved_log.borrow_mut().push(delta));
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "all", "all", 2, true,
-        )])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            2,
-            true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 2, true),
+            scope_chip("apps", "apps", 4, false),
+            scope_chip("files", "files", 5, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 2, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(vec![
             row(1, "First", true),
             row(2, "Second", false),
@@ -4117,15 +4154,15 @@ mod tests {
         });
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "all", "all", 3, true,
-        )])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            3,
-            true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 4, false),
+            scope_chip("files", "files", 5, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 3, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(vec![
             row(1, "First", false),
             row(2, "Second", true),
@@ -4157,15 +4194,15 @@ mod tests {
         ui.on_move_selection(move |delta| moved_log.borrow_mut().push(delta));
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "all", "all", 2, true,
-        )])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            2,
-            true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 2, true),
+            scope_chip("apps", "apps", 4, false),
+            scope_chip("files", "files", 5, false),
+        ])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 2, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(vec![
             row(1, "First", false),
             row(2, "Second", false),
@@ -4217,12 +4254,10 @@ mod tests {
             scope_chip("apps", "apps", 2, false),
             scope_chip("files", "files", 1, false),
         ])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            1,
-            true,
-        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 1, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.invoke_focus_search();
 
         dispatch_key(&ui, slint::platform::Key::Tab);
@@ -4280,6 +4315,7 @@ mod tests {
         ui.set_query_text("wx".into());
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 1, false),
             scope_chip("files", "files", 2, false),
         ])));
         ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
@@ -4308,9 +4344,11 @@ mod tests {
         let ui = LauncherUi::new().unwrap();
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "all", "all", 3, true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 4, false),
+            scope_chip("files", "files", 5, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(Vec::<LauncherRow>::new())));
         ui.invoke_focus_search();
         ui.set_nav_zone(3);
@@ -4334,14 +4372,13 @@ mod tests {
         ui.set_query_text("wx".into());
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 1, false),
             scope_chip("files", "files", 2, false),
         ])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            2,
-            true,
-        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 2, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.invoke_focus_search();
         dispatch_key(&ui, slint::platform::Key::DownArrow);
         dispatch_key(&ui, slint::platform::Key::DownArrow);
@@ -4358,6 +4395,38 @@ mod tests {
     }
 
     #[test]
+    fn clearing_primary_scope_chips_leaves_zone_one_and_down_arrow_enters_rows() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_query_text("wx".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 20, true),
+            scope_chip("apps", "apps", 10, false),
+            scope_chip("files", "files", 10, false),
+        ])));
+        ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
+        ui.invoke_focus_search();
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 1);
+
+        // K2‴/K2⁗: kernel sends no chips when the gate hides the bar.
+        ui.set_scope_chips(ModelRc::new(VecModel::from(Vec::<SearchScopeChip>::new())));
+        assert!(!ui.get_scope_bars_visible());
+        ui.invoke_normalize_nav_zone();
+        assert_eq!(
+            ui.get_nav_zone(),
+            0,
+            "zone 1 must fall back to the search box when the bar disappears"
+        );
+        assert_eq!(ui.get_results_area_top(), 60.0);
+
+        // Without a bar, ↓ jumps straight from the input to the rows (zone 3).
+        dispatch_key(&ui, slint::platform::Key::DownArrow);
+        assert_eq!(ui.get_nav_zone(), 3);
+    }
+
+    #[test]
     fn escape_inside_a_tab_zone_returns_to_the_search_box_before_closing() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
@@ -4368,14 +4437,13 @@ mod tests {
         ui.set_query_text("wx".into());
         ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
             scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 1, false),
             scope_chip("files", "files", 2, false),
         ])));
-        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "files:names",
-            "names",
-            2,
-            true,
-        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("files:names", "names", 2, true),
+            scope_chip("files:content", "content", 1, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
         ui.invoke_focus_search();
 
@@ -4417,9 +4485,11 @@ mod tests {
         ui.on_row_activated(move || *counter.borrow_mut() += 1);
         ui.show().unwrap();
         ui.set_query_text("wx".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
-            "all", "all", 3, true,
-        )])));
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            scope_chip("all", "all", 3, true),
+            scope_chip("apps", "apps", 4, false),
+            scope_chip("files", "files", 5, false),
+        ])));
         ui.set_rows(ModelRc::new(VecModel::from(vec![row(1, "First", true)])));
         ui.set_selected_index(0);
         ui.set_selection_at_first(true);
@@ -4730,6 +4800,7 @@ mod tests {
                     },
                     result_limit: 20,
                     section_limit: 5,
+                    scope_tabs_min_results: 10,
                     match_priority: vec![],
                     single_click_open: true,
                     hide_on_focus_lost: false,
@@ -4889,6 +4960,7 @@ mod tests {
         assert_eq!(ui.get_settings_suggestion_limit(), 8);
         assert_eq!(ui.get_settings_result_limit(), 20);
         assert_eq!(ui.get_settings_section_limit(), 5);
+        assert_eq!(ui.get_settings_scope_tabs_min_results(), 10);
         assert_eq!(ui.get_settings_functional_plugins_count(), 1);
         assert_eq!(
             ui.get_settings_current_hotkey().as_str(),
@@ -4945,6 +5017,24 @@ mod tests {
         assert!(ui.get_update_available());
         assert_eq!(ui.get_settings_scopes().row_count(), 1);
         assert_eq!(ui.get_settings_quicklinks().row_count(), 1);
+    }
+
+    #[test]
+    fn settings_scope_tabs_min_results_pills_emit_events() {
+        let (ui, _state, events) = wire_test_ui();
+        ui.invoke_settings_set_scope_tabs_min_results(5);
+        ui.invoke_settings_set_scope_tabs_min_results(10);
+        ui.invoke_settings_set_scope_tabs_min_results(15);
+        ui.invoke_settings_set_scope_tabs_min_results(20);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                UiEvent::SettingsSetScopeTabsMinResults(5),
+                UiEvent::SettingsSetScopeTabsMinResults(10),
+                UiEvent::SettingsSetScopeTabsMinResults(15),
+                UiEvent::SettingsSetScopeTabsMinResults(20),
+            ]
+        );
     }
 
     #[test]

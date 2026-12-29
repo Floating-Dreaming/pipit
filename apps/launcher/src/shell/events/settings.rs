@@ -90,6 +90,26 @@ pub(crate) fn on_settings_set_section_limit(
     }
 }
 
+/// K2‴: the tab bar disappears below this hit threshold (default 10).
+pub(crate) fn on_settings_set_scope_tabs_min_results(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    limit: usize,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        {
+            let mut state_ref = state.borrow_mut();
+            state_ref.settings.scope_tabs_min_results = limit.clamp(
+                settings::MIN_SCOPE_TABS_MIN_RESULTS,
+                settings::MAX_SCOPE_TABS_MIN_RESULTS,
+            );
+            save_settings_with_feedback(&view, &state_ref.settings, "标签条显示门槛已更新");
+        }
+        refresh_current_view(&view, state);
+        view.update_settings(build_settings_snapshot(&state.borrow()));
+    }
+}
+
 pub(crate) fn on_settings_toggle_behavior(
     weak_view: &LauncherHandle,
     state: &Rc<RefCell<AppState>>,
