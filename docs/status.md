@@ -7,7 +7,8 @@
 - 审查：`gtask_92690b85c4` FAIL（K7″ 两处：选择阶段未剥关键词改写空；锁定剥离扩散到所有 scope）→ 修复 `0981c88` / `ed80217`（`gtask_334d49ab84`）→ 复核 `gtask_28410ff836` PASS（1083 passed）。
 - 验证：worker 报 fmt/clippy 通过、`cargo test --workspace --locked` **1083 passed / 0 failed / 2 ignored**、`scripts/validate-first-party-plugins.ps1` EXIT=0、benchmark 前后各 3 次 P95 4.86–4.97 → 5.07–5.31 ms（`docs/benchmarks/2026-12-29-nav-inline-windows.md`）。
 - 版本：main 上 `Cargo.toml` 仍为 `0.13.2`（v0.13.2 tag / Release 尚未创建，v0.13.2 将包含导航 / tab 三项重构）；`docs/release-notes/v0.13.2.md` 已补导航 / tab 章节。
-- 后续：合并后门禁；operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 真机验收；发版由 pipit-builder 自动发版 routine 打 tag。
+- 合并后门禁（Windows 11 x64，`e055368`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1091 passed / 0 failed / 2 ignored**。
+- 后续：operator 按 `artifacts/accept-nav/CHECKLIST.md` A–G 真机验收；发版由 pipit-builder 自动发版 routine 打 tag。
 
 ## 导航 / tab 体系：N2 ui 分区导航状态机合入 main（2026-12-29，基准 `efc13b8`）
 
