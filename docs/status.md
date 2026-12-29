@@ -1,5 +1,12 @@
 # 项目状态
 
+## agent-sessions 0.4.0 与 macOS 终端命令启动合入 main（2026-12-29）
+
+- T1 `feat/agent-sessions-host` @ `56df476`（审查 PASS gtask_3ec476218b）merge `d11ac24`：`crates/platform-macos` 新增 `command_launch`（Ghostty `open -na <bundle> --args --working-directory=<cwd> -e <program> <args…>`、WezTerm `<bundle>/Contents/MacOS/wezterm start --cwd <cwd> -- <program> <args…>`；Terminal/iTerm 沿用 AppleScript；Warp 命令模式明确报错），`COMMAND_ORDER = [Iterm, Ghostty, WezTerm, Terminal]`，`PIPIT_TERMINAL` 校验与报错文案同步，无新依赖、无新增 unsafe。
+- T2 `feat/agent-sessions-plugin` @ `4f7c19b`（审查 PASS gtask_50404009f4）merge `96903d5`：agent-sessions 0.4.0（`resolve_desktop` 拒绝 `.cmd/.bat/.ps1` 垫片、`SessionReference.mode` 临时切换、`secondary_actions`/`detail.actions` 另两种方式、detail「当前终端」行、mac 终端检测与宿主同序同规则），`docs/decisions.md` ADR-0058 决策句更新。
+- 合并后门禁（Windows 11 x64，main `96903d5`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **986 passed / 0 failed / 2 ignored**。
+- 未验证边界：房间内无 Mac，macOS 真机验收清单（A1-A6 / B7-B10：Ghostty/WezTerm 实际开窗执行恢复命令、`PIPIT_TERMINAL` 真机、插件 mac 检测）未执行，仅有单测 + 受影响 crate `aarch64-apple-darwin` 交叉 check + CI 构建，发布说明须如实标注。
+
 ## agent-sessions 0.4.0：桌面端识别修正、每条结果临时切换与 macOS 终端检测（2026-12-29）
 
 - 分支 `feat/agent-sessions-plugin`（base main `919f9c8`，T2 `gtask_ff0bc18c8f`）：
