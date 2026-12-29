@@ -1,5 +1,11 @@
 # 项目状态
 
+## v0.13.2 收口（2026-12-29，基线 main `798f416`）
+
+- 内容：`14bf4ca` 剪贴板结果不再写入搜索历史（隐私修复）+ `d41ed7e` web-search 插件短别名不再劫持宿主网页前缀；均为 v0.13.1 发布后合入 main 的修复。
+- 版本号：根 `Cargo.toml` `[workspace.package] version` `0.13.1 → 0.13.2`，`Cargo.lock` 14 个 workspace 成员同步；`README.md` 下载文件名/版本说明链接更新到 v0.13.2；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.13.2；新增 `docs/release-notes/v0.13.2.md`（保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 在 tag 上替换）。
+- 流程：由 pipit-builder 提醒（origin/main `798f416` 有提交但版本号仍是已发布的 0.13.1），PM 在独立 worktree `D:/code/pipit-wt/release-0.13.2`（分支 `chore/release-0.13.2`）完成收口并推 origin/main；**未碰本地 main 上未推送的 visual-redesign 提交**。
+
 ## v0.13.1 收口（2026-12-29，仅提交，暂不打 tag / 不打包）
 
 - 版本号：根 `Cargo.toml` `[workspace.package] version` `0.13.0 → 0.13.1`，`Cargo.lock` 中 14 个 workspace 成员同步；`README.md` 下载文件名/版本说明链接更新到 v0.13.1；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.13.1；新增 `docs/release-notes/v0.13.1.md`（保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 在 tag 上替换）。
