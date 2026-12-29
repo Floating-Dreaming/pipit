@@ -220,6 +220,9 @@ pub(crate) fn handle_ui_event(
         }
         UiEvent::SettingsCheckUpdate => update::on_settings_check_update(weak_view, state),
         UiEvent::SettingsInstallUpdate => update::on_settings_install_update(weak_view, state),
+        UiEvent::SettingsOpenUpdateDownload => {
+            update::on_settings_open_update_download(weak_view, state)
+        }
         UiEvent::SettingsRestartToUpdate => update::on_settings_restart_to_update(weak_view, state),
         UiEvent::UpdateCheckFinished(result) => {
             update::on_update_check_finished(weak_view, state, result)

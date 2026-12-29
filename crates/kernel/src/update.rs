@@ -38,10 +38,16 @@ pub const MANIFEST_URL: &str =
 /// Prefix for release asset downloads: `<prefix>/<tag>/<asset>`.
 pub const RELEASE_ASSET_BASE_URL: &str =
     "https://github.com/Floating-Dreaming/pipit/releases/download";
+/// GitHub Releases Atom feed used by macOS check-only update detection.
+pub const RELEASES_FEED_URL: &str = "https://github.com/Floating-Dreaming/pipit/releases.atom";
+/// Prefix for the human-readable release page: `<prefix>/<tag>`.
+pub const RELEASE_PAGE_BASE_URL: &str = "https://github.com/Floating-Dreaming/pipit/releases/tag";
 /// Required first line of every manifest.
 pub const MANIFEST_HEADER: &str = "pipit-update-manifest v2";
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Upper bound for the release Atom feed response read by macOS checks.
+pub const MAX_RELEASE_FEED_BYTES: usize = 1024 * 1024;
 pub const MAX_MANIFEST_FILES: usize = 32;
 /// Upper bound for a single installed file (and one bundle archive entry).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -93,6 +99,18 @@ pub const UPDATE_ASSETS_PUBLISHED: bool = false;
 /// True when this build can check for and install released updates.
 pub fn updates_enabled() -> bool {
     platform_supported() && UPDATE_ASSETS_PUBLISHED
+}
+
+/// True when this build can check whether a newer release exists. macOS only
+/// notifies the user and opens the GitHub Releases download page; Windows only
+/// checks when in-app install assets are published.
+pub fn update_check_enabled() -> bool {
+    cfg!(target_os = "macos") || updates_enabled()
+}
+
+/// True when this build can download and apply updates in-app.
+pub fn update_install_enabled() -> bool {
+    updates_enabled()
 }
 
 /// The single bundle archive referenced by an update manifest.
@@ -604,7 +622,7 @@ impl UpdatePhase {
     /// start in [`UpdatePhase::Unsupported`] so the About page explains why
     /// controls are disabled instead of showing a failed check.
     pub fn initial() -> Self {
-        if updates_enabled() {
+        if update_check_enabled() {
             Self::Idle
         } else {
             Self::Unsupported
@@ -680,9 +698,17 @@ impl UpdatePhase {
 
     /// UI-facing snapshot rendered by the About page controls.
     pub fn ui_snapshot(&self) -> UpdateUiSnapshot {
+        self.ui_snapshot_with_install(update_install_enabled())
+    }
+
+    /// Same as [`UpdatePhase::ui_snapshot`] with an explicit in-app install
+    /// capability (used by tests that exercise both check-only and full
+    /// updater presentation on one host).
+    pub fn ui_snapshot_with_install(&self, in_app_install: bool) -> UpdateUiSnapshot {
         let mut snapshot = UpdateUiSnapshot {
             status: String::new(),
             supported: true,
+            in_app_install,
             busy: false,
             available: false,
             downloading: false,
@@ -699,13 +725,20 @@ impl UpdatePhase {
                 snapshot.status = format!("已是最新版本 v{}", summary.current_version);
             }
             Self::Available(summary) => {
-                snapshot.status = format!(
-                    "发现新版本 v{}（当前 v{}）· {} 个文件 · 安装包 {}",
-                    summary.latest_version,
-                    summary.current_version,
-                    summary.file_count,
-                    format_update_size(summary.total_bytes)
-                );
+                snapshot.status = if in_app_install {
+                    format!(
+                        "发现新版本 v{}（当前 v{}）· {} 个文件 · 安装包 {}",
+                        summary.latest_version,
+                        summary.current_version,
+                        summary.file_count,
+                        format_update_size(summary.total_bytes)
+                    )
+                } else {
+                    format!(
+                        "发现新版本 v{}（当前 v{}），请前往 GitHub Releases 下载安装包",
+                        summary.latest_version, summary.current_version
+                    )
+                };
                 snapshot.available = true;
             }
             Self::Downloading(summary) => {
@@ -759,6 +792,182 @@ pub fn fetch_manifest_with_host(host: &dyn KernelHost) -> Result<UpdateManifest,
     }
     let text = String::from_utf8(body).map_err(|_| "更新清单不是有效的 UTF-8".to_owned())?;
     UpdateManifest::parse(&text)
+}
+
+/// Builds the human-readable GitHub Releases tag page URL for `tag`.
+pub fn release_page_url(tag: &str) -> Result<String, String> {
+    validate_tag(tag)?;
+    Ok(format!("{RELEASE_PAGE_BASE_URL}/{tag}"))
+}
+
+/// Latest valid release tag found in the GitHub Releases Atom feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestRelease {
+    /// Version without the leading tag prefix (e.g. `0.13.2`).
+    pub version: String,
+    /// Release tag (e.g. `v0.13.2`).
+    pub tag: String,
+}
+
+fn feed_error(detail: &str) -> String {
+    format!("更新源格式错误：{detail}")
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn link_href(link_tag: &str) -> Option<String> {
+    for (index, _) in link_tag.match_indices("href") {
+        let after = &link_tag[index + "href".len()..];
+        let Some(after) = after.strip_prefix('=') else {
+            continue;
+        };
+        let quote = after.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let rest = &after[quote.len_utf8()..];
+        let end = rest.find(quote)?;
+        return Some(xml_unescape(&rest[..end]));
+    }
+    None
+}
+
+fn parse_release_feed(text: &str) -> Result<Vec<LatestRelease>, String> {
+    if text.is_empty() {
+        return Err(feed_error("内容为空"));
+    }
+    let mut releases = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<entry>") {
+        let after = &rest[start + "<entry>".len()..];
+        let Some(end) = after.find("</entry>") else {
+            break;
+        };
+        let entry = &after[..end];
+        rest = &after[end + "</entry>".len()..];
+        let mut cursor = entry;
+        while let Some(link_start) = cursor.find("<link") {
+            let after_link = &cursor[link_start + "<link".len()..];
+            let Some(tag_end) = after_link.find('>') else {
+                break;
+            };
+            let link_tag = &after_link[..tag_end];
+            let alternate = link_tag.contains("rel=\"alternate\"") || !link_tag.contains("rel=");
+            cursor = &after_link[tag_end + 1..];
+            if !alternate {
+                continue;
+            }
+            let Some(href) = link_href(link_tag) else {
+                continue;
+            };
+            let Some(tag) = href.strip_prefix(&format!("{RELEASE_PAGE_BASE_URL}/")) else {
+                continue;
+            };
+            if validate_tag(tag).is_err() {
+                continue;
+            }
+            let version = tag
+                .strip_prefix('v')
+                .or_else(|| tag.strip_prefix('V'))
+                .unwrap_or(tag);
+            if validate_version(version).is_err() {
+                continue;
+            }
+            releases.push(LatestRelease {
+                version: version.to_owned(),
+                tag: tag.to_owned(),
+            });
+            break;
+        }
+    }
+    if releases.is_empty() {
+        return Err(feed_error("没有找到有效的版本标签"));
+    }
+    Ok(releases)
+}
+
+/// Picks the newest valid release from a GitHub Releases Atom feed body.
+pub fn latest_release_from_feed(text: &str) -> Result<LatestRelease, String> {
+    let releases = parse_release_feed(text)?;
+    let mut best: Option<LatestRelease> = None;
+    for release in releases {
+        let replace = match &best {
+            None => true,
+            Some(current) => matches!(
+                compare_versions(&release.version, &current.version),
+                Some(Ordering::Greater)
+            ),
+        };
+        if replace {
+            best = Some(release);
+        }
+    }
+    best.ok_or_else(|| feed_error("没有找到有效的版本标签"))
+}
+
+/// Fetches the latest release tag from the public GitHub Releases Atom feed.
+pub fn fetch_latest_release() -> Result<LatestRelease, String> {
+    fetch_latest_release_with_host(crate::host::host())
+}
+
+/// Same as [`fetch_latest_release`] with an explicit host (used by tests).
+pub fn fetch_latest_release_with_host(host: &dyn KernelHost) -> Result<LatestRelease, String> {
+    let (status, body) = host.send_http_get_follow_redirects(
+        RELEASES_FEED_URL,
+        HTTP_TIMEOUT_MS,
+        MAX_RELEASE_FEED_BYTES + 1,
+        MAX_REDIRECTS,
+    )?;
+    if status == 404 {
+        return Err("未找到发布信息（HTTP 404）".to_owned());
+    }
+    if status != 200 {
+        return Err(format!("获取发布信息失败（HTTP {status}）"));
+    }
+    if body.len() > MAX_RELEASE_FEED_BYTES {
+        return Err("发布信息超过大小上限".to_owned());
+    }
+    let text = String::from_utf8(body).map_err(|_| "发布信息不是有效的 UTF-8".to_owned())?;
+    latest_release_from_feed(&text)
+}
+
+/// Checks the GitHub Releases feed for a newer version. Used by platforms that
+/// only notify the user and open the release page (macOS); no install plan is
+/// computed and `file_count`/`total_bytes` stay zero.
+pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckSummary, String> {
+    check_latest_release_with_host(crate::host::host(), current_version)
+}
+
+/// Same as [`check_latest_release`] with an explicit host (used by tests).
+pub fn check_latest_release_with_host(
+    host: &dyn KernelHost,
+    current_version: &str,
+) -> Result<UpdateCheckSummary, String> {
+    if compare_versions(current_version, current_version).is_none() {
+        return Err(format!("当前版本号无效：{current_version}"));
+    }
+    let latest = fetch_latest_release_with_host(host)?;
+    let ordering = compare_versions(&latest.version, current_version).ok_or_else(|| {
+        format!(
+            "无法比较版本：当前 {current_version}，最新 {}",
+            latest.version
+        )
+    })?;
+    Ok(UpdateCheckSummary {
+        current_version: current_version.to_owned(),
+        latest_version: latest.version,
+        tag: latest.tag,
+        available: ordering == Ordering::Greater,
+        file_count: 0,
+        total_bytes: 0,
+    })
 }
 
 /// Returns the manifest files that are missing or differ locally, in manifest
@@ -1512,6 +1721,27 @@ pub fn format_update_check(check: &UpdateCheck) -> String {
     output
 }
 
+/// Human-readable summary printed by `pipit update check` on platforms that
+/// only notify about a new release and point at the GitHub Releases page.
+pub fn format_release_check(summary: &UpdateCheckSummary) -> String {
+    let mut output = String::new();
+    output.push_str(&format!("当前版本：{}\n", summary.current_version));
+    output.push_str(&format!("最新版本：{}\n", summary.latest_version));
+    if !summary.available {
+        output.push_str("已是最新版本。\n");
+        return output;
+    }
+    output.push_str(&format!(
+        "可更新：{}（当前 {}）\n",
+        summary.latest_version, summary.current_version
+    ));
+    if let Ok(url) = release_page_url(&summary.tag) {
+        output.push_str(&format!("下载页：{url}\n"));
+    }
+    output.push_str("请前往下载页下载安装包并手动安装。\n");
+    output
+}
+
 /// Runs `pipit update check` / `pipit update install` using the installed
 /// host. `install_dir` is the directory containing the running executable.
 pub fn run_update_cli(
@@ -1529,33 +1759,53 @@ pub fn run_update_cli_with_host(
     install_dir: &Path,
     current_version: &str,
 ) -> Result<UpdateCommandOutcome, String> {
-    let check = check_for_update_with_host(host, install_dir, current_version)?;
     match subcmd {
-        UpdateSubcommand::Check => {
-            print!("{}", format_update_check(&check));
-            Ok(if check.available {
+        UpdateSubcommand::Check if cfg!(target_os = "macos") => {
+            let summary = check_latest_release_with_host(host, current_version)?;
+            print!("{}", format_release_check(&summary));
+            Ok(if summary.available {
                 UpdateCommandOutcome::UpdateAvailable
             } else {
                 UpdateCommandOutcome::UpToDate
             })
         }
-        UpdateSubcommand::Install => {
-            print!("{}", format_update_check(&check));
-            if !check.available {
-                return Ok(UpdateCommandOutcome::UpToDate);
+        UpdateSubcommand::Check | UpdateSubcommand::Install => {
+            if matches!(subcmd, UpdateSubcommand::Install) && cfg!(target_os = "macos") {
+                return Err(
+                    "macOS 暂不支持应用内自动安装更新，请到 GitHub Releases 下载 DMG 安装包"
+                        .to_owned(),
+                );
             }
-            let data_dir = host
-                .data_dir()
-                .ok_or_else(|| "找不到 Pipit 数据目录".to_owned())?;
-            let staging = download_and_stage_with_host(host, &check, &update_root_dir(&data_dir))?;
-            let report = apply_staged(&staging, install_dir)?;
-            println!(
-                "更新已应用：{} → {}（{} 个文件）。请重启 Pipit 使更新生效。",
-                check.current_version,
-                check.latest_version,
-                report.files.len()
-            );
-            Ok(UpdateCommandOutcome::Installed)
+            let check = check_for_update_with_host(host, install_dir, current_version)?;
+            match subcmd {
+                UpdateSubcommand::Check => {
+                    print!("{}", format_update_check(&check));
+                    Ok(if check.available {
+                        UpdateCommandOutcome::UpdateAvailable
+                    } else {
+                        UpdateCommandOutcome::UpToDate
+                    })
+                }
+                UpdateSubcommand::Install => {
+                    print!("{}", format_update_check(&check));
+                    if !check.available {
+                        return Ok(UpdateCommandOutcome::UpToDate);
+                    }
+                    let data_dir = host
+                        .data_dir()
+                        .ok_or_else(|| "找不到 Pipit 数据目录".to_owned())?;
+                    let staging =
+                        download_and_stage_with_host(host, &check, &update_root_dir(&data_dir))?;
+                    let report = apply_staged(&staging, install_dir)?;
+                    println!(
+                        "更新已应用：{} → {}（{} 个文件）。请重启 Pipit 使更新生效。",
+                        check.current_version,
+                        check.latest_version,
+                        report.files.len()
+                    );
+                    Ok(UpdateCommandOutcome::Installed)
+                }
+            }
         }
     }
 }

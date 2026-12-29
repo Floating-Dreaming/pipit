@@ -38,7 +38,12 @@ fn main() {
             "-module-cache-path",
         ])
         .arg(out.join("swift-cache"))
-        .args(["swift/Desktop.swift", "swift/Windows.swift", "-o"])
+        .args([
+            "swift/Desktop.swift",
+            "swift/Windows.swift",
+            "swift/Http.swift",
+            "-o",
+        ])
         .arg(out.join("libPipitMac.a"))
         .status()
         .unwrap();

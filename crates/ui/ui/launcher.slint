@@ -553,6 +553,7 @@ component PipitAbout inherits Rectangle {
     in property <string> app-version: "";
     in property <string> update-status: "";
     in property <bool> update-supported: true;
+    in property <bool> update-in-app-install: false;
     in property <bool> update-busy: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -562,6 +563,7 @@ component PipitAbout inherits Rectangle {
     callback back-requested();
     callback check-update-requested();
     callback install-update-requested();
+    callback download-update-requested();
     callback restart-to-update-requested();
 
     public function focus-page() {
@@ -663,11 +665,18 @@ component PipitAbout inherits Rectangle {
                         clicked => { root.check-update-requested(); }
                     }
 
-                    if root.update-available && !root.update-busy && !root.update-staged : AboutButton {
+                    if root.update-available && !root.update-busy && !root.update-staged && root.update-in-app-install : AboutButton {
                         label: "下载并安装";
                         primary: true;
                         enabled: root.update-supported;
                         clicked => { root.install-update-requested(); }
+                    }
+
+                    if root.update-available && !root.update-busy && !root.update-staged && !root.update-in-app-install : AboutButton {
+                        label: "前往下载";
+                        primary: true;
+                        enabled: root.update-supported;
+                        clicked => { root.download-update-requested(); }
                     }
 
                     if root.update-staged : AboutButton {
@@ -734,6 +743,7 @@ export component LauncherUi inherits Window {
     in property <string> app-version: "";
     in property <string> update-status: "";
     in property <bool> update-supported: true;
+    in property <bool> update-in-app-install: false;
     in property <bool> update-busy: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -1008,6 +1018,7 @@ export component LauncherUi inherits Window {
     callback settings-toggle-update-auto-check(enabled: bool);
     callback update-check-requested();
     callback update-install-requested();
+    callback update-download-requested();
     callback update-restart-requested();
     callback settings-move-scope(id: string, delta: int);
     callback settings-move-match-priority(id: string, delta: int);
@@ -3484,6 +3495,7 @@ export component LauncherUi inherits Window {
         active-tab: root.settings-active-tab;
         app-version: root.app-version;
         update-available: root.update-available;
+        update-supported: root.update-supported;
         selected-extension: root.settings-selected-extension;
         selected-plugin-id: root.settings-selected-plugin-id;
         general-section <=> root.settings-general-section;
@@ -3646,6 +3658,7 @@ export component LauncherUi inherits Window {
         app-version: root.app-version;
         update-status: root.update-status;
         update-supported: root.update-supported;
+        update-in-app-install: root.update-in-app-install;
         update-busy: root.update-busy;
         update-available: root.update-available;
         update-downloading: root.update-downloading;
@@ -3654,6 +3667,7 @@ export component LauncherUi inherits Window {
         back-requested => { root.app-back-requested(); }
         check-update-requested => { root.update-check-requested(); }
         install-update-requested => { root.update-install-requested(); }
+        download-update-requested => { root.update-download-requested(); }
         restart-to-update-requested => { root.update-restart-requested(); }
     }
 }

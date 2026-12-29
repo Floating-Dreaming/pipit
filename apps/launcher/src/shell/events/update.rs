@@ -4,7 +4,8 @@
 use super::prelude::*;
 use crate::update::{
     StartupApply, UpdatePhase, apply_pending_staged_update, apply_staged, check_for_update,
-    cleanup_stale_backups, download_and_stage, staging_dir_for, update_root_dir, updates_enabled,
+    check_latest_release, cleanup_stale_backups, download_and_stage, release_page_url,
+    staging_dir_for, update_check_enabled, update_root_dir, updates_enabled,
 };
 use pipit_ui::{LauncherWindow, UpdateCheckSummary, UpdateInstallSummary};
 
@@ -68,7 +69,7 @@ fn apply_phase(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, phase: Upda
 /// Starts the startup background check when `update.auto_check` is enabled
 /// and no check has run yet in this session.
 pub(crate) fn maybe_start_auto_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
-    if !updates_enabled() {
+    if !update_check_enabled() {
         return;
     }
     let enabled = state.borrow().settings.update_auto_check;
@@ -82,7 +83,7 @@ fn start_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
     let Some(view) = weak_view.upgrade() else {
         return;
     };
-    if !updates_enabled() {
+    if !update_check_enabled() {
         apply_phase(&view, state, UpdatePhase::Unsupported);
         return;
     }
@@ -90,19 +91,27 @@ fn start_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
         return;
     }
     apply_phase(&view, state, UpdatePhase::Checking);
-    let install_dir = match install_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            apply_phase(&view, state, UpdatePhase::check_failed(&error));
-            return;
+    let full_update = updates_enabled();
+    let install_dir = if full_update {
+        match install_dir() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                apply_phase(&view, state, UpdatePhase::check_failed(&error));
+                return;
+            }
         }
+    } else {
+        None
     };
     let plugin_handle = view.plugin_handle();
     let spawn = std::thread::Builder::new()
         .name("pipit-update-check".to_owned())
         .spawn(move || {
-            let result = check_for_update(&install_dir, env!("CARGO_PKG_VERSION"))
-                .map(|check| check.summary());
+            let result = match install_dir {
+                Some(install_dir) => check_for_update(&install_dir, env!("CARGO_PKG_VERSION"))
+                    .map(|check| check.summary()),
+                None => check_latest_release(env!("CARGO_PKG_VERSION")),
+            };
             plugin_handle.report(UiEvent::UpdateCheckFinished(result));
         });
     if let Err(error) = spawn {
@@ -116,6 +125,20 @@ fn start_check(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
 
 pub(crate) fn on_settings_check_update(weak_view: &LauncherHandle, state: &Rc<RefCell<AppState>>) {
     start_check(weak_view, state);
+}
+
+pub(crate) fn on_settings_open_update_download(
+    _weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+) {
+    let tag = match &state.borrow().update_phase {
+        UpdatePhase::Available(summary) => summary.tag.clone(),
+        _ => return,
+    };
+    let Ok(url) = release_page_url(&tag) else {
+        return;
+    };
+    let _ = pipit_platform_windows::open_url(&url);
 }
 
 pub(crate) fn on_update_check_finished(

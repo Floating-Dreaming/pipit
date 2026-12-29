@@ -1883,6 +1883,100 @@ fn check_and_install_cli_outcomes_and_formatting() {
 }
 
 #[test]
+fn release_feed_parser_picks_newest_valid_release_tag() {
+    let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.13.2</id>
+    <link rel="alternate" type="text/html" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.2"/>
+    <title>Pipit v0.13.2</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.13.10</id>
+    <link rel="alternate" type="text/html" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.10"/>
+    <title>Pipit v0.13.10</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.14.0-beta.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.14.0-beta.1"/>
+    <title>Pipit v0.14.0-beta.1</title>
+  </entry>
+  <entry>
+    <link rel="alternate" href="https://example.com/Floating-Dreaming/pipit/releases/tag/v9.9.9"/>
+  </entry>
+  <entry>
+    <link rel="self" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.3"/>
+  </entry>
+</feed>"#;
+    assert_eq!(
+        latest_release_from_feed(feed).unwrap(),
+        LatestRelease {
+            version: "0.13.10".to_owned(),
+            tag: "v0.13.10".to_owned(),
+        }
+    );
+    assert!(latest_release_from_feed("").is_err());
+    assert!(latest_release_from_feed("<feed></feed>").is_err());
+    assert!(latest_release_from_feed("<entry><link href=\"https://github.com/Floating-Dreaming/pipit/releases/tag/bad..tag\"/></entry>").is_err());
+}
+
+#[test]
+fn release_check_uses_feed_and_reports_download_page() {
+    let feed = r#"<feed>
+<entry><link rel="alternate" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.2"/></entry>
+</feed>"#;
+    let host = FakeHost::new().respond(RELEASES_FEED_URL, 200, feed);
+
+    let newer = check_latest_release_with_host(&host, "0.13.1").unwrap();
+    assert!(newer.available);
+    assert_eq!(newer.current_version, "0.13.1");
+    assert_eq!(newer.latest_version, "0.13.2");
+    assert_eq!(newer.tag, "v0.13.2");
+    assert_eq!(newer.file_count, 0);
+    assert_eq!(newer.total_bytes, 0);
+    let output = format_release_check(&newer);
+    assert!(output.contains("可更新"), "{output}");
+    assert!(
+        output.contains("https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.2"),
+        "{output}"
+    );
+
+    let same = check_latest_release_with_host(&host, "0.13.2").unwrap();
+    assert!(!same.available);
+    assert!(format_release_check(&same).contains("已是最新版本"));
+
+    let requests = host.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, RELEASES_FEED_URL);
+    assert_eq!(requests[0].2, MAX_RELEASE_FEED_BYTES + 1);
+    assert_eq!(requests[0].3, MAX_REDIRECTS);
+
+    let too_big = FakeHost::new().respond(
+        RELEASES_FEED_URL,
+        200,
+        vec![b'x'; MAX_RELEASE_FEED_BYTES + 1],
+    );
+    let error = check_latest_release_with_host(&too_big, "0.13.1").unwrap_err();
+    assert!(error.contains("大小上限"), "{error}");
+
+    let missing = FakeHost::new().respond(RELEASES_FEED_URL, 404, b"missing".to_vec());
+    let error = check_latest_release_with_host(&missing, "0.13.1").unwrap_err();
+    assert!(error.contains("404"), "{error}");
+
+    let invalid_current = check_latest_release_with_host(&host, "dev").unwrap_err();
+    assert!(
+        invalid_current.contains("当前版本号无效"),
+        "{invalid_current}"
+    );
+
+    assert_eq!(
+        release_page_url("v0.13.2").unwrap(),
+        "https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.2"
+    );
+    assert!(release_page_url("../evil").is_err());
+}
+
+#[test]
 fn update_phase_maps_to_about_page_ui_states() {
     assert_eq!(format_update_size(512), "512 B");
     assert_eq!(format_update_size(1536), "1.5 KB");
@@ -1894,11 +1988,21 @@ fn update_phase_maps_to_about_page_ui_states() {
 
     assert_eq!(platform_supported(), cfg!(target_os = "windows"));
     assert!(!updates_enabled());
-    assert_eq!(UpdatePhase::initial(), UpdatePhase::Unsupported);
+    assert_eq!(update_check_enabled(), cfg!(target_os = "macos"));
+    assert!(!update_install_enabled());
+    assert_eq!(
+        UpdatePhase::initial(),
+        if cfg!(target_os = "macos") {
+            UpdatePhase::Idle
+        } else {
+            UpdatePhase::Unsupported
+        }
+    );
 
     let idle = UpdatePhase::Idle.ui_snapshot();
     assert_eq!(idle.status, "尚未检查更新");
     assert!(idle.supported);
+    assert!(!idle.in_app_install);
     assert!(!idle.busy && !idle.available && !idle.downloading && !idle.staged && !idle.error);
 
     let unsupported = UpdatePhase::Unsupported.ui_snapshot();
@@ -1931,10 +2035,20 @@ fn update_phase_maps_to_about_page_ui_states() {
     let available = UpdatePhase::Available(available_summary.clone()).ui_snapshot();
     assert_eq!(
         available.status,
-        "发现新版本 v0.11.0（当前 v0.10.0）· 3 个文件 · 安装包 2.5 MB"
+        "发现新版本 v0.11.0（当前 v0.10.0），请前往 GitHub Releases 下载安装包"
     );
     assert!(available.available);
+    assert!(!available.in_app_install);
     assert!(!available.busy && !available.staged && !available.error);
+
+    let available_in_app =
+        UpdatePhase::Available(available_summary.clone()).ui_snapshot_with_install(true);
+    assert_eq!(
+        available_in_app.status,
+        "发现新版本 v0.11.0（当前 v0.10.0）· 3 个文件 · 安装包 2.5 MB"
+    );
+    assert!(available_in_app.available);
+    assert!(available_in_app.in_app_install);
 
     let downloading = UpdatePhase::Downloading(available_summary.clone()).ui_snapshot();
     assert!(downloading.busy && downloading.downloading);

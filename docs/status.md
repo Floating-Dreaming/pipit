@@ -1,5 +1,11 @@
 # 项目状态
 
+## macOS 仅检查更新与原生 HTTPS（2026-12-30，分支 `feat/macos-update-check`）
+
+- 范围：ADR-0067；macOS 从 GitHub Releases Atom feed 检测新版本并提示「前往下载」，不做应用内下载/替换；Windows 本版维持 `Unsupported`（自动更新停用）；新增 `crates/platform-macos/swift/Http.swift` 与 `src/http.rs` 有界原生 HTTPS，`build.rs` 登记 Swift 文件；拆分 `update_check_enabled` / `update_install_enabled`、`UpdateUiSnapshot.in_app_install`、`前往下载` 事件与 CLI 提示；设置页按 `update-supported` 在 macOS 显示「启动时自动检查更新」开关、Windows 保留停用信息行；README 补充 `xattr -dr com.apple.quarantine /Applications/Pipit.app`、更新与隐私说明。
+- 验证（rebase 到 `origin/main` `f0525ee` 后）：Windows 11 x64 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1116 passed / 0 failed / 2 ignored**（`pipit-kernel` 403、`pipit-ui` 81、`pipit-platform-macos` 36 等）；`cargo clippy --target aarch64-apple-darwin -p pipit-platform-macos -p pipit-platform -p pipit-kernel --all-targets --locked -- -D warnings` 通过。
+- 已知边界：Windows 主机无法编译/运行 Swift `URLSession`，macOS 真机网络/打开下载页/UI 待 mac CI 与真机验收；未执行 release/tag。
+
 ## v0.13.2 真机验收缺陷修复（2026-12-30，基准 `b11b03a`，分支 `fix/acceptance-v0.13.2`）
 
 - 主题明暗（`crates/kernel/src/theme.rs`）：「明暗外观」现在对所有主题生效——已安装主题插件在 `base` 与当前模式一致时完整覆盖，不一致时仅保留 accent / glass_tint / 圆角并改用所选亮/暗底；内置 `builtin.warm-paper` 新增暗色变体（炭褐底 + 琥珀强调）。更新 `installed_theme_plugin_overrides_palette_and_enforces_opacity_floor` 语义并新增 `warm_paper_and_builtin_themes_follow_dark_and_light_modes`。

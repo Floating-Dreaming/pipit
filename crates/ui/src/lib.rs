@@ -315,6 +315,7 @@ pub enum UiEvent {
     SettingsToggleUpdateAutoCheck(bool),
     SettingsCheckUpdate,
     SettingsInstallUpdate,
+    SettingsOpenUpdateDownload,
     SettingsRestartToUpdate,
     UpdateCheckFinished(Result<UpdateCheckSummary, String>),
     UpdateInstallFinished(Result<UpdateInstallSummary, String>),
@@ -3378,6 +3379,9 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
     }));
     ui.on_update_check_requested(emit_event!(state, || UiEvent::SettingsCheckUpdate));
     ui.on_update_install_requested(emit_event!(state, || UiEvent::SettingsInstallUpdate));
+    ui.on_update_download_requested(emit_event!(state, || {
+        UiEvent::SettingsOpenUpdateDownload
+    }));
     ui.on_update_restart_requested(emit_event!(state, || UiEvent::SettingsRestartToUpdate));
 }
 
@@ -3619,6 +3623,7 @@ fn apply_settings_snapshot(ui: &LauncherUi, snapshot: SettingsSnapshot) {
 fn apply_update_snapshot(ui: &LauncherUi, update: &UpdateUiSnapshot) {
     ui.set_update_status(update.status.clone().into());
     ui.set_update_supported(update.supported);
+    ui.set_update_in_app_install(update.in_app_install);
     ui.set_update_busy(update.busy);
     ui.set_update_available(update.available);
     ui.set_update_downloading(update.downloading);
@@ -5001,6 +5006,7 @@ mod tests {
                 update: UpdateUiSnapshot {
                     status: "发现新版本 v0.11.0（当前 v0.10.0）· 2 个文件 · 1.0 MB".into(),
                     supported: true,
+                    in_app_install: true,
                     busy: false,
                     available: true,
                     downloading: false,
@@ -5095,6 +5101,7 @@ mod tests {
         ui.invoke_settings_toggle_update_auto_check(false);
         ui.invoke_update_check_requested();
         ui.invoke_update_install_requested();
+        ui.invoke_update_download_requested();
         ui.invoke_update_restart_requested();
         assert_eq!(
             events.borrow().as_slice(),
@@ -5102,6 +5109,7 @@ mod tests {
                 UiEvent::SettingsToggleUpdateAutoCheck(false),
                 UiEvent::SettingsCheckUpdate,
                 UiEvent::SettingsInstallUpdate,
+                UiEvent::SettingsOpenUpdateDownload,
                 UiEvent::SettingsRestartToUpdate,
             ]
         );
@@ -5111,6 +5119,7 @@ mod tests {
             &UpdateUiSnapshot {
                 status: "正在下载并安装更新…".into(),
                 supported: true,
+                in_app_install: true,
                 busy: true,
                 available: true,
                 downloading: true,
@@ -5120,6 +5129,7 @@ mod tests {
         );
         assert_eq!(ui.get_update_status().as_str(), "正在下载并安装更新…");
         assert!(ui.get_update_supported());
+        assert!(ui.get_update_in_app_install());
         assert!(ui.get_update_busy());
         assert!(ui.get_update_available());
         assert!(ui.get_update_downloading());
@@ -5131,6 +5141,7 @@ mod tests {
             &UpdateUiSnapshot {
                 status: "更新已就绪，重启后生效".into(),
                 supported: true,
+                in_app_install: true,
                 busy: false,
                 available: false,
                 downloading: false,
@@ -5148,6 +5159,7 @@ mod tests {
             &UpdateUiSnapshot {
                 status: "检查更新失败：超时".into(),
                 supported: true,
+                in_app_install: true,
                 busy: false,
                 available: false,
                 downloading: false,
@@ -5163,6 +5175,7 @@ mod tests {
             &UpdateUiSnapshot {
                 status: "自动更新暂不可用，请到 GitHub Releases 下载安装程序".into(),
                 supported: false,
+                in_app_install: false,
                 busy: false,
                 available: false,
                 downloading: false,
@@ -5171,10 +5184,31 @@ mod tests {
             },
         );
         assert!(!ui.get_update_supported());
+        assert!(!ui.get_update_in_app_install());
         assert_eq!(
             ui.get_update_status().as_str(),
             "自动更新暂不可用，请到 GitHub Releases 下载安装程序"
         );
+
+        // Check-only platforms (macOS) keep checking enabled but point an
+        // available update at the manual GitHub Releases download page.
+        apply_update_snapshot(
+            &ui,
+            &UpdateUiSnapshot {
+                status: "发现新版本 v0.13.2（当前 v0.13.1），请前往 GitHub Releases 下载安装包"
+                    .into(),
+                supported: true,
+                in_app_install: false,
+                busy: false,
+                available: true,
+                downloading: false,
+                staged: false,
+                error: false,
+            },
+        );
+        assert!(ui.get_update_supported());
+        assert!(!ui.get_update_in_app_install());
+        assert!(ui.get_update_available());
     }
 
     #[test]
@@ -5191,6 +5225,8 @@ mod tests {
         assert!(launcher.contains("update-status: root.update-status"));
         assert!(launcher.contains("update-supported: root.update-supported"));
         assert!(launcher.contains("in property <bool> update-supported"));
+        assert!(launcher.contains("update-in-app-install: root.update-in-app-install"));
+        assert!(launcher.contains("in property <bool> update-in-app-install"));
         assert!(launcher.contains("enabled: root.update-supported"));
         assert!(launcher.contains("in property <bool> enabled: true"));
         assert!(launcher.contains("update-available: root.update-available"));
@@ -5199,18 +5235,25 @@ mod tests {
             launcher.contains("install-update-requested => { root.update-install-requested(); }")
         );
         assert!(
+            launcher.contains("download-update-requested => { root.update-download-requested(); }")
+        );
+        assert!(
             launcher
                 .contains("restart-to-update-requested => { root.update-restart-requested(); }")
         );
         assert!(launcher.contains("\"检查更新\""));
         assert!(launcher.contains("\"下载并安装\""));
+        assert!(launcher.contains("\"前往下载\""));
         assert!(launcher.contains("\"重启以更新\""));
-        // The retired in-app updater is shown as a non-interactive info row so
-        // the copy matches the disabled updater instead of offering a dead toggle.
+        // Platforms that can check updates expose the auto-check toggle;
+        // platforms without an updater show a non-interactive info row.
+        assert!(settings.contains("in property <bool> update-supported"));
+        assert!(settings.contains("if root.update-supported : SettingToggleRow"));
+        assert!(settings.contains("if !root.update-supported : SettingInfoRow"));
+        assert!(settings.contains("\"启动时自动检查更新\""));
+        assert!(settings.contains("toggle-update-auto-check"));
         assert!(settings.contains("本版自动更新暂不可用"));
         assert!(settings.contains("已停用"));
-        assert!(!settings.contains("\"启动时自动检查更新\""));
-        assert!(settings.contains("toggle-update-auto-check"));
         assert!(launcher.contains("settings-toggle-update-auto-check"));
         assert!(settings.contains("\"关于 Pipit · 有新版本\""));
     }

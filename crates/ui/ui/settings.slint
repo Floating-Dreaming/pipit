@@ -828,6 +828,7 @@ export component PipitSettings inherits Rectangle {
     in property <int> active-tab: 0;
     in property <string> app-version: "";
     in property <bool> update-available: false;
+    in property <bool> update-supported: true;
     in-out property <int> general-section: 0;
     in-out property <int> search-section: 0;
     in-out property <length> general-scroll-y: 0px;
@@ -1599,7 +1600,14 @@ export component PipitSettings inherits Rectangle {
                             toggled(value) => { root.toggle-auto-start(value); }
                         }
 
-                        SettingInfoRow {
+                        if root.update-supported : SettingToggleRow {
+                            title: "启动时自动检查更新";
+                            subtitle: "启动时向 GitHub Releases 查询是否有新版本；只提示并打开下载页，不会自动下载或安装";
+                            checked: root.update-auto-check;
+                            toggled(value) => { root.toggle-update-auto-check(value); }
+                        }
+
+                        if !root.update-supported : SettingInfoRow {
                             title: "自动更新";
                             subtitle: "本版自动更新暂不可用，请到 GitHub Releases 下载安装程序；启动时不会联网检查更新";
                             badge: "已停用";

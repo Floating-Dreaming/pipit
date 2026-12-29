@@ -884,7 +884,7 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         && cli.auto_close_ms.is_none()
         && cli.initial_query.is_none()
         && !cli.real_catalog_benchmark
-        && update::updates_enabled()
+        && update::update_check_enabled()
     {
         shell::events::update::maybe_start_auto_check(&view.downgrade(), &state);
     }
@@ -995,9 +995,15 @@ fn acquire_update_install_guard() -> Result<pipit_platform_windows::PrimaryInsta
 }
 
 fn run_update_cli(subcmd: UpdateSubcommand) -> Result<(), Box<dyn Error>> {
-    if !update::updates_enabled() {
+    if !update::update_check_enabled() {
         return Err(invalid_input(
             "自动更新暂不可用，请到 GitHub Releases 下载安装程序".to_owned(),
+        )
+        .into());
+    }
+    if matches!(subcmd, UpdateSubcommand::Install) && !update::updates_enabled() {
+        return Err(invalid_input(
+            "macOS 暂不支持应用内自动安装更新，请到 GitHub Releases 下载 DMG 安装包".to_owned(),
         )
         .into());
     }

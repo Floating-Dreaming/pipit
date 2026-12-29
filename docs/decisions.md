@@ -1,5 +1,21 @@
 # 架构决策记录
 
+## ADR-0067：macOS 仅检查更新的版本提示与原生 HTTPS 适配（不做应用内替换）
+
+**状态：** 已接受（2026-12-30；Windows 本机门禁通过，macOS Swift 侧未在 Windows 编译，需 mac CI 或真机验收）。
+
+**背景：** 用户反馈 Windows 与 macOS 因未签名/未公证出现安全提示，并要求 macOS 先实现「检测到新版本并提示用户去下载」，不涉及下载或替换 `Pipit.app`。现有更新器（ADR-0056 / ADR-0057 / ADR-0062）绑定发布页 `update-manifest.txt` v2 与 Windows `pipit.exe`/便携 zip，当前发布页不提供更新清单，因此不能直接用于 macOS；同时 `UpdateUiSnapshot` 只有单一的 `supported`，无法区分「可检查」与「可应用内安装」。
+
+**决策：**
+
+- **能力拆分**：`kernel::update` 新增 `update_check_enabled()`（macOS 恒为 true；Windows 需 `updates_enabled()`）与 `update_install_enabled()`；`updates_enabled()` 仍表示可应用内下载/安装。`UpdatePhase::initial()` 在可检查平台为 `Idle`，否则 `Unsupported`。`UpdateUiSnapshot` 新增 `in_app_install` 字段；`available` 时若不可应用内安装，状态文案改为提示前往 GitHub Releases 下载安装包，不显示文件数/安装包体积。
+- **检测数据源**：macOS 使用公开的 GitHub Releases Atom feed（`https://github.com/Floating-Dreaming/pipit/releases.atom`，上限 1 MiB），不要求发布页新增或包含 `update-manifest.txt`（旧版本无需补资产即可检测到已发布版本）。解析 `<entry>` 中 `rel="alternate"` 的 `<link href=".../releases/tag/<tag>">`，校验 tag 与纯数字版本后取最高版本；只解析受控标签，不接受其他主机的链接或 prerelease 标签；下载页固定为 `https://github.com/Floating-Dreaming/pipit/releases/tag/<tag>`。`check_latest_release*` 返回的 `UpdateCheckSummary` 中 `file_count`/`total_bytes` 为 0，不计算安装计划；版本比较复用既有 `compare_versions`。
+- **原生 macOS HTTPS**：`crates/platform-macos/swift/Http.swift` 以 `@_cdecl("pipit_http_request_once")` 实现单次有界 `URLSession` 请求（ephemeral、禁用缓存/Cookie/凭据、超时 ≤15s、字节上限由 sink 截断并取消任务、记录 `Location` 头、不自动跟随重定向）；`src/http.rs` 负责纯 Rust 的 URL/方法/Content-Type 校验、最多 5 次显式重定向解析与字节收集，每次初始地址与重定向目标都必须是 `github.com` 或 `*.githubusercontent.com` 的 HTTPS 地址。`http` 模块不再仅限 `cfg(target_os = "macos")` 编译（非 macOS 的 native 路径返回明确错误），由 `build.rs` 将 `swift/Http.swift` 加入 `libPipitMac.a`。
+- **UI / Launcher**：关于页在 `update_available && !busy && !staged && !in_app_install` 时显示「前往下载」（`update-download-requested` / `UiEvent::SettingsOpenUpdateDownload`），打开内核生成的发布页 URL；`下载并安装` 与 `重启以更新` 仍只在对应能力下显示。设置页按 `update-supported` 区分：可检查平台显示「启动时自动检查更新」开关并写入 `update_auto_check`，Windows 保留非交互的「已停用」信息行。启动自动检查与手动检查都受 `update_auto_check` 设置控制；macOS 后台检查调用 `check_latest_release`，不触碰暂存目录；`apply_startup_update` 与应用内安装仍受 `updates_enabled()` 门控。Windows 本版仍为 `Unsupported`，不自动请求网络。
+- **CLI 与文档**：`pipit update check` 在 macOS 走 feed 检测并打印当前版本、最新版本、下载页与手动安装提示；`pipit update install` 在 macOS 返回明确的「暂不支持应用内自动安装，请到 GitHub Releases 下载 DMG 安装包」。README 补充 macOS `xattr -dr com.apple.quarantine /Applications/Pipit.app`（每次浏览器下载 DMG 覆盖后需重新执行）、更新与隐私说明，并区分 Windows 停用自动更新与 macOS 仅检查更新。
+
+**验证：** rebase 到 `origin/main` `f0525ee` 后，Windows 本机 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过（1116 passed / 0 failed / 2 ignored，含新增 feed 解析/检查与 UI/平台纯逻辑测试）；`cargo clippy --target aarch64-apple-darwin -p pipit-platform-macos -p pipit-platform -p pipit-kernel --all-targets --locked -- -D warnings` 通过。**未验证边界：** 当前 Windows 主机无法编译/运行 Swift `URLSession` 实现，macOS 真机上的 Atom 请求、重定向、超时/大小上限、`open_url` 打开下载页与 UI 交互需由 mac CI（`swiftc`）及真机验收确认；Windows 自动更新依旧停用，未执行任何发布/tag 操作。
+
 ## ADR-0066：launcher 导航 / tab 体系——ScopeView 单一事实源、可见性与 Tab 环、分区导航状态机
 
 **状态：** 已接受（2026-12-29；N1 `93d7cf0`、N2 `17608b3`、N3 `49925ec` 已合 main；真机验收 `f203b37` 按 `artifacts/accept-nav/CHECKLIST.md` A–G 通过（operator 报告 `artifacts/accept-nav/REPORT.md`，92 张截图；G4 单实例 / G5 图片贴回沿用前轮 accept-w1 结果，本轮未复测）；2026-12-29 追加 N4 tab 栏显示门槛 / 计数不变式 `c533025` 已合 main，真机复验 `c533025` PASS（operator 报告 `artifacts/accept-nav/n4/REPORT.md`））。
