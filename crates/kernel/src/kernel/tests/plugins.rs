@@ -1610,7 +1610,7 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
     // A third-party package reusing the first-party id, installed explicitly
     // with a strictly higher version (accepted by the required policy) is
     // still not the bundled artifact.
-    let spoof_manifest = DEV.replace("version = 0.2.0", "version = 9.0.0");
+    let spoof_manifest = DEV.replacen("version = 0.3.0", "version = 9.0.0", 1);
     let spoof_path = root.join("spoof.pipitpkg");
     std::fs::write(&spoof_path, package_bytes(&spoof_manifest, 2)).unwrap();
     let trusted_ids = crate::bundled_plugins::trusted_bundled_ids_in(Some(&bundled));
@@ -1657,7 +1657,7 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
         &installed,
         &workers,
     );
-    assert_eq!(tampered[0].package.version, "0.2.0");
+    assert_eq!(tampered[0].package.version, "0.3.0");
     assert!(!tampered[0].bundled);
 
     let _ = std::fs::remove_dir_all(&root);
@@ -1681,7 +1681,7 @@ fn upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing() {
     // before the first-party manifests were bumped and made V5 with inline).
     let old_manifest = DEV
         .replacen("PIPIT-PLUGIN-V5", "PIPIT-PLUGIN-V3", 1)
-        .replace("version = 0.2.0", "version = 0.1.0")
+        .replace("version = 0.3.0", "version = 0.1.0")
         .replace("inline = true\r\n", "")
         .replace("inline = true\n", "");
     assert!(!old_manifest.contains("inline ="));
@@ -1736,7 +1736,7 @@ fn upgrade_from_stale_v3_bundled_bytes_restores_trust_and_inline_routing() {
         &workers,
     );
     assert_eq!(after.len(), 1);
-    assert_eq!(after[0].package.version, "0.2.0");
+    assert_eq!(after[0].package.version, "0.3.0");
     assert!(after[0].enabled);
     assert!(after[0].bundled);
     assert!(is_trusted_inline_plugin(&after[0]));

@@ -134,8 +134,22 @@ func confirm(_ title: UnsafePointer<CChar>, _ body: UnsafePointer<CChar>) -> Boo
 @_cdecl("pipit_activate_app")
 func activateApp() {
     guard Thread.isMainThread, let app = NSApp else { return }
-    app.activate(ignoringOtherApps: true)
-    (app.keyWindow ?? app.mainWindow)?.makeKeyAndOrderFront(nil)
+    // Stage Manager / Spaces: let the launcher window follow the currently
+    // active Space and raise it, instead of letting app activation pull the
+    // Space the window last lived on to the front (observed as a screen/space
+    // switch when Stage Manager is enabled).
+    let launcherWindows = app.windows.filter { $0.canBecomeKey }
+    for window in launcherWindows {
+        window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
+    }
+    let target = app.keyWindow ?? app.mainWindow ?? launcherWindows.first
+    target?.makeKeyAndOrderFront(nil)
+    target?.orderFrontRegardless()
+    if #available(macOS 14.0, *) {
+        app.activate()
+    } else {
+        app.activate(ignoringOtherApps: true)
+    }
 }
 
 // winit's macOS delegate does not handle reopen, so a hidden launcher could

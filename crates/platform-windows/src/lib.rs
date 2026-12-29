@@ -1152,18 +1152,181 @@ pub fn confirm(title: &str, message: &str) -> bool {
 
 static LAST_EXTERNAL_WINDOW: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+static ACTIVATION_MONITOR: [std::sync::atomic::AtomicI32; 4] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 4];
+static HAS_ACTIVATION_MONITOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Remembers the window that was foreground immediately before Pipit opened.
+/// Remembers the window that was foreground immediately before Pipit opened,
+/// together with the work area of the monitor that hosted it. Capturing the
+/// monitor here (before Pipit is shown/focused) keeps the launcher on the
+/// screen the user is actually looking at even when multiple monitors exist.
 pub fn remember_foreground_window() {
+    use std::sync::atomic::Ordering;
     let hwnd = windows_shell::foreground_window();
     if hwnd != 0 {
         LAST_EXTERNAL_WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    }
+    let bounds = windows_shell::window_monitor_bounds(hwnd)
+        .or_else(windows_shell::cursor_monitor_bounds)
+        .filter(|&(left, top, right, bottom)| right > left && bottom > top);
+    match bounds {
+        Some((left, top, right, bottom)) => {
+            ACTIVATION_MONITOR[0].store(left, Ordering::Relaxed);
+            ACTIVATION_MONITOR[1].store(top, Ordering::Relaxed);
+            ACTIVATION_MONITOR[2].store(right, Ordering::Relaxed);
+            ACTIVATION_MONITOR[3].store(bottom, Ordering::Relaxed);
+            HAS_ACTIVATION_MONITOR.store(true, Ordering::Release);
+        }
+        None => HAS_ACTIVATION_MONITOR.store(false, Ordering::Release),
     }
 }
 
 /// Returns the last remembered external window handle, or zero when none exists.
 pub fn last_foreground_window() -> isize {
     LAST_EXTERNAL_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Work area `(left, top, right, bottom)` of the monitor remembered when the
+/// launcher was shown, if any.
+pub fn activation_monitor_bounds() -> Option<(i32, i32, i32, i32)> {
+    use std::sync::atomic::Ordering;
+    if !HAS_ACTIVATION_MONITOR.load(Ordering::Acquire) {
+        return None;
+    }
+    Some((
+        ACTIVATION_MONITOR[0].load(Ordering::Relaxed),
+        ACTIVATION_MONITOR[1].load(Ordering::Relaxed),
+        ACTIVATION_MONITOR[2].load(Ordering::Relaxed),
+        ACTIVATION_MONITOR[3].load(Ordering::Relaxed),
+    ))
+}
+
+/// Returns whether `hwnd` is a valid window that currently owns the foreground.
+pub fn is_foreground_window(hwnd: isize) -> bool {
+    windows_shell::is_foreground_window(hwnd)
+}
+
+/// Returns whether `hwnd` still refers to an existing top-level window.
+pub fn window_exists(hwnd: isize) -> bool {
+    windows_shell::window_exists(hwnd)
+}
+
+/// Best-effort move of `hwnd` onto the virtual desktop that is currently active
+/// so activating it does not switch the user away from the desktop they are on.
+/// Uses `IVirtualDesktopManager::MoveWindowToDesktop` with the desktop id of
+/// the current foreground window; every failure is ignored.
+#[cfg(windows)]
+pub fn move_window_to_current_virtual_desktop(hwnd: isize) {
+    virtual_desktop::move_to_current_desktop(hwnd);
+}
+
+#[cfg(not(windows))]
+pub fn move_window_to_current_virtual_desktop(_hwnd: isize) {}
+
+#[cfg(windows)]
+mod virtual_desktop {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    use windows_sys::Win32::Foundation::HWND;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_VIRTUAL_DESKTOP_MANAGER: Guid = Guid {
+        data1: 0xAA50_9086,
+        data2: 0x5CA9,
+        data3: 0x4C25,
+        data4: [0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A],
+    };
+    const IID_VIRTUAL_DESKTOP_MANAGER: Guid = Guid {
+        data1: 0xA5CD_92FF,
+        data2: 0x29BE,
+        data3: 0x454C,
+        data4: [0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B],
+    };
+
+    type HResult = i32;
+
+    #[repr(C)]
+    struct VirtualDesktopManagerVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        is_window_on_current_virtual_desktop:
+            unsafe extern "system" fn(*mut c_void, HWND, *mut i32) -> HResult,
+        get_window_desktop_id: unsafe extern "system" fn(*mut c_void, HWND, *mut Guid) -> HResult,
+        move_window_to_desktop:
+            unsafe extern "system" fn(*mut c_void, HWND, *const Guid) -> HResult,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HResult;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            cls_context: u32,
+            riid: *const Guid,
+            instance: *mut *mut c_void,
+        ) -> HResult;
+    }
+
+    pub fn move_to_current_desktop(hwnd: isize) {
+        let fg = super::windows_shell::foreground_window();
+        if hwnd == 0 || fg == 0 || fg == hwnd {
+            return;
+        }
+        // SAFETY: COM is initialized on this thread before any interface call,
+        // every pointer is a live stack value, and the COM object's vtable is
+        // only invoked while the object is alive. All failures are ignored.
+        unsafe {
+            let init = CoInitializeEx(null_mut(), 0x2 | 0x4);
+            let initialized = init >= 0;
+            let mut manager: *mut c_void = null_mut();
+            if CoCreateInstance(
+                &CLSID_VIRTUAL_DESKTOP_MANAGER,
+                null_mut(),
+                0x17,
+                &IID_VIRTUAL_DESKTOP_MANAGER,
+                &mut manager,
+            ) >= 0
+                && !manager.is_null()
+            {
+                let vtable = *(manager as *const *const VirtualDesktopManagerVtbl);
+                let window = hwnd as HWND;
+                let mut on_current = 0i32;
+                if ((*vtable).is_window_on_current_virtual_desktop)(
+                    manager,
+                    window,
+                    &mut on_current,
+                ) >= 0
+                    && on_current == 0
+                {
+                    let mut desktop = Guid {
+                        data1: 0,
+                        data2: 0,
+                        data3: 0,
+                        data4: [0; 8],
+                    };
+                    if ((*vtable).get_window_desktop_id)(manager, fg as HWND, &mut desktop) >= 0 {
+                        let _ = ((*vtable).move_window_to_desktop)(manager, window, &desktop);
+                    }
+                }
+                ((*vtable).release)(manager);
+            }
+            if initialized {
+                CoUninitialize();
+            }
+        }
+    }
 }
 
 /// Resolves an allowlisted executable name through the per-user or machine

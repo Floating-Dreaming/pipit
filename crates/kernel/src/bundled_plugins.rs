@@ -17,11 +17,12 @@ pub enum BundledPolicy {
     Optional,
 }
 
-pub const BUNDLED_PLUGIN_IDS: [&str; 4] = [
+pub const BUNDLED_PLUGIN_IDS: [&str; 5] = [
     "com.pipit.agent-sessions",
     "com.pipit.developer-tools",
     "com.pipit.ide-projects",
     "com.pipit.system-tools",
+    "com.pipit.web-search",
 ];
 pub const OPTIONAL_BUNDLED_PLUGIN_IDS: [&str; 1] = ["com.pipit.translate"];
 pub const MAX_BUNDLED_ENTRIES: usize = 8;
@@ -1030,7 +1031,10 @@ mod tests {
             report.upgraded,
             ["com.pipit.developer-tools", "com.pipit.ide-projects"]
         );
-        assert_eq!(report.installed, ["com.pipit.system-tools"]);
+        assert_eq!(
+            report.installed,
+            ["com.pipit.system-tools", "com.pipit.web-search"]
+        );
         assert!(report.failed.is_empty());
         assert_eq!(fs::read(&higher).unwrap(), higher_before);
         assert_ne!(fs::read(&equal).unwrap(), equal_before);
@@ -1044,7 +1048,7 @@ mod tests {
         assert!(installed.join("com.pipit.system-tools.pipitpkg").exists());
 
         let plugins = load_installed_with_bundled_dir(Some(&bundled), &installed, &workers);
-        assert_eq!(plugins.len(), 4);
+        assert_eq!(plugins.len(), 5);
         for plugin in &plugins {
             let expected_bundled =
                 !matches!(plugin.package.id.as_str(), "com.pipit.agent-sessions");
@@ -1053,7 +1057,10 @@ mod tests {
                 "only byte-identical bundled packages are trusted: {}",
                 plugin.package.id
             );
-            let expected_enabled = plugin.package.id == "com.pipit.agent-sessions";
+            let expected_enabled = matches!(
+                plugin.package.id.as_str(),
+                "com.pipit.agent-sessions" | "com.pipit.web-search"
+            );
             assert_eq!(plugin.enabled, expected_enabled, "{}", plugin.package.id);
         }
     }

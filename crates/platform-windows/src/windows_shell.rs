@@ -520,6 +520,25 @@ mod win32 {
         cursor_work_area().map(|area| (area.left, area.top, area.right, area.bottom))
     }
 
+    /// Work area (taskbar excluded) of the monitor hosting `hwnd`.
+    pub fn window_monitor_bounds(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        let handle = valid_window(hwnd)?;
+        monitor_work_area(handle).map(|area| (area.left, area.top, area.right, area.bottom))
+    }
+
+    pub fn window_exists(hwnd: isize) -> bool {
+        valid_window(hwnd).is_some()
+    }
+
+    pub fn is_foreground_window(hwnd: isize) -> bool {
+        let Some(handle) = valid_window(hwnd) else {
+            return false;
+        };
+        // SAFETY: GetForegroundWindow has no preconditions and only reads the
+        // current foreground window handle for the calling desktop.
+        unsafe { GetForegroundWindow() == handle }
+    }
+
     pub fn center_window_on_monitor(hwnd: isize) -> Result<(), String> {
         place_window(hwnd, |area, window| {
             Ok(center_window(area, window.width(), window.height()))
@@ -968,6 +987,18 @@ mod win32 {
     pub fn cursor_monitor_bounds() -> Option<(i32, i32, i32, i32)> {
         None
     }
+
+    pub fn window_monitor_bounds(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    pub fn window_exists(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn is_foreground_window(_hwnd: isize) -> bool {
+        false
+    }
 }
 
 pub fn find_window_by_process_names(names: &[&str]) -> Option<isize> {
@@ -1002,10 +1033,11 @@ fn match_window_by_process_names(windows: &[WindowInfo], names: &[&str]) -> Opti
 
 pub use win32::{
     center_window_on_monitor, cursor_monitor_bounds, empty_recycle_bin, focus_window,
-    foreground_window, list_processes, list_windows, lock_workstation, log_off_user,
-    maximize_window, minimize_window, open_recycle_bin, power_off_system, restart_system,
-    restore_window, sleep_system, snap_window_left, snap_window_right, snap_window_top_left,
-    snap_window_top_right, terminate_process,
+    foreground_window, is_foreground_window, list_processes, list_windows, lock_workstation,
+    log_off_user, maximize_window, minimize_window, open_recycle_bin, power_off_system,
+    restart_system, restore_window, sleep_system, snap_window_left, snap_window_right,
+    snap_window_top_left, snap_window_top_right, terminate_process, window_exists,
+    window_monitor_bounds,
 };
 
 #[cfg(test)]
