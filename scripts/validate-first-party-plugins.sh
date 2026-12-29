@@ -14,12 +14,13 @@ case "$packages" in
     *) packages="$PWD/$packages" ;;
 esac
 
-# com.pipit.translate is Windows-only (Optional bundled per ADR-0050), so the macOS validation list stays at four packages.
+# com.pipit.translate is Windows-only (Optional bundled per ADR-0050), so the macOS validation list stays at five packages.
 plugin_ids=(
     com.pipit.agent-sessions
     com.pipit.developer-tools
     com.pipit.ide-projects
     com.pipit.system-tools
+    com.pipit.web-search
 )
 
 smoke() {
@@ -119,6 +120,8 @@ developer_tools=$(smoke com.pipit.developer-tools encode "base64 hello")
 assert_contains "$developer_tools" "GVsbG8="
 layout_tools=$(smoke com.pipit.system-tools layouts "left")
 assert_contains "$layout_tools" "layout:left"
+web_search=$(smoke com.pipit.web-search google "rust")
+assert_contains "$web_search" "用 Google 搜索：rust"
 
 for plugin_id in "${plugin_ids[@]}"; do
     "$pipit" plugin uninstall "$plugin_id"

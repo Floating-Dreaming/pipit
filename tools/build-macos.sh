@@ -5,14 +5,15 @@ if [[ -x target/toolchain/bin/cargo ]]; then
     export PATH="$PWD/target/toolchain/bin:$PATH"
 fi
 export CARGO_TARGET_DIR="$PWD/target"
-# macOS packages keep the four Required bundled plugins only; com.pipit.translate ships on Windows only (ADR-0050).
+# macOS packages keep the five Required bundled plugins only; com.pipit.translate ships on Windows only (ADR-0050).
 cargo build --locked --release \
     -p pipit \
     -p pipit-plugin-host \
     -p pipit-plugin-agent-sessions \
     -p pipit-plugin-developer-tools \
     -p pipit-plugin-ide-projects \
-    -p pipit-plugin-system-tools
+    -p pipit-plugin-system-tools \
+    -p pipit-plugin-web-search
 arch=$(uname -m)
 host_target=$(rustc -vV | awk '/^host:/ {print $2}')
 version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
@@ -25,6 +26,7 @@ packages=(
     "pipit-plugin-developer-tools|com.pipit.developer-tools|plugins/first-party/developer-tools|pipit-plugin-developer-tools"
     "pipit-plugin-ide-projects|com.pipit.ide-projects|plugins/first-party/ide-projects|pipit-plugin-ide-projects"
     "pipit-plugin-system-tools|com.pipit.system-tools|plugins/first-party/system-tools|pipit-plugin-system-tools"
+    "pipit-plugin-web-search|com.pipit.web-search|plugins/first-party/web-search|pipit-plugin-web-search"
 )
 plugin_packages="$stage/plugin-packages"
 mkdir -p "$plugin_packages"

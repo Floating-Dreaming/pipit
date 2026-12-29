@@ -3326,6 +3326,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipit-plugin-web-search"
+version = "0.1.0"
+dependencies = [
+ "pipit-plugin-sdk",
+ "rusqlite",
+]
+
+[[package]]
 name = "pipit-processes"
 version = "0.12.3"
 dependencies = [

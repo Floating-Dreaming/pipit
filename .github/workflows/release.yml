@@ -121,6 +121,7 @@ jobs:
             "com.pipit.developer-tools.pipitpkg",
             "com.pipit.ide-projects.pipitpkg",
             "com.pipit.system-tools.pipitpkg",
+            "com.pipit.web-search.pipitpkg",
             "com.pipit.translate.pipitpkg"
           )
           foreach ($pluginPackage in $pluginPackages) {
@@ -183,7 +184,8 @@ jobs:
               "com.pipit.agent-sessions",
               "com.pipit.developer-tools",
               "com.pipit.ide-projects",
-              "com.pipit.system-tools"
+              "com.pipit.system-tools",
+              "com.pipit.web-search"
           )
           $optionalIds = @(
               "com.pipit.translate"
@@ -244,8 +246,8 @@ jobs:
               $installedDir = Join-Path $installLocal "Programs\Pipit"
               $bundledDir = Join-Path $installedDir "plugin-packages"
               $installedPackages = @(Get-ChildItem -LiteralPath $bundledDir -Filter "*.pipitpkg" -File -ErrorAction SilentlyContinue)
-              if ($installedPackages.Count -ne 5) {
-                  throw "Installed plugin-packages directory does not contain 5 packages: $bundledDir"
+              if ($installedPackages.Count -ne 6) {
+                  throw "Installed plugin-packages directory does not contain 6 packages: $bundledDir"
               }
               $installedExe = Join-Path $installedDir "pipit.exe"
               $installedList = Invoke-Pipit $installedExe @("plugin", "list")

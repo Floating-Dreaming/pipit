@@ -110,7 +110,7 @@ jobs:
           set -euo pipefail
           app_exe="$PWD/dist/Pipit.app/Contents/MacOS/pipit"
           test -x "$app_exe"
-          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools com.pipit.web-search; do
             test -f "$PWD/dist/Pipit.app/Contents/Resources/plugin-packages/$id.pipitpkg"
             test -f "$PWD/dist/plugin-packages/$id.pipitpkg"
           done
@@ -127,7 +127,7 @@ jobs:
           app_home="$temporary/app-home"
           mkdir -p "$app_home"
           list=$(HOME="$app_home" "$app_exe" plugin list)
-          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools com.pipit.web-search; do
             printf '%s\n' "$list" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
           done
           if printf '%s\n' "$list" | grep -q "^com\.pipit\.translate"; then
@@ -141,7 +141,7 @@ jobs:
           HOME="$app_home" "$app_exe" plugin disable com.pipit.agent-sessions
           list_again=$(HOME="$app_home" "$app_exe" plugin list)
           printf '%s\n' "$list_again" | awk -F '\t' '$1=="com.pipit.agent-sessions" && $3=="disabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
-          for id in com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools; do
+          for id in com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools com.pipit.web-search; do
             printf '%s\n' "$list_again" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
           done
           if printf '%s\n' "$list_again" | grep -q "^com\.pipit\.translate"; then

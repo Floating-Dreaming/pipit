@@ -1,5 +1,12 @@
 # 项目状态
 
+## 汇率意图与 web-search 首方插件（2026-12-29）
+
+- `com.pipit.developer-tools` 0.2.0 → 0.3.0：`[scope.convert]` 关键词新增 `exchange, 汇率, 汇率换算, 汇率转换, 外汇`；无数字前缀的裸意图（`汇率`、`汇率 美元`、`汇率 usd`、`汇率 人民币`、`exchange rate eur`）返回 `fill_query` 引导条目，副标题给出对人民币参考汇率（ECB 2026-12-18 快照）与示例 `100 美元 转 人民币`，回车填入示例后走原有数字换算；原有数字换算不变。
+- 新增 `plugins/first-party/web-search`（`pipit-plugin-web-search` 0.1.0，native，V5）：`id = com.pipit.web-search`，名称「网页搜索」，`parent = host:web`。scope：`history`（`inline = true`，关键词 `history, his, ls, 历史, 浏览器历史, 浏览器记录, 网页历史`，只读查询本机 Chrome/Edge/Brave/Chromium/Firefox/Safari 历史 SQLite，结果 `action_kind = open_url`、group 由宿主分配、按最近访问排序去重最多 10 条）；`google`/`bing`/`baidu`/`github`/`wiki` 引擎 scope（不 inline，结果「用 <引擎> 搜索：<q>」+ `open_url`）。`filesystem_read` 声明 11 个浏览器目录根。SDK `QueryItem` 无 group 字段，宿主当前把动态插件结果归入「插件」分组（Charlie Round 2 若需按 scope 分组需在 kernel 映射）。
+- 随附接线：workspace 新增 member；`bundled_plugins::BUNDLED_PLUGIN_IDS` 加入 `com.pipit.web-search`（Required）；`release.yml`、`macos-package.yml`、`tools/build-installer.ps1`、`tools/build-macos.sh`、`scripts/validate-first-party-plugins.ps1/.sh` 从 5/4 包同步为 6/5 包；`docs/plugin-package-spec.md`、`AGENTS.md`、`README.md` 同步。
+- 验证：`cargo test -p pipit-plugin-developer-tools --locked` 48 passed；`cargo clippy -p pipit-plugin-developer-tools --all-targets --locked -- -D warnings` 通过；`cargo test -p pipit-plugin-web-search --locked` 6 passed；`cargo clippy -p pipit-plugin-web-search --all-targets --locked -- -D warnings` 通过；`cargo test -p pipit-kernel --locked` 331 passed / 1 ignored（更新 3 处随附列表与 developer-tools 版本断言）。未运行 `validate-first-party-plugins.ps1/.sh`（需要 release 构建）。`history` 未加入裸关键词 `记录`（与 agent-sessions 关键词冲突）。
+
 ## v0.12.3 正式发布收口（2026-12-29）
 
 - 版本收口：main `afab5f5`（"Prepare v0.12.3 release"，base `a3d1e8f`）；annotated tag `v0.12.3`（tag 对象 `b7e288f` → 提交 `afab5f5`）。`main` 与 tag 均已推送到 `origin`。
