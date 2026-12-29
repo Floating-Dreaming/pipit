@@ -1470,7 +1470,16 @@ pub fn apply_content_hits(
         .parse_scoped_query(&query, &state.active_scope_id);
     let explicit_content = crate::content_search::parse_content_query(&query).map(str::to_owned);
     let in_files_scope = scope_needs_content_scan(&resolved.scope_id);
-    if explicit_content.is_none() && !in_files_scope {
+    // K2-A: content scans belong to the query text, so hits may land while any
+    // tab (including 全部) is active.
+    let global_needle = state
+        .scope_registry
+        .parse_scoped_query(&query, "all")
+        .effective_query;
+    let query_scan_active = state.settings.plugins.files
+        && global_needle.trim().chars().count() >= 2
+        && crate::content_search::parse_content_query(&query).is_none();
+    if explicit_content.is_none() && !in_files_scope && !query_scan_active {
         return None;
     }
     let active_scope_id = if explicit_content.is_some() {
@@ -1507,9 +1516,7 @@ pub fn apply_content_hits(
     state.content_hit_count = hit_count;
     let had_action_panel = super::actions::clear_action_panel(state);
     state.content_hits = content_results.clone();
-    let needle = explicit_content
-        .clone()
-        .unwrap_or_else(|| resolved.effective_query.clone());
+    let needle = explicit_content.clone().unwrap_or(global_needle);
     // K2: content hits land in the same query-scoped base snapshot as the main
     // search; inline results stay in the snapshot so their chips never drop
     // when the content scan finishes.
