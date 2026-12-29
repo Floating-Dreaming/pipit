@@ -1,5 +1,15 @@
 # 项目状态
 
+## v0.13.0 发布准备（2026-12-29）
+
+- 合并：`legion/charlie`（`975f351`，含 `1a286e3` 并入的 echo-r4/delta：网页搜索重做 + 首方插件 `com.pipit.web-search`、作用域过滤与阈值 6、`g:` 等冒号前缀锁定、唤出位置/前台焦点与 macOS 台前调度、汇率裸查询、空白查询布局、搜索历史记选中项）以 `--no-ff` 合入 main 为 `432eed1`；此前 main 已含剪贴板 W1（`c6596f9`，剪贴板直出列表 + Windows 图片采集，origin/main 尚未推送，随本版一并发布）。唯一冲突 `crates/kernel/src/commands.rs`：main 的剪贴板重做移除了 `truncate_chars`，解决为保留 charlie 新增的网页搜索/冒号前缀代码并删除已不再使用的旧 `truncate_chars`。
+- 版本收口：根 `Cargo.toml` `[workspace.package] version` `0.12.3 → 0.13.0`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.13.0；`README.md` 下载文件名与版本说明链接更新到 v0.13.0，并补充内置「网页搜索」插件条目。
+- 新增 `docs/release-notes/v0.13.0.md`：按 v0.12.3 结构记录网页搜索重做与 `com.pipit.web-search` 0.1.0、`developer-tools` 0.3.0（汇率）、作用域过滤/阈值 6、`g:` 前缀锁定、唤出位置/焦点与 macOS 台前调度、搜索历史选中项、空白查询、剪贴板 W1（注明图片采集仅 Windows）；保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 工作流替换。
+- 合并后门禁（`432eed1`，Windows 11 x64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1041 passed / 0 failed / 2 ignored**（1014 为 charlie 复核数，另含剪贴板 W1 的 27 项测试）。
+- 发布预验证：`cargo build --release --locked -p pipit -p pipit-plugin-host` 通过；`scripts/validate-first-party-plugins.ps1` 在 Windows PowerShell 5.1 与 PowerShell 7 下全套通过（`VALIDATED: 6 first-party packages packed, installed, queried, and uninstalled in isolation.`，含 `com.pipit.web-search` 0.1.0 的 pack/validate/install/query/uninstall）。为兼容 Windows PowerShell 5.1 读取无 BOM UTF-8 脚本，`google` scope 的中文断言改为正则 `\u` 转义（`\u7528 Google \u641c\u7d22\uff1arust`）。
+- 发布前门禁（v0.13.0 工作区，Windows 11 x64）：`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过、`cargo test --workspace --locked` **1041 passed / 0 failed / 2 ignored**。
+- 发布动作：commit `Prepare v0.13.0 release` → 推 `main` → 打 annotated tag `v0.13.0` 并推送，触发 `Release package`；出现资产/CI 结果后补正式收口记录。已知边界：ADR-0063 描述「随 v0.12.4」且声称 macOS 图片采集已实现，但本次代码中 macOS 剪贴板仍仅文本、图片采集仅 Windows，发布说明按实际实现书写。
+
 ## 汇率意图与 web-search 首方插件（2026-12-29）
 
 - `com.pipit.developer-tools` 0.2.0 → 0.3.0：`[scope.convert]` 关键词新增 `exchange, 汇率, 汇率换算, 汇率转换, 外汇`；无数字前缀的裸意图（`汇率`、`汇率 美元`、`汇率 usd`、`汇率 人民币`、`exchange rate eur`）返回 `fill_query` 引导条目，副标题给出对人民币参考汇率（ECB 2026-12-18 快照）与示例 `100 美元 转 人民币`，回车填入示例后走原有数字换算；原有数字换算不变。

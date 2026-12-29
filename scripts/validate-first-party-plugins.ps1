@@ -285,7 +285,9 @@ try {
         Invoke-Smoke $pipit "com.pipit.developer-tools" "calculate" "1+2*3" 5 "7" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "json" 'compact { "a": 1 }' 5 "a" | Out-Null
         Invoke-Smoke $pipit "com.pipit.developer-tools" "diff" "old || new" 5 "Diff" | Out-Null
-        Invoke-Smoke $pipit "com.pipit.web-search" "google" "rust" 5 "用 Google 搜索：rust" | Out-Null
+        # Windows PowerShell 5.1 reads this UTF-8 (no BOM) file as ANSI, so use
+        # regex \u escapes for the tool's UTF-8 output instead of literals.
+        Invoke-Smoke $pipit "com.pipit.web-search" "google" "rust" 5 "\u7528 Google \u641c\u7d22\uff1arust" | Out-Null
 
         Invoke-Smoke $pipit "com.pipit.system-tools" "layouts" "left" 5 "layout:left" | Out-Null
         Invoke-Smoke $pipit "com.pipit.system-tools" "settings" "display" 5 "setting:" | Out-Null
