@@ -82,13 +82,12 @@ pub fn push_clipboard_entry(
         };
         image_count += 1;
         image_bytes = image_bytes.saturating_add(image.bytes);
-        if image_count > MAX_IMAGE_ENTRIES
-            || (image_bytes > MAX_IMAGE_TOTAL_BYTES && image_count > 1)
-        {
+        let keep = image_count <= MAX_IMAGE_ENTRIES
+            && !(image_bytes > MAX_IMAGE_TOTAL_BYTES && image_count > 1);
+        if !keep {
             removed.push(image.file.clone());
-            return false;
         }
-        true
+        keep
     });
 
     let mut text_count = 0usize;
@@ -102,10 +101,7 @@ pub fn push_clipboard_entry(
             return false;
         }
         total_bytes = total_bytes.saturating_add(text.len());
-        if total_bytes > MAX_TEXT_BYTES && text_count > 1 {
-            return false;
-        }
-        true
+        !(total_bytes > MAX_TEXT_BYTES && text_count > 1)
     });
     removed
 }
@@ -125,6 +121,12 @@ pub fn clipboard_entry_matches(
     terms: &[String],
     include_images: bool,
 ) -> bool {
+    if terms.is_empty() {
+        return match &entry.payload {
+            ClipboardPayload::Text { .. } => true,
+            ClipboardPayload::Image(_) => include_images,
+        };
+    }
     match &entry.payload {
         ClipboardPayload::Text { text } => {
             let lower = text.to_lowercase();

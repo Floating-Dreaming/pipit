@@ -2504,7 +2504,7 @@ impl Catalog {
         // page entry (fixed first, newest to oldest, text and images). The
         // page switch only hides the page entry; history still shows.
         let limit = if exact_keyword {
-            20usize.saturating_sub(results.len())
+            20
         } else {
             100usize.saturating_sub(results.len())
         };

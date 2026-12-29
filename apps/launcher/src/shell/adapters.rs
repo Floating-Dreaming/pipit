@@ -2231,9 +2231,13 @@ pub(crate) fn copy_clipboard_image_entry(
                         .map_err(|e| e.to_string())
                 },
             );
+            if result.is_err() {
+                crate::shell::events::clipboard::clear_suppressed_image_capture();
+            }
             handle.report_image_copied(result.err());
         });
     if spawned.is_err() {
+        crate::shell::events::clipboard::clear_suppressed_image_capture();
         set_clipboard_action_status(view, state, "无法启动图片复制线程");
     }
 }

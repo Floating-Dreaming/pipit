@@ -197,8 +197,6 @@ fn main() -> ExitCode {
 
 fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     shell::host::install();
-    // Clears staged clipboard images from a previous run on a background thread.
-    shell::adapters::spawn_clipboard_image_cleanup();
     let cli = match cli::parse(env::args().skip(1)).map_err(invalid_input)? {
         ParseOutcome::Help => {
             print!("{}", cli::HELP);
@@ -319,6 +317,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                 eprintln!("pipit: unable to apply staged update: {error}");
             }
         }
+    }
+
+    // Only the primary GUI instance clears staged clipboard images left by a
+    // previous run; CLI, demo, benchmark, and second-instance runs must never
+    // delete files a running instance is still showing.
+    if instance_guard.is_some() {
+        shell::adapters::spawn_clipboard_image_cleanup();
     }
 
     let initial_update_phase = update::UpdatePhase::initial();

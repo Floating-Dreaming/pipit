@@ -33,6 +33,14 @@ pub(crate) fn suppress_next_image_capture(width: u32, height: u32) {
     }
 }
 
+/// Drops a pending suppression window when the paste-back write failed, so a
+/// same-size user capture inside the window is not swallowed.
+pub(crate) fn clear_suppressed_image_capture() {
+    if let Ok(mut slot) = SUPPRESSED_IMAGE_CAPTURE.lock() {
+        *slot = None;
+    }
+}
+
 /// Consumes the pending suppression window on the next image capture. Only a
 /// matching size inside the window is suppressed; any other capture records
 /// normally.
@@ -315,5 +323,21 @@ pub(crate) fn on_settings_clear_clipboard(
         clear_clipboard(&view, state);
         view.set_settings_feedback("已清空剪贴板历史", false);
         view.update_settings(build_settings_snapshot(&state.borrow()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_a_pending_suppression_window_lets_the_next_capture_through() {
+        suppress_next_image_capture(640, 480);
+        clear_suppressed_image_capture();
+        assert!(!take_suppressed_image_capture(640, 480));
+
+        suppress_next_image_capture(640, 480);
+        assert!(take_suppressed_image_capture(640, 480));
+        assert!(!take_suppressed_image_capture(640, 480));
     }
 }

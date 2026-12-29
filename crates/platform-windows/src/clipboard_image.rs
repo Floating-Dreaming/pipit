@@ -216,9 +216,13 @@ pub fn decode_dib_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ClipboardSki
     let row_bytes = width_usize.saturating_mul(depth);
     let stride = stride as usize;
     let any_alpha = bit_count == 32
-        && pixels
-            .chunks_exact(stride)
-            .any(|row| row[..row_bytes].chunks_exact(4).any(|pixel| pixel[3] != 0));
+        && pixels.chunks_exact(stride).any(|row| {
+            row[..row_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0)
+        });
 
     for y in 0..height_usize {
         let source_y = if top_down { y } else { height_usize - 1 - y };
@@ -299,7 +303,8 @@ mod tests {
     }
 
     fn dib_bitfields(masks: [u32; 4], pixels: &[u8]) -> Vec<u8> {
-        let mut bytes = dib(2, 2, 32, &[]);
+        // Top-down (negative height) so the first stored row is the top row.
+        let mut bytes = dib(2, -1, 32, &[]);
         bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
         for mask in masks {
             bytes.extend_from_slice(&mask.to_le_bytes());
@@ -323,9 +328,11 @@ mod tests {
         let bytes = dib(3, 2, 24, &pixels);
         let (width, height, rgba) = decode_dib_rgba(&bytes).unwrap();
         assert_eq!((width, height), (3, 2));
-        assert_eq!(&rgba[0..4], &[3, 2, 1, 255]);
-        assert_eq!(&rgba[12..16], &[30, 20, 10, 255]);
-        assert_eq!(&rgba[20..24], &[90, 80, 70, 255]);
+        // Bottom-up DIB: the first stored row is the bottom row, so the top
+        // row of the decoded RGBA comes from the second stored row.
+        assert_eq!(&rgba[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&rgba[12..16], &[3, 2, 1, 255]);
+        assert_eq!(&rgba[20..24], &[9, 8, 7, 255]);
     }
 
     #[test]
@@ -343,7 +350,7 @@ mod tests {
         let pixels = vec![0u8; 16];
         let bytes = dib(2, 2, 32, &pixels);
         let (_, _, rgba) = decode_dib_rgba(&bytes).unwrap();
-        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]
@@ -355,7 +362,7 @@ mod tests {
             &pixels,
         );
         let (width, height, rgba) = decode_dib_rgba(&bytes).unwrap();
-        assert_eq!((width, height), (2, 2));
+        assert_eq!((width, height), (2, 1));
         assert_eq!(&rgba[0..4], &[1, 2, 3, 4]);
 
         let unusual = dib_bitfields(

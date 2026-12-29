@@ -178,7 +178,7 @@ fn text_and_image_entries_do_not_count_against_each_other() {
 
 #[test]
 fn filter_terms_match_text_case_insensitively_and_images_only_for_image_terms() {
-    let entries = vec![
+    let entries = [
         text_entry(1, "Hello PIPIT World".into()),
         image(2, 1024, 768, 5),
     ];
