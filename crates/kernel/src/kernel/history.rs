@@ -12,12 +12,18 @@ pub fn record_successful_action(state: &mut KernelState, key: u64) {
     if !state.settings.search_history_enabled {
         return;
     }
-    let query = state.query.clone();
-    let meta = state
+    // 记录最终选中结果的展示标题（例如输入 `he` 选中 `health` 时记 `health`）；
+    // 找不到对应结果或标题为空时才回退到用户输入的查询。
+    let selected = state
         .current_results
         .iter()
-        .find(|result| result.item.id == key)
-        .and_then(history_meta_for_result);
+        .find(|result| result.item.id == key);
+    let selected_title = selected
+        .map(|result| result.item.title.trim())
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    let meta = selected.and_then(history_meta_for_result);
+    let query = selected_title.unwrap_or_else(|| state.query.clone());
     state.search_history.record_with_meta(&query, meta);
 }
 
@@ -79,4 +85,49 @@ pub fn history_meta_for_result(result: &SearchResult) -> Option<search_history::
         group_label: item.group.clone(),
         target_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::test_support::{result, test_kernel_state};
+
+    #[test]
+    fn records_selected_result_title_instead_of_raw_query() {
+        let mut state = test_kernel_state();
+        state.settings.search_history_enabled = true;
+        state.query = "he".into();
+        let mut selected = result(Action::CopyText("health".into()), "health");
+        selected.item.id = 7;
+        state.current_results = vec![selected];
+
+        record_successful_action(&mut state, 7);
+
+        assert_eq!(
+            state.search_history.most_used(10),
+            vec!["health".to_owned()],
+            "history should record the selected result title, not the typed query"
+        );
+        let entries = state.search_history.most_used_entries(10);
+        assert!(entries[0].meta.is_some(), "meta should still be recorded");
+    }
+
+    #[test]
+    fn history_falls_back_to_query_when_selected_title_empty_or_missing() {
+        let mut state = test_kernel_state();
+        state.settings.search_history_enabled = true;
+        state.query = "he".into();
+        let mut selected = result(Action::CopyText("x".into()), "   ");
+        selected.item.id = 9;
+        state.current_results = vec![selected];
+
+        record_successful_action(&mut state, 9);
+        record_successful_action(&mut state, 404);
+
+        assert_eq!(
+            state.search_history.most_used(10),
+            vec!["he".to_owned()],
+            "blank title or missing result should fall back to the query"
+        );
+    }
 }
