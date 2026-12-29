@@ -327,6 +327,7 @@ pub struct SearchScopeChipItem {
     pub label: String,
     pub count: usize,
     pub active: bool,
+    pub empty: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
