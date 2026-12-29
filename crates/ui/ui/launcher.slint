@@ -763,6 +763,16 @@ export component LauncherUi inherits Window {
     property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-blank || root.scope-active) && root.scope-chips.length > 0;
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 0;
     out property <bool> scope-bars-visible: root.show-scope-bars;
+    // 结果区与空状态共用的纵向布局：头部/分隔线在 55px 结束；无标签条且非空查询时
+    // 结果紧贴分隔线下方（60px）。空查询保留 66..84px 的「最近使用」标题区（84px）。
+    property <length> results-top: root.show-sub-scopes
+        ? 130px
+        : (root.show-scope-bars
+            ? 94px
+            : (root.query-blank ? 84px : 60px));
+    property <length> results-bottom-inset: 42px;
+    out property <length> results-area-top: root.results-top;
+    out property <length> results-area-height: root.height - 24px - root.results-bottom-inset - root.results-top;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
     // Clipboard page shows the selected item's preview blocks when any exist.
     // Panel width is root.width - 24px; page content keeps 16px side margins and a 12px column gap.
@@ -2932,11 +2942,9 @@ export component LauncherUi inherits Window {
             rows-container := Rectangle {
                 visible: root.show-results && !root.page-open && root.rows.length > 0;
                 x: 10px;
-                y: root.show-sub-scopes ? 130px : (root.show-scope-bars ? 94px : 84px);
+                y: root.results-area-top;
                 width: parent.width - 20px;
-                height: root.show-sub-scopes
-                    ? 294px
-                    : (root.show-scope-bars ? 330px : 340px);
+                height: parent.height - root.results-bottom-inset - root.results-area-top;
                 background: transparent;
                 clip: true;
 
@@ -3088,17 +3096,9 @@ export component LauncherUi inherits Window {
             // Empty results state
             if root.show-results && !root.page-open && root.rows.length == 0 : Rectangle {
                 x: 10px;
-                y: root.show-sub-scopes
-                    ? 130px
-                    : (root.show-scope-bars
-                        ? 94px
-                        : (root.query-blank ? 88px : 94px));
+                y: root.results-area-top;
                 width: parent.width - 20px;
-                height: parent.height - (root.show-sub-scopes
-                    ? 172px
-                    : (root.show-scope-bars
-                        ? 136px
-                        : (root.query-blank ? 130px : 136px)));
+                height: parent.height - root.results-bottom-inset - root.results-area-top;
                 background: transparent;
 
                 SearchGlyph {

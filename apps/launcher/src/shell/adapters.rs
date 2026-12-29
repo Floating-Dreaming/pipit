@@ -3106,6 +3106,25 @@ fn resolved_query_for_state(
     }
 }
 
+/// True when the active scope is answered by an in-flight or just-submitted
+/// dynamic plugin query. While such a query runs the snapshot is intentionally
+/// empty, so a zero hit count must not trigger the empty-scope fallback: doing
+/// so would switch back to `all` and reset (cancel) the in-flight request.
+fn dynamic_query_pending_for_scope(
+    state: &crate::kernel::state::KernelState,
+    resolved_scope_id: &str,
+) -> bool {
+    if resolved_scope_id.is_empty() || resolved_scope_id == "all" {
+        return false;
+    }
+    let matches = |scope_id: &str| scope_id == resolved_scope_id;
+    state
+        .dynamic_query_debounce
+        .pending()
+        .is_some_and(|pending| matches(&pending.request.resolved_scope_id))
+        || matches(&state.dynamic_plugin_scope_id)
+}
+
 /// Computes the scoped view and, if the active scope has no hits, syncs the
 /// fallback scope before recomputing once so chips/rows/label stay consistent.
 fn compute_view_with_scope_fallback(
@@ -3133,6 +3152,9 @@ fn compute_view_with_scope_fallback(
             dynamic_query_mode,
         );
         if attempt == 1 {
+            return computed;
+        }
+        if dynamic_query_pending_for_scope(state, &resolved.scope_id) {
             return computed;
         }
         let Some(next) =
