@@ -793,30 +793,35 @@ fn render_search_field_previews(out_dir: &Path) {
             label: "全部".into(),
             count: 20,
             active: true,
+            empty: false,
         },
         SearchScopeChip {
             key: "apps".into(),
             label: "应用".into(),
             count: 1,
             active: false,
+            empty: false,
         },
         SearchScopeChip {
             key: "files".into(),
             label: "文件".into(),
             count: 15,
             active: false,
+            empty: false,
         },
         SearchScopeChip {
             key: "system".into(),
             label: "系统工具".into(),
             count: 2,
             active: false,
+            empty: false,
         },
         SearchScopeChip {
             key: "web".into(),
             label: "网页".into(),
             count: 2,
             active: false,
+            empty: false,
         },
     ])));
     let rows = sample_rows(6);
@@ -935,18 +940,21 @@ fn main() {
                 label: "文件夹".into(),
                 count: 3,
                 active: false,
+                empty: false,
             },
             SearchScopeChip {
                 key: "files:names".into(),
                 label: "名称".into(),
                 count: 5,
                 active: true,
+                empty: false,
             },
             SearchScopeChip {
                 key: "files:content".into(),
                 label: "内容".into(),
                 count: 7,
                 active: false,
+                empty: false,
             },
         ])));
     }
@@ -961,30 +969,35 @@ fn main() {
                 label: "全部".into(),
                 count: 20,
                 active: active_key == "all",
+                empty: false,
             },
             SearchScopeChip {
                 key: "apps".into(),
                 label: "应用".into(),
                 count: 1,
                 active: false,
+                empty: false,
             },
             SearchScopeChip {
                 key: "files".into(),
                 label: "文件".into(),
                 count: 15,
                 active: active_key == "files",
+                empty: false,
             },
             SearchScopeChip {
                 key: "system".into(),
                 label: "系统工具".into(),
                 count: 2,
                 active: false,
+                empty: false,
             },
             SearchScopeChip {
                 key: "web".into(),
                 label: "网页".into(),
                 count: 2,
                 active: false,
+                empty: false,
             },
         ])));
     }
