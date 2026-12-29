@@ -786,49 +786,6 @@ fn scope_rows_for(base: &ScopeBase<'_>, scope_id: &str) -> Vec<SearchResult> {
     rows
 }
 
-pub fn scope_count_overrides<'a>(
-    state: &KernelState,
-    effective_query: &str,
-    scoped_override: Option<(&'a str, usize)>,
-) -> Vec<(&'a str, usize)> {
-    let mut overrides = Vec::with_capacity(4);
-    if state.content_hit_count > 0 {
-        let base_files = state
-            .scope_registry
-            .count_for_scope(&state.full_results, "files");
-        overrides.push(("files", base_files + state.content_hit_count));
-        overrides.push(("files:content", state.content_hit_count));
-        overrides.push(("all", state.full_results.len() + state.content_hit_count));
-    }
-    if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
-        let terms = crate::kernel::clipboard::filter_terms(effective_query);
-        let include_images = crate::kernel::clipboard::filter_allows_images(effective_query);
-        // K7″：裸关键词直出列出全部历史，chip 计数与之一致（关键词不当过滤词）。
-        let clip_count = if terms.is_empty()
-            || crate::commands::is_clipboard_keyword(effective_query)
-        {
-            state.clipboard_entries.len()
-        } else {
-            state
-                .clipboard_entries
-                .iter()
-                .filter(|entry| {
-                    crate::kernel::clipboard::clipboard_entry_matches(entry, &terms, include_images)
-                })
-                .count()
-        };
-        overrides.push(("clipboard", clip_count));
-    }
-    if let Some((id, count)) = scoped_override {
-        if let Some(existing) = overrides.iter_mut().find(|(k, _)| *k == id) {
-            existing.1 = count;
-        } else {
-            overrides.push((id, count));
-        }
-    }
-    overrides
-}
-
 fn write_scope_view(state: &mut KernelState, view: &scopes::ScopeView) {
     state.visible_primary_scope_ids = view.primary.iter().map(|chip| chip.key.clone()).collect();
     state.visible_sub_scope_ids = view.sub.iter().map(|chip| chip.key.clone()).collect();
@@ -1413,12 +1370,42 @@ pub fn prepare_explicit_content_search(
     state.current_results = vec![placeholder];
     state.more_scopes.clear();
     state.source_hints.clear();
-    let count_overrides = scope_count_overrides(state, &needle, None);
+    // K2: the content view uses the same query-scoped base snapshot as the
+    // main search (inline + local + content, web links, clipboard), so chip
+    // counts and rows stay in sync with the rest of the tab bar.
+    let inline_results = build_inline_results(state);
+    let web_links = scoped_web_links(state, &needle);
+    let clipboard_rows = clipboard_scope_rows(state, &needle);
     let query_blank = needle.trim().is_empty();
+    let owned_counts: Vec<(String, usize)> = {
+        let base_ctx = ScopeBase {
+            state,
+            registry: &state.scope_registry,
+            local: &state.full_results,
+            inline: &inline_results,
+            web_links: &web_links,
+            clipboard: &clipboard_rows,
+            effective_query: &needle,
+            limit: state.settings.results.limit,
+        };
+        state
+            .scope_registry
+            .scope_ids()
+            .into_iter()
+            .map(|id| {
+                let count = scope_row_count(&base_ctx, &id);
+                (id, count)
+            })
+            .collect()
+    };
+    let count_overrides: Vec<(&str, usize)> = owned_counts
+        .iter()
+        .map(|(id, count)| (id.as_str(), *count))
+        .collect();
     let scope_view = scopes::ScopeView::compute(
         &state.scope_registry,
         &state.settings,
-        &state.full_results,
+        &[],
         &count_overrides,
         "files:content",
         query_blank,
@@ -1523,13 +1510,46 @@ pub fn apply_content_hits(
     let needle = explicit_content
         .clone()
         .unwrap_or_else(|| resolved.effective_query.clone());
-    let scoped_override =
-        (active_scope_id == "files:content").then_some(("files:content", content_results.len()));
-    let count_overrides = scope_count_overrides(state, &needle, scoped_override);
+    // K2: content hits land in the same query-scoped base snapshot as the main
+    // search; inline results stay in the snapshot so their chips never drop
+    // when the content scan finishes.
+    if state.active_tool.is_none() && !needle.trim().is_empty() {
+        update_inline_query(state, &needle, DynamicQueryMode::Immediate);
+    }
+    let inline_results = build_inline_results(state);
+    let web_links = scoped_web_links(state, &needle);
+    let clipboard_rows = clipboard_scope_rows(state, &needle);
+    let (owned_counts, snapshot_rows): (Vec<(String, usize)>, Vec<SearchResult>) = {
+        let base_ctx = ScopeBase {
+            state,
+            registry: &state.scope_registry,
+            local: &state.full_results,
+            inline: &inline_results,
+            web_links: &web_links,
+            clipboard: &clipboard_rows,
+            effective_query: &needle,
+            limit: state.settings.results.limit,
+        };
+        let counts = state
+            .scope_registry
+            .scope_ids()
+            .into_iter()
+            .map(|id| {
+                let count = scope_row_count(&base_ctx, &id);
+                (id, count)
+            })
+            .collect();
+        let rows = scope_rows_for(&base_ctx, active_scope_id);
+        (counts, rows)
+    };
+    let count_overrides: Vec<(&str, usize)> = owned_counts
+        .iter()
+        .map(|(id, count)| (id.as_str(), *count))
+        .collect();
     let scope_view = scopes::ScopeView::compute(
         &state.scope_registry,
         &state.settings,
-        &state.full_results,
+        &[],
         &count_overrides,
         active_scope_id,
         query.trim().is_empty(),
@@ -1590,15 +1610,7 @@ pub fn apply_content_hits(
             had_action_panel,
         })
     } else {
-        let mut merged = if explicit_content.is_some() || active_scope_id == "files:content" {
-            content_results
-        } else {
-            let mut combined = state
-                .scope_registry
-                .filter_results(&state.full_results, "files");
-            combined.extend(content_results);
-            combined
-        };
+        let mut merged = snapshot_rows;
         merged.truncate(state.settings.results.limit);
         let (rows, more_scopes) = rows_for_search_results(
             &merged,

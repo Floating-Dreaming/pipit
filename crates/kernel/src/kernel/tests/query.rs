@@ -1412,6 +1412,133 @@ fn locked_files_keeps_scope_keyword_as_filter_word() {
 }
 
 #[test]
+fn content_hits_on_locked_files_keep_inline_counts_and_all_rows_in_sync() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    const AGENT: &str =
+        include_str!("../../../../../plugins/first-party/agent-sessions/manifest.pipit");
+    const IDE: &str =
+        include_str!("../../../../../plugins/first-party/ide-projects/manifest.pipit");
+    const AGENT_ID: &str = "com.pipit.agent-sessions";
+    const IDE_ID: &str = "com.pipit.ide-projects";
+    let installed = |manifest: &str| crate::plugin_packages::InstalledPlugin {
+        package: crate::plugin_packages::parse_package(manifest).expect("valid package"),
+        enabled: true,
+        bundled: true,
+        bundled_policy: None,
+    };
+    let agent = installed(AGENT);
+    let ide = installed(IDE);
+    let mut state = test_kernel_state();
+    state.settings.scope_tabs_min_results = 2;
+    state.scope_registry =
+        crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &AppSettings::default());
+    state.installed_plugins = vec![agent.clone(), ide.clone()];
+    let query = "fix plugin";
+    state.full_results = vec![
+        group_result(1, "应用"),
+        group_result(2, "应用"),
+        group_result(3, "文件"),
+        group_result(4, "文件"),
+    ];
+    state.full_results_query = query.into();
+    state.query = query.into();
+
+    let resolved_all = state.scope_registry.parse_scoped_query(query, "all");
+    let _ = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved_all,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    for (plugin_id, raw_scope, titles) in [
+        (AGENT_ID, "agent-sessions", vec!["fix a", "fix b"]),
+        (IDE_ID, "ide-projects", vec!["fix c"]),
+    ] {
+        let index = state
+            .inline_query
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.request.plugin_id == plugin_id && slot.request.raw_scope_id == raw_scope
+            })
+            .expect("inline slot");
+        let request_id = state.inline_query.slots[index]
+            .request_id
+            .expect("request id");
+        assert!(accept_and_cache_inline_plugin_query(
+            &mut state,
+            InlinePluginQueryAcceptContext {
+                request_id,
+                event_plugin_id: plugin_id,
+                event_raw_scope_id: raw_scope,
+                event_query: query,
+                event_items: titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, title)| dynamic_item(&format!("s-{i}"), title))
+                    .collect(),
+                event_error: None,
+            },
+            std::time::Instant::now(),
+        ));
+    }
+
+    // Content scan finishes while the 文件 tab is locked.
+    state.active_scope_id = "files".into();
+    let plan = apply_content_hits(
+        &mut state,
+        vec![pipit_protocol::view::ContentHit {
+            id: 900,
+            name: "fix.rs".into(),
+            path: "C:/work/fix.rs".into(),
+            line_number: 3,
+            snippet: "fix plugin".into(),
+        }],
+    )
+    .expect("content hits plan");
+    let chip = |key: &str| {
+        plan.primary_chips
+            .iter()
+            .find(|chip| chip.key == key)
+            .unwrap_or_else(|| panic!("chip {key} missing"))
+            .count
+    };
+    let agent_key = format!("{AGENT_ID}:agent-sessions");
+    let ide_key = format!("{IDE_ID}:ide-projects");
+    assert_eq!(chip("all"), 8, "all = inline 3 + local 4 + content 1");
+    assert_eq!(chip(&agent_key), 2, "inline chip survives content hits");
+    assert_eq!(chip(&ide_key), 1, "inline chip survives content hits");
+    assert_eq!(chip("files"), 3, "files = local 2 + content 1");
+    let data_rows = plan.rows.iter().filter(|row| !row.is_header).count();
+    assert_eq!(data_rows, chip("files"), "files rows equal its chip count");
+
+    // Back in 全部: the all chip still equals the number of all rows.
+    state.active_scope_id = "all".into();
+    let (_, all_rows, all_chips, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved_all,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    let all = all_chips
+        .iter()
+        .find(|chip| chip.key == "all")
+        .expect("all chip");
+    assert_eq!(all.count, 8);
+    assert_eq!(
+        all_rows.len(),
+        all.count,
+        "all rows equal the all chip count"
+    );
+}
+
+#[test]
 fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
     let mut state = clipboard_state(true);
     let query = "zzzz-not-in-clipboard";
