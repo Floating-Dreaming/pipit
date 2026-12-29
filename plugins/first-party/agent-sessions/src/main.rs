@@ -2181,6 +2181,9 @@ mod tests {
         assert!(detector.resolve_desktop("opencode").is_none());
         assert!(detector.resolve_desktop("opencode-desktop").is_none());
 
+        // Expected values go through the same `join` chain as the candidates
+        // `resolve_desktop` builds, so the assertions hold on every host OS.
+        let local = std::path::Path::new(r"C:\Users\Me\AppData\Local");
         let with_exe = probe
             .clone()
             .with_file(r"C:\Users\Me\AppData\Local\Programs\opencode-desktop.exe")
@@ -2188,13 +2191,11 @@ mod tests {
         let detector = ProgramDetector::new(Platform::Windows, &with_exe);
         assert_eq!(
             detector.resolve_desktop("opencode-desktop"),
-            Some(std::path::PathBuf::from(
-                r"C:\Users\Me\AppData\Local\Programs\opencode-desktop.exe"
-            ))
+            Some(local.join("Programs").join("opencode-desktop.exe"))
         );
         assert_eq!(
             detector.resolve_desktop("custom-desktop"),
-            Some(std::path::PathBuf::from(r"D:\tools\custom-desktop.exe"))
+            Some(std::path::Path::new(r"D:\tools").join("custom-desktop.exe"))
         );
 
         let dir_layout = probe
@@ -2203,9 +2204,7 @@ mod tests {
         let detector = ProgramDetector::new(Platform::Windows, &dir_layout);
         assert_eq!(
             detector.resolve_desktop("codex"),
-            Some(std::path::PathBuf::from(
-                r"C:\Users\Me\AppData\Local\Programs\codex\codex.exe"
-            ))
+            Some(local.join("Programs").join("codex").join("codex.exe"))
         );
     }
 
