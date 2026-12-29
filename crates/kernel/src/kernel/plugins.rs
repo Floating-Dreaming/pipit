@@ -273,6 +273,41 @@ pub fn is_trusted_inline_plugin(installed: &plugin_packages::InstalledPlugin) ->
         && crate::bundled_plugins::bundled_policy_for(&installed.package.id).is_some()
 }
 
+/// K6′ condition 4: the bundled package must still declare the capabilities
+/// its inline scope needs (query scan + opening a result). A package missing
+/// them is skipped silently — no error row and no guidance row.
+fn inline_scope_permissions_granted(installed: &plugin_packages::InstalledPlugin) -> bool {
+    let permissions = &installed.package.permissions;
+    let reads_local_data = !permissions.filesystem_read.is_empty();
+    let spawns_programs = !permissions.process_spawn.is_empty();
+    match installed.package.id.as_str() {
+        "com.pipit.agent-sessions" => reads_local_data && spawns_programs,
+        "com.pipit.ide-projects" => {
+            reads_local_data
+                && spawns_programs
+                && permissions.allows_window_control("list")
+                && permissions.allows_window_control("focus")
+        }
+        _ => true,
+    }
+}
+
+/// True when a plugin query failed because the worker (or its init) timed out
+/// — the only failures that gate an inline scope into cold-start warm-up.
+fn is_inline_timeout_error(error: &str) -> bool {
+    error == pipit_plugin_supervisor::PLUGIN_TIMEOUT_MESSAGE
+        || error == pipit_plugin_supervisor::PLUGIN_TIMEOUT_OR_IO_MESSAGE
+        || error == pipit_plugin_supervisor::PLUGIN_INIT_FAILURE_MESSAGE
+}
+
+/// Records that a scope finished a successful query (scan done / cache hit),
+/// clearing a cold-start timeout warm-up gate for its inline scope (K6′).
+pub fn mark_inline_scope_warmed(state: &mut KernelState, plugin_id: &str, raw_scope_id: &str) {
+    state
+        .inline_query
+        .clear_warming_up(&format!("{plugin_id}:{raw_scope_id}"));
+}
+
 fn inline_query_targets(
     state: &KernelState,
     query: &str,
@@ -280,7 +315,7 @@ fn inline_query_targets(
 ) -> Vec<DynamicQueryRequest> {
     let mut targets = Vec::new();
     for installed in &state.installed_plugins {
-        if !is_trusted_inline_plugin(installed) {
+        if !is_trusted_inline_plugin(installed) || !inline_scope_permissions_granted(installed) {
             continue;
         }
         if scope_filter.is_some_and(|(plugin_id, _)| installed.package.id != plugin_id) {
@@ -297,6 +332,14 @@ fn inline_query_targets(
         }
         for scope in installed.package.scopes.iter().filter(|scope| scope.inline) {
             if scope_filter.is_some_and(|(_, raw_scope)| scope.id != raw_scope) {
+                continue;
+            }
+            // K6′ fallback: a scope whose cold first scan timed out stays out
+            // of inline routing until it completes a scan / cache hit.
+            if state
+                .inline_query
+                .is_warming_up(&format!("{}:{}", installed.package.id, scope.id))
+            {
                 continue;
             }
             if targets.len() >= MAX_INLINE_QUERY_SLOTS {
@@ -523,6 +566,7 @@ pub fn accept_and_cache_inline_plugin_query(
     let expected_scope_id = format!("{}:{}", context.event_plugin_id, context.event_raw_scope_id);
     let trusted_target = state.installed_plugins.iter().any(|installed| {
         is_trusted_inline_plugin(installed)
+            && inline_scope_permissions_granted(installed)
             && installed.package.id == context.event_plugin_id
             && installed
                 .package
@@ -533,33 +577,57 @@ pub fn accept_and_cache_inline_plugin_query(
     if !trusted_target {
         return false;
     }
-    let current_generation = state.inline_query.generation;
-    let Some(slot) = state.inline_query.slots.iter_mut().find(|slot| {
-        slot.generation == current_generation
-            && slot.request.plugin_id == context.event_plugin_id
-            && slot.request.raw_scope_id == context.event_raw_scope_id
-            && slot.request.resolved_scope_id == expected_scope_id
-            && slot.request.query == context.event_query
-            && slot.request_id == Some(context.request_id)
-    }) else {
-        return false;
-    };
-    slot.request_id = None;
-    slot.complete = true;
-    if context.event_error.is_some() {
-        slot.items.clear();
-        return true;
+    enum InlineAcceptOutcome {
+        Done,
+        Timeout,
+        Success(Vec<DynamicPluginItem>),
     }
-    slot.items = context.event_items;
-    state.dynamic_query_cache.insert(
-        DynamicQueryCacheKey::new(
-            context.event_plugin_id.to_owned(),
-            context.event_raw_scope_id.to_owned(),
-            context.event_query.to_owned(),
-        ),
-        slot.items.clone(),
-        now,
-    );
+    let current_generation = state.inline_query.generation;
+    let outcome = {
+        let Some(slot) = state.inline_query.slots.iter_mut().find(|slot| {
+            slot.generation == current_generation
+                && slot.request.plugin_id == context.event_plugin_id
+                && slot.request.raw_scope_id == context.event_raw_scope_id
+                && slot.request.resolved_scope_id == expected_scope_id
+                && slot.request.query == context.event_query
+                && slot.request_id == Some(context.request_id)
+        }) else {
+            return false;
+        };
+        slot.request_id = None;
+        slot.complete = true;
+        if let Some(error) = context.event_error {
+            slot.items.clear();
+            // K6′ fallback: only a cold-start timeout gates the scope until a
+            // scan completes; every other error keeps the existing empty result.
+            if is_inline_timeout_error(&error) {
+                InlineAcceptOutcome::Timeout
+            } else {
+                InlineAcceptOutcome::Done
+            }
+        } else {
+            slot.items = context.event_items;
+            InlineAcceptOutcome::Success(slot.items.clone())
+        }
+    };
+    match outcome {
+        InlineAcceptOutcome::Timeout => {
+            state.inline_query.mark_warming_up(expected_scope_id);
+        }
+        InlineAcceptOutcome::Done => {}
+        InlineAcceptOutcome::Success(items) => {
+            state.inline_query.clear_warming_up(&expected_scope_id);
+            state.dynamic_query_cache.insert(
+                DynamicQueryCacheKey::new(
+                    context.event_plugin_id.to_owned(),
+                    context.event_raw_scope_id.to_owned(),
+                    context.event_query.to_owned(),
+                ),
+                items,
+                now,
+            );
+        }
+    }
     true
 }
 

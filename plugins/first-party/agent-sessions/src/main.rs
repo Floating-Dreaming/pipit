@@ -2211,7 +2211,13 @@ mod tests {
     #[test]
     fn desktop_defaults_and_manifest_cover_opencode_desktop() {
         let manifest = include_str!("../manifest.pipit");
-        assert!(manifest.contains("version = 0.4.0"));
+        assert!(manifest.starts_with("PIPIT-PLUGIN-V5"));
+        assert!(manifest.contains("version = 0.5.0"));
+        assert_eq!(
+            manifest.matches("inline = true").count(),
+            1,
+            "only the top-level agent-sessions scope opts into inline"
+        );
         let process_spawn = manifest
             .lines()
             .map(str::trim)

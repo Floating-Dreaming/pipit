@@ -1069,14 +1069,14 @@ mod tests {
     #[test]
     fn manifest_v4_matches_providers_permissions_settings_scopes_and_context_actions() {
         let manifest = TestManifest::parse(include_str!("../manifest.pipit"));
-        assert_eq!(manifest.header, "PIPIT-PLUGIN-V4");
+        assert_eq!(manifest.header, "PIPIT-PLUGIN-V5");
         assert_eq!(
             manifest.plugin.get("id").map(String::as_str),
             Some("com.pipit.ide-projects")
         );
         assert_eq!(
             manifest.plugin.get("version").map(String::as_str),
-            Some("0.4.0")
+            Some("0.5.0")
         );
         assert_eq!(
             manifest.plugin.get("host_api").map(String::as_str),
@@ -1090,6 +1090,24 @@ mod tests {
             manifest.plugin.get("icon").map(String::as_str),
             Some("code")
         );
+        assert_eq!(
+            manifest
+                .scopes
+                .get("ide-projects")
+                .and_then(|scope| scope.get("inline"))
+                .map(String::as_str),
+            Some("true"),
+            "top-level ide-projects scope opts into the trusted inline lane"
+        );
+        for sub in ["vscode", "idea", "jetbrains", "zed", "sublime"] {
+            assert!(
+                !manifest
+                    .scopes
+                    .get(sub)
+                    .is_some_and(|scope| scope.contains_key("inline")),
+                "sub scope `{sub}` must stay out of inline"
+            );
+        }
         let description = manifest.plugin["description"].to_lowercase();
         for term in [
             "vs code",

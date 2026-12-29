@@ -1,8 +1,8 @@
-PIPIT-PLUGIN-V4
+PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.ide-projects
 name = IDE 项目
-version = 0.4.0
+version = 0.5.0
 author = Pipit
 description = 搜索 VS Code、VS Code Insiders、VSCodium、IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine、Zed 与 Sublime Text 的最近项目；并在文件夹上下文菜单中用对应 IDE 打开文件夹，已打开时切换到对应窗口。
 icon = code
@@ -32,6 +32,7 @@ default = idea
 label = IDE 项目
 keywords = ide, ide projects, vscode, vscode insiders, vscodium, intellij, idea, jetbrains, pycharm, webstorm, goland, clion, rider, rustrover, zed, sublime text
 pinned = true
+inline = true
 placeholder = 搜索 VS Code、JetBrains、Zed 与 Sublime Text 的项目，回车打开或切换窗口
 
 [scope.vscode]

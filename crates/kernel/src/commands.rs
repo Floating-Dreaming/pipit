@@ -29,6 +29,16 @@ const RULE_TIER: i32 = 100_000;
 const WINDOW_DEMOTION: i32 = RULE_TIER * 6;
 const PROCESS_DEMOTION: i32 = RULE_TIER * 8;
 
+/// 剪贴板关键词族（K7′）：与 `clipboard_prefix_search` 的裸关键词一致，
+/// 也同步进 `ScopeRegistry` 的 clipboard scope keywords。
+pub(crate) fn is_clipboard_keyword(query: &str) -> bool {
+    let lower = query.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "clip" | "clipboard" | "jqb" | "jtb" | "剪贴板" | "剪切板" | "剪切"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowLayout {
     Maximize,
@@ -1908,6 +1918,11 @@ impl Catalog {
         // 「用户正在搜索这个词」，一旦 trim 掉就再也分不出来。
         let raw_query = query;
         let query = query.trim();
+        // K7′：剪贴板未启用时，剪贴板关键词族按 0 结果处理，不回落通用搜索，
+        // 也不产生任何「开启剪贴板历史」引导条目（完整标题仍可检索到命令）。
+        if !self.clipboard_enabled && is_clipboard_keyword(query) {
+            return Vec::new();
+        }
         if query.eq_ignore_ascii_case("about") || query == "关于" || query == "版本" {
             return vec![about_result()];
         }
@@ -2459,10 +2474,7 @@ impl Catalog {
         }
         let trimmed = query.trim();
         let lower = trimmed.to_lowercase();
-        let exact_keyword = matches!(
-            lower.as_str(),
-            "clip" | "clipboard" | "jqb" | "jtb" | "剪贴板" | "剪切板" | "剪切"
-        );
+        let exact_keyword = is_clipboard_keyword(trimmed);
         let filter = if exact_keyword {
             ""
         } else {
@@ -4148,6 +4160,55 @@ mod tests {
     }
 
     #[test]
+    fn disabled_clipboard_keywords_return_nothing_but_full_titles_still_work() {
+        let mut catalog = Catalog::new();
+        for keyword in [
+            "clip",
+            "clipboard",
+            "jqb",
+            "jtb",
+            "剪贴板",
+            "剪切板",
+            "剪切",
+        ] {
+            let results = catalog.search(keyword);
+            assert!(
+                results.is_empty(),
+                "disabled clipboard keyword `{keyword}` must yield no rows: {:?}",
+                results
+                    .iter()
+                    .map(|r| r.item.title.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        // 完整标题与非关键词族查询仍可检索到既有启用命令。
+        let by_title = catalog.search("开启剪贴板历史");
+        assert!(by_title.iter().any(|r| r.action == Action::EnableClipboard));
+        let persistent = catalog.search("开启剪贴板历史（加密保存）");
+        assert!(
+            persistent
+                .iter()
+                .any(|r| r.action == Action::EnableClipboardPersistent)
+        );
+
+        // 启用后同一关键词回到直出：页面入口 + 历史，且不再出现启用引导。
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "first copied value".into(),
+        )]);
+        let enabled = catalog.search("剪贴板");
+        assert_eq!(enabled[0].action, Action::OpenClipboardPage);
+        assert!(
+            enabled
+                .iter()
+                .any(|r| r.item.title.contains("first copied value"))
+        );
+        assert!(enabled.iter().all(|r| r.action != Action::EnableClipboard
+            && r.action != Action::EnableClipboardPersistent));
+    }
+
+    #[test]
     fn exact_keyword_commands_beat_apps_with_a_similar_prefix() {
         let mut catalog = Catalog::new();
         catalog.set_apps(vec![AppEntry {
@@ -4157,10 +4218,20 @@ mod tests {
             group: "Start Menu".into(),
             icon: None,
         }]);
+        // K7: with clipboard disabled the clipboard keyword yields no guidance
+        // command at all.
+        assert!(
+            catalog
+                .search("clip")
+                .iter()
+                .all(|r| r.item.group != "Pipit" && r.item.group != "剪贴板")
+        );
 
+        catalog.set_clipboard_enabled(true);
         let results = catalog.search("clip");
 
-        assert_eq!(results[0].item.title, "开启剪贴板历史");
+        assert_eq!(results[0].action, Action::OpenClipboardPage);
+        assert_eq!(results[0].item.title, "打开剪贴板历史");
     }
 
     #[test]
@@ -4505,11 +4576,13 @@ mod tests {
     #[test]
     fn chinese_shorthands_find_clipboard_and_dev_tools() {
         let mut catalog = Catalog::new();
+        // K7: clipboard disabled -> the clipboard keyword surfaces nothing,
+        // not even an "enable clipboard history" guidance command.
         assert!(
             catalog
                 .search("jqb")
                 .iter()
-                .any(|r| r.item.title.contains("剪贴板"))
+                .all(|r| !r.item.title.contains("剪贴板"))
         );
 
         catalog.set_clipboard_enabled(true);

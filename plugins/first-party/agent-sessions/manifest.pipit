@@ -1,8 +1,8 @@
-PIPIT-PLUGIN-V3
+PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.agent-sessions
 name = Agent 会话
-version = 0.4.0
+version = 0.5.0
 author = Pipit
 description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端；自动检测本机已安装的终端、IDE 与 CLI，缺少首选目标时回退或给出明确提示。
 icon = code
@@ -76,6 +76,7 @@ default = auto
 label = Agent 会话
 keywords = agent, session, sessions, 会话, 记录, hy
 pinned = true
+inline = true
 placeholder = 搜索 Codex、Claude Code 与 OpenCode 会话…
 
 [scope.codex]

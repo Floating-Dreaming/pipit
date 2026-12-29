@@ -3893,3 +3893,143 @@ mod tests {
         );
     }
 }
+
+/// Test-only lane backend that blocks a query inside its lane thread until the
+/// test releases it, simulating a cold-start scan. Kernel tests use it to
+/// prove the query path returns on the caller thread without running the scan
+/// there (K6′ cold start).
+#[cfg(test)]
+pub(crate) mod cold_start_lane {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    pub(crate) struct ColdStartLaneState {
+        started: Mutex<Vec<String>>,
+        started_cv: Condvar,
+        released: Mutex<bool>,
+        release_cv: Condvar,
+    }
+
+    impl ColdStartLaneState {
+        /// Waits until `expected` queries reached the lane thread and returns
+        /// their "plugin:scope:query" keys.
+        pub(crate) fn wait_started(&self, expected: usize) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut started = self.started.lock().unwrap();
+            loop {
+                if started.len() >= expected {
+                    return started.clone();
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return started.clone();
+                }
+                let (guard, _) = self
+                    .started_cv
+                    .wait_timeout(started, deadline - now)
+                    .unwrap();
+                started = guard;
+            }
+        }
+
+        pub(crate) fn release(&self) {
+            let mut released = self.released.lock().unwrap();
+            *released = true;
+            self.release_cv.notify_all();
+        }
+    }
+
+    struct ColdStartBackend {
+        state: Arc<ColdStartLaneState>,
+    }
+
+    impl PluginLaneBackend for ColdStartBackend {
+        fn query(
+            &mut self,
+            plugin: &InstalledPlugin,
+            _settings_cache: &PluginSettingsCache,
+            scope_id: &str,
+            query: &str,
+            _limit: u16,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<Vec<DynamicPluginItem>, String> {
+            {
+                let mut started = self.state.started.lock().unwrap();
+                started.push(format!("{}:{scope_id}:{query}", plugin.package.id));
+                self.state.started_cv.notify_all();
+            }
+            let mut released = self.state.released.lock().unwrap();
+            // A synchronous implementation would block here for the full
+            // deadline; the test asserts the caller thread never waited.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*released && Instant::now() < deadline {
+                if cancel() {
+                    return Err("plugin call cancelled".to_owned());
+                }
+                let (guard, _) = self
+                    .state
+                    .release_cv
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap();
+                released = guard;
+            }
+            Ok(vec![DynamicPluginItem {
+                id: format!("cold:{}:{scope_id}:{query}", plugin.package.id),
+                title: format!("hit {query}"),
+                subtitle: plugin.package.name.clone(),
+                icon_kind: "code".to_owned(),
+                action_kind: "copy_text".to_owned(),
+                action_value: query.to_owned(),
+                action_argument: String::new(),
+                secondary_actions: Vec::new(),
+                detail: None,
+            }])
+        }
+
+        fn execute(
+            &mut self,
+            _plugin: &InstalledPlugin,
+            _settings_cache: &PluginSettingsCache,
+            _command_id: &str,
+            _argument: &str,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<DynamicActionOutcome, String> {
+            Ok(DynamicActionOutcome {
+                status: "executed".to_owned(),
+                copy_text: None,
+                open_url: None,
+                notify_title: None,
+                notify_body: None,
+            })
+        }
+
+        fn unload_plugin(&mut self, _plugin_id: &str) {}
+        fn unload_all(&mut self) {}
+        fn reap_idle(&mut self) {}
+    }
+
+    /// Real scheduler + lane threads with a backend whose query blocks on the
+    /// lane until `release()` (cold-start scan stand-in).
+    pub(crate) fn service_with_blocking_scan(
+        callback: impl Fn(PluginServiceEvent) + Send + Sync + 'static,
+    ) -> (PluginServiceHandle, Arc<ColdStartLaneState>) {
+        let state = Arc::new(ColdStartLaneState::default());
+        let backend_state = Arc::clone(&state);
+        let config = PluginServiceConfig {
+            max_lanes: MAX_PLUGIN_LANES,
+            idle_timeout: Duration::from_secs(30),
+            max_queued_plugins: MAX_QUEUED_PLUGINS,
+            supervisor: SupervisorConfig::default(),
+            storage_dir: std::env::temp_dir().join("pipit-cold-start-lane-test"),
+            backend_factory: Some(Arc::new(move |_plugin_id: &str| {
+                Box::new(ColdStartBackend {
+                    state: Arc::clone(&backend_state),
+                }) as Box<dyn PluginLaneBackend>
+            })),
+        };
+        let handle = PluginServiceHandle::start_with_config(callback, config);
+        (handle, state)
+    }
+}

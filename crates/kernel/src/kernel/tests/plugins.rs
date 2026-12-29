@@ -1362,6 +1362,7 @@ fn inline_routing_skips_untrusted_disabled_and_missing_settings_plugins() {
             items: Vec::new(),
             complete: false,
         }],
+        warming_up: Default::default(),
     };
     assert!(
         !crate::kernel::plugins::accept_and_cache_inline_plugin_query(
@@ -1653,6 +1654,235 @@ fn spoofed_same_id_install_is_not_bundled_and_gets_no_inline_routing() {
     assert!(!tampered[0].bundled);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn manifest_without_line(manifest: &str, prefix: &str) -> String {
+    manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(prefix))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn inline_routing_skips_scopes_missing_required_permissions_silently() {
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    const AGENT: &str =
+        include_str!("../../../../../plugins/first-party/agent-sessions/manifest.pipit");
+    const IDE: &str =
+        include_str!("../../../../../plugins/first-party/ide-projects/manifest.pipit");
+
+    // Bundled manifests that declare the needed capabilities get inline slots.
+    let mut granted = inline_state_with(vec![
+        inline_bundled_plugin(AGENT, true, true),
+        inline_bundled_plugin(IDE, true, true),
+    ]);
+    let _ = compute_global(&mut granted, "fix plugin", DynamicQueryMode::Immediate);
+    assert_eq!(granted.inline_query.slots.len(), 2);
+
+    // A trusted package whose scope does not declare inline=true is not targeted.
+    let no_inline = manifest_without_line(AGENT, "inline = true");
+    let mut plain = inline_state_with(vec![inline_bundled_plugin(&no_inline, true, true)]);
+    let _ = compute_global(&mut plain, "fix plugin", DynamicQueryMode::Immediate);
+    assert!(
+        plain.inline_query.slots.is_empty(),
+        "scope without inline=true must not enter the inline lane"
+    );
+
+    // No filesystem_read → the scope cannot scan local data → skipped, with
+    // no error row and no guidance/settings row.
+    let no_fs = manifest_without_line(AGENT, "filesystem_read");
+    let mut agent = inline_state_with(vec![inline_bundled_plugin(&no_fs, true, true)]);
+    let results = compute_global(&mut agent, "fix plugin", DynamicQueryMode::Immediate);
+    assert!(
+        agent.inline_query.slots.is_empty(),
+        "missing filesystem_read permission must skip the inline scope"
+    );
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+    assert!(
+        results
+            .iter()
+            .all(|r| !r.item.title.contains("需要配置") && !r.item.title.contains("启用")),
+        "a skipped inline scope must not surface error or guidance rows: {:?}",
+        results
+            .iter()
+            .map(|r| r.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // agent-sessions also needs process_spawn to open the chosen session.
+    let no_spawn = manifest_without_line(AGENT, "process_spawn");
+    let mut agent = inline_state_with(vec![inline_bundled_plugin(&no_spawn, true, true)]);
+    let _ = compute_global(&mut agent, "fix plugin", DynamicQueryMode::Immediate);
+    assert!(agent.inline_query.slots.is_empty());
+
+    // ide-projects also needs window_control to focus the opened IDE window.
+    let no_window = manifest_without_line(IDE, "window_control");
+    let mut ide = inline_state_with(vec![inline_bundled_plugin(&no_window, true, true)]);
+    let _ = compute_global(&mut ide, "fix plugin", DynamicQueryMode::Immediate);
+    assert!(ide.inline_query.slots.is_empty());
+}
+
+#[test]
+fn inline_cold_start_scan_runs_on_lane_thread_and_never_blocks_the_query_path() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    use crate::plugin_runtime::PluginServiceEvent;
+    use crate::plugin_runtime::cold_start_lane::service_with_blocking_scan;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    const AGENT: &str =
+        include_str!("../../../../../plugins/first-party/agent-sessions/manifest.pipit");
+
+    let events: Arc<Mutex<Vec<PluginServiceEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let (service, lane) = service_with_blocking_scan(move |event| {
+        sink.lock().unwrap().push(event);
+    });
+    let mut state = inline_state_with(vec![inline_bundled_plugin(AGENT, true, true)]);
+    state.plugin_service = service;
+
+    // The cold scan is still blocked on the lane thread: computing the view
+    // must return immediately with no inline rows instead of running the scan
+    // (or waiting for it) on the caller thread.
+    let started = Instant::now();
+    let results = compute_global(&mut state, "修复插件", DynamicQueryMode::Immediate);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "query path blocked on the cold-start scan: {elapsed:?}"
+    );
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+    assert_eq!(
+        lane.wait_started(1),
+        vec!["com.pipit.agent-sessions:agent-sessions:修复插件".to_owned()],
+        "the cold first scan must start on the plugin lane thread"
+    );
+    assert!(events.lock().unwrap().is_empty());
+
+    // Releasing the lane delivers the result asynchronously; only then does
+    // the host accept it and surface the inline row on the next refresh.
+    lane.release();
+    let query_finished = (0..200).find_map(|_| {
+        let mut guard = events.lock().unwrap();
+        if guard.is_empty() {
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        } else {
+            Some(guard.remove(0))
+        }
+    });
+    let Some(PluginServiceEvent::QueryFinished {
+        request_id,
+        plugin_id,
+        scope_id,
+        query,
+        result,
+    }) = query_finished
+    else {
+        panic!("lane did not deliver a QueryFinished event");
+    };
+    let items = result.expect("cold-start result");
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id,
+            event_plugin_id: &plugin_id,
+            event_raw_scope_id: &scope_id,
+            event_query: &query,
+            event_items: items,
+            event_error: None,
+        },
+        Instant::now(),
+    ));
+    let results = compute_global(&mut state, "修复插件", DynamicQueryMode::Immediate);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.item.title == "hit 修复插件" && r.item.group == INLINE_PLUGIN_GROUP),
+        "inline results must arrive after the lane finishes: {:?}",
+        results
+            .iter()
+            .map(|r| r.item.title.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cold_start_timeout_gates_inline_scope_until_a_scope_query_succeeds() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+        mark_inline_scope_warmed,
+    };
+    use crate::kernel::query::INLINE_PLUGIN_GROUP;
+    const AGENT: &str =
+        include_str!("../../../../../plugins/first-party/agent-sessions/manifest.pipit");
+    const AGENT_ID: &str = "com.pipit.agent-sessions";
+    const SCOPE_KEY: &str = "com.pipit.agent-sessions:agent-sessions";
+
+    let mut state = inline_state_with(vec![inline_bundled_plugin(AGENT, true, true)]);
+    let _ = compute_global(&mut state, "修复插件", DynamicQueryMode::Immediate);
+    let request_id = state.inline_query.slots[0]
+        .request_id
+        .expect("cold-start inline request id");
+
+    // A cold-start timeout gates the scope until a scan completes.
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id,
+            event_plugin_id: AGENT_ID,
+            event_raw_scope_id: "agent-sessions",
+            event_query: "修复插件",
+            event_items: Vec::new(),
+            event_error: Some(pipit_plugin_supervisor::PLUGIN_TIMEOUT_MESSAGE.to_owned()),
+        },
+        std::time::Instant::now(),
+    ));
+    assert!(state.inline_query.is_warming_up(SCOPE_KEY));
+
+    // While waiting for its first completed scan the scope stays out of inline.
+    let results = compute_global(&mut state, "会话列表", DynamicQueryMode::Immediate);
+    assert!(
+        state.inline_query.slots.is_empty(),
+        "warming-up scope must not receive inline slots"
+    );
+    assert!(results.iter().all(|r| r.item.group != INLINE_PLUGIN_GROUP));
+
+    // One successful scoped query (scan done / cache hit) clears the gate.
+    mark_inline_scope_warmed(&mut state, AGENT_ID, "agent-sessions");
+    assert!(!state.inline_query.is_warming_up(SCOPE_KEY));
+    let _ = compute_global(&mut state, "会话列表", DynamicQueryMode::Immediate);
+    assert_eq!(state.inline_query.slots.len(), 1);
+    assert_eq!(
+        state.inline_query.slots[0].request.raw_scope_id,
+        "agent-sessions"
+    );
+
+    // Non-timeout errors keep the existing behavior: no warm-up gate.
+    let mut other = inline_state_with(vec![inline_bundled_plugin(AGENT, true, true)]);
+    let _ = compute_global(&mut other, "修复插件", DynamicQueryMode::Immediate);
+    let request_id = other.inline_query.slots[0]
+        .request_id
+        .expect("inline request id");
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut other,
+        InlinePluginQueryAcceptContext {
+            request_id,
+            event_plugin_id: AGENT_ID,
+            event_raw_scope_id: "agent-sessions",
+            event_query: "修复插件",
+            event_items: Vec::new(),
+            event_error: Some("plugin call failed".to_owned()),
+        },
+        std::time::Instant::now(),
+    ));
+    assert!(!other.inline_query.is_warming_up(SCOPE_KEY));
+    let _ = compute_global(&mut other, "会话列表", DynamicQueryMode::Immediate);
+    assert_eq!(other.inline_query.slots.len(), 1);
 }
 
 #[test]
