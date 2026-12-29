@@ -889,6 +889,98 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
 }
 
 #[test]
+fn selecting_clipboard_scope_clears_bare_keyword_then_lists_and_filters() {
+    let mut state = clipboard_state(true);
+    let plan = plan_scope_selection(&state.scope_registry, "all", "剪贴板", "clipboard");
+    assert_eq!(plan.target_scope_id, "clipboard");
+    assert!(
+        plan.replaced_query,
+        "picking 剪贴板 must rewrite a bare keyword query"
+    );
+    assert_eq!(plan.updated_query, "");
+    assert_eq!(plan.needle, "");
+
+    // The select path then lands on an empty box inside the locked scope.
+    state.active_scope_id = "clipboard".into();
+    state.query = plan.updated_query.clone();
+    let empty_query = state.query.clone();
+    let resolved = state
+        .scope_registry
+        .parse_scoped_query(&empty_query, "clipboard");
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        &empty_query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(results.iter().any(|r| r.item.title.contains("hello world")));
+    assert!(
+        results
+            .iter()
+            .any(|r| r.item.title.contains("发票 2026-01"))
+    );
+
+    // Typing a filter afterwards is a plain filter, never keyword+filter.
+    state.query = "发票".into();
+    let resolved = state.scope_registry.parse_scoped_query("发票", "clipboard");
+    assert_eq!(resolved.effective_query, "发票");
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "发票",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r.item.title.contains("发票 2026-01"))
+    );
+    assert!(!results.iter().any(|r| r.item.title.contains("hello world")));
+
+    // Concatenated keyword typed while locked (e.g. via Tab cycling) still strips.
+    let joined = state
+        .scope_registry
+        .parse_scoped_query("剪贴板发票", "clipboard");
+    assert_eq!(joined.effective_query, "发票");
+    let ascii_joined = state
+        .scope_registry
+        .parse_scoped_query("clip发票", "clipboard");
+    assert_eq!(ascii_joined.effective_query, "发票");
+    let trailing = state
+        .scope_registry
+        .parse_scoped_query("发票 剪贴板", "clipboard");
+    assert_eq!(trailing.effective_query, "发票");
+    // ASCII keyword boundary: an ordinary word is not eaten.
+    let word = state
+        .scope_registry
+        .parse_scoped_query("clipper", "clipboard");
+    assert_eq!(word.effective_query, "clipper");
+}
+
+#[test]
+fn locked_non_clipboard_scopes_keep_their_keywords_as_filter_words() {
+    let registry = crate::scopes::ScopeRegistry::default();
+    for (locked, query) in [
+        ("files", "文件"),
+        ("files", "文件 报告"),
+        ("apps", "应用"),
+        ("web", "网页"),
+        ("files", "clip"),
+        ("files", "剪贴板"),
+    ] {
+        let resolved = registry.parse_scoped_query(query, locked);
+        assert_eq!(
+            resolved.effective_query, query,
+            "locked {locked} must not strip {query:?}"
+        );
+    }
+}
+
+#[test]
 fn disabled_clipboard_has_no_tab_results_or_enable_guidance() {
     let mut state = clipboard_state(false);
     let query = "剪贴板";

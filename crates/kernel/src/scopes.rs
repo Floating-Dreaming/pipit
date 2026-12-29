@@ -22,6 +22,51 @@ pub const MAX_REGISTERED_SCOPES: usize = 128;
 /// 避免少量结果被拆成多个分类。
 pub const SCOPE_TABS_MIN_RESULTS: usize = 6;
 
+/// K7″: strips the clipboard keyword family from a query typed inside the
+/// locked 剪贴板 scope so it never turns into a filter term:
+/// - `剪贴板` / `clip` alone → empty (direct history listing)
+/// - `剪贴板 发票` / `clip 发票` (separated leading or trailing token) → `发票`
+/// - `剪贴板发票` / `clip发票` (concatenated) → `发票`; ASCII keywords require a
+///   non-alphanumeric boundary so `clipper` is not treated as `clip`
+fn strip_clipboard_scope_keyword(trimmed: &str) -> String {
+    if trimmed.is_empty() || crate::commands::is_clipboard_keyword(trimmed) {
+        return String::new();
+    }
+    let tokens: Vec<(usize, usize, &str)> = token_spans(trimmed);
+    if tokens.len() >= 2 {
+        if crate::commands::is_clipboard_keyword(tokens[0].2) {
+            return trimmed[tokens[1].0..].trim().to_owned();
+        }
+        let last = tokens[tokens.len() - 1];
+        if crate::commands::is_clipboard_keyword(last.2) {
+            let prev_end = tokens[tokens.len() - 2].1;
+            return trimmed[..prev_end].trim().to_owned();
+        }
+    }
+    let lower = trimmed.to_lowercase();
+    for kw in ["clipboard", "jqb", "jtb", "clip"] {
+        if lower.starts_with(kw) {
+            let rest = trimmed[kw.len()..].trim();
+            let boundary_ok = rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if boundary_ok && !rest.is_empty() {
+                return rest.to_owned();
+            }
+        }
+    }
+    for kw in ["剪贴板", "剪切板", "剪切"] {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeSource {
     Core,
@@ -530,25 +575,14 @@ impl ScopeRegistry {
         let locked = self.normalize_scope_id(locked_scope_id);
         let tokens: Vec<(usize, usize, &str)> = token_spans(trimmed);
         if locked != "all" {
-            // K7: inside a locked scope a leading/trailing keyword that names
-            // that same scope (for example 「剪贴板 发票」 while the 剪贴板 tab
-            // is locked) is the scope keyword, not a filter term: strip it so
-            // the direct listing / filter path still works.
-            let mut effective = trimmed.to_owned();
-            if tokens.len() == 1 {
-                if self.find_by_keyword(tokens[0].2) == Some(locked.as_str()) {
-                    effective.clear();
-                }
-            } else if tokens.len() >= 2 {
-                let first = tokens[0];
-                let last = tokens[tokens.len() - 1];
-                if self.find_by_keyword(first.2) == Some(locked.as_str()) {
-                    effective = trimmed[tokens[1].0..].trim().to_owned();
-                } else if self.find_by_keyword(last.2) == Some(locked.as_str()) {
-                    let prev_end = tokens[tokens.len() - 2].1;
-                    effective = trimmed[..prev_end].trim().to_owned();
-                }
-            }
+            // K7″: only the 剪贴板 scope treats its own keyword family as scope
+            // syntax while locked; every other locked scope keeps the query
+            // verbatim (「文件」 inside the 文件 tab still filters by that word).
+            let effective = if locked == "clipboard" {
+                strip_clipboard_scope_keyword(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
             return ResolvedQuery {
                 scope_id: locked,
                 effective_query: effective,
