@@ -1483,8 +1483,9 @@ impl LauncherWindow {
                     .borrow_mut()
                     .suppress(FocusSuppression::ForegroundHandoff);
             }
+            let was_foreground = launcher_is_foreground(&ui);
             hide_launcher_ui(&ui, &state);
-            restore_external_foreground();
+            restore_external_foreground(was_foreground);
         });
 
         let settings_requested_state = Rc::downgrade(&state);
@@ -1583,6 +1584,7 @@ impl LauncherWindow {
     pub fn show_and_focus(&self) {
         self.state.focus.borrow_mut().armed = false;
         if !self.ui.window().is_visible() {
+            prepare_launcher_surface(&self.ui);
             let _ = self.ui.show();
         }
         sync_perf_timer(&self.ui, &self.state);
@@ -1816,6 +1818,7 @@ impl LauncherWindow {
 
     pub fn show(&self) -> Result<(), slint::PlatformError> {
         remember_external_foreground();
+        prepare_launcher_surface(&self.ui);
         self.state.focus.borrow_mut().armed = false;
         self.ui.show()?;
         sync_perf_timer(&self.ui, &self.state);
@@ -1828,6 +1831,17 @@ impl LauncherWindow {
 
     pub fn hide(&self) -> Result<(), slint::PlatformError> {
         hide_launcher_window(&self.ui, &self.state, false)
+    }
+
+    /// Hides the launcher and returns focus to the window that was foreground
+    /// before Pipit opened. Focus is only restored when Pipit actually owned
+    /// the foreground at hide time, so a window the user already switched to
+    /// is never replaced by a stale remembered window.
+    pub fn hide_and_restore_foreground(&self) -> Result<(), slint::PlatformError> {
+        let was_foreground = launcher_is_foreground(&self.ui);
+        let result = self.hide();
+        restore_external_foreground(was_foreground);
+        result
     }
 
     pub fn hide_without_restore(&self) -> Result<(), slint::PlatformError> {
@@ -2429,6 +2443,7 @@ fn show_launcher_with_scope(ui: &LauncherUi, state: &Rc<LauncherState>, scope_id
     ui.invoke_launcher_shown_with_scope(scope_id.into());
     sync_launcher_window_size(ui);
     if !ui.window().is_visible() {
+        prepare_launcher_surface(ui);
         let _ = ui.show();
     }
     sync_perf_timer(ui, state);
@@ -2592,8 +2607,9 @@ fn install_window_events(ui: &LauncherUi, state: &Rc<LauncherState>, allow_auto_
 
 fn toggle_launcher(ui: &LauncherUi, state: &Rc<LauncherState>) {
     if ui.window().is_visible() {
+        let was_foreground = launcher_is_foreground(ui);
         hide_launcher_ui(ui, state);
-        restore_external_foreground();
+        restore_external_foreground(was_foreground);
         return;
     }
 
@@ -2605,6 +2621,7 @@ fn toggle_launcher(ui: &LauncherUi, state: &Rc<LauncherState>) {
         ui.invoke_query_edited(SharedString::default());
     }
     sync_launcher_window_size(ui);
+    prepare_launcher_surface(ui);
     state.focus.borrow_mut().armed = false;
     if ui.show().is_ok() {
         sync_perf_timer(ui, state);
@@ -2637,17 +2654,81 @@ fn foreground_is_lock_screen() -> bool {
     }
 }
 
-fn restore_external_foreground() {
+/// Focus should only return to the remembered window when Pipit itself owned
+/// the foreground at hide time, the session is not on the lock screen, and the
+/// remembered window still exists.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_restore_external_foreground(
+    pipit_was_foreground: bool,
+    lock_screen: bool,
+    target_hwnd: isize,
+    target_exists: bool,
+) -> bool {
+    pipit_was_foreground && !lock_screen && target_hwnd != 0 && target_exists
+}
+
+fn restore_external_foreground(pipit_was_foreground: bool) {
     #[cfg(windows)]
     {
-        if pipit_platform::foreground_is_lock_screen() {
+        if !pipit_was_foreground {
             return;
         }
+        let lock_screen = pipit_platform::foreground_is_lock_screen();
         let hwnd = pipit_platform::last_foreground_window();
-        if hwnd != 0 {
+        let exists = pipit_platform::window_exists(hwnd);
+        if should_restore_external_foreground(pipit_was_foreground, lock_screen, hwnd, exists) {
             pipit_platform::activate_window(hwnd);
         }
     }
+    #[cfg(not(windows))]
+    let _ = pipit_was_foreground;
+}
+
+#[cfg(windows)]
+fn launcher_is_foreground(ui: &LauncherUi) -> bool {
+    let mut foreground = false;
+    ui.window().with_winit_window(|window| {
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            && pipit_platform::is_foreground_window(win32.hwnd.get())
+        {
+            foreground = true;
+        }
+    });
+    foreground
+}
+
+#[cfg(not(windows))]
+fn launcher_is_foreground(_ui: &LauncherUi) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn launcher_hwnd(ui: &LauncherUi) -> isize {
+    let mut hwnd = 0isize;
+    ui.window().with_winit_window(|window| {
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            hwnd = win32.hwnd.get();
+        }
+    });
+    hwnd
+}
+
+/// Moves the hidden launcher window onto the active virtual desktop before it
+/// is shown so activation never switches the user's desktop.
+fn prepare_launcher_surface(ui: &LauncherUi) {
+    #[cfg(windows)]
+    {
+        let hwnd = launcher_hwnd(ui);
+        if hwnd != 0 {
+            pipit_platform::move_window_to_current_virtual_desktop(hwnd);
+            pipit_platform::configure_frameless_window(hwnd);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ui;
 }
 
 fn show_launcher_if_hidden(ui: &slint::Weak<LauncherUi>, state: &std::rc::Weak<LauncherState>) {
@@ -2706,9 +2787,48 @@ fn sync_launcher_window_size(ui: &LauncherUi) {
     });
 }
 
+type ScreenBounds = (i32, i32, i32, i32);
+
+fn valid_screen_bounds(bounds: Option<ScreenBounds>) -> Option<ScreenBounds> {
+    bounds.filter(|&(left, top, right, bottom)| right > left && bottom > top)
+}
+
+/// Picks the screen used to center the launcher: the monitor of the window
+/// that was foreground when the launcher opened, then the cursor's monitor,
+/// then the monitor reported by the windowing backend.
+fn select_activation_bounds(
+    remembered: Option<ScreenBounds>,
+    cursor: Option<ScreenBounds>,
+    fallback: Option<ScreenBounds>,
+) -> Option<ScreenBounds> {
+    valid_screen_bounds(remembered)
+        .or_else(|| valid_screen_bounds(cursor))
+        .or_else(|| valid_screen_bounds(fallback))
+}
+
+/// Chooses the scale factor of the winit monitor that overlaps `bounds` the
+/// most, so DPI matches the chosen work area on mixed-DPI multi-monitor setups.
+fn scale_for_bounds(monitors: &[(ScreenBounds, f64)], bounds: ScreenBounds) -> Option<f64> {
+    monitors
+        .iter()
+        .filter(|(_, scale)| scale.is_finite() && *scale > 0.0)
+        .filter_map(|&(rect, scale)| {
+            let width = i64::from(rect.2.min(bounds.2)) - i64::from(rect.0.max(bounds.0));
+            let height = i64::from(rect.3.min(bounds.3)) - i64::from(rect.1.max(bounds.1));
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            Some((width * height, scale))
+        })
+        .max_by_key(|&(area, _)| area)
+        .map(|(_, scale)| scale)
+}
+
 fn center_and_activate(ui: &LauncherUi) {
     let (logical_width, logical_height) = desired_launcher_logical_size(ui);
     let app_page = ui.get_app_page();
+    #[cfg(windows)]
+    let remembered_bounds = pipit_platform::activation_monitor_bounds();
     #[cfg(windows)]
     let cursor_bounds = pipit_platform::cursor_monitor_bounds();
     ui.window().with_winit_window(|window| {
@@ -2720,48 +2840,58 @@ fn center_and_activate(ui: &LauncherUi) {
             window.set_undecorated_shadow(false);
         }
 
-        let monitor = window
+        let winit_monitors: Vec<(ScreenBounds, f64)> = window
+            .available_monitors()
+            .map(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
+                (
+                    (
+                        position.x,
+                        position.y,
+                        position.x.saturating_add(size.width as i32),
+                        position.y.saturating_add(size.height as i32),
+                    ),
+                    monitor.scale_factor(),
+                )
+            })
+            .collect();
+        let fallback_monitor = window
             .current_monitor()
             .or_else(|| window.primary_monitor())
             .or_else(|| window.available_monitors().next());
+        let fallback_bounds = fallback_monitor.as_ref().map(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            (
+                position.x,
+                position.y,
+                position.x.saturating_add(size.width as i32),
+                position.y.saturating_add(size.height as i32),
+            )
+        });
+        let fallback_scale = fallback_monitor
+            .as_ref()
+            .map_or(1.0, |monitor| monitor.scale_factor());
+        #[cfg(windows)]
+        let work_area = select_activation_bounds(remembered_bounds, cursor_bounds, fallback_bounds);
+        #[cfg(not(windows))]
+        let work_area = select_activation_bounds(None, None, fallback_bounds);
+        let scale = work_area
+            .and_then(|bounds| scale_for_bounds(&winit_monitors, bounds))
+            .unwrap_or(fallback_scale);
 
-        if let Some(monitor) = monitor {
-            let area_position = monitor.position();
-            let area_size = monitor.size();
-            let scale = monitor.scale_factor();
+        if let Some((area_left, area_top, area_right, area_bottom)) = work_area {
+            let area_width = (area_right - area_left).max(0) as u32;
+            let area_height = (area_bottom - area_top).max(0) as u32;
             let window_width = (logical_width * scale).round() as u32;
+            let window_height = (logical_height * scale).round() as u32;
             let expanded_height =
                 (if app_page == 0 { 490.0 } else { logical_height } * scale).round() as u32;
-            let window_height = (logical_height * scale).round() as u32;
             let desired = winit::dpi::PhysicalSize::new(window_width, window_height);
             if window.outer_size() != desired {
                 let _ = window.request_inner_size(desired);
             }
-            let (area_x, area_y, area_width, area_height) = {
-                #[cfg(windows)]
-                {
-                    cursor_bounds.map_or(
-                        (
-                            area_position.x,
-                            area_position.y,
-                            area_size.width,
-                            area_size.height,
-                        ),
-                        |(left, top, right, bottom)| {
-                            (left, top, (right - left) as u32, (bottom - top) as u32)
-                        },
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    (
-                        area_position.x,
-                        area_position.y,
-                        area_size.width,
-                        area_size.height,
-                    )
-                }
-            };
             let horizontal_margin = (i64::from(area_width) - i64::from(window_width)).max(0) / 2;
             let vertical_margin = if app_page == 0 {
                 // Anchor top edge using expanded height so compact bar expands smoothly downward.
@@ -2770,8 +2900,8 @@ fn center_and_activate(ui: &LauncherUi) {
                 (i64::from(area_height) - i64::from(window_height)).max(0) / 2
             };
             let position = winit::dpi::PhysicalPosition::new(
-                area_x + horizontal_margin as i32,
-                area_y + vertical_margin as i32,
+                area_left + horizontal_margin as i32,
+                area_top + vertical_margin as i32,
             );
             window.set_outer_position(position);
         }
@@ -2786,8 +2916,10 @@ fn activate_native_window(window: &winit::window::Window) {
     if let Ok(handle) = window.window_handle()
         && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
-        pipit_platform::configure_frameless_window(win32.hwnd.get());
-        pipit_platform::activate_window(win32.hwnd.get());
+        let hwnd = win32.hwnd.get();
+        pipit_platform::move_window_to_current_virtual_desktop(hwnd);
+        pipit_platform::configure_frameless_window(hwnd);
+        pipit_platform::activate_window(hwnd);
     }
     #[cfg(target_os = "macos")]
     {
@@ -3458,6 +3590,60 @@ fn update_selected_preview(ui: &LauncherUi, state: &LauncherState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_bounds_prefer_remembered_foreground_monitor() {
+        let remembered = Some((1920, 0, 3840, 1040));
+        let cursor = Some((0, 0, 1920, 1040));
+        let fallback = Some((0, 0, 1920, 1080));
+        assert_eq!(
+            select_activation_bounds(remembered, cursor, fallback),
+            remembered
+        );
+    }
+
+    #[test]
+    fn activation_bounds_fall_back_to_cursor_then_window_monitor() {
+        let cursor = Some((0, 0, 1920, 1040));
+        let fallback = Some((0, 0, 1920, 1080));
+        assert_eq!(select_activation_bounds(None, cursor, fallback), cursor);
+        assert_eq!(select_activation_bounds(None, None, fallback), fallback);
+
+        let degenerate = Some((10, 10, 10, 50));
+        assert_eq!(
+            select_activation_bounds(degenerate, cursor, fallback),
+            cursor
+        );
+        assert_eq!(select_activation_bounds(None, None, None), None);
+    }
+
+    #[test]
+    fn scale_for_bounds_matches_the_chosen_monitor() {
+        let monitors = [((0, 0, 1920, 1080), 1.0), ((1920, 0, 3840, 1080), 1.5)];
+        assert_eq!(
+            scale_for_bounds(&monitors, (1920, 0, 3840, 1040)),
+            Some(1.5)
+        );
+        assert_eq!(scale_for_bounds(&monitors, (0, 0, 1920, 1040)), Some(1.0));
+        assert_eq!(
+            scale_for_bounds(&monitors, (1920, 0, 4000, 1040)),
+            Some(1.5)
+        );
+        assert_eq!(scale_for_bounds(&monitors, (5000, 0, 6000, 1000)), None);
+        assert_eq!(scale_for_bounds(&[], (0, 0, 100, 100)), None);
+    }
+
+    #[test]
+    fn restore_external_foreground_requires_foreground_pipit_and_live_target() {
+        assert!(should_restore_external_foreground(true, false, 42, true));
+        // User already switched to another window before Pipit hid.
+        assert!(!should_restore_external_foreground(false, false, 42, true));
+        // Lock screen must never receive a stale foreground restore.
+        assert!(!should_restore_external_foreground(true, true, 42, true));
+        // Remembered window was closed in the meantime.
+        assert!(!should_restore_external_foreground(true, false, 42, false));
+        assert!(!should_restore_external_foreground(true, false, 0, true));
+    }
     use slint::platform::software_renderer::{
         MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
     };

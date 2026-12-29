@@ -112,6 +112,26 @@ pub(crate) fn dismiss_active_tool(view: &LauncherWindow, state: &Rc<RefCell<AppS
     true
 }
 
+/// Resolves an `Action::FillQuery` payload into a tool-token `(prefix, label)`.
+///
+/// Kernel tool tokens historically end with trailing whitespace (`base64 `).
+/// Colon prefixes such as `g:` are also accepted (with any trailing whitespace
+/// trimmed) and normalized to `prefix:` so the chip shows `g:` and typed
+/// arguments concatenate directly as `g:query`.
+pub(crate) fn fill_query_tool_token(prefix: &str) -> Option<(String, String)> {
+    let trimmed = prefix.trim_end();
+    if let Some(label) = trimmed
+        .strip_suffix('：')
+        .or_else(|| trimmed.strip_suffix(':'))
+    {
+        let label = label.trim();
+        if !label.is_empty() {
+            return Some((format!("{label}:"), label.to_owned()));
+        }
+    }
+    tool_prefix_label(prefix).map(|label| (prefix.to_owned(), label.to_owned()))
+}
+
 pub(crate) fn enter_tool_token(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
@@ -1948,11 +1968,13 @@ pub(crate) fn execute_action(
         ),
         Action::QuickLinkRemove(keyword) => remove_quicklink(view, state, &keyword),
         Action::FillQuery(prefix) => {
-            let is_active_hint = state
-                .borrow()
-                .active_tool
-                .as_ref()
-                .is_some_and(|context| context.prefix == prefix);
+            let token = fill_query_tool_token(&prefix);
+            let is_active_hint = state.borrow().active_tool.as_ref().is_some_and(|context| {
+                context.prefix == prefix
+                    || token
+                        .as_ref()
+                        .is_some_and(|(token_prefix, _)| context.prefix == *token_prefix)
+            });
             if is_active_hint {
                 let status = status_for_state(&state.borrow());
                 view.set_status(&status);
@@ -1960,8 +1982,8 @@ pub(crate) fn execute_action(
                 return;
             }
             record_success(state, key);
-            if let Some(label) = tool_prefix_label(&prefix).map(str::to_owned) {
-                enter_tool_token(view, state, &prefix, &label);
+            if let Some((token_prefix, label)) = token {
+                enter_tool_token(view, state, &token_prefix, &label);
             } else {
                 apply_plain_query(view, state, &prefix);
                 refresh_current_view(view, state);

@@ -226,3 +226,26 @@ fn deferred_hide_is_skipped_when_unhandled_or_not_requested() {
     ));
     assert!(!hidden.get());
 }
+
+#[test]
+fn fill_query_colon_token_becomes_tool_prefix() {
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("g:"),
+        Some(("g:".to_owned(), "g".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("b: "),
+        Some(("b:".to_owned(), "b".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("g："),
+        Some(("g:".to_owned(), "g".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("base64 "),
+        Some(("base64 ".to_owned(), "base64".to_owned()))
+    );
+    assert_eq!(crate::shell::adapters::fill_query_tool_token("uuid"), None);
+    assert_eq!(crate::shell::adapters::fill_query_tool_token(":"), None);
+    assert_eq!(crate::shell::adapters::fill_query_tool_token("   "), None);
+}

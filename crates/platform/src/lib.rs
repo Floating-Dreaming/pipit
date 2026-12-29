@@ -48,6 +48,14 @@ pub use adapter::{
     snap_window_top_right, terminate_process,
 };
 
+/// Windows-only activation helpers used to keep the launcher on the active
+/// monitor/virtual desktop without stealing focus from other windows.
+#[cfg(windows)]
+pub use adapter::{
+    activation_monitor_bounds, is_foreground_window, move_window_to_current_virtual_desktop,
+    window_exists,
+};
+
 /// System power, session, and recycle-bin actions.
 #[cfg(any(windows, target_os = "macos"))]
 pub use adapter::{
