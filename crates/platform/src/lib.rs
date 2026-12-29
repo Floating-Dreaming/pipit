@@ -10,7 +10,7 @@ pub use pipit_platform_api::paths::{
     HostOs, bundled_plugin_packages_dir as bundled_plugin_packages_dir_for,
 };
 pub use pipit_platform_api::{
-    AppPaths, Capability, CapabilityStatus, home_dir, index_cache, logs, paths,
+    AppPaths, Capability, CapabilityStatus, clipboard_image, home_dir, index_cache, logs, paths,
 };
 
 /// Resolves the fixed bundled-plugin directory beside the running executable.
@@ -37,6 +37,22 @@ use pipit_platform_windows as adapter;
 
 #[cfg(target_os = "macos")]
 use pipit_platform_macos as adapter;
+
+
+/// Loads a staged clipboard PNG back to RGBA for paste-back. Runs off the UI
+/// thread; bounds are enforced before decoding.
+#[cfg(windows)]
+pub fn load_clipboard_png_rgba(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+    adapter::clipboard_image::load_png_rgba(path)
+}
+
+/// Loads a staged clipboard PNG back to RGBA for paste-back.
+#[cfg(not(windows))]
+pub fn load_clipboard_png_rgba(
+    _path: &std::path::Path,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    Err("clipboard image paste-back is not available on this platform yet".to_owned())
+}
 
 /// Window activation, foreground tracking, and window/process control.
 #[cfg(any(windows, target_os = "macos"))]

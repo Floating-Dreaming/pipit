@@ -3,6 +3,8 @@
 //! This module never writes to the clipboard and never logs or persists its
 //! contents. Applications must opt in before starting a watcher.
 
+use pipit_protocol::view::{ClipboardImageInfo, ClipboardSkipReason};
+
 /// One committed clipboard text update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardText {
@@ -10,8 +12,23 @@ pub struct ClipboardText {
     pub text: String,
 }
 
+/// One committed clipboard capture handed to the application.
+///
+/// Images are staged under the bounded session image directory; `Skipped`
+/// reports a rejected image without carrying pixels or paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardCapture {
+    Text(ClipboardText),
+    Image(ClipboardImageInfo),
+    Skipped(ClipboardSkipReason),
+}
+
 #[cfg(windows)]
 const CF_UNICODETEXT_FORMAT: u32 = 13;
+#[cfg(windows)]
+const CF_DIB_FORMAT: u32 = 8;
+#[cfg(windows)]
+const CF_DIBV5_FORMAT: u32 = 17;
 #[cfg(any(windows, test))]
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 #[cfg(any(windows, test))]
@@ -99,16 +116,22 @@ mod windows {
     };
 
     use super::{
-        CF_UNICODETEXT_FORMAT, ClipboardText, decode_clipboard_text_bytes, history_dword_allows,
+        CF_DIBV5_FORMAT, CF_DIB_FORMAT, CF_UNICODETEXT_FORMAT, ClipboardCapture,
+        ClipboardSkipReason, ClipboardText, decode_clipboard_text_bytes, history_dword_allows,
         sensitive_formats_block,
     };
+    use crate::clipboard_image::{self, ClipboardImageKind};
 
     const OPEN_RETRY_ATTEMPTS: usize = 5;
     const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
     const EXCLUDE_FORMAT_NAME: &str = "ExcludeClipboardContentFromMonitorProcessing";
     const HISTORY_FORMAT_NAME: &str = "CanIncludeInClipboardHistory";
+    const PNG_FORMAT_NAME: &str = "PNG";
+    /// Raw PNG bytes are copied from the clipboard under this bound before the
+    /// stricter 8 MiB staged-file limit is applied after the clipboard closes.
+    const MAX_PNG_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
-    type ClipboardCallback = Box<dyn Fn(ClipboardText)>;
+    type ClipboardCallback = Box<dyn Fn(ClipboardCapture)>;
 
     thread_local! {
         static CALLBACK: RefCell<Option<ClipboardCallback>> = const { RefCell::new(None) };
@@ -121,6 +144,7 @@ mod windows {
     struct SensitiveFormats {
         exclude: u32,
         history: u32,
+        png: u32,
     }
 
     /// Owns the clipboard listener thread and its message-only window.
@@ -169,7 +193,7 @@ mod windows {
     /// the message-only window or attach the listener is reported as `Err`.
     pub fn start<F>(callback: F) -> Result<ClipboardWatcher, String>
     where
-        F: Fn(ClipboardText) + Send + 'static,
+        F: Fn(ClipboardCapture) + Send + 'static,
     {
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -198,7 +222,7 @@ mod windows {
 
     fn watcher_thread<F>(callback: F, sender: SyncSender<Result<ReadyWindow, String>>)
     where
-        F: Fn(ClipboardText) + 'static,
+        F: Fn(ClipboardCapture) + 'static,
     {
         CALLBACK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(callback));
@@ -371,17 +395,44 @@ mod windows {
         }
     }
 
+    enum ClipboardRead {
+        Text(String),
+        Image {
+            kind: ClipboardImageKind,
+            bytes: Vec<u8>,
+        },
+        Skipped(ClipboardSkipReason),
+    }
+
     fn handle_clipboard_update(hwnd: HWND) {
         let Ok(formats) = sensitive_formats() else {
             return;
         };
-        let Some(text) = read_clipboard_text(hwnd, formats) else {
+        let Some(read) = read_clipboard_payload(hwnd, formats) else {
             return;
         };
-        emit_clipboard_text(text);
+        let sequence = NEXT_SEQUENCE.get();
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            quit_after_callback_failure(1);
+            return;
+        };
+        NEXT_SEQUENCE.set(next_sequence);
+        // The clipboard is already closed here: decode, encode and stage on
+        // this watcher thread, never while holding the clipboard open.
+        let capture = match read {
+            ClipboardRead::Text(text) => ClipboardCapture::Text(ClipboardText { sequence, text }),
+            ClipboardRead::Image { kind, bytes } => {
+                match clipboard_image::stage_captured_image(sequence, kind, &bytes) {
+                    Ok(info) => ClipboardCapture::Image(info),
+                    Err(reason) => ClipboardCapture::Skipped(reason),
+                }
+            }
+            ClipboardRead::Skipped(reason) => ClipboardCapture::Skipped(reason),
+        };
+        emit_clipboard_capture(capture);
     }
 
-    fn read_clipboard_text(owner: HWND, formats: SensitiveFormats) -> Option<String> {
+    fn read_clipboard_payload(owner: HWND, formats: SensitiveFormats) -> Option<ClipboardRead> {
         for attempt in 0..OPEN_RETRY_ATTEMPTS {
             if open_clipboard(owner) {
                 let _open_guard = ClipboardOpenGuard;
@@ -396,7 +447,7 @@ mod windows {
         None
     }
 
-    fn read_with_clipboard_open(formats: SensitiveFormats) -> Option<String> {
+    fn read_with_clipboard_open(formats: SensitiveFormats) -> Option<ClipboardRead> {
         let exclude_present = clipboard_format_available(formats.exclude);
         let history_present = clipboard_format_available(formats.history);
         let history_allows = if history_present {
@@ -408,11 +459,58 @@ mod windows {
             return None;
         }
 
-        if !clipboard_format_available(CF_UNICODETEXT_FORMAT) {
-            return None;
+        // Text wins when the clipboard offers both text and an image
+        // (browsers, spreadsheet cells).
+        if clipboard_format_available(CF_UNICODETEXT_FORMAT) {
+            let text_handle = clipboard_data(CF_UNICODETEXT_FORMAT)?;
+            let text = with_locked_global(text_handle, decode_clipboard_text_bytes).flatten()?;
+            return Some(ClipboardRead::Text(text));
         }
-        let text_handle = clipboard_data(CF_UNICODETEXT_FORMAT)?;
-        with_locked_global(text_handle, decode_clipboard_text_bytes).flatten()
+
+        // First available image format wins: registered PNG, CF_DIBV5, CF_DIB.
+        let mut skipped = None;
+        for (format, kind, max_bytes) in [
+            (
+                formats.png,
+                ClipboardImageKind::Png,
+                MAX_PNG_SOURCE_BYTES,
+            ),
+            (
+                CF_DIBV5_FORMAT,
+                ClipboardImageKind::Dib,
+                clipboard_image::MAX_IMAGE_DECODE_BYTES.saturating_add(4096),
+            ),
+            (
+                CF_DIB_FORMAT,
+                ClipboardImageKind::Dib,
+                clipboard_image::MAX_IMAGE_DECODE_BYTES.saturating_add(4096),
+            ),
+        ] {
+            if !clipboard_format_available(format) {
+                continue;
+            }
+            let Some(handle) = clipboard_data(format) else {
+                continue;
+            };
+            let Some(outcome) = with_locked_global(handle, |bytes| {
+                if bytes.len() > max_bytes {
+                    ClipboardRead::Skipped(ClipboardSkipReason::TooLarge)
+                } else {
+                    ClipboardRead::Image {
+                        kind,
+                        bytes: bytes.to_vec(),
+                    }
+                }
+            }) else {
+                continue;
+            };
+            match outcome {
+                ClipboardRead::Image { .. } => return Some(outcome),
+                ClipboardRead::Skipped(reason) => skipped = Some(reason),
+                ClipboardRead::Text(_) => {}
+            }
+        }
+        skipped.map(ClipboardRead::Skipped)
     }
 
     fn history_dword_allows_history(format: u32) -> bool {
@@ -494,14 +592,7 @@ mod windows {
         }
     }
 
-    fn emit_clipboard_text(text: String) {
-        let sequence = NEXT_SEQUENCE.get();
-        let Some(next_sequence) = sequence.checked_add(1) else {
-            quit_after_callback_failure(1);
-            return;
-        };
-        NEXT_SEQUENCE.set(next_sequence);
-
+    fn emit_clipboard_capture(capture: ClipboardCapture) {
         let outcome = CALLBACK.with(|slot| {
             let Ok(slot) = slot.try_borrow() else {
                 return Ok(());
@@ -511,7 +602,7 @@ mod windows {
             };
 
             catch_unwind(AssertUnwindSafe(|| {
-                callback(ClipboardText { sequence, text });
+                callback(capture);
             }))
         });
 
@@ -552,8 +643,18 @@ mod windows {
         if history == 0 {
             return Err(window_error("register CanIncludeInClipboardHistory"));
         }
+        let png_name = wide_null(PNG_FORMAT_NAME);
+        // SAFETY: Same buffer and format-registration contract as above.
+        let png = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+        if png == 0 {
+            return Err(window_error("register PNG"));
+        }
 
-        Ok(SensitiveFormats { exclude, history })
+        Ok(SensitiveFormats {
+            exclude,
+            history,
+            png,
+        })
     }
 
     fn wide_null(value: &str) -> Vec<u16> {
@@ -576,14 +677,14 @@ pub use windows::{ClipboardWatcher, start};
 
 #[cfg(not(windows))]
 mod stub {
-    use super::ClipboardText;
+    use super::ClipboardCapture;
 
     /// Placeholder for the unavailable Windows clipboard watcher.
     pub struct ClipboardWatcher;
 
     pub fn start<F>(_callback: F) -> Result<ClipboardWatcher, String>
     where
-        F: Fn(ClipboardText) + Send + 'static,
+        F: Fn(ClipboardCapture) + Send + 'static,
     {
         Err("clipboard monitoring is only available on Windows".to_owned())
     }

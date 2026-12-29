@@ -201,6 +201,8 @@ pub enum UiEvent {
     ActionSelected(usize),
     ActionActivated(usize),
     ClipboardCaptured(String),
+    ClipboardImageCaptured(pipit_protocol::view::ClipboardImageInfo),
+    ClipboardImageSkipped(pipit_protocol::view::ClipboardSkipReason),
     FilesReady {
         files: Vec<FileHit>,
         finished: bool,
@@ -936,6 +938,7 @@ impl LauncherActivationHandle {
 #[derive(Clone)]
 pub struct LauncherClipboardHandle {
     ui: slint::Weak<LauncherUi>,
+    pending: Arc<Mutex<Vec<UiEvent>>>,
 }
 
 impl LauncherClipboardHandle {
@@ -944,6 +947,26 @@ impl LauncherClipboardHandle {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui.upgrade() {
                 ui.invoke_clipboard_captured(text.into());
+            }
+        });
+    }
+
+    pub fn report_image(&self, image: pipit_protocol::view::ClipboardImageInfo) {
+        self.report_event(UiEvent::ClipboardImageCaptured(image));
+    }
+
+    pub fn report_image_skipped(&self, reason: pipit_protocol::view::ClipboardSkipReason) {
+        self.report_event(UiEvent::ClipboardImageSkipped(reason));
+    }
+
+    fn report_event(&self, event: UiEvent) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(event);
+        }
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.invoke_files_ready();
             }
         });
     }
@@ -2019,6 +2042,7 @@ impl LauncherWindow {
     pub fn clipboard_handle(&self) -> LauncherClipboardHandle {
         LauncherClipboardHandle {
             ui: self.ui.as_weak(),
+            pending: Arc::clone(&self.state.pending_plugin_events),
         }
     }
 

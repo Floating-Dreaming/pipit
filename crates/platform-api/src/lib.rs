@@ -3,6 +3,7 @@
 //! Platform-neutral host contracts shared by Pipit applications and adapters.
 
 pub mod capabilities;
+pub mod clipboard_image;
 pub mod hotkey;
 pub mod index_cache;
 pub mod logs;

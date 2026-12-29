@@ -1,5 +1,6 @@
 //! UI-agnostic view models exchanged between core/catalog/launcher and UI shells.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7,6 +8,33 @@ pub struct IconImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+}
+
+/// One clipboard image entry. The PNG is staged on disk under the bounded
+/// session image directory; the kernel never reads the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardImageInfo {
+    pub file: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub fingerprint: u64,
+    pub thumbnail: Option<IconImage>,
+}
+
+/// Payload of one clipboard history entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text { text: String },
+    Image(ClipboardImageInfo),
+}
+
+/// Why a captured clipboard image was not recorded. Closed set carrying no
+/// pixels or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardSkipReason {
+    TooLarge,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
