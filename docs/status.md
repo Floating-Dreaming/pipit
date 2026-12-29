@@ -1,5 +1,14 @@
 # 项目状态
 
+## 导航 / tab 体系：N1 ScopeView 单一事实源合入 main（2026-12-29，基准 `94daacd`）
+
+- 合并：`feat/nav-scope-view`（`41848d8` + 修复 `dd0da41`，base `798f416`）以 `--no-ff` 合入 origin/main `94daacd`，merge commit `93d7cf0`；在独立 worktree `D:/code/pipit-wt/merge-nav-scope`（分支 `merge/nav-scope-view`）完成，未碰本地 main 上未推送的 visual-redesign 提交。
+- 内容（契约 K1 / K2′ / K3′ / K4′）：kernel `ScopeView::compute` 成为可见 tab 集与 active 的唯一事实源（`crates/kernel/src/scopes.rs`、`crates/kernel/src/kernel/query.rs`、`crates/protocol/src/view.rs` 的 `empty` 字段）：候选集按可用性（clipboard 仅当 `clipboard_enabled`、files/web 按插件启用、插件非 declarative）；非空查询 `count>0 ∪ {active}`、空查询入口项；`hide_empty_tabs=false` 全灰显仍可点；阈值只约束非 active 内置 scope；active 迁移唯一落点在 kernel（`active_changed` / `fell_back_from`，0 命中不回落只标 `empty=true`）；Tab 环 = `visible_primary_scope_ids`，子环 `!primary_only` 只取 `visible_sub_scope_ids`（空/单元素 no-op，不回落一级环）。
+- launcher 适配（`apps/launcher/src/shell/adapters.rs` + `shell/tests/adapters.rs`）：删除 `fallback_active_scope` / `dynamic_query_pending_for_scope` / `compute_view_with_scope_fallback` 及调用，`refresh_current_view_with_mode` 直接 `resolved_query_for_state` + `compute_scoped_view`；新增回归测试 `clipboard_keyword_zero_hits_does_not_lock_query`、`sub_scope_cycle_without_sub_ring_never_switches_primary_tab`。
+- 审查：N1 首次审查（`gtask_fe179e0884`）FAIL（旧 fallback 未删、子环回退一级环）→ 修复 `dd0da41`（`gtask_edfed9759a`）→ 复核（`gtask_c1cee9fdc9`）PASS。
+- 合并后门禁（Windows 11 x64，`93d7cf0`）：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1069 passed / 0 failed / 2 ignored**。
+- 后续：N2（`crates/ui` nav 状态机，K5 + K4′）审查中；N3（首方 inline agent-sessions/ide-projects + 剪贴板历史直出兼容）待开工；真机验收用例 `artifacts/accept-nav/CHECKLIST.md` A–G。
+
 ## v0.13.2 收口（2026-12-29，基线 main `798f416`）
 
 - 内容：`14bf4ca` 剪贴板结果不再写入搜索历史（隐私修复）+ `d41ed7e` web-search 插件短别名不再劫持宿主网页前缀；均为 v0.13.1 发布后合入 main 的修复。
