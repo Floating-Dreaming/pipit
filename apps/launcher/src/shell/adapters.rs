@@ -126,7 +126,8 @@ pub(crate) fn fill_query_tool_token(prefix: &str) -> Option<(String, String)> {
     {
         let label = label.trim();
         if !label.is_empty() {
-            return Some((format!("{label}:"), label.to_owned()));
+            let friendly = tool_prefix_label(trimmed).unwrap_or(label);
+            return Some((format!("{label}:"), friendly.to_owned()));
         }
     }
     tool_prefix_label(prefix).map(|label| (prefix.to_owned(), label.to_owned()))
@@ -2959,6 +2960,20 @@ pub(crate) fn refresh_current_view_with_mode(
                 reuse_cached_base,
                 dynamic_query_mode,
             );
+        // When the remembered active scope has no hits, chip building falls
+        // back to the first non-empty scope; keep apps state in sync with it.
+        if let Some(active_chip) = primary_chips.iter().find(|chip| chip.active) {
+            let normalized = state
+                .scope_registry
+                .normalize_scope_id(&state.active_scope_id);
+            let same_branch = state
+                .scope_registry
+                .active_ancestor_id(&normalized)
+                .is_some_and(|ancestor| ancestor == active_chip.key);
+            if !same_branch && state.active_scope_id != active_chip.key {
+                state.active_scope_id = active_chip.key.clone();
+            }
+        }
         stop_stale_dynamic_query_timer(&state);
         let selected = if query.trim().is_empty() {
             default_selection_for_rows(&rows, &state.source_hints)

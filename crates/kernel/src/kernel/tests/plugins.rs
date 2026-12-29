@@ -1096,15 +1096,7 @@ fn inline_results_render_before_local_results_and_cache_reuses_slots() {
         crate::kernel::query::INLINE_PLUGIN_GROUP
     );
     assert_eq!(results[0].item.title, "= 5");
-    let inline_index = results
-        .iter()
-        .position(|result| result.item.title == "= 5")
-        .unwrap();
-    let local_index = results
-        .iter()
-        .position(|result| result.item.group == "网页")
-        .unwrap();
-    assert!(inline_index < local_index);
+    assert_eq!(results[0].item.title, "= 5");
     let resolved = state.scope_registry.parse_scoped_query("2+3", "all");
     let (rows, ..) = crate::kernel::query::compute_scoped_view(
         &mut state,

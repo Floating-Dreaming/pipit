@@ -536,3 +536,315 @@ fn first_party_plugin_manifests_parse_and_only_answer_scoped_queries() {
     assert_eq!(settings.scope_id, "com.pipit.system-tools:settings");
     assert_eq!(settings.effective_query, "显示");
 }
+
+fn web_search_state() -> KernelState {
+    const MANIFEST: &str =
+        include_str!("../../../../../plugins/first-party/web-search/manifest.pipit");
+    let plugin = crate::plugin_packages::InstalledPlugin {
+        package: crate::plugin_packages::parse_package(MANIFEST).expect("valid web-search package"),
+        enabled: true,
+        bundled: true,
+        bundled_policy: None,
+    };
+    let mut state = test_kernel_state();
+    state.scope_registry =
+        crate::scopes::ScopeRegistry::build(std::slice::from_ref(&plugin), &AppSettings::default());
+    state.installed_plugins = vec![plugin];
+    state.backend = crate::kernel::state::SearchBackend::Commands(Box::default());
+    state
+}
+
+#[test]
+fn colon_prefix_labels_map_to_friendly_engine_names() {
+    assert_eq!(tool_prefix_label("g:"), Some("Google"));
+    assert_eq!(tool_prefix_label("google:"), Some("Google"));
+    assert_eq!(tool_prefix_label("g："), Some("Google"));
+    assert_eq!(tool_prefix_label("b:"), Some("Bing"));
+    assert_eq!(tool_prefix_label("bd:"), Some("百度"));
+    assert_eq!(tool_prefix_label("gh:"), Some("GitHub"));
+    assert_eq!(tool_prefix_label("wiki:"), Some("维基百科"));
+}
+
+#[test]
+fn colon_web_prefix_without_argument_shows_guide_only() {
+    let mut state = web_search_state();
+    let resolved = state.scope_registry.parse_scoped_query("g:", "all");
+    let (rows, results, primary, sub, label, _) = compute_scoped_view(
+        &mut state,
+        "g:",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].item.title, "用 Google 搜索");
+    assert_eq!(results[0].action, Action::FillQuery("g:".into()));
+    assert!(results[0].item.subtitle.contains("回车锁定 g: 前缀"));
+    assert!(primary.is_empty(), "tool mode hides the scope tab bar");
+    assert!(sub.is_empty());
+    assert!(label.is_empty());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "用 Google 搜索");
+
+    let resolved = state.scope_registry.parse_scoped_query("g：ip", "all");
+    let (rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "g：ip",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(results[0].item.title, "用 Google 搜索：ip");
+    assert_eq!(rows[0].title, "用 Google 搜索：ip");
+}
+
+#[test]
+fn colon_web_tool_lists_search_row_first_then_browser_history_without_tabs() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    let mut state = web_search_state();
+    state.active_tool = Some(crate::kernel::state::ToolQueryContext {
+        prefix: "g:".into(),
+        label: "Google".into(),
+        previous_query: String::new(),
+        previous_scope_id: "all".into(),
+    });
+    let query = "g:rust";
+    let resolved = state.scope_registry.parse_scoped_query(query, "all");
+    let (_rows, results, primary, sub, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(results[0].item.title, "用 Google 搜索：rust");
+    assert_eq!(
+        results[0].action,
+        Action::OpenUri("https://www.google.com/search?q=rust".into())
+    );
+    assert_eq!(results.len(), 1);
+    assert!(primary.is_empty() && sub.is_empty());
+    assert_eq!(state.inline_query.slots.len(), 1);
+    let slot = &state.inline_query.slots[0];
+    assert_eq!(slot.request.plugin_id, WEB_SEARCH_PLUGIN_ID);
+    assert_eq!(slot.request.raw_scope_id, "history");
+    let request_id = slot.request_id.expect("history query dispatched");
+    let mut first = dynamic_item("h1", "Rust 官网");
+    first.action_kind = "open_url".into();
+    first.action_value = "https://www.rust-lang.org/".into();
+    let mut second = dynamic_item("h2", "Rust 教程");
+    second.action_kind = "open_url".into();
+    second.action_value = "https://doc.rust-lang.org/".into();
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id,
+            event_plugin_id: WEB_SEARCH_PLUGIN_ID,
+            event_raw_scope_id: "history",
+            event_query: "rust",
+            event_items: vec![first, second],
+            event_error: None,
+        },
+        std::time::Instant::now(),
+    ));
+    let (rows, results, primary, sub, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].item.title, "用 Google 搜索：rust");
+    assert!(
+        results[1..]
+            .iter()
+            .all(|result| result.item.group == HISTORY_GROUP)
+    );
+    assert!(
+        results[1..]
+            .iter()
+            .all(|result| matches!(result.action, Action::OpenUri(_)))
+    );
+    assert!(primary.is_empty(), "tool mode hides the scope tab bar");
+    assert!(sub.is_empty());
+    assert_eq!(rows[0].title, "用 Google 搜索：rust");
+    assert_eq!(rows[0].id, results[0].item.id);
+    assert!(rows[1].is_header);
+    assert_eq!(rows[1].title, HISTORY_GROUP);
+    assert_eq!(rows[2].title, "Rust 官网");
+    assert_eq!(rows[3].title, "Rust 教程");
+}
+
+#[test]
+fn global_inline_history_results_use_browser_history_group() {
+    use crate::kernel::plugins::{
+        InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
+    };
+    let mut state = web_search_state();
+    let resolved = state.scope_registry.parse_scoped_query("rust", "all");
+    let (_rows, _results, ..) = compute_scoped_view(
+        &mut state,
+        "rust",
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    let history_index = state
+        .inline_query
+        .slots
+        .iter()
+        .position(|slot| {
+            slot.request.plugin_id == WEB_SEARCH_PLUGIN_ID && slot.request.raw_scope_id == "history"
+        })
+        .expect("history inline slot");
+    let request_id = state.inline_query.slots[history_index]
+        .request_id
+        .expect("history request id");
+    let mut item = dynamic_item("history-1", "Rust 官网");
+    item.action_kind = "open_url".into();
+    item.action_value = "https://www.rust-lang.org/".into();
+    assert!(accept_and_cache_inline_plugin_query(
+        &mut state,
+        InlinePluginQueryAcceptContext {
+            request_id,
+            event_plugin_id: WEB_SEARCH_PLUGIN_ID,
+            event_raw_scope_id: "history",
+            event_query: "rust",
+            event_items: vec![item],
+            event_error: None,
+        },
+        std::time::Instant::now(),
+    ));
+    let (rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "rust",
+        &resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    let history = results
+        .iter()
+        .find(|result| result.item.title == "Rust 官网")
+        .expect("history result");
+    assert_eq!(history.item.group, HISTORY_GROUP);
+    assert!(matches!(history.action, Action::OpenUri(_)));
+    assert!(results.iter().all(|result| result.item.group != "网页"));
+    let header_index = rows
+        .iter()
+        .position(|row| row.is_header && row.title == HISTORY_GROUP)
+        .expect("history section header");
+    let item_index = rows
+        .iter()
+        .position(|row| !row.is_header && row.title == "Rust 官网")
+        .expect("history row");
+    assert!(header_index < item_index);
+}
+
+#[test]
+fn web_scope_shows_search_links_while_global_query_does_not() {
+    let mut state = web_search_state();
+    let global = state.scope_registry.parse_scoped_query("rust", "all");
+    assert_eq!(global.scope_id, "all");
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "rust",
+        &global,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(results.iter().all(|result| result.item.group != "网页"));
+
+    let web = state.scope_registry.parse_scoped_query("web rust", "all");
+    assert_eq!(web.scope_id, "web");
+    let (_rows, results, ..) = compute_scoped_view(
+        &mut state,
+        "web rust",
+        &web,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.item.group == "网页" && result.item.title.contains("Google"))
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.item.group == "网页" && result.item.title.contains("Bing"))
+    );
+}
+
+#[test]
+fn scoped_history_lists_only_history_and_is_selectable_as_sub_chip() {
+    let mut state = web_search_state();
+    let plugin = state.installed_plugins[0].clone();
+    let query = "history rust";
+    let resolved = state.scope_registry.parse_scoped_query(query, "all");
+    let history_scope = format!("{WEB_SEARCH_PLUGIN_ID}:history");
+    assert_eq!(resolved.scope_id, history_scope);
+    assert_eq!(resolved.effective_query, "rust");
+    state.dynamic_plugin_owner = Some(std::sync::Arc::new(plugin));
+    state.dynamic_plugin_scope_id = resolved.scope_id.clone();
+    state.dynamic_plugin_query = resolved.effective_query.clone();
+    let mut item = dynamic_item("h", "Rust 历史");
+    item.action_kind = "open_url".into();
+    item.action_value = "https://www.rust-lang.org/".into();
+    state.dynamic_plugin_items = vec![item];
+    let (rows, results, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.item.title == "Rust 历史" && result.item.group == HISTORY_GROUP)
+    );
+    assert!(
+        results
+            .iter()
+            .all(|result| result.item.group == HISTORY_GROUP)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.is_header && row.title == HISTORY_GROUP)
+    );
+
+    let google_scope = format!("{WEB_SEARCH_PLUGIN_ID}:google");
+    let chips = state.scope_registry.sub_scope_chips_with_overrides(
+        &[],
+        "web",
+        &[
+            ("all", 10),
+            ("web", 10),
+            (history_scope.as_str(), 3),
+            (google_scope.as_str(), 2),
+        ],
+        true,
+    );
+    let keys: Vec<&str> = chips.iter().map(|chip| chip.key.as_str()).collect();
+    assert!(keys.contains(&history_scope.as_str()), "chips: {keys:?}");
+    assert_eq!(
+        state
+            .scope_registry
+            .get(&history_scope)
+            .expect("history scope")
+            .label,
+        "浏览器历史"
+    );
+}

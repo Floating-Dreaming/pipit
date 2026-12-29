@@ -231,15 +231,27 @@ fn deferred_hide_is_skipped_when_unhandled_or_not_requested() {
 fn fill_query_colon_token_becomes_tool_prefix() {
     assert_eq!(
         crate::shell::adapters::fill_query_tool_token("g:"),
-        Some(("g:".to_owned(), "g".to_owned()))
+        Some(("g:".to_owned(), "Google".to_owned()))
     );
     assert_eq!(
         crate::shell::adapters::fill_query_tool_token("b: "),
-        Some(("b:".to_owned(), "b".to_owned()))
+        Some(("b:".to_owned(), "Bing".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("bd:"),
+        Some(("bd:".to_owned(), "百度".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("gh:"),
+        Some(("gh:".to_owned(), "GitHub".to_owned()))
+    );
+    assert_eq!(
+        crate::shell::adapters::fill_query_tool_token("wiki:"),
+        Some(("wiki:".to_owned(), "维基百科".to_owned()))
     );
     assert_eq!(
         crate::shell::adapters::fill_query_tool_token("g："),
-        Some(("g:".to_owned(), "g".to_owned()))
+        Some(("g:".to_owned(), "Google".to_owned()))
     );
     assert_eq!(
         crate::shell::adapters::fill_query_tool_token("base64 "),

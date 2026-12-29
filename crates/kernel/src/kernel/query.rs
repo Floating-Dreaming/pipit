@@ -39,6 +39,18 @@ use super::state::{KernelState, SearchBackend};
 /// Group used for trusted first-party inline provider results. It maps to the
 /// first section so inline answers stay above local results in global search.
 pub const INLINE_PLUGIN_GROUP: &str = "内联插件";
+/// Group and section header used for browser history hits from the bundled
+/// `com.pipit.web-search` plugin so they never mix with generic web links.
+pub const HISTORY_GROUP: &str = "浏览器历史";
+pub const WEB_SEARCH_PLUGIN_ID: &str = "com.pipit.web-search";
+
+fn inline_result_group(plugin_id: &str, raw_scope_id: &str) -> &'static str {
+    if plugin_id == WEB_SEARCH_PLUGIN_ID && raw_scope_id == "history" {
+        HISTORY_GROUP
+    } else {
+        INLINE_PLUGIN_GROUP
+    }
+}
 
 fn plugin_result_for_item(
     plugin: &plugin_packages::InstalledPlugin,
@@ -79,9 +91,21 @@ fn plugin_result_for_item(
 }
 
 fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
+    build_inline_results_filtered(state, None)
+}
+
+fn build_inline_results_filtered(
+    state: &KernelState,
+    scope_filter: Option<(&str, &str)>,
+) -> Vec<SearchResult> {
     let mut results = Vec::new();
     for (slot_index, slot) in state.inline_query.slots.iter().enumerate() {
         if slot.request.query != state.inline_query.query {
+            continue;
+        }
+        if scope_filter.is_some_and(|(plugin_id, raw_scope_id)| {
+            slot.request.plugin_id != plugin_id || slot.request.raw_scope_id != raw_scope_id
+        }) {
             continue;
         }
         let Some(plugin) = state.installed_plugins.iter().find(|installed| {
@@ -89,6 +113,7 @@ fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
         }) else {
             continue;
         };
+        let group = inline_result_group(&slot.request.plugin_id, &slot.request.raw_scope_id);
         for (item_index, item) in slot
             .items
             .iter()
@@ -99,17 +124,23 @@ fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
                 plugin,
                 item,
                 inline_result_id(slot_index, item_index),
-                INLINE_PLUGIN_GROUP,
+                group,
             ));
         }
     }
     results
 }
 
-/// 以尾随空白结尾的 `FillQuery` 表示“进入工具并等待参数”的导航 token。
+/// 以尾随空白结尾的 `FillQuery` 表示“进入工具并等待参数”的导航 token；
+/// 冒号前缀（如 `g:`）返回对应网页引擎的友好标签。
 pub fn tool_prefix_label(prefix: &str) -> Option<&str> {
-    let label = prefix.trim_end();
-    (!label.is_empty() && label.len() < prefix.len()).then_some(label)
+    let trimmed = prefix.trim_end();
+    if let Some(web) = crate::commands::parse_web_tool_query(trimmed)
+        && web.argument.is_empty()
+    {
+        return Some(web.engine.label);
+    }
+    (!trimmed.is_empty() && trimmed.len() < prefix.len()).then_some(trimmed)
 }
 
 pub fn status_for_state(state: &KernelState) -> String {
@@ -286,6 +317,7 @@ pub fn rows_for_results_with_home(
     // Group non-empty search results into Raycast-style categories with subtle section headers.
     let mut sections: Vec<(&'static str, Vec<LauncherItem>)> = vec![
         ("内联结果", Vec::new()),
+        (HISTORY_GROUP, Vec::new()),
         ("计算与转换", Vec::new()),
         ("开发工具", Vec::new()),
         ("应用", Vec::new()),
@@ -497,19 +529,20 @@ pub fn assemble_scoped_rows(
 pub fn section_index_for_group(group: &str) -> usize {
     match group {
         INLINE_PLUGIN_GROUP => 0,
-        "计算" | "换算" | "转换" => 1,
-        "开发工具" | "工具" => 2,
-        "应用" => 3,
-        "插件" => 4,
-        "文件夹" => 5,
-        "文件" | "路径" => 6,
-        "文件内容" => 7,
-        "系统" | "系统设置" | "电源" => 8,
-        "窗口" | "窗口管理" | "进程" => 9,
-        "剪贴板" => 10,
-        "网页" | "快捷链接" => 11,
-        "Pipit" | "设置" => 12,
-        _ => 11,
+        HISTORY_GROUP => 1,
+        "计算" | "换算" | "转换" => 2,
+        "开发工具" | "工具" => 3,
+        "应用" => 4,
+        "插件" => 5,
+        "文件夹" => 6,
+        "文件" | "路径" => 7,
+        "文件内容" => 8,
+        "系统" | "系统设置" | "电源" => 9,
+        "窗口" | "窗口管理" | "进程" => 10,
+        "剪贴板" => 11,
+        "网页" | "快捷链接" => 12,
+        "Pipit" | "设置" => 13,
+        _ => 12,
     }
 }
 
@@ -647,6 +680,74 @@ pub fn compute_scoped_view(
         );
     }
 
+    if state.settings.plugins.web_search
+        && let Some(web) = crate::commands::parse_web_tool_query(raw_query)
+    {
+        if !state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some() {
+            dynamic_query_fields(state).reset_snapshot();
+        }
+        state.full_results.clear();
+        state.full_results_query.clear();
+        state.more_scopes.clear();
+        state.source_hints.clear();
+        state.content_hit_count = 0;
+        state.content_hits.clear();
+        state.visible_primary_scope_ids.clear();
+        state.visible_sub_scope_ids.clear();
+        let mut results = Vec::new();
+        if web.argument.is_empty() {
+            state.dynamic_query_debounce.cancel();
+            cancel_inline_batches_for_state(state);
+            state.inline_query.reset();
+            results.push(crate::commands::web_tool_guide_result(&web));
+        } else {
+            results.push(crate::commands::web_tool_search_result(&web));
+            crate::kernel::plugins::update_inline_query_for_scope(
+                state,
+                WEB_SEARCH_PLUGIN_ID,
+                "history",
+                &web.argument,
+                dynamic_query_mode,
+            );
+            results.extend(build_inline_results_filtered(
+                state,
+                Some((WEB_SEARCH_PLUGIN_ID, "history")),
+            ));
+        }
+        results.truncate(state.settings.results.limit);
+        // Tool mode never shows scope tabs; keep the search row first and
+        // place browser history hits directly below it.
+        let mut rows = Vec::with_capacity(results.len() + 1);
+        if let Some(first) = results.first() {
+            rows.push(first.item.clone());
+        }
+        if results.len() > 1 {
+            rows.push(LauncherItem {
+                id: u64::MAX - 900 - 1,
+                title: HISTORY_GROUP.to_owned(),
+                subtitle: String::new(),
+                description: String::new(),
+                group: String::new(),
+                icon_text: String::new(),
+                icon_kind: String::new(),
+                accent: 0,
+                shortcut: String::new(),
+                icon: None,
+                is_header: true,
+            });
+            rows.extend(results[1..].iter().map(|result| result.item.clone()));
+        }
+        let placeholder = format!("在 {} 中搜索浏览器历史…", web.engine.label);
+        return (
+            rows,
+            results,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            placeholder,
+        );
+    }
+
     let base_query = if resolved.inline_triggered || resolved.scope_id != "all" {
         resolved.effective_query.as_str()
     } else {
@@ -657,7 +758,7 @@ pub fn compute_scoped_view(
     let can_reuse = reuse_cached_base
         && state.full_results_query == base_query
         && (!base_query.is_empty() || !state.full_results.is_empty());
-    let base_results = if can_reuse {
+    let mut base_results = if can_reuse {
         state.full_results.clone()
     } else {
         let (_, all_results) = search_backend_with_home(
@@ -676,6 +777,18 @@ pub fn compute_scoped_view(
         state.full_results_query = base_query.to_owned();
         all_results
     };
+    // Web search links only appear inside the built-in web scope (or via an
+    // explicit colon prefix / prefixed query), never on ordinary global queries.
+    if resolved.scope_id == "web"
+        && state.settings.plugins.web_search
+        && state.settings.web_search.show_in_results
+        && !base_query.trim().is_empty()
+    {
+        base_results.extend(crate::commands::enabled_web_search_results(
+            base_query.trim(),
+            &state.settings.web_search,
+        ));
+    }
 
     let (mut filtered, mut scoped_override) = if resolved.scope_id == "clipboard" {
         let clip_query = format!("clip {}", resolved.effective_query);
@@ -720,6 +833,7 @@ pub fn compute_scoped_view(
         filtered.push(res);
     }
 
+    let mut history_inline_count = 0usize;
     if resolved.scope_id == "all" {
         // Leaving a scoped dynamic snapshot cancels its pending debounce;
         // inline slots are managed below for the global query.
@@ -733,6 +847,10 @@ pub fn compute_scoped_view(
         } else {
             update_inline_query(state, &resolved.effective_query, dynamic_query_mode);
             let inline_results = build_inline_results(state);
+            history_inline_count = inline_results
+                .iter()
+                .filter(|result| result.item.group == HISTORY_GROUP)
+                .count();
             if !inline_results.is_empty() {
                 let mut combined = inline_results;
                 combined.extend(filtered);
@@ -783,6 +901,7 @@ pub fn compute_scoped_view(
                 Some(scopes::ScopeProvider::PluginScoped { scope_id, .. }) => scope_id.clone(),
                 _ => resolved.scope_id.clone(),
             };
+            let result_group = inline_result_group(&plugin.package.id, &raw_scope_id);
             let request = DynamicQueryRequest::new(
                 plugin.package.id.clone(),
                 resolved.scope_id.clone(),
@@ -869,7 +988,7 @@ pub fn compute_scoped_view(
                         plugin.as_ref(),
                         item,
                         dynamic_result_id(idx),
-                        "插件",
+                        result_group,
                     ));
                 }
             }
@@ -879,6 +998,24 @@ pub fn compute_scoped_view(
         {
             dynamic_query_fields(state).reset_snapshot();
         }
+    }
+
+    // The web scope also surfaces browser history hits below its search links.
+    if resolved.scope_id == "web"
+        && state.settings.plugins.web_search
+        && !resolved.effective_query.trim().is_empty()
+    {
+        crate::kernel::plugins::update_inline_query_for_scope(
+            state,
+            WEB_SEARCH_PLUGIN_ID,
+            "history",
+            &resolved.effective_query,
+            dynamic_query_mode,
+        );
+        let history_results =
+            build_inline_results_filtered(state, Some((WEB_SEARCH_PLUGIN_ID, "history")));
+        history_inline_count = history_results.len();
+        filtered.extend(history_results);
     }
 
     // Attach decoded ZIP `assets/icon.png` rasters to matching plugin results.
@@ -894,7 +1031,16 @@ pub fn compute_scoped_view(
     if !state.dynamic_plugin_scope_id.is_empty() {
         scoped_override = Some((resolved.scope_id.as_str(), filtered.len()));
     }
-    let count_overrides = scope_count_overrides(state, base_query, scoped_override);
+    let mut count_overrides = scope_count_overrides(state, base_query, scoped_override);
+    if history_inline_count > 0 {
+        count_overrides.push(("com.pipit.web-search:history", history_inline_count));
+        if let Some(existing) = count_overrides.iter_mut().find(|(key, _)| *key == "web") {
+            existing.1 += history_inline_count;
+        } else {
+            let base_web = state.scope_registry.count_for_scope(&base_results, "web");
+            count_overrides.push(("web", base_web + history_inline_count));
+        }
+    }
     let primary_chips = state.scope_registry.primary_chips_with_overrides(
         &base_results,
         &resolved.scope_id,

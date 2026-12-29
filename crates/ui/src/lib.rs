@@ -3866,6 +3866,40 @@ mod tests {
     }
 
     #[test]
+    fn colon_tool_token_composes_engine_query_without_space() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        ui.show().unwrap();
+        ui.set_active_tool_prefix("g:".into());
+        ui.set_active_tool_label("Google".into());
+
+        ui.invoke_set_query_with_cursor("rust".into(), 4);
+
+        assert_eq!(ui.get_query_text().as_str(), "rust");
+        assert_eq!(ui.get_query_cursor_byte_offset(), 4);
+        assert_eq!(ui.invoke_compose_query("rust".into()).as_str(), "g:rust");
+        // Empty argument still composes the prefix so the kernel can show the
+        // guide row for the locked engine.
+        assert_eq!(ui.invoke_compose_query("".into()).as_str(), "g:");
+
+        // Tool-token mode hides both scope bars even if chips are populated.
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "web", "网页", 3, true,
+        )])));
+        ui.set_sub_scope_chips(ModelRc::new(VecModel::from(vec![scope_chip(
+            "com.pipit.web-search:history",
+            "浏览器历史",
+            3,
+            true,
+        )])));
+        assert!(!ui.get_scope_bars_visible());
+
+        // Clearing the tool token restores the scope bars when chips exist.
+        ui.set_active_tool_prefix("".into());
+        assert!(ui.get_scope_bars_visible());
+    }
+
+    #[test]
     fn refocusing_the_search_box_does_not_reset_the_cursor() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
