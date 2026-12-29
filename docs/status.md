@@ -1,5 +1,12 @@
 # 项目状态
 
+## v0.12.3 发布准备（2026-12-29）
+
+- 版本收口：main `a3d1e8f`（含修复 `4e11b5b`，只改 agent-sessions 测试断言为 `join` 链）；根 `Cargo.toml` `[workspace.package] version` `0.12.2 → 0.12.3`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.12.3；`README.md` 下载文件名与版本说明链接更新到 v0.12.3。
+- 新增 `docs/release-notes/v0.12.3.md`：内容为 v0.12.2 拟定说明 + macOS CI 测试断言修复说明（v0.12.2 工作流 run 52426001172 `windows-x64` 通过、`macos-arm64` Run tests 失败、`publish-release` 跳过，未产出 Release）；保留 `{{TAG}}`、`{{SETUP_SHA256}}`、`{{MACOS_DMG_SHA256}}` 三个占位符，由 `Release package` 工作流替换。
+- 本机门禁（v0.12.3 工作区，Windows 11 x64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` **986 passed / 0 failed / 2 ignored** 通过。
+- 发布动作：commit → 推 `main` → 打 annotated tag `v0.12.3` 并推送，触发 `Release package`；远端 `v0.12.2` tag 保留不动（无 Release）；产物核对见后续收口记录。
+
 ## v0.12.2 发布准备（2026-12-29）
 
 - 版本收口：根 `Cargo.toml` `[workspace.package] version` `0.12.1 → 0.12.2`，`Cargo.lock` 中 14 个 workspace 成员版本同步（`cargo metadata` 刷新，diff 仅版本行）；`THIRD_PARTY_NOTICES.md` 版本行更新为 v0.12.2；`README.md` 下载文件名与版本说明链接更新到 v0.12.2。
