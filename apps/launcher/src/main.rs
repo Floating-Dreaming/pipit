@@ -319,6 +319,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // Only the primary GUI instance clears staged clipboard images left by a
+    // previous run; CLI, demo, benchmark, and second-instance runs must never
+    // delete files a running instance is still showing.
+    if instance_guard.is_some() {
+        shell::adapters::spawn_clipboard_image_cleanup();
+    }
+
     let initial_update_phase = update::UpdatePhase::initial();
     let frecency = Frecency::load_from(
         pipit_platform_windows::paths::current().map(|paths| paths.frecency_file()),
@@ -908,6 +915,8 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         s.idle_reap_timer.take();
         s.plugin_service.shutdown();
     }
+    // Clipboard images are session-only: clear the staged directory on exit.
+    pipit_platform_windows::clipboard_image::clear_staged_images();
 
     if let Some(recorder) = &recorder {
         recorder.borrow_mut().record_memory("after_event_loop")?;

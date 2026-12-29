@@ -574,14 +574,17 @@ pub fn scope_count_overrides<'a>(
         overrides.push(("all", state.full_results.len() + state.content_hit_count));
     }
     if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
-        let needle = effective_query.trim().to_lowercase();
-        let clip_count = if needle.is_empty() {
+        let terms = crate::kernel::clipboard::filter_terms(effective_query);
+        let include_images = crate::kernel::clipboard::filter_allows_images(effective_query);
+        let clip_count = if terms.is_empty() {
             state.clipboard_entries.len()
         } else {
             state
                 .clipboard_entries
                 .iter()
-                .filter(|entry| entry.text.to_lowercase().contains(&needle))
+                .filter(|entry| {
+                    crate::kernel::clipboard::clipboard_entry_matches(entry, &terms, include_images)
+                })
                 .count()
         };
         overrides.push(("clipboard", clip_count));

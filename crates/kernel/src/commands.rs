@@ -3,7 +3,12 @@ use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pipit_protocol::{IconImage, LauncherItem};
+use pipit_protocol::{ClipboardPayload, IconImage, LauncherItem};
+
+use crate::kernel::clipboard::{
+    clipboard_entry_matches, clipboard_text_stats, clipboard_title, filter_allows_images,
+    filter_terms, format_bytes,
+};
 
 use crate::context_actions::{
     HOST_SOURCE_FILES, HOST_SOURCE_PATH, HostContextKind, HostContextTarget,
@@ -139,7 +144,17 @@ pub struct ProcessEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardEntry {
     pub sequence: u64,
-    pub text: String,
+    pub payload: ClipboardPayload,
+}
+
+impl ClipboardEntry {
+    /// The text of a text entry; `None` for image entries.
+    pub fn text(&self) -> Option<&str> {
+        match &self.payload {
+            ClipboardPayload::Text { text } => Some(text),
+            ClipboardPayload::Image(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2122,7 +2137,7 @@ impl Catalog {
             results.push(fill_query_hint_result(&prefix));
         }
         if self.clipboard_enabled && query.chars().count() >= 2 {
-            results.extend(self.clipboard_results(query, 5));
+            results.extend(self.clipboard_results(query, 5, true));
             results.truncate(MAX_RESULTS);
         }
         if settings.plugins.web_search && !query.is_empty() {
@@ -2250,7 +2265,7 @@ impl Catalog {
             .collect::<Vec<_>>();
         if self.clipboard_enabled && settings.suggestions.clipboard && results.len() < limit {
             let remaining = limit - results.len();
-            results.extend(self.clipboard_results("", remaining.min(5)));
+            results.extend(self.clipboard_results("", remaining.min(5), true));
         }
         results
     }
@@ -2485,8 +2500,18 @@ impl Catalog {
         {
             return None;
         }
-        let remaining = 100usize.saturating_sub(results.len());
-        results.extend(self.clipboard_results(filter, remaining));
+        // A bare clipboard keyword lists the newest history directly below the
+        // page entry (fixed first, newest to oldest, text and images). The
+        // page switch only hides the page entry; history still shows.
+        let limit = if exact_keyword {
+            20
+        } else {
+            100usize.saturating_sub(results.len())
+        };
+        // `clip <filter>` keeps its old behavior: text only. Only the bare
+        // keyword (no filter) lists image entries among the newest history.
+        let include_images = exact_keyword;
+        results.extend(self.clipboard_results(filter, limit, include_images));
         (!results.is_empty()).then_some(results)
     }
 
@@ -2503,18 +2528,18 @@ impl Catalog {
             })
     }
 
-    fn clipboard_results(&self, filter: &str, limit: usize) -> Vec<SearchResult> {
-        let terms = filter
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>();
+    fn clipboard_results(
+        &self,
+        filter: &str,
+        limit: usize,
+        include_images: bool,
+    ) -> Vec<SearchResult> {
+        let terms = filter_terms(filter);
+        let include_images = include_images && filter_allows_images(filter);
         let mut results = self
             .clipboard_entries
             .iter()
-            .filter(|entry| {
-                let text = entry.text.to_lowercase();
-                terms.iter().all(|term| text.contains(term))
-            })
+            .filter(|entry| clipboard_entry_matches(entry, &terms, include_images))
             .map(|entry| (entry, self.pinned_clipboard.contains(&entry.sequence)))
             .collect::<Vec<_>>();
         results.sort_by_key(|(entry, pinned)| (!*pinned, std::cmp::Reverse(entry.sequence)));
@@ -3229,48 +3254,50 @@ fn quicklink_result(link: &QuickLink, argument: &str, index: usize) -> SearchRes
 }
 
 fn clipboard_result(entry: &ClipboardEntry, index: usize, pinned: bool) -> SearchResult {
-    let collapsed = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let snippet = truncate_chars(&collapsed, 72);
-    let char_count = entry.text.chars().count();
+    let id = u64::MAX - 2_000 - index as u64;
+    let pinned_label = if pinned { "已固定 · " } else { "" };
+    let (title, subtitle, description, icon_text, icon) = match &entry.payload {
+        ClipboardPayload::Text { text } => {
+            let (chars, lines) = clipboard_text_stats(text);
+            (
+                clipboard_title(text),
+                format!("剪贴板历史 · {pinned_label}{chars} 字符 · {lines} 行"),
+                format!(
+                    "本次会话最近复制的文本，共 {chars} 个字符。内容仅保存在 Pipit 内存中，退出后自动清空。"
+                ),
+                if pinned { "钉" } else { "剪" }.to_owned(),
+                None,
+            )
+        }
+        ClipboardPayload::Image(image) => {
+            let size = format_bytes(image.bytes);
+            (
+                format!("图片 {}×{}", image.width, image.height),
+                format!("剪贴板历史 · {pinned_label}图片 · {size}"),
+                "仅本地暂存，退出清空".to_owned(),
+                "图".to_owned(),
+                image.thumbnail.clone(),
+            )
+        }
+    };
     SearchResult {
         item: LauncherItem {
-            id: u64::MAX - 2_000 - index as u64,
-            title: snippet,
-            subtitle: if pinned {
-                "剪贴板历史 · 已固定 · Enter 复制"
-            } else {
-                "剪贴板历史 · Enter 复制"
-            }
-            .to_owned(),
-            description: format!(
-                "本次会话最近复制的文本，共 {char_count} 个字符。内容仅保存在 Pipit 内存中，退出后自动清空。"
-            ),
+            id,
+            title,
+            subtitle,
+            description,
             group: "剪贴板".to_owned(),
-            icon_text: if pinned {
-                "钉".to_owned()
-            } else {
-                "剪".to_owned()
-            },
+            icon_text,
             icon_kind: "clipboard".to_owned(),
             accent: 4,
             shortcut: "复制".to_owned(),
-            icon: None,
+            icon,
             is_header: false,
         },
         action: Action::CopyClipboardEntry(entry.sequence),
         plugin_id: None,
         telemetry_id: Some("builtin.clipboard".to_owned()),
         secondary_actions: Vec::new(),
-    }
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
-    let mut chars = text.chars();
-    let prefix = chars.by_ref().take(limit).collect::<String>();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
     }
 }
 
@@ -3613,8 +3640,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Action, AppEntry, Catalog, ClipboardEntry, FileEntry, PluginActionSpec, ProcessEntry,
-        QuickLink, WindowEntry, plugin_action_to_action,
+        Action, AppEntry, Catalog, FileEntry, PluginActionSpec, ProcessEntry, QuickLink,
+        WindowEntry, plugin_action_to_action,
     };
     use crate::frecency::Frecency;
     use crate::settings::{AppSettings, MatchPriorityRule};
@@ -3999,10 +4026,10 @@ mod tests {
         );
 
         catalog.set_clipboard_enabled(true);
-        catalog.set_clipboard_entries(vec![ClipboardEntry {
-            sequence: 1,
-            text: "first copied value".into(),
-        }]);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "first copied value".into(),
+        )]);
         let results = catalog.search("clip copied");
 
         assert_eq!(results.len(), 1);
@@ -4031,14 +4058,8 @@ mod tests {
         let mut catalog = Catalog::new();
         catalog.set_clipboard_enabled(true);
         catalog.set_clipboard_entries(vec![
-            ClipboardEntry {
-                sequence: 1,
-                text: "first".into(),
-            },
-            ClipboardEntry {
-                sequence: 2,
-                text: "second".into(),
-            },
+            crate::kernel::clipboard::text_entry(1, "first".into()),
+            crate::kernel::clipboard::text_entry(2, "second".into()),
         ]);
         catalog.pin_clipboard(1);
 
@@ -4382,10 +4403,10 @@ mod tests {
         );
 
         catalog.set_clipboard_enabled(true);
-        catalog.set_clipboard_entries(vec![ClipboardEntry {
-            sequence: 1,
-            text: "hello pipit".into(),
-        }]);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "hello pipit".into(),
+        )]);
         let jqb = catalog.search("jqb");
         assert_eq!(jqb.len(), 2);
         assert_eq!(jqb[0].action, Action::OpenClipboardPage);
@@ -4671,10 +4692,10 @@ value = https://example.com/?q={setting.tag}-{query}
     fn clipboard_page_switch_only_hides_the_page_entry() {
         let mut catalog = Catalog::new();
         catalog.set_clipboard_enabled(true);
-        catalog.set_clipboard_entries(vec![ClipboardEntry {
-            sequence: 1,
-            text: "hello pipit".into(),
-        }]);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "hello pipit".into(),
+        )]);
 
         for query in ["剪切", "剪切板", "剪贴板", "clip"] {
             let results = catalog.search(query);
@@ -4707,6 +4728,80 @@ value = https://example.com/?q={setting.tag}-{query}
         catalog.set_clipboard_page_enabled(true);
         catalog.set_clipboard_entries(Vec::new());
         assert_eq!(catalog.search("剪切")[0].action, Action::OpenClipboardPage);
+    }
+
+    #[test]
+    fn clipboard_keyword_lists_history_directly_newest_first_and_pinned_first() {
+        let mut catalog = Catalog::new();
+        catalog.set_clipboard_enabled(true);
+        let entries = (1..=25)
+            .map(|sequence| {
+                crate::kernel::clipboard::text_entry(sequence, format!("item {sequence}"))
+            })
+            .collect();
+        catalog.set_clipboard_entries(entries);
+
+        let results = catalog.search("clip");
+        assert_eq!(results[0].action, Action::OpenClipboardPage);
+        assert_eq!(results.len(), 21, "page entry + 20 newest history rows");
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(25));
+        assert_eq!(results[20].action, Action::CopyClipboardEntry(6));
+
+        catalog.pin_clipboard(3);
+        let results = catalog.search("clip");
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(3));
+        assert!(results[1].item.subtitle.contains("已固定"));
+        assert_eq!(results[2].action, Action::CopyClipboardEntry(25));
+    }
+
+    #[test]
+    fn clipboard_keyword_still_lists_history_when_page_switch_is_off() {
+        let mut catalog = Catalog::new();
+        catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "hello pipit".into(),
+        )]);
+        catalog.set_clipboard_page_enabled(false);
+
+        let results = catalog.search("剪贴板");
+        assert!(
+            results
+                .iter()
+                .all(|result| result.action != Action::OpenClipboardPage)
+        );
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
+    }
+
+    #[test]
+    fn clipboard_keyword_shows_images_and_filter_prefix_matches_text_only() {
+        let mut catalog = Catalog::new();
+        catalog.set_clipboard_enabled(true);
+        let image = pipit_protocol::view::ClipboardImageInfo {
+            file: PathBuf::from("clipboard-images/2.png"),
+            width: 800,
+            height: 600,
+            bytes: 2048,
+            fingerprint: 7,
+            thumbnail: None,
+        };
+        catalog.set_clipboard_entries(vec![
+            crate::kernel::clipboard::text_entry(1, "explain 图片 here".into()),
+            crate::kernel::clipboard::image_entry(2, image),
+        ]);
+
+        let results = catalog.search("clip");
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(2));
+        assert_eq!(results[1].item.title, "图片 800×600");
+        assert_eq!(results[1].item.description, "仅本地暂存，退出清空");
+        assert!(results[1].item.subtitle.contains("图片"));
+        assert!(results[1].item.subtitle.contains("2.0 KB"));
+        assert_eq!(results[2].action, Action::CopyClipboardEntry(1));
+
+        // `clip <filter>` keeps its text-only behavior.
+        let filtered = catalog.search("clip 图片");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].action, Action::CopyClipboardEntry(1));
     }
 
     #[test]

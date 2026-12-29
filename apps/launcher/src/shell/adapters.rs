@@ -1257,6 +1257,7 @@ pub(crate) fn handle_clipboard_page_action(
                 }
             }
             let _ = pipit_platform_windows::clear_clipboard_store();
+            clear_staged_clipboard_images();
             refresh_current_view(view, state);
             refresh_page_dynamic(view, state);
             view.set_status("剪贴板历史已清空");
@@ -1579,7 +1580,7 @@ pub(crate) fn handle_page_row_activated(
         ActivePage::Clipboard {
             filter, selected, ..
         } => {
-            let text = {
+            let entry = {
                 let state_ref = state.borrow();
                 let (page, _) = clipboard_page_model(&state_ref, &filter, selected, None);
                 let Some(row) = page.rows.get(index) else {
@@ -1589,21 +1590,30 @@ pub(crate) fn handle_page_row_activated(
                     .clipboard_entries
                     .iter()
                     .find(|entry| entry.sequence == row.id)
-                    .map(|entry| entry.text.clone())
+                    .map(|entry| (entry.sequence, entry.payload.clone()))
             };
-            let Some(text) = text else {
+            let Some((sequence, payload)) = entry else {
                 set_page_status(view, state, "该剪贴板条目已不存在");
                 return;
             };
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-                Ok(()) => {
-                    state.borrow_mut().active_page = None;
-                    view.close_page();
-                    let _ = view.hide();
+            match payload {
+                pipit_protocol::view::ClipboardPayload::Text { text } => {
+                    match arboard::Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.set_text(text))
+                    {
+                        Ok(()) => {
+                            state.borrow_mut().active_page = None;
+                            view.close_page();
+                            let _ = view.hide();
+                        }
+                        Err(error) => {
+                            let message = format!("无法复制到剪贴板：{error}");
+                            set_page_status(view, state, &message);
+                        }
+                    }
                 }
-                Err(error) => {
-                    let message = format!("无法复制到剪贴板：{error}");
-                    set_page_status(view, state, &message);
+                pipit_protocol::view::ClipboardPayload::Image(_) => {
+                    copy_clipboard_image_entry(view, state, sequence);
                 }
             }
         }
@@ -1906,6 +1916,7 @@ pub(crate) fn execute_action(
         Action::DisableClipboard => disable_clipboard(view, state),
         Action::ClearClipboard => clear_clipboard(view, state),
         Action::OpenClipboardPage => open_clipboard_page(view, state, key),
+        Action::CopyClipboardEntry(sequence) => copy_clipboard_image_entry(view, state, sequence),
         Action::OpenJsonTool => open_json_page(view, state, key),
         Action::OpenDiffTool => open_diff_page(view, state, key),
         Action::OpenWindowsPage => open_windows_page(view, state, key),
@@ -1998,23 +2009,31 @@ pub(crate) fn execute_action(
         Action::RemoveClipboardEntry(sequence) => {
             {
                 let mut state = state.borrow_mut();
+                let removed_file = state
+                    .clipboard_entries
+                    .iter()
+                    .find(|entry| entry.sequence == sequence)
+                    .and_then(|entry| match &entry.payload {
+                        pipit_protocol::view::ClipboardPayload::Image(image) => {
+                            Some(image.file.clone())
+                        }
+                        pipit_protocol::view::ClipboardPayload::Text { .. } => None,
+                    });
                 state
                     .clipboard_entries
                     .retain(|entry| entry.sequence != sequence);
+                if let Some(file) = removed_file {
+                    pipit_platform_windows::clipboard_image::remove_staged_file(&file);
+                }
                 let entries = state.clipboard_entries.clone();
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
                     catalog.remove_clipboard_entry(sequence);
                     catalog.set_clipboard_entries(entries);
                 }
                 if state.clipboard_persist {
-                    let stored = state
-                        .clipboard_entries
-                        .iter()
-                        .map(|entry| pipit_platform_windows::StoredClipboardEntry {
-                            text: entry.text.clone(),
-                            captured_at: pipit_platform_windows::clipboard_store::now_unix(),
-                        })
-                        .collect::<Vec<_>>();
+                    let stored = crate::shell::events::clipboard::stored_text_entries(
+                        &state.clipboard_entries,
+                    );
                     if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
                         view.set_status(&format!("已从内存移除，本地密文更新失败：{e}"));
                         return;
@@ -2108,6 +2127,121 @@ pub(crate) fn execute_secondary_action(
     }
 }
 
+fn clear_staged_clipboard_images() {
+    pipit_platform_windows::clipboard_image::clear_staged_images();
+}
+
+/// Removes leftover staged images from a previous run on a background thread.
+/// Only files older than `cutoff` (captured before this process started) are
+/// removed, so the cleanup never races with a fresh capture.
+pub(crate) fn spawn_clipboard_image_cleanup() {
+    let cutoff = std::time::SystemTime::now();
+    let _ = std::thread::Builder::new()
+        .name("pipit-clipboard-cleanup".to_owned())
+        .spawn(move || {
+            pipit_platform_windows::clipboard_image::clear_stale_files(cutoff);
+        });
+}
+
+fn set_clipboard_action_status(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    message: &str,
+) {
+    if matches!(
+        state.borrow().active_page,
+        Some(ActivePage::Clipboard { .. })
+    ) {
+        set_page_status(view, state, message);
+    } else {
+        view.set_status(message);
+        view.request_redraw();
+    }
+}
+
+fn remove_missing_clipboard_image(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    sequence: u64,
+) {
+    {
+        let mut state_ref = state.borrow_mut();
+        state_ref
+            .clipboard_entries
+            .retain(|entry| entry.sequence != sequence);
+        let entries = state_ref.clipboard_entries.clone();
+        if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+            catalog.remove_clipboard_entry(sequence);
+            catalog.set_clipboard_entries(entries);
+        }
+        if state_ref.clipboard_persist {
+            let stored =
+                crate::shell::events::clipboard::stored_text_entries(&state_ref.clipboard_entries);
+            let _ = pipit_platform_windows::persist_clipboard_store(&stored);
+        }
+    }
+    refresh_current_view(view, state);
+    set_clipboard_action_status(view, state, "图片文件已丢失，已移除该条目");
+}
+
+/// Pastes a clipboard image entry back to the OS clipboard. The PNG decode and
+/// clipboard write run off the UI thread; the next capture with the same
+/// dimensions inside the self-write window is suppressed by the clipboard
+/// event handler.
+pub(crate) fn copy_clipboard_image_entry(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    sequence: u64,
+) {
+    let payload = {
+        let state_ref = state.borrow();
+        state_ref
+            .clipboard_entries
+            .iter()
+            .find(|entry| entry.sequence == sequence)
+            .map(|entry| entry.payload.clone())
+    };
+    let Some(payload) = payload else {
+        set_clipboard_action_status(view, state, "该剪贴板条目已不存在");
+        return;
+    };
+    let pipit_protocol::view::ClipboardPayload::Image(info) = payload else {
+        // Text entries are copied synchronously by the kernel effect path.
+        return;
+    };
+    if !info.file.is_file() {
+        remove_missing_clipboard_image(view, state, sequence);
+        return;
+    }
+    crate::shell::events::clipboard::suppress_next_image_capture(info.width, info.height);
+    let handle = view.clipboard_handle();
+    let file = info.file;
+    let spawned = std::thread::Builder::new()
+        .name("pipit-clipboard-paste-image".to_owned())
+        .spawn(move || {
+            let result = pipit_platform_windows::load_clipboard_png_rgba(&file).and_then(
+                |(width, height, rgba)| {
+                    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                    clipboard
+                        .set_image(arboard::ImageData {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: std::borrow::Cow::Owned(rgba),
+                        })
+                        .map_err(|e| e.to_string())
+                },
+            );
+            if result.is_err() {
+                crate::shell::events::clipboard::clear_suppressed_image_capture();
+            }
+            handle.report_image_copied(result.err());
+        });
+    if spawned.is_err() {
+        crate::shell::events::clipboard::clear_suppressed_image_capture();
+        set_clipboard_action_status(view, state, "无法启动图片复制线程");
+    }
+}
+
 pub(crate) fn enable_clipboard(
     view: &LauncherWindow,
     state: &Rc<RefCell<AppState>>,
@@ -2118,8 +2252,16 @@ pub(crate) fn enable_clipboard(
         return;
     }
     let clipboard_handle = view.clipboard_handle();
-    match pipit_platform_windows::start_clipboard_watcher(move |event| {
-        clipboard_handle.report(event.text);
+    match pipit_platform_windows::start_clipboard_watcher(move |event| match event {
+        pipit_platform_windows::ClipboardCapture::Text(text) => {
+            clipboard_handle.report(text.text);
+        }
+        pipit_platform_windows::ClipboardCapture::Image(image) => {
+            clipboard_handle.report_image(image);
+        }
+        pipit_platform_windows::ClipboardCapture::Skipped(reason) => {
+            clipboard_handle.report_image_skipped(reason);
+        }
     }) {
         Ok(watcher) => {
             let status = if persist {
@@ -2152,7 +2294,7 @@ pub(crate) fn enable_clipboard(
                     .enumerate()
                     .map(|(index, entry)| ClipboardEntry {
                         sequence: index as u64 + 1,
-                        text: entry.text,
+                        payload: pipit_protocol::view::ClipboardPayload::Text { text: entry.text },
                     })
                     .collect();
                 state.clipboard_sequence = state.clipboard_entries.len() as u64;
@@ -2204,6 +2346,7 @@ pub(crate) fn disable_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppSta
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = watcher;
     let _ = pipit_platform_windows::clear_clipboard_store();
+    clear_staged_clipboard_images();
     apply_plain_query(view, state, "");
     refresh_current_view(view, state);
     if close_page {
@@ -2242,6 +2385,7 @@ pub(crate) fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState
         }
     }
     let _ = pipit_platform_windows::clear_clipboard_store();
+    clear_staged_clipboard_images();
     apply_plain_query(view, state, "");
     refresh_current_view(view, state);
     if page_open {
@@ -3326,14 +3470,9 @@ pub(crate) fn toggle_clipboard_persist_setting(
 
         if enabled {
             if state_ref.clipboard_watcher.is_some() {
-                let stored = state_ref
-                    .clipboard_entries
-                    .iter()
-                    .map(|entry| pipit_platform_windows::StoredClipboardEntry {
-                        text: entry.text.clone(),
-                        captured_at: pipit_platform_windows::clipboard_store::now_unix(),
-                    })
-                    .collect::<Vec<_>>();
+                let stored = crate::shell::events::clipboard::stored_text_entries(
+                    &state_ref.clipboard_entries,
+                );
                 if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
                     view.set_settings_feedback(&format!("未开启加密保存：{e}"), true);
                     drop(state_ref);

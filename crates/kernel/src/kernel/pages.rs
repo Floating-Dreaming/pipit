@@ -4,9 +4,15 @@
 //! supplied rows. Window handles are translated to opaque row ids by the shell
 //! before rows reach this module.
 
-use pipit_protocol::view::{LauncherPage, PageActionItem, PageDiffLineItem, PageRowItem};
+use pipit_protocol::view::{
+    ClipboardPayload, LauncherPage, LauncherPageBlock, PageActionItem, PageDiffLineItem,
+    PageRowItem,
+};
 
-use super::clipboard::{clipboard_preview, clipboard_text_stats};
+use super::clipboard::{
+    clipboard_entry_matches, clipboard_full_preview, clipboard_text_stats, clipboard_title,
+    filter_allows_images, filter_terms, format_bytes,
+};
 use super::state::{KernelState, SearchBackend};
 
 pub fn page_action(
@@ -128,10 +134,8 @@ pub fn clipboard_page_model(
     selected: Option<u64>,
     status: Option<&str>,
 ) -> (LauncherPage, Option<u64>) {
-    let terms = filter
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>();
+    let terms = filter_terms(filter);
+    let include_images = filter_allows_images(filter);
     let pinned_state = match &state.backend {
         SearchBackend::Commands(catalog) => Some(catalog),
         SearchBackend::Demo(_) => None,
@@ -139,10 +143,7 @@ pub fn clipboard_page_model(
     let mut matching = state
         .clipboard_entries
         .iter()
-        .filter(|entry| {
-            let text = entry.text.to_lowercase();
-            terms.iter().all(|term| text.contains(term))
-        })
+        .filter(|entry| clipboard_entry_matches(entry, &terms, include_images))
         .map(|entry| {
             (
                 entry,
@@ -168,28 +169,56 @@ pub fn clipboard_page_model(
         .map_or(-1, |index| index as i32);
     let rows = matching
         .iter()
-        .map(|(entry, pinned)| {
-            let (chars, lines) = clipboard_text_stats(&entry.text);
-            let subtitle = if *pinned {
-                format!("固定 · {chars} 字符 · {lines} 行")
-            } else {
-                format!("{chars} 字符 · {lines} 行")
-            };
-            PageRowItem {
-                id: entry.sequence,
-                title: clipboard_preview(&entry.text),
-                subtitle,
-                icon_kind: "clipboard".to_owned(),
-                icon_text: "剪".to_owned(),
-                accent: 4,
-                selected: effective_selected == Some(entry.sequence),
-                pinned: *pinned,
-                icon: None,
+        .map(|(entry, pinned)| match &entry.payload {
+            ClipboardPayload::Text { text } => {
+                let (chars, lines) = clipboard_text_stats(text);
+                let subtitle = if *pinned {
+                    format!("固定 · {chars} 字符 · {lines} 行")
+                } else {
+                    format!("{chars} 字符 · {lines} 行")
+                };
+                PageRowItem {
+                    id: entry.sequence,
+                    title: clipboard_title(text),
+                    subtitle,
+                    icon_kind: "clipboard".to_owned(),
+                    icon_text: "剪".to_owned(),
+                    accent: 4,
+                    selected: effective_selected == Some(entry.sequence),
+                    pinned: *pinned,
+                    icon: None,
+                }
+            }
+            ClipboardPayload::Image(image) => {
+                let size = format_bytes(image.bytes);
+                let subtitle = if *pinned {
+                    format!("固定 · 图片 · {size}")
+                } else {
+                    format!("图片 · {size}")
+                };
+                PageRowItem {
+                    id: entry.sequence,
+                    title: format!("图片 {}×{}", image.width, image.height),
+                    subtitle,
+                    icon_kind: "clipboard".to_owned(),
+                    icon_text: "图".to_owned(),
+                    accent: 4,
+                    selected: effective_selected == Some(entry.sequence),
+                    pinned: *pinned,
+                    icon: image.thumbnail.clone(),
+                }
             }
         })
         .collect::<Vec<_>>();
+    let blocks = clipboard_page_blocks(&matching, effective_selected);
+    let text_count = state
+        .clipboard_entries
+        .iter()
+        .filter(|entry| matches!(entry.payload, ClipboardPayload::Text { .. }))
+        .count();
+    let image_count = state.clipboard_entries.len() - text_count;
     let default_status = if state.clipboard_entries.is_empty() {
-        "暂无记录 · 在任意应用复制文本后会自动出现".to_owned()
+        "暂无记录 · 在任意应用复制文本或图片后会自动出现".to_owned()
     } else if filter.trim().is_empty() {
         format!("共 {} 条 · Enter 复制 · 右键固定或取消固定", rows.len())
     } else {
@@ -198,10 +227,7 @@ pub fn clipboard_page_model(
     let page = LauncherPage {
         kind: "clipboard".to_owned(),
         title: "剪贴板历史".to_owned(),
-        subtitle: format!(
-            "内置剪贴板插件 · {} 条文本记录",
-            state.clipboard_entries.len()
-        ),
+        subtitle: format!("内置剪贴板插件 · {text_count} 条文本 · {image_count} 张图片"),
         filter: filter.to_owned(),
         placeholder_filter: "筛选剪贴板内容…".to_owned(),
         status: status
@@ -211,10 +237,64 @@ pub fn clipboard_page_model(
         note: "Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".to_owned(),
         actions: clipboard_page_actions(),
         rows,
+        blocks,
         selected_row,
         ..LauncherPage::default()
     };
     (page, effective_selected)
+}
+
+fn clipboard_page_blocks(
+    matching: &[(&crate::commands::ClipboardEntry, bool)],
+    selected: Option<u64>,
+) -> Vec<LauncherPageBlock> {
+    let Some((entry, pinned)) = matching
+        .iter()
+        .find(|(entry, _)| Some(entry.sequence) == selected)
+    else {
+        return Vec::new();
+    };
+    let pinned_suffix = if *pinned { " · 已固定" } else { "" };
+    match &entry.payload {
+        ClipboardPayload::Text { text } => {
+            let (chars, lines) = clipboard_text_stats(text);
+            vec![
+                LauncherPageBlock {
+                    kind: "key_value".to_owned(),
+                    label: "摘要".to_owned(),
+                    text: format!("{chars} 字符 · {lines} 行{pinned_suffix}"),
+                    ..LauncherPageBlock::default()
+                },
+                LauncherPageBlock {
+                    kind: "paragraph".to_owned(),
+                    label: "全文预览".to_owned(),
+                    text: clipboard_full_preview(text),
+                    copyable: true,
+                    ..LauncherPageBlock::default()
+                },
+            ]
+        }
+        ClipboardPayload::Image(image) => vec![
+            LauncherPageBlock {
+                kind: "key_value".to_owned(),
+                label: "尺寸".to_owned(),
+                text: format!("{} × {}", image.width, image.height),
+                ..LauncherPageBlock::default()
+            },
+            LauncherPageBlock {
+                kind: "key_value".to_owned(),
+                label: "大小".to_owned(),
+                text: format!("{}{pinned_suffix}", format_bytes(image.bytes)),
+                ..LauncherPageBlock::default()
+            },
+            LauncherPageBlock {
+                kind: "paragraph".to_owned(),
+                label: "说明".to_owned(),
+                text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".to_owned(),
+                ..LauncherPageBlock::default()
+            },
+        ],
+    }
 }
 
 /// One window row prepared by the shell: the OS window handle is encoded as an

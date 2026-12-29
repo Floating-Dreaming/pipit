@@ -6,6 +6,7 @@
 pub mod apps;
 pub mod autostart;
 pub mod clipboard;
+pub mod clipboard_image;
 pub mod clipboard_store;
 pub mod dpapi;
 pub mod http;
@@ -1118,7 +1119,9 @@ pub use apps::{
     InstalledApp, move_to_recycle_bin, open_in_terminal, open_path, open_path_as_admin, open_url,
     reveal_path, scan_installed_apps, shortcut_target_missing,
 };
-pub use clipboard::{ClipboardText, ClipboardWatcher, start as start_clipboard_watcher};
+pub use clipboard::{
+    ClipboardCapture, ClipboardText, ClipboardWatcher, start as start_clipboard_watcher,
+};
 pub use clipboard_store::{
     StoredClipboardEntry, clear as clear_clipboard_store, load as load_clipboard_store,
     persist as persist_clipboard_store,

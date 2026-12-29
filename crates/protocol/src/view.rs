@@ -1,5 +1,6 @@
 //! UI-agnostic view models exchanged between core/catalog/launcher and UI shells.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7,6 +8,61 @@ pub struct IconImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
+}
+
+/// One clipboard image entry. The PNG is staged on disk under the bounded
+/// session image directory; the kernel never reads the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardImageInfo {
+    pub file: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub fingerprint: u64,
+    pub thumbnail: Option<IconImage>,
+}
+
+/// Payload of one clipboard history entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text { text: String },
+    Image(ClipboardImageInfo),
+}
+
+/// Why a captured clipboard image was not recorded. Closed set carrying no
+/// pixels or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardSkipReason {
+    TooLarge,
+    Unsupported,
+}
+
+impl ClipboardSkipReason {
+    /// Status-bar text shown when an image capture is skipped.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooLarge => "图片过大，未记录",
+            Self::Unsupported => "图片格式不支持，未记录",
+        }
+    }
+}
+
+/// One committed clipboard text update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardText {
+    pub sequence: u64,
+    pub text: String,
+}
+
+/// One committed clipboard capture handed to the application.
+///
+/// Images are staged under the bounded session image directory; `Skipped`
+/// reports a rejected image without carrying pixels or paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardCapture {
+    Text(ClipboardText),
+    Image(ClipboardImageInfo),
+    Skipped(ClipboardSkipReason),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

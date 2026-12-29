@@ -85,7 +85,7 @@ fn clipboard_capture_clears_stale_more_scopes_and_source_hints() {
         "source_hints must be cleared"
     );
     assert_eq!(state.clipboard_entries.len(), 1);
-    assert_eq!(state.clipboard_entries[0].text, "captured text");
+    assert_eq!(state.clipboard_entries[0].text(), Some("captured text"));
     assert_eq!(state.clipboard_sequence, 1);
     assert_eq!(state.selected_key, selected);
     assert_eq!(rows.is_empty(), state.current_results.is_empty());

@@ -51,6 +51,11 @@ impl AppPaths {
         self.data.join("clipboard.dat")
     }
 
+    /// Session-scoped staged clipboard images (`<sequence>.png`).
+    pub fn clipboard_images_dir(&self) -> PathBuf {
+        self.data.join("clipboard-images")
+    }
+
     pub fn installed_plugins_dir(&self) -> PathBuf {
         self.data.join("installed-plugins")
     }

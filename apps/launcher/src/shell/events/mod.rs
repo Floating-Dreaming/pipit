@@ -53,6 +53,15 @@ pub(crate) fn handle_ui_event(
         UiEvent::ClipboardCaptured(text) => {
             clipboard::on_clipboard_captured(weak_view, state, text)
         }
+        UiEvent::ClipboardImageCaptured(image) => {
+            clipboard::on_clipboard_image_captured(weak_view, state, image)
+        }
+        UiEvent::ClipboardImageSkipped(reason) => {
+            clipboard::on_clipboard_image_skipped(weak_view, state, reason)
+        }
+        UiEvent::ClipboardImageCopied { error } => {
+            clipboard::on_clipboard_image_copied(weak_view, state, error)
+        }
         UiEvent::FilesReady { files, finished } => {
             query::on_files_ready(weak_view, state, files, finished)
         }
