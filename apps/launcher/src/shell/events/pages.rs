@@ -168,6 +168,12 @@ pub(crate) fn on_plugin_query_finished(
             (inline_accepted, false)
         }
     };
+    if scoped_accepted && error.is_none() {
+        // K6′ fallback: a successful scoped query means this scope finished a
+        // scan (or had a cache hit), so its inline scope may rejoin the lane.
+        let mut state_ref = state.borrow_mut();
+        mark_inline_scope_warmed(&mut state_ref.core, &plugin_id, &scope_id);
+    }
     if accepted {
         if scoped_accepted {
             refresh_current_view(&view, state);

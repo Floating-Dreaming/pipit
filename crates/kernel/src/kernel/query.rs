@@ -94,6 +94,28 @@ fn build_inline_results(state: &KernelState) -> Vec<SearchResult> {
     build_inline_results_filtered(state, None)
 }
 
+/// Per inline-scope hit counts for the current inline query, keyed by the
+/// "<plugin_id>:<raw_scope_id>" scope id used by the scope chips.
+fn inline_scope_hit_counts(state: &KernelState) -> Vec<(String, usize)> {
+    let current = state.inline_query.query.as_str();
+    if current.is_empty() {
+        return Vec::new();
+    }
+    state
+        .inline_query
+        .slots
+        .iter()
+        .filter(|slot| slot.request.query == current)
+        .map(|slot| {
+            (
+                format!("{}:{}", slot.request.plugin_id, slot.request.raw_scope_id),
+                slot.items.len().min(MAX_INLINE_RESULTS_PER_SCOPE),
+            )
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
 fn build_inline_results_filtered(
     state: &KernelState,
     scope_filter: Option<(&str, &str)>,
@@ -364,9 +386,14 @@ pub fn rows_for_search_results(
     settings: &AppSettings,
     registry: &scopes::ScopeRegistry,
     active_scope_id: &str,
+    raw_query: &str,
 ) -> (Vec<LauncherItem>, HashMap<u64, String>) {
     let grouped = rows_for_results_with_home(results, settings.suggestions.limit, false);
     let preview_limit = settings.results.section_limit;
+    // K7″：全局面板里输入裸剪贴板关键词时，剪贴板分组就是直出列表本身
+    // （页面入口 + 最多 20 条历史），不做 section_limit 预览截断。
+    let clipboard_direct =
+        active_scope_id == "all" && crate::commands::is_clipboard_keyword(raw_query);
     let hide_section_headers = !results.is_empty()
         && registry.get(active_scope_id).is_some_and(|scope| {
             scope.parent_id.is_some() && registry.children_of(active_scope_id).is_empty()
@@ -411,9 +438,11 @@ pub fn rows_for_search_results(
             .iter()
             .find_map(|item| registry.scope_for_group(&item.group))
             .map(str::to_owned);
+        let clip_direct_section = clipboard_direct && target_scope.as_deref() == Some("clipboard");
         let should_preview = target_scope
             .as_deref()
-            .is_some_and(|target| target != active_scope_id);
+            .is_some_and(|target| target != active_scope_id)
+            && !clip_direct_section;
         let shown = if should_preview {
             items.len().min(preview_limit)
         } else {
@@ -514,7 +543,7 @@ pub fn assemble_scoped_rows(
     HashMap<u64, String>,
 ) {
     let (mut rows, more_scopes) =
-        rows_for_search_results(filtered, settings, registry, &resolved.scope_id);
+        rows_for_search_results(filtered, settings, registry, &resolved.scope_id, raw_query);
     let source_hints = append_source_hints(
         &mut rows,
         settings,
@@ -609,7 +638,10 @@ pub fn scope_count_overrides<'a>(
     if state.settings.plugins.clipboard && !state.clipboard_entries.is_empty() {
         let terms = crate::kernel::clipboard::filter_terms(effective_query);
         let include_images = crate::kernel::clipboard::filter_allows_images(effective_query);
-        let clip_count = if terms.is_empty() {
+        // K7″：裸关键词直出列出全部历史，chip 计数与之一致（关键词不当过滤词）。
+        let clip_count = if terms.is_empty()
+            || crate::commands::is_clipboard_keyword(effective_query)
+        {
             state.clipboard_entries.len()
         } else {
             state
@@ -879,6 +911,7 @@ fn compute_scoped_view_inner(
     }
 
     let mut history_inline_count = 0usize;
+    let mut inline_scope_counts: Vec<(String, usize)> = Vec::new();
     if resolved.scope_id == "all" {
         // Leaving a scoped dynamic snapshot cancels its pending debounce;
         // inline slots are managed below for the global query.
@@ -891,6 +924,7 @@ fn compute_scoped_view_inner(
             state.inline_query.reset();
         } else {
             update_inline_query(state, &resolved.effective_query, dynamic_query_mode);
+            inline_scope_counts = inline_scope_hit_counts(state);
             let inline_results = build_inline_results(state);
             history_inline_count = inline_results
                 .iter()
@@ -1084,6 +1118,15 @@ fn compute_scoped_view_inner(
         scoped_override = Some((resolved.scope_id.as_str(), filtered.len()));
     }
     let mut count_overrides = scope_count_overrides(state, base_query, scoped_override);
+    // K6': give every inline plugin scope its real hit count so its chip shows
+    // the live number instead of 0. The web-search history entry keeps its
+    // dedicated handling below (it also rolls into the aggregate `web` count).
+    for (key, count) in &inline_scope_counts {
+        if key == "com.pipit.web-search:history" {
+            continue;
+        }
+        count_overrides.push((key.as_str(), *count));
+    }
     if history_inline_count > 0 {
         count_overrides.push(("com.pipit.web-search:history", history_inline_count));
         if let Some(existing) = count_overrides.iter_mut().find(|(key, _)| *key == "web") {
@@ -1437,6 +1480,7 @@ pub fn apply_content_hits(
             &state.settings,
             &state.scope_registry,
             active_scope_id,
+            "",
         );
         let selected = first_selectable_key(&rows);
         let merged_len = merged.len();

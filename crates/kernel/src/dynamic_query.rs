@@ -317,6 +317,8 @@ pub struct PendingDynamicQuery {
 pub const MAX_INLINE_QUERY_SLOTS: usize = 64;
 /// Maximum results accepted per inline scope request.
 pub const MAX_INLINE_RESULTS_PER_SCOPE: usize = 20;
+/// Maximum inline scopes kept in the cold-start warm-up gate (bounded state).
+pub const MAX_INLINE_WARMING_SCOPES: usize = 64;
 
 /// One inline scope target of the current unscoped global query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,10 +344,16 @@ pub struct InlineQueryState {
     pub query: String,
     pub generation: u64,
     pub slots: Vec<InlineQuerySlot>,
+    /// Inline scopes ("<plugin_id>:<raw_scope_id>") whose cold first scan hit
+    /// the query timeout. They stay out of the inline candidate set until that
+    /// scope completes one scan or has a cache hit (K6′ fallback). Bounded by
+    /// `MAX_INLINE_WARMING_SCOPES` and preserved across `reset()`.
+    pub warming_up: std::collections::HashSet<String>,
 }
 
 impl InlineQueryState {
     pub fn reset(&mut self) {
+        // `warming_up` is intentionally kept: only a completed scan clears it.
         self.generation = self.generation.wrapping_add(1);
         self.query.clear();
         self.slots.clear();
@@ -353,6 +361,23 @@ impl InlineQueryState {
 
     pub fn is_active(&self) -> bool {
         !self.query.is_empty() || !self.slots.is_empty()
+    }
+
+    /// Gates one scope out of inline routing after a cold-start timeout; the
+    /// set never grows past `MAX_INLINE_WARMING_SCOPES`.
+    pub fn mark_warming_up(&mut self, scope_key: String) {
+        if self.warming_up.contains(&scope_key) || self.warming_up.len() < MAX_INLINE_WARMING_SCOPES
+        {
+            self.warming_up.insert(scope_key);
+        }
+    }
+
+    pub fn clear_warming_up(&mut self, scope_key: &str) -> bool {
+        self.warming_up.remove(scope_key)
+    }
+
+    pub fn is_warming_up(&self, scope_key: &str) -> bool {
+        self.warming_up.contains(scope_key)
     }
 }
 

@@ -1,6 +1,6 @@
 # IDE 项目
 
-`com.pipit.ide-projects` 0.4.0 是 Pipit 的独立原生 worker 插件（`PIPIT-PLUGIN-V4`、`host_api = ^2`），用于搜索并打开 15 个本地 IDE 的最近项目，以及在文件夹上下文菜单中用对应 IDE 打开文件夹：
+`com.pipit.ide-projects` 0.5.0 是 Pipit 的独立原生 worker 插件（`PIPIT-PLUGIN-V5`、`host_api = ^2`；顶层 `ide-projects` scope 声明 `inline = true`，作为受信首方插件参与未锁定全局查询的 inline 通道），用于搜索并打开 15 个本地 IDE 的最近项目，以及在文件夹上下文菜单中用对应 IDE 打开文件夹：
 
 - VS Code 系列：VS Code、VS Code Insiders、VSCodium。
 - JetBrains：IntelliJ IDEA、PyCharm、WebStorm、GoLand、CLion、Rider、RustRover、PhpStorm、DataGrip、RubyMine。
@@ -75,7 +75,7 @@
 
 ## 兼容与升级
 
-需要 Pipit v0.7.0 宿主（插件清单 V4、`host_api = ^2`、`filesystem_read` 上限 24 与宿主路径服务）。v0.6.2 及更早宿主的 `filesystem_read` 上限是 16，无法加载 0.3.0/0.4.0 的 23 条清单；请先把 Pipit 升级到 v0.7.0，再安装或更新 `com.pipit.ide-projects` 0.4.0。v0.7.0 宿主继续兼容 V1–V3 插件与旧的 16 条及以下权限清单。旧宿主没有 `pipit.host.path_service` 时插件会跳过 DB 读取并回退 `storage.json` 与 JetBrains 配置（保留的降级路径）。
+0.5.0 使用插件清单 V5（顶层 `ide-projects` scope `inline = true`），需要支持 V5 清单与首方 inline 通道的 Pipit 宿主；`host_api = ^2`、`filesystem_read` 上限 24 与宿主路径服务要求同 0.4.0。v0.6.2 及更早宿主的 `filesystem_read` 上限是 16，无法加载 0.3.0/0.4.0 的 23 条清单；请先把 Pipit 升级到 v0.7.0，再安装或更新 `com.pipit.ide-projects` 0.4.0。v0.7.0 宿主继续兼容 V1–V3 插件与旧的 16 条及以下权限清单。旧宿主没有 `pipit.host.path_service` 时插件会跳过 DB 读取并回退 `storage.json` 与 JetBrains 配置（保留的降级路径）。
 
 ## 验证
 

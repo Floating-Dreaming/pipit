@@ -169,7 +169,15 @@ impl ScopeRegistry {
                 id: "clipboard".to_owned(),
                 label: "剪贴板".to_owned(),
                 parent_id: None,
-                keywords: vec_owned(&["clip", "jqb", "jtb", "剪贴板", "剪切板"]),
+                keywords: vec_owned(&[
+                    "clip",
+                    "clipboard",
+                    "jqb",
+                    "jtb",
+                    "剪贴板",
+                    "剪切板",
+                    "剪切",
+                ]),
                 placeholder: "搜索剪贴板历史…".to_owned(),
                 icon_kind: "clipboard".to_owned(),
                 icon_accent: 4,
@@ -520,15 +528,34 @@ impl ScopeRegistry {
     pub fn parse_scoped_query(&self, raw_query: &str, locked_scope_id: &str) -> ResolvedQuery {
         let trimmed = raw_query.trim();
         let locked = self.normalize_scope_id(locked_scope_id);
+        let tokens: Vec<(usize, usize, &str)> = token_spans(trimmed);
         if locked != "all" {
+            // K7: inside a locked scope a leading/trailing keyword that names
+            // that same scope (for example 「剪贴板 发票」 while the 剪贴板 tab
+            // is locked) is the scope keyword, not a filter term: strip it so
+            // the direct listing / filter path still works.
+            let mut effective = trimmed.to_owned();
+            if tokens.len() == 1 {
+                if self.find_by_keyword(tokens[0].2) == Some(locked.as_str()) {
+                    effective.clear();
+                }
+            } else if tokens.len() >= 2 {
+                let first = tokens[0];
+                let last = tokens[tokens.len() - 1];
+                if self.find_by_keyword(first.2) == Some(locked.as_str()) {
+                    effective = trimmed[tokens[1].0..].trim().to_owned();
+                } else if self.find_by_keyword(last.2) == Some(locked.as_str()) {
+                    let prev_end = tokens[tokens.len() - 2].1;
+                    effective = trimmed[..prev_end].trim().to_owned();
+                }
+            }
             return ResolvedQuery {
                 scope_id: locked,
-                effective_query: trimmed.to_owned(),
+                effective_query: effective,
                 inline_triggered: false,
             };
         }
 
-        let tokens: Vec<(usize, usize, &str)> = token_spans(trimmed);
         if tokens.len() >= 2 {
             // 1. Check first token: `opencode 喂养`
             let first = tokens[0];
@@ -1234,6 +1261,38 @@ value = codex:{query}
         assert_eq!(resolved.scope_id, "files");
         assert_eq!(resolved.effective_query, "opencode 喂养");
         assert!(!resolved.inline_triggered);
+    }
+
+    #[test]
+    fn clipboard_keyword_family_routes_like_clip_including_clipboard_and_jianqie() {
+        let reg = ScopeRegistry::default();
+        for (query, effective) in [
+            ("clip 发票", "发票"),
+            ("clipboard 发票", "发票"),
+            ("剪切 发票", "发票"),
+            ("剪贴板 发票", "发票"),
+            ("剪切板 发票", "发票"),
+            ("jqb 发票", "发票"),
+            ("jtb 发票", "发票"),
+        ] {
+            let resolved = reg.parse_scoped_query(query, "all");
+            assert_eq!(resolved.scope_id, "clipboard", "{query}");
+            assert_eq!(resolved.effective_query, effective, "{query}");
+            assert!(resolved.inline_triggered, "{query}");
+        }
+        let trailing = reg.parse_scoped_query("发票 clipboard", "all");
+        assert_eq!(trailing.scope_id, "clipboard");
+        assert_eq!(trailing.effective_query, "发票");
+
+        // Locked clipboard scope: its own keyword is stripped, never a filter.
+        for keyword in ["clip", "clipboard", "剪切", "剪贴板"] {
+            let locked = reg.parse_scoped_query(keyword, "clipboard");
+            assert_eq!(locked.scope_id, "clipboard");
+            assert!(locked.effective_query.is_empty(), "{keyword}");
+            let filtered = reg.parse_scoped_query(&format!("{keyword} 发票"), "clipboard");
+            assert_eq!(filtered.scope_id, "clipboard");
+            assert_eq!(filtered.effective_query, "发票", "{keyword}");
+        }
     }
 
     #[test]
