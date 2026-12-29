@@ -3,6 +3,7 @@
 //! This module never writes to the clipboard and never logs or persists its
 //! contents. Applications must opt in before starting a watcher.
 
+#[cfg(windows)]
 use pipit_protocol::view::ClipboardSkipReason;
 pub use pipit_protocol::view::{ClipboardCapture, ClipboardText};
 
