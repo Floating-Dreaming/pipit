@@ -17,7 +17,7 @@ use std::{
 
 use crate::AppState;
 use crate::cli::PluginSubcommand;
-use crate::commands::{Action, ClipboardEntry, WindowLayout};
+use crate::commands::{Action, WindowLayout};
 use crate::context_actions::{CONTEXT_ACTION_STALE_MESSAGE, ContextActionSnapshot};
 use crate::dynamic_query::{DYNAMIC_QUERY_DEBOUNCE, DynamicQueryMode};
 use crate::kernel::actions::*;
@@ -1289,6 +1289,22 @@ pub(crate) fn handle_clipboard_page_action(
                 if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
                     catalog.clear_pinned_clipboard();
                 }
+                if state_ref.clipboard_persist
+                    && let Err(error) =
+                        crate::shell::events::clipboard::persist_current_clipboard_store(
+                            &state_ref.core,
+                        )
+                {
+                    let message = format!("已取消固定，但本地密文更新失败：{error}");
+                    if let Some(ActivePage::Clipboard { status, .. }) = &mut state_ref.active_page {
+                        *status = message.clone();
+                    }
+                    drop(state_ref);
+                    refresh_current_view(view, state);
+                    refresh_page_dynamic(view, state);
+                    view.set_status(&message);
+                    return;
+                }
                 if let Some(ActivePage::Clipboard { status, .. }) = &mut state_ref.active_page {
                     *status = "已取消全部固定".to_owned();
                 }
@@ -1296,6 +1312,21 @@ pub(crate) fn handle_clipboard_page_action(
             refresh_current_view(view, state);
             refresh_page_dynamic(view, state);
             view.set_status("已取消全部固定");
+        }
+        "toggle_persist" => {
+            let next = !state.borrow().clipboard_persist;
+            toggle_clipboard_persist_setting(view, state, next);
+            let message = if next {
+                "已开启持久保存 · 文本记录会跨重启保留"
+            } else {
+                "已关闭持久保存 · 仅保留在当前会话"
+            };
+            if let Some(ActivePage::Clipboard { status, .. }) = &mut state.borrow_mut().active_page
+            {
+                *status = message.to_owned();
+            }
+            view.set_status(message);
+            refresh_page_dynamic(view, state);
         }
         _ => {}
     }
@@ -1729,6 +1760,27 @@ pub(crate) fn handle_page_row_secondary_activated(
                 } else {
                     false
                 };
+                if state_ref.clipboard_persist
+                    && let Err(error) =
+                        crate::shell::events::clipboard::persist_current_clipboard_store(
+                            &state_ref.core,
+                        )
+                {
+                    if let Some(ActivePage::Clipboard {
+                        status,
+                        selected: slot,
+                        ..
+                    }) = &mut state_ref.active_page
+                    {
+                        *slot = Some(sequence);
+                        *status = format!("已更新固定状态，但本地密文保存失败：{error}");
+                    }
+                    drop(state_ref);
+                    refresh_current_view(view, state);
+                    refresh_page_dynamic(view, state);
+                    view.set_status(&format!("本地密文保存失败：{error}"));
+                    return;
+                }
                 if let Some(ActivePage::Clipboard {
                     status,
                     selected: slot,
@@ -1824,34 +1876,168 @@ pub(crate) fn open_diff_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>
     ));
 }
 
-pub(crate) fn open_clipboard_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
-    let (enabled, page_enabled) = {
-        let state_ref = state.borrow();
-        (
-            state_ref.settings.plugins.clipboard && state_ref.clipboard_watcher.is_some(),
-            state_ref.settings.plugins.clipboard_page,
-        )
-    };
-    if !enabled {
+/// Switches the main window's 剪贴板 scope tab on with an empty query so the
+/// clipboard history renders inline below the search box (no secondary page).
+pub(crate) fn open_clipboard_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    if !state.borrow().settings.plugins.clipboard {
         show_action_error(view, "请先在设置中开启剪贴板历史插件".to_owned());
         return;
     }
-    if !page_enabled {
-        show_action_error(view, "剪贴板二级页面已在设置中关闭".to_owned());
+    {
+        let mut state_ref = state.borrow_mut();
+        state_ref.query.clear();
+        state_ref.active_tool = None;
+    }
+    view.set_active_tool("", "");
+    view.set_query("");
+    select_scope(view, state, "clipboard");
+}
+
+/// Keeps the inline 剪贴板 scope tab model in sync with current results.
+pub(crate) fn sync_clipboard_tab(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let (rows, selected_row, persist, actions, summary, has_history) = {
+        let state_ref = state.borrow();
+        if state_ref.active_scope_id == "clipboard" && state_ref.settings.plugins.clipboard {
+            let model = crate::kernel::pages::clipboard_tab_model(
+                &state_ref.core,
+                &state_ref.current_results,
+            );
+            let selected_row = model
+                .rows
+                .iter()
+                .position(|row| row.selected)
+                .map(|index| index as i32)
+                .unwrap_or(if model.rows.is_empty() { -1 } else { 0 });
+            (
+                model.rows,
+                selected_row,
+                model.persist_enabled,
+                model.actions,
+                model.summary,
+                model.has_history,
+            )
+        } else {
+            (
+                Vec::new(),
+                -1,
+                state_ref.clipboard_persist,
+                Vec::new(),
+                String::new(),
+                !state_ref.clipboard_entries.is_empty(),
+            )
+        }
+    };
+    view.set_clipboard_tab(rows, selected_row, persist, actions, &summary, has_history);
+}
+
+pub(crate) fn handle_clipboard_tab_action(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    key: &str,
+) {
+    match key {
+        "clear" => {
+            clear_clipboard(view, state);
+        }
+        "unpin_all" => {
+            let save_error = {
+                let mut state_ref = state.borrow_mut();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    catalog.clear_pinned_clipboard();
+                }
+                if state_ref.clipboard_persist {
+                    crate::shell::events::clipboard::persist_current_clipboard_store(
+                        &state_ref.core,
+                    )
+                    .err()
+                } else {
+                    None
+                }
+            };
+            refresh_current_view(view, state);
+            match save_error {
+                Some(error) => {
+                    view.set_status(&format!("已取消固定，但本地历史文件保存失败：{error}"))
+                }
+                None => view.set_status("已取消全部固定"),
+            }
+        }
+        "toggle_persist" => {
+            let next = !state.borrow().clipboard_persist;
+            toggle_clipboard_persist_setting(view, state, next);
+            let message = if next {
+                "已开启持久保存 · 文本记录会跨重启保留"
+            } else {
+                "已关闭持久保存 · 仅保留在当前会话"
+            };
+            view.set_status(message);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn handle_clipboard_tab_preview_requested(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    let preview = {
+        let state_ref = state.borrow();
+        let Some(result) = state_ref.current_results.get(index) else {
+            return;
+        };
+        let Action::CopyClipboardEntry(sequence) = result.action else {
+            return;
+        };
+        crate::kernel::pages::clipboard_preview_for_entry(&state_ref.core, sequence)
+    };
+    let (blocks, preview_image, has_preview_image) = preview;
+    if blocks.is_empty() && !has_preview_image {
         return;
     }
-    record_success(state, key);
-    let (page, effective_selected) = {
-        let state_ref = state.borrow();
-        clipboard_page_model(&state_ref, "", None, None)
+    view.show_clipboard_tab_preview(blocks, preview_image, has_preview_image);
+}
+
+pub(crate) fn handle_clipboard_tab_row_secondary(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    let outcome = {
+        let mut state_ref = state.borrow_mut();
+        let Some(result) = state_ref.current_results.get(index) else {
+            return;
+        };
+        let Action::CopyClipboardEntry(sequence) = result.action else {
+            return;
+        };
+        let mut pinned = false;
+        if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+            if catalog.is_clipboard_pinned(sequence) {
+                catalog.unpin_clipboard(sequence);
+            } else {
+                catalog.pin_clipboard(sequence);
+                pinned = true;
+            }
+        }
+        let save_error = if state_ref.clipboard_persist {
+            crate::shell::events::clipboard::persist_current_clipboard_store(&state_ref.core).err()
+        } else {
+            None
+        };
+        // Reordering (pinned section first) changes row indices; clear the
+        // selected key so the refreshed view picks a valid row again.
+        state_ref.selected_key = None;
+        (pinned, save_error)
     };
-    state.borrow_mut().active_page = Some(ActivePage::Clipboard {
-        filter: String::new(),
-        selected: effective_selected,
-        status: String::new(),
-    });
-    view.set_status(&page.status);
-    view.show_page(page);
+    refresh_current_view(view, state);
+    match (outcome.0, outcome.1) {
+        (_, Some(error)) => {
+            view.set_status(&format!("已更新固定状态，但本地历史文件保存失败：{error}"));
+        }
+        (true, None) => view.set_status("已固定该剪贴板条目"),
+        (false, None) => view.set_status("已取消固定该剪贴板条目"),
+    }
 }
 
 pub(crate) fn open_windows_page(view: &LauncherWindow, state: &Rc<RefCell<AppState>>, key: u64) {
@@ -1936,7 +2122,10 @@ pub(crate) fn execute_action(
         Action::EnableClipboardPersistent => enable_clipboard(view, state, true, true),
         Action::DisableClipboard => disable_clipboard(view, state),
         Action::ClearClipboard => clear_clipboard(view, state),
-        Action::OpenClipboardPage => open_clipboard_page(view, state, key),
+        Action::OpenClipboardPage => {
+            record_success(state, key);
+            open_clipboard_scope(view, state);
+        }
         Action::CopyClipboardEntry(sequence) => copy_clipboard_image_entry(view, state, sequence),
         Action::OpenJsonTool => open_json_page(view, state, key),
         Action::OpenDiffTool => open_diff_page(view, state, key),
@@ -2020,14 +2209,25 @@ pub(crate) fn execute_action(
             view.request_redraw();
         }
         Action::PinClipboardEntry(sequence) => {
-            {
-                let mut state = state.borrow_mut();
-                if let SearchBackend::Commands(catalog) = &mut state.backend {
+            let save_error = {
+                let mut state_ref = state.borrow_mut();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
                     catalog.pin_clipboard(sequence);
                 }
-            }
+                if state_ref.clipboard_persist {
+                    crate::shell::events::clipboard::persist_current_clipboard_store(
+                        &state_ref.core,
+                    )
+                    .err()
+                } else {
+                    None
+                }
+            };
             refresh_current_view(view, state);
-            view.set_status("已固定该剪贴板条目");
+            match save_error {
+                Some(error) => view.set_status(&format!("已固定，但本地密文保存失败：{error}")),
+                None => view.set_status("已固定该剪贴板条目"),
+            }
         }
         Action::RemoveClipboardEntry(sequence) => {
             {
@@ -2053,25 +2253,38 @@ pub(crate) fn execute_action(
                     catalog.remove_clipboard_entry(sequence);
                     catalog.set_clipboard_entries(entries);
                 }
-                if state.clipboard_persist {
-                    let stored = crate::shell::events::clipboard::stored_text_entries(
-                        &state.clipboard_entries,
-                    );
-                    if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
-                        view.set_status(&format!("已从内存移除，本地密文更新失败：{e}"));
-                        return;
-                    }
+                if state.clipboard_persist
+                    && let Err(e) = crate::shell::events::clipboard::persist_current_clipboard_store(
+                        &state.core,
+                    )
+                {
+                    view.set_status(&format!("已从内存移除，本地密文更新失败：{e}"));
+                    return;
                 }
             }
             refresh_current_view(view, state);
             view.set_status("已删除该剪贴板条目");
         }
         Action::ClearPinnedClipboard => {
-            if let SearchBackend::Commands(catalog) = &mut state.borrow_mut().backend {
-                catalog.clear_pinned_clipboard();
-            }
+            let save_error = {
+                let mut state_ref = state.borrow_mut();
+                if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+                    catalog.clear_pinned_clipboard();
+                }
+                if state_ref.clipboard_persist {
+                    crate::shell::events::clipboard::persist_current_clipboard_store(
+                        &state_ref.core,
+                    )
+                    .err()
+                } else {
+                    None
+                }
+            };
             refresh_current_view(view, state);
-            view.set_status("已取消全部固定");
+            match save_error {
+                Some(error) => view.set_status(&format!("已取消固定，但本地密文保存失败：{error}")),
+                None => view.set_status("已取消全部固定"),
+            }
         }
         Action::ShowQrCode(text) => match qrcode_view::write_preview(&text) {
             Ok(path) => match pipit_platform_windows::open_path(&path) {
@@ -2198,9 +2411,8 @@ fn remove_missing_clipboard_image(
             catalog.set_clipboard_entries(entries);
         }
         if state_ref.clipboard_persist {
-            let stored =
-                crate::shell::events::clipboard::stored_text_entries(&state_ref.clipboard_entries);
-            let _ = pipit_platform_windows::persist_clipboard_store(&stored);
+            let _ =
+                crate::shell::events::clipboard::persist_current_clipboard_store(&state_ref.core);
         }
     }
     refresh_current_view(view, state);
@@ -2288,7 +2500,7 @@ pub(crate) fn enable_clipboard(
     }) {
         Ok(watcher) => {
             let status = if persist {
-                "剪贴板历史已开启 · 加密保存".to_owned()
+                "剪贴板历史已开启 · 持久保存".to_owned()
             } else {
                 "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned()
             };
@@ -2311,19 +2523,19 @@ pub(crate) fn enable_clipboard(
             };
             if persist {
                 let restored = pipit_platform_windows::load_clipboard_store();
+                let (entries, pinned) =
+                    crate::shell::events::clipboard::restore_stored_entries(restored);
+                let count = entries.len() as u64;
                 let mut state = state.borrow_mut();
-                state.clipboard_entries = restored
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, entry)| ClipboardEntry {
-                        sequence: index as u64 + 1,
-                        payload: pipit_protocol::view::ClipboardPayload::Text { text: entry.text },
-                    })
-                    .collect();
-                state.clipboard_sequence = state.clipboard_entries.len() as u64;
+                state.clipboard_entries = entries;
+                state.clipboard_sequence = count;
                 let entries = state.clipboard_entries.clone();
                 if let SearchBackend::Commands(catalog) = &mut state.backend {
                     catalog.set_clipboard_entries(entries);
+                    catalog.clear_pinned_clipboard();
+                    for sequence in pinned {
+                        catalog.pin_clipboard(sequence);
+                    }
                 }
             }
             if reset_query {
@@ -2934,7 +3146,7 @@ pub(crate) fn activate_tray_quick_item(
             if need_enable {
                 enable_clipboard(view, state, false, true);
             }
-            open_clipboard_page(view, state, 0);
+            open_clipboard_scope(view, state);
         }
         "builtin.json" => open_json_page(view, state, 0),
         "builtin.diff" => open_diff_page(view, state, 0),
@@ -3200,7 +3412,16 @@ pub(crate) fn refresh_current_view_with_mode(
     reuse_cached_base: bool,
     dynamic_query_mode: DynamicQueryMode,
 ) {
-    let (rows, selected, hint, primary_chips, sub_chips, active_label, scope_placeholder) = {
+    let (
+        rows,
+        selected,
+        hint,
+        primary_chips,
+        sub_chips,
+        active_id,
+        active_label,
+        scope_placeholder,
+    ) = {
         let mut state = state.borrow_mut();
         invalidate_action_panel(Some(view), &mut state);
         let query = state.query.clone();
@@ -3226,19 +3447,28 @@ pub(crate) fn refresh_current_view_with_mode(
         };
         state.selected_key = selected;
         state.current_results = results;
+        let active_id = state.active_scope_id.clone();
         (
             rows,
             selected,
             status_for_state(&state),
             primary_chips,
             sub_chips,
+            active_id,
             active_label,
             scope_placeholder,
         )
     };
-    view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
+    view.set_scope_state(
+        &active_id,
+        &active_label,
+        &scope_placeholder,
+        primary_chips,
+        sub_chips,
+    );
     view.set_rows(rows, selected);
     view.set_status(&hint);
+    sync_clipboard_tab(view, state);
     view.request_redraw();
 }
 
@@ -3603,17 +3833,18 @@ pub(crate) fn toggle_clipboard_persist_setting(
         let mut state_ref = state.borrow_mut();
 
         if enabled {
+            if state_ref.clipboard_watcher.is_some()
+                && let Err(e) = crate::shell::events::clipboard::persist_current_clipboard_store(
+                    &state_ref.core,
+                )
+            {
+                view.set_settings_feedback(&format!("未开启持久保存：{e}"), true);
+                drop(state_ref);
+                view.update_settings(build_settings_snapshot(&state.borrow()));
+                return;
+            }
             if state_ref.clipboard_watcher.is_some() {
-                let stored = crate::shell::events::clipboard::stored_text_entries(
-                    &state_ref.clipboard_entries,
-                );
-                if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
-                    view.set_settings_feedback(&format!("未开启加密保存：{e}"), true);
-                    drop(state_ref);
-                    view.update_settings(build_settings_snapshot(&state.borrow()));
-                    return;
-                }
-                state_ref.status_hint = "剪贴板历史已开启 · 加密保存".to_owned();
+                state_ref.status_hint = "剪贴板历史已开启 · 持久保存".to_owned();
             }
         } else {
             if let Err(e) = pipit_platform_windows::clear_clipboard_store() {
@@ -3632,9 +3863,9 @@ pub(crate) fn toggle_clipboard_persist_setting(
             view,
             &state_ref.settings,
             if enabled {
-                "已开启加密保存"
+                "已开启持久保存"
             } else {
-                "已关闭加密保存并删除本地密文"
+                "已关闭持久保存并删除本地历史文件"
             },
         );
     }

@@ -36,6 +36,7 @@ pub fn start_clipboard_watcher(
 pub struct StoredClipboardEntry {
     pub text: String,
     pub captured_at: u64,
+    pub pinned: bool,
 }
 
 pub mod clipboard_store {

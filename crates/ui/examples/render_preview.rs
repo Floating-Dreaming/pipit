@@ -160,6 +160,7 @@ fn page_row(
         accent,
         selected,
         pinned,
+        previewable: subtitle.starts_with("长文本") || title.starts_with("图片"),
         icon: slint::Image::default(),
         has_icon: false,
     }
@@ -242,10 +243,93 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
         "page-clipboard" => {
             ui.set_page_kind("clipboard".into());
             ui.set_page_title("剪贴板历史".into());
-            ui.set_page_subtitle("内置剪贴板插件 · 4 条文本记录".into());
+            ui.set_page_subtitle("4 条文本 · 1 张图片 · 仅内存 · 退出清空".into());
             ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
             ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
-            ui.set_page_status("共 4 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_status("共 5 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_persist_enabled(false);
+            ui.set_page_preview_has_image(false);
+            ui.set_page_preview_image(slint::Image::default());
+            ui.set_page_preview_open(false);
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![
+                page_action("unpin_all", "取消全部固定", false, false, true),
+                page_action("clear", "清空历史", false, true, true),
+            ])));
+            ui.set_page_rows(ModelRc::new(VecModel::from(vec![
+                page_row(
+                    13,
+                    "git status && cargo test --workspace",
+                    "35 字符 · 1 行",
+                    "clipboard",
+                    true,
+                    true,
+                ),
+                page_row(
+                    12,
+                    "第一行 ⏎ 第二行短文本直接展示",
+                    "17 字符 · 2 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    11,
+                    "Pipit 剪贴板长文本只显示首行摘要并在点击时弹出窗口预览…",
+                    "长文本 · 268 字符 · 6 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    10,
+                    "https://github.com/openai/codex",
+                    "31 字符 · 1 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    9,
+                    "图片 1280 × 720",
+                    "图片 · 28.0 KB",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+            ])));
+            ui.set_page_blocks(ModelRc::new(VecModel::from(vec![
+                PageBlock {
+                    kind: "key_value".into(),
+                    label: "摘要".into(),
+                    title: String::new().into(),
+                    text: "35 字符 · 1 行 · 已固定".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "paragraph".into(),
+                    label: "全文预览".into(),
+                    title: String::new().into(),
+                    text: "git status && cargo test --workspace".into(),
+                    tone: String::new().into(),
+                    copyable: true,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+            ])));
+            ui.set_page_selected_row(0);
+        }
+        "page-clipboard-preview" => {
+            ui.set_page_kind("clipboard".into());
+            ui.set_page_title("剪贴板历史".into());
+            ui.set_page_subtitle("4 条文本 · 1 张图片 · 已开启持久保存".into());
+            ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
+            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_status("共 5 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_persist_enabled(true);
+            ui.set_page_preview_has_image(false);
+            ui.set_page_preview_image(slint::Image::default());
+            ui.set_page_preview_open(true);
             ui.set_page_actions(ModelRc::new(VecModel::from(vec![
                 page_action("unpin_all", "取消全部固定", false, false, true),
                 page_action("clear", "清空历史", false, true, true),
@@ -253,38 +337,76 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
             ui.set_page_rows(ModelRc::new(VecModel::from(vec![
                 page_row(
                     12,
-                    "git status && cargo test --workspace",
-                    "固定 · 35 字符 · 1 行",
+                    "第一行 ⏎ 第二行短文本直接展示",
+                    "17 字符 · 2 行",
                     "clipboard",
-                    true,
-                    true,
+                    false,
+                    false,
                 ),
                 page_row(
                     11,
-                    "https://github.com/openai/codex",
-                    "固定 · 31 字符 · 1 行",
+                    "Pipit 剪贴板长文本只显示首行摘要并在点击时弹出窗口预览…",
+                    "长文本 · 268 字符 · 6 行",
                     "clipboard",
-                    false,
+                    true,
                     true,
                 ),
                 page_row(
                     10,
-                    "Pipit 搜索框支持拼音首字母，也支持中文关键词和 Alt+Space 唤起。",
-                    "37 字符 · 1 行",
+                    "https://github.com/openai/codex",
+                    "31 字符 · 1 行",
                     "clipboard",
                     false,
                     false,
                 ),
                 page_row(
                     9,
-                    "curl -s http://127.0.0.1:8787/health",
-                    "41 字符 · 1 行",
+                    "图片 1280 × 720",
+                    "图片 · 28.0 KB",
                     "clipboard",
                     false,
                     false,
                 ),
             ])));
-            ui.set_page_selected_row(0);
+            ui.set_page_blocks(ModelRc::new(VecModel::from(vec![
+                PageBlock {
+                    kind: "key_value".into(),
+                    label: "摘要".into(),
+                    title: String::new().into(),
+                    text: "268 字符 · 6 行 · 已固定".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "paragraph".into(),
+                    label: "全文预览".into(),
+                    title: String::new().into(),
+                    text: "Pipit 剪贴板长文本只显示首行摘要并在点击时弹出窗口预览。\n\n这里展示更长的正文内容，保留换行并支持滚动查看。\n第三行：预览弹窗只在需要时出现，列表保持单列简洁。\n第四行：复制并关闭会直接写回系统剪贴板。\n第五行：按 Esc 可关闭预览回到列表。\n第六行：短文本不会弹出此窗口。".into(),
+                    tone: String::new().into(),
+                    copyable: true,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+            ])));
+            ui.set_page_selected_row(1);
+        }
+        "page-clipboard-empty" => {
+            ui.set_page_kind("clipboard".into());
+            ui.set_page_title("剪贴板历史".into());
+            ui.set_page_subtitle("0 条文本 · 0 张图片 · 仅内存 · 退出清空".into());
+            ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
+            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_status("暂无记录 · 在任意应用复制文本或图片后会自动出现".into());
+            ui.set_page_persist_enabled(false);
+            ui.set_page_preview_has_image(false);
+            ui.set_page_preview_open(false);
+            ui.set_page_actions(ModelRc::new(VecModel::from(vec![page_action(
+                "clear",
+                "清空历史",
+                false,
+                true,
+                true,
+            )])));
         }
         "page-dynamic-detail" => {
             ui.set_page_kind("plugin_dynamic_detail".into());
@@ -905,9 +1027,19 @@ fn main() {
         .or_else(|| args.next().and_then(|value| value.parse::<i32>().ok()))
         .unwrap_or(0);
     let tool_demo = query == "tool-demo" || query == "tool-demo-arg";
+    let clipboard_tab_demo = matches!(
+        query.as_str(),
+        "clipboard-tab" | "clipboard-tab-empty" | "clipboard-tab-preview"
+    );
     let page_demo = matches!(
         query.as_str(),
-        "page-json" | "page-diff" | "page-clipboard" | "page-windows" | "page-dynamic-detail"
+        "page-json"
+            | "page-diff"
+            | "page-clipboard"
+            | "page-clipboard-preview"
+            | "page-clipboard-empty"
+            | "page-windows"
+            | "page-dynamic-detail"
     );
     let preview_height = if page_demo { 640 } else { HEIGHT };
     let empty = false;
@@ -1001,6 +1133,142 @@ fn main() {
                 empty: false,
             },
         ])));
+    }
+    if clipboard_tab_demo {
+        ui.set_query_text(SharedString::default());
+        ui.set_active_scope_id("clipboard".into());
+        ui.set_active_scope_label("剪贴板".into());
+        ui.set_search_placeholder("筛选剪贴板内容…".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            SearchScopeChip {
+                key: "all".into(),
+                label: "全部".into(),
+                count: 20,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "apps".into(),
+                label: "应用".into(),
+                count: 2,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "files".into(),
+                label: "文件".into(),
+                count: 15,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "clipboard".into(),
+                label: "剪贴板".into(),
+                count: 5,
+                active: true,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "web".into(),
+                label: "网页".into(),
+                count: 2,
+                active: false,
+                empty: false,
+            },
+        ])));
+        let tab_rows = if query == "clipboard-tab-empty" {
+            Vec::new()
+        } else {
+            vec![
+                page_row(
+                    13,
+                    "git status && cargo test --workspace",
+                    "35 字符 · 1 行",
+                    "clipboard",
+                    true,
+                    true,
+                ),
+                page_row(
+                    12,
+                    "第一行 ⏎ 第二行短文本直接展示",
+                    "17 字符 · 2 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    11,
+                    "Pipit 剪贴板长文本只显示首行摘要并在点击时弹出窗口预览…",
+                    "长文本 · 268 字符 · 6 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    10,
+                    "https://github.com/openai/codex",
+                    "31 字符 · 1 行",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+                page_row(
+                    9,
+                    "图片 1280 × 720",
+                    "图片 · 28.0 KB",
+                    "clipboard",
+                    false,
+                    false,
+                ),
+            ]
+        };
+        ui.set_clipboard_tab_rows(ModelRc::new(VecModel::from(tab_rows)));
+        ui.set_clipboard_tab_selected_row(0);
+        ui.set_clipboard_tab_persist_enabled(query == "clipboard-tab-preview");
+        ui.set_clipboard_tab_summary(
+            if query == "clipboard-tab-preview" {
+                "4 条文本 · 1 张图片 · 已开启持久保存"
+            } else {
+                "4 条文本 · 1 张图片 · 仅内存 · 退出清空"
+            }
+            .into(),
+        );
+        ui.set_clipboard_tab_has_history(query != "clipboard-tab-empty");
+        ui.set_clipboard_tab_actions(ModelRc::new(VecModel::from(
+            if query == "clipboard-tab-empty" {
+                Vec::new()
+            } else {
+                vec![
+                    page_action("unpin_all", "取消全部固定", false, false, true),
+                    page_action("clear", "清空历史", false, true, true),
+                ]
+            },
+        )));
+        if query == "clipboard-tab-preview" {
+            ui.set_clipboard_tab_blocks(ModelRc::new(VecModel::from(vec![
+                PageBlock {
+                    kind: "key_value".into(),
+                    label: "摘要".into(),
+                    title: String::new().into(),
+                    text: "268 字符 · 6 行 · 已固定".into(),
+                    tone: String::new().into(),
+                    copyable: false,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+                PageBlock {
+                    kind: "paragraph".into(),
+                    label: "全文预览".into(),
+                    title: String::new().into(),
+                    text: "Pipit 剪贴板长文本只显示首行摘要并在点击时弹出窗口预览。\n\n这里展示更长的正文内容，保留换行并支持滚动查看。\n第三行：预览弹窗只在需要时出现，列表保持单列简洁。\n第四行：复制并关闭会直接写回系统剪贴板。\n第五行：按 Esc 可关闭预览回到列表。\n第六行：短文本不会弹出此窗口。".into(),
+                    tone: String::new().into(),
+                    copyable: true,
+                    items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+                },
+            ])));
+            ui.set_clipboard_tab_preview_open(true);
+        } else {
+            ui.set_clipboard_tab_preview_open(false);
+        }
     }
     let rows = if empty { Vec::new() } else { sample_rows(0) };
     ui.set_rows(ModelRc::new(VecModel::from(rows.clone())));

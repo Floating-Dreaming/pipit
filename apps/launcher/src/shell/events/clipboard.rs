@@ -100,9 +100,12 @@ fn apply_clipboard_payload(
 }
 
 /// Text-only snapshot for the optional encrypted clipboard store. Image
-/// entries are session-only and never persisted.
+/// entries are session-only and never persisted. Entries stay in history
+/// order (newest first) and carry their pinned flag so a restart restores both
+/// the order and the pinned section.
 pub(crate) fn stored_text_entries(
     entries: &[ClipboardEntry],
+    is_pinned: impl Fn(u64) -> bool,
 ) -> Vec<pipit_platform_windows::StoredClipboardEntry> {
     let captured_at = pipit_platform_windows::clipboard_store::now_unix();
     entries
@@ -111,10 +114,50 @@ pub(crate) fn stored_text_entries(
             ClipboardPayload::Text { text } => Some(pipit_platform_windows::StoredClipboardEntry {
                 text: text.clone(),
                 captured_at,
+                pinned: is_pinned(entry.sequence),
             }),
             ClipboardPayload::Image(_) => None,
         })
         .collect()
+}
+
+/// Snapshots the current text history plus pinned state from the catalog.
+pub(crate) fn stored_text_entries_for_state(
+    state: &KernelState,
+) -> Vec<pipit_platform_windows::StoredClipboardEntry> {
+    stored_text_entries(&state.clipboard_entries, |sequence| match &state.backend {
+        SearchBackend::Commands(catalog) => catalog.is_clipboard_pinned(sequence),
+        SearchBackend::Demo(_) => false,
+    })
+}
+
+/// Rewrites the encrypted text store from current state (no-op for callers
+/// that gate on `clipboard_persist`). Returns a display-ready error string.
+pub(crate) fn persist_current_clipboard_store(state: &KernelState) -> Result<(), String> {
+    let stored = stored_text_entries_for_state(state);
+    pipit_platform_windows::persist_clipboard_store(&stored)
+}
+
+/// Converts persisted newest-first text entries into history entries with
+/// descending sequence numbers (so newest-first sorting keeps the saved order
+/// and later captures sort above restored rows) plus the pinned sequences.
+pub(crate) fn restore_stored_entries(
+    restored: Vec<pipit_platform_windows::StoredClipboardEntry>,
+) -> (Vec<ClipboardEntry>, Vec<u64>) {
+    let count = restored.len() as u64;
+    let mut entries = Vec::with_capacity(restored.len());
+    let mut pinned = Vec::new();
+    for (index, entry) in restored.into_iter().enumerate() {
+        let sequence = count - index as u64;
+        if entry.pinned {
+            pinned.push(sequence);
+        }
+        entries.push(ClipboardEntry {
+            sequence,
+            payload: ClipboardPayload::Text { text: entry.text },
+        });
+    }
+    (entries, pinned)
 }
 
 fn refresh_after_capture(
@@ -126,12 +169,43 @@ fn refresh_after_capture(
 ) {
     view.set_rows(rows, selected);
     view.set_status(hint);
+    sync_clipboard_tab(view, state);
     view.request_redraw();
     if matches!(
         state.borrow().active_page,
         Some(ActivePage::Clipboard { .. })
     ) {
         refresh_page_dynamic(view, state);
+    }
+}
+
+pub(crate) fn on_clipboard_tab_action(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    key: String,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        handle_clipboard_tab_action(&view, state, &key);
+    }
+}
+
+pub(crate) fn on_clipboard_tab_preview_requested(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        handle_clipboard_tab_preview_requested(&view, state, index);
+    }
+}
+
+pub(crate) fn on_clipboard_tab_row_secondary(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    index: usize,
+) {
+    if let Some(view) = weak_view.upgrade() {
+        handle_clipboard_tab_row_secondary(&view, state, index);
     }
 }
 
@@ -152,11 +226,10 @@ pub(crate) fn on_clipboard_captured(
             return;
         }
         let (rows, selected) = apply_clipboard_capture(&mut state_ref.core, text);
-        if state_ref.clipboard_persist {
-            let stored = stored_text_entries(&state_ref.clipboard_entries);
-            if let Err(e) = pipit_platform_windows::persist_clipboard_store(&stored) {
-                state_ref.status_hint = format!("历史仅保留在内存中，保存失败：{e}");
-            }
+        if state_ref.clipboard_persist
+            && let Err(e) = persist_current_clipboard_store(&state_ref.core)
+        {
+            state_ref.status_hint = format!("历史仅保留在内存中，保存失败：{e}");
         }
         invalidate_action_panel(Some(&view), &mut state_ref);
         if let Some(ActivePage::Clipboard {
@@ -339,5 +412,59 @@ mod tests {
         suppress_next_image_capture(640, 480);
         assert!(take_suppressed_image_capture(640, 480));
         assert!(!take_suppressed_image_capture(640, 480));
+    }
+
+    fn stored(text: &str, pinned: bool) -> pipit_platform_windows::StoredClipboardEntry {
+        pipit_platform_windows::StoredClipboardEntry {
+            text: text.to_owned(),
+            captured_at: 1,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn restored_entries_keep_newest_first_order_and_pinned_sequences() {
+        let (entries, pinned) = restore_stored_entries(vec![
+            stored("newest", true),
+            stored("middle", false),
+            stored("oldest", false),
+        ]);
+        let sequences: Vec<u64> = entries.iter().map(|entry| entry.sequence).collect();
+        assert_eq!(sequences, vec![3, 2, 1]);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["newest", "middle", "oldest"]
+        );
+        assert_eq!(pinned, vec![3]);
+        // A capture after restart continues above the restored sequence range.
+        assert_eq!(entries.len() as u64, 3);
+    }
+
+    #[test]
+    fn stored_text_snapshot_skips_images_and_preserves_order_and_pins() {
+        let entries = vec![
+            text_entry(5, "pinned newest".into()),
+            ClipboardEntry {
+                sequence: 4,
+                payload: ClipboardPayload::Image(ClipboardImageInfo {
+                    file: std::path::PathBuf::from("clipboard-images/4.png"),
+                    width: 10,
+                    height: 10,
+                    bytes: 100,
+                    fingerprint: 1,
+                    thumbnail: None,
+                }),
+            },
+            text_entry(3, "older".into()),
+        ];
+        let stored = stored_text_entries(&entries, |sequence| sequence == 5);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].text, "pinned newest");
+        assert!(stored[0].pinned);
+        assert_eq!(stored[1].text, "older");
+        assert!(!stored[1].pinned);
     }
 }

@@ -1,5 +1,22 @@
 # 架构决策记录
 
+## ADR-0069：剪贴板明文持久保存与内联标签页（去掉加密、二级页面与常驻预览栏）
+
+**状态：** 已接受（2026-12-30；Windows 11 x64 本机门禁与隔离实例真机验证；macOS 存储实现未在 Windows 运行）。
+
+**背景：** 用户提出「剪贴板不能持久化吗？」并要求「加密逻辑删掉，不需要加密」，同时指出常驻预览分栏「没啥用、样式很奇怪」，希望短文本直接展示、长文本或图片点击后再看预览；随后又指出切换到「剪贴板」标签就应该在搜索框下方直接看到历史，不应新开带返回按钮的二级页面。现状：`clipboard_persist` 需要 DPAPI/Keychain 加密写入 `clipboard.dat`（ADR-0011/0063），剪贴板历史是独立页面（带返回/Esc/筛选框），页内固定两列并常驻右侧预览卡；剪贴板 scope 空查询还返回「打开剪贴板历史」页面入口。
+
+**决策：**
+
+- **持久化改为明文本地文件（仍 opt-in）**：`crates/platform-{windows,macos}/src/clipboard_store.rs` 不再调用 DPAPI/Keychain（插件 `secret` 的加密存储不变），格式 `PIPITC03` + 条目数 + 每条 `len u32 | captured_at u64 | flags u8(bit0=固定) | UTF-8 文本`，仍限制 ≤100 条、单条 ≤64 KiB、总量 ≤512 KiB；关闭/清空/停用即删除文件，默认仍仅内存、退出清空，敏感格式与「不进日志」边界不变。旧 `PIPITC01/02` 密文文件不再解码（load 返回空，下一次写入覆盖），不做迁移。图片条目仍只存在于当前会话。
+- **顺序与固定状态持久化**：保存时按历史顺序（新→旧）写入并带 `pinned` 标志；恢复时 `restore_stored_entries` 分配降序 sequence，保证列表（按 `Reverse(sequence)` 排序）重启后仍是新→旧，固定项回到顶部，重启后的新采集继续排在恢复条目之上；固定/取消固定/取消全部固定/删除条目都会立即重写文件。
+- **剪贴板历史内联到搜索框下方**：`clipboard_prefix_search` 不再前置「打开剪贴板历史」页面入口，裸关键词直接给出历史；`clipboard_scope_rows` 改为直接返回当前过滤条件下的历史（固定优先、新→旧，包含图片），并与 inline tab 模型共享顺序/上限；`Action::OpenClipboardPage` 与托盘快捷项改为选中「剪贴板」scope 并清空查询，不再打开二级页面。`rows_for_search_results` 对 clipboard scope 隐藏分组标题行，保证 `root.rows` 与 `current_results` 索引一一对齐（供 RowStore 选择/Enter 激活复用）。
+- **内联标签页 UI（`launcher.slint`）**：当 `active-scope-id == "clipboard"` 时，结果区显示单列历史卡片（圆角 12、60px 行、选中左侧 accent 轨、固定徽标与图片缩略图）：工具栏含摘要（`N 条文本 · M 张图片 · 仅内存 / 已开启持久保存`）、持久保存开关与「取消全部固定/清空历史」；无页面标题、无返回搜索按钮、无独立筛选框（直接复用顶部搜索框与 scope 标签）。主界面范围 chips 仍按原 K2 门槛显示；空查询锁定剪贴板时顶部搜索框左侧显示「剪贴板 ×」scope 徽标，输入任意内容时 scope 标签栏回归并高亮剪贴板。
+- **短文本直出、长文本/图片按需弹窗**：文本 ≤100 字符且 ≤2 行视为短文本：行内直接展示完整内容（多行以 ` ⏎ ` 连接）；长文本与图片行显示截断摘要/尺寸并带「预览」标记。点击短文本行按单/双击设置选中或复制，双击亦可复制，`Enter` 复制选中条目并隐藏；点击长文本或图片行选中后弹出居中模态预览（`ClipboardPreviewDialog`：元信息 chips、最多 2000 字符可滚动正文或缩略图、说明、「关闭」/「复制并关闭」；背景点击、Esc 关闭，Enter 复制并隐藏）；右键行直接切换固定状态（立即写回持久化文件）。预览内容由 `clipboard_preview_for_entry` 在请求时生成，不占列表空间。
+- **协议与测试**：`LauncherPage` 新增 `preview_image` / `persist_enabled`，`PageRowItem` 新增 `previewable`；新增 UiEvent `ClipboardTabAction` / `ClipboardTabPreviewRequested` / `ClipboardTabRowSecondary` 与 `LauncherWindow::set_clipboard_tab` / `set_clipboard_tab_selected_row` / `show_clipboard_tab_preview`；`PREVIEW_MAX_CHARS` 500 → 2000，新增 `clipboard_needs_preview` / `clipboard_inline_title`；平台存储单测覆盖明文 round-trip、pinned 标志与旧密文拒绝，kernel 覆盖 scope 列表/tab 模型/预览生成，UI 覆盖内联标签结构、弹窗组件、渲染像素；真机隔离实例验证了标签切换、预览弹窗、持久保存开关、右键固定与重启恢复。
+
+**后果：** 剪贴板历史可跨重启保留文本（用户主动开启、默认关闭），文件为明文——这是用户明确要求去掉加密的取舍，隐私边界由「默认不落盘 + 显式开关 + 关闭即删除」承担；切换剪贴板标签后历史直接显示在搜索框下方，不再有二级页面开销；短文本一眼可见，长文本/图片才弹窗，列表空间与渲染成本下降；固定与顺序跨重启保留。**未验证边界：** macOS 明文存储与 Keychain 移除后 `platform-macos` 需 mac CI/真机确认；Windows 侧已通过门禁与隔离实例真机验证。
+
 ## ADR-0068：UI 去边框/扁平搜索条、整面板拖拽、inline worker 短空闲与内容扫描预算
 
 **状态：** 已接受（2026-12-30；Windows 11 x64 本机门禁与隔离实例真机验证通过；macOS 仅交叉检查/未真机验证）。

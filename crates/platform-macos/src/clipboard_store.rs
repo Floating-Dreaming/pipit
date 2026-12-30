@@ -1,7 +1,8 @@
-//! Optional encrypted clipboard history storage.
+//! Optional clipboard history storage.
 //!
-//! Entries are written only after explicit opt-in. The on-disk blob is
-//! protected by a Keychain-backed key and bounded in count and bytes.
+//! Entries are only written after explicit opt-in. The on-disk blob is plain
+//! UTF-8 text with a small binary header, bounded in count and bytes, and
+//! never logged.
 
 use std::{
     fs,
@@ -9,15 +10,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAGIC: &[u8; 8] = b"PIPITC01";
+const MAGIC: &[u8; 8] = b"PIPITC03";
 const MAX_ENTRIES: usize = 100;
 const MAX_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
+const FLAG_PINNED: u8 = 0x01;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredClipboardEntry {
     pub text: String,
     pub captured_at: u64,
+    pub pinned: bool,
 }
 
 pub fn store_path() -> Option<PathBuf> {
@@ -76,7 +79,10 @@ fn replace_file(temp: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn encode(entries: &[StoredClipboardEntry]) -> Result<Vec<u8>, String> {
-    let mut plaintext = Vec::new();
+    let mut output = Vec::new();
+    output.extend_from_slice(MAGIC);
+    let count_offset = output.len();
+    output.extend_from_slice(&0u32.to_le_bytes());
     let mut total = 0usize;
     let mut kept = 0usize;
     for entry in entries.iter().take(MAX_ENTRIES) {
@@ -84,24 +90,20 @@ fn encode(entries: &[StoredClipboardEntry]) -> Result<Vec<u8>, String> {
         if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
             continue;
         }
-        if total.saturating_add(text.len() + 16) > MAX_TOTAL_BYTES {
+        if total.saturating_add(text.len() + 13) > MAX_TOTAL_BYTES {
             break;
         }
-        total += text.len() + 16;
+        total += text.len() + 13;
         kept += 1;
-        plaintext.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        plaintext.extend_from_slice(&entry.captured_at.to_le_bytes());
-        plaintext.extend_from_slice(text);
+        output.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        output.extend_from_slice(&entry.captured_at.to_le_bytes());
+        output.push(if entry.pinned { FLAG_PINNED } else { 0 });
+        output.extend_from_slice(text);
     }
     if kept == 0 {
         return Ok(Vec::new());
     }
-
-    let protected = crate::dpapi::protect_bytes(&plaintext)?;
-    let mut output = Vec::with_capacity(MAGIC.len() + 4 + protected.len());
-    output.extend_from_slice(MAGIC);
-    output.extend_from_slice(&(kept as u32).to_le_bytes());
-    output.extend_from_slice(&protected);
+    output[count_offset..count_offset + 4].copy_from_slice(&(kept as u32).to_le_bytes());
     Ok(output)
 }
 
@@ -113,29 +115,22 @@ fn decode(bytes: &[u8]) -> Option<Vec<StoredClipboardEntry>> {
     if count == 0 || count > MAX_ENTRIES {
         return None;
     }
-    let plaintext = crate::dpapi::unprotect_bytes(&bytes[12..])?;
-    let mut cursor = 0usize;
+    let mut cursor = 12usize;
     let mut entries = Vec::with_capacity(count);
     let mut total = 0usize;
     for _ in 0..count {
-        let length = u32::from_le_bytes(
-            plaintext
-                .get(cursor..cursor.checked_add(4)?)?
-                .try_into()
-                .ok()?,
-        ) as usize;
+        let length = u32::from_le_bytes(bytes.get(cursor..cursor.checked_add(4)?)?.try_into().ok()?)
+            as usize;
         cursor += 4;
-        let captured_at = u64::from_le_bytes(
-            plaintext
-                .get(cursor..cursor.checked_add(8)?)?
-                .try_into()
-                .ok()?,
-        );
+        let captured_at =
+            u64::from_le_bytes(bytes.get(cursor..cursor.checked_add(8)?)?.try_into().ok()?);
         cursor += 8;
+        let flags = *bytes.get(cursor)?;
+        cursor += 1;
         if length == 0 || length > MAX_ENTRY_BYTES {
             return None;
         }
-        let text = std::str::from_utf8(plaintext.get(cursor..cursor.checked_add(length)?)?)
+        let text = std::str::from_utf8(bytes.get(cursor..cursor.checked_add(length)?)?)
             .ok()?
             .to_owned();
         cursor += length;
@@ -143,7 +138,11 @@ fn decode(bytes: &[u8]) -> Option<Vec<StoredClipboardEntry>> {
         if total > MAX_TOTAL_BYTES {
             return None;
         }
-        entries.push(StoredClipboardEntry { text, captured_at });
+        entries.push(StoredClipboardEntry {
+            text,
+            captured_at,
+            pinned: flags & FLAG_PINNED != 0,
+        });
     }
     Some(entries)
 }
@@ -153,10 +152,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoding_rejects_bad_magic_and_absurd_count() {
+    fn plaintext_store_round_trips_entries_order_and_pinned_flags() {
+        let entries = vec![
+            StoredClipboardEntry {
+                text: "first entry".into(),
+                captured_at: 10,
+                pinned: true,
+            },
+            StoredClipboardEntry {
+                text: "第二条 entry".into(),
+                captured_at: 20,
+                pinned: false,
+            },
+        ];
+        let encoded = encode(&entries).expect("entries should encode");
+        assert!(encoded.starts_with(MAGIC));
+        assert!(encoded.windows(11).any(|window| window == b"first entry"));
+        assert_eq!(decode(&encoded), Some(entries));
+    }
+
+    #[test]
+    fn decoding_rejects_bad_magic_absurd_count_and_old_encrypted_store() {
         assert!(decode(b"not-magic").is_none());
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         assert!(decode(&bytes).is_none());
+        let mut legacy = b"PIPITC02".to_vec();
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&[0u8; 32]);
+        assert!(decode(&legacy).is_none());
+    }
+
+    #[test]
+    fn text_is_bounded_before_framing() {
+        let oversized = vec![StoredClipboardEntry {
+            text: "x".repeat(MAX_ENTRY_BYTES + 1),
+            captured_at: 1,
+            pinned: false,
+        }];
+        assert_eq!(encode(&oversized).unwrap(), Vec::<u8>::new());
     }
 }

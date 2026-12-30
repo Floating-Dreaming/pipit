@@ -775,7 +775,7 @@ fn locked_clipboard_scope_lists_history_and_keeps_filters() {
         .parse_scoped_query("剪贴板", "clipboard");
     assert_eq!(bare.scope_id, "clipboard");
     assert_eq!(bare.effective_query, "");
-    let (_rows, results, primary_chips, _sub, active_label, placeholder) = compute_scoped_view(
+    let (rows, results, primary_chips, _sub, active_label, placeholder) = compute_scoped_view(
         &mut state,
         "剪贴板",
         &bare,
@@ -783,6 +783,12 @@ fn locked_clipboard_scope_lists_history_and_keeps_filters() {
         false,
         DynamicQueryMode::Immediate,
     );
+    assert_eq!(
+        rows.len(),
+        results.len(),
+        "clipboard tab rows must stay index-aligned with current_results (no group headers)"
+    );
+    assert!(rows.iter().all(|row| !row.is_header));
     let titles: Vec<&str> = results.iter().map(|r| r.item.title.as_str()).collect();
     assert!(
         results.iter().any(|r| r.item.title.contains("hello world")),
@@ -798,8 +804,18 @@ fn locked_clipboard_scope_lists_history_and_keeps_filters() {
         "locked clipboard empty query lists image entries too: {titles:?}"
     );
     assert_eq!(
-        results[0].item.title, "打开剪贴板历史",
-        "page entry stays first in the direct list"
+        results[0].item.title, "图片 640×360",
+        "newest history entry stays first in the direct list (no page entry)"
+    );
+    assert_eq!(
+        results.len(),
+        3,
+        "locked clipboard scope lists full history"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r.action != Action::OpenClipboardPage)
     );
     // K2‴/K2⁴: a single hit category hides the whole tab bar, while the
     // locked scope keeps its label and placeholder.
@@ -880,11 +896,11 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
         false,
         DynamicQueryMode::Immediate,
     );
-    assert_eq!(results.len(), 21, "page entry + newest 20 history entries");
+    assert_eq!(results.len(), 20, "newest 20 history entries directly");
     let data_rows = rows.iter().filter(|row| !row.is_header).count();
     assert_eq!(
         data_rows,
-        21,
+        20,
         "clipboard direct list must bypass the section_limit preview: {:?}",
         rows.iter()
             .map(|row| row.title.as_str())
@@ -904,8 +920,9 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
             .collect::<Vec<_>>()
     );
     // K2⁗: with a second hit category the clipboard chip counts exactly the
-    // rows the 剪贴板 tab renders (page entry + newest 20 = 21), not all 25
-    // stored entries. A trusted inline scope supplies the second category.
+    // rows the 剪贴板 tab renders (the full bounded history = 25 entries; the
+    // bare keyword direct list in 全部 is capped at 20). A trusted inline scope
+    // supplies the second category.
     use crate::kernel::plugins::{
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
     };
@@ -964,8 +981,8 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
         .find(|chip| chip.key == "clipboard")
         .expect("clipboard chip");
     assert_eq!(
-        chip.count, 21,
-        "clipboard chip counts the rows its locked scope renders"
+        chip.count, 25,
+        "clipboard chip counts the rows its tab renders"
     );
     assert!(!chip.empty);
 }

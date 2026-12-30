@@ -38,6 +38,15 @@ pub(crate) fn handle_ui_event(
         }
         UiEvent::PageBlockCopy(index) => pages::on_page_block_copy(weak_view, state, index),
         UiEvent::PageClosed => pages::on_page_closed(state),
+        UiEvent::ClipboardTabAction(key) => {
+            clipboard::on_clipboard_tab_action(weak_view, state, key)
+        }
+        UiEvent::ClipboardTabPreviewRequested(index) => {
+            clipboard::on_clipboard_tab_preview_requested(weak_view, state, index)
+        }
+        UiEvent::ClipboardTabRowSecondary(index) => {
+            clipboard::on_clipboard_tab_row_secondary(weak_view, state, index)
+        }
         UiEvent::ScopeSelected(scope_key) => query::on_scope_selected(weak_view, state, scope_key),
         UiEvent::CycleScope(delta) => query::on_cycle_scope(weak_view, state, delta),
         UiEvent::CyclePrimaryScope(delta) => query::on_cycle_primary_scope(weak_view, state, delta),

@@ -372,13 +372,14 @@ pub fn rows_for_search_results(
     // （页面入口 + 最多 20 条历史），不做 section_limit 预览截断。
     let clipboard_direct =
         active_scope_id == "all" && crate::commands::is_clipboard_keyword(raw_query);
-    let hide_section_headers = !results.is_empty()
-        && registry.get(active_scope_id).is_some_and(|scope| {
-            scope.parent_id.is_some() && registry.children_of(active_scope_id).is_empty()
-        })
-        && results
-            .iter()
-            .all(|result| registry.scope_for_group(&result.item.group) == Some(active_scope_id));
+    let hide_section_headers = active_scope_id == "clipboard"
+        || (!results.is_empty()
+            && registry.get(active_scope_id).is_some_and(|scope| {
+                scope.parent_id.is_some() && registry.children_of(active_scope_id).is_empty()
+            })
+            && results.iter().all(|result| {
+                registry.scope_for_group(&result.item.group) == Some(active_scope_id)
+            }));
     let mut rows = Vec::with_capacity(grouped.len() + 4);
     let mut more_scopes = HashMap::new();
     let mut index = 0usize;
@@ -664,29 +665,24 @@ fn descendant_inline_slots<'a>(
         .collect()
 }
 
-/// Clipboard rows the 剪贴板 scope shows for this query (page entry + bounded
-/// history on a bare keyword, filtered text-only hits otherwise).
+/// Clipboard rows the 剪贴板 scope shows for this query: the full inline
+/// history directly below the search box (no secondary page entry), sorted
+/// pinned first then newest, filtered by the search text when non-empty.
 fn clipboard_scope_rows(state: &KernelState, effective_query: &str) -> Vec<SearchResult> {
     if !state.settings.plugins.clipboard {
         return Vec::new();
     }
     let trimmed = effective_query.trim();
-    let needle = if trimmed.is_empty() {
-        "clip ".to_owned()
-    } else if crate::commands::is_clipboard_keyword(trimmed) {
-        trimmed.to_owned()
+    let filter = if trimmed.is_empty() || crate::commands::is_clipboard_keyword(trimmed) {
+        ""
     } else {
-        format!("clip {trimmed}")
+        trimmed
     };
-    let (_, rows) = search_backend_with_home(
-        &state.backend,
-        &state.frecency,
-        &state.search_history,
-        &state.settings,
-        &needle,
-        false,
-    );
-    rows
+    let limit = state.settings.results.limit.max(1);
+    match &state.backend {
+        SearchBackend::Commands(catalog) => catalog.clipboard_history_results(filter, limit),
+        SearchBackend::Demo(_) => Vec::new(),
+    }
 }
 
 /// Web engine search links belong to the 网页 scope for every query text; they

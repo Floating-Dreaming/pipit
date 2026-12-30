@@ -18,7 +18,11 @@ pub const MAX_IMAGE_ENTRIES: usize = 8;
 /// `pipit_platform_api::clipboard_image::MAX_IMAGE_TOTAL_BYTES`.
 pub const MAX_IMAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// Characters kept in the page preview block.
-pub const PREVIEW_MAX_CHARS: usize = 500;
+pub const PREVIEW_MAX_CHARS: usize = 2000;
+/// Plain text at or below this size/line count is shown directly in the list
+/// row instead of opening the preview dialog.
+pub const SHORT_TEXT_MAX_CHARS: usize = 100;
+pub const SHORT_TEXT_MAX_LINES: usize = 2;
 
 const MAX_TEXT_ENTRIES: usize = 100;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -165,6 +169,29 @@ pub fn clipboard_title(text: &str) -> String {
         title.push_str(" ⏎");
     }
     title
+}
+
+/// True when a text entry is too long to show inline and should open the
+/// preview dialog on click.
+pub fn clipboard_needs_preview(text: &str) -> bool {
+    let (chars, lines) = clipboard_text_stats(text);
+    chars > SHORT_TEXT_MAX_CHARS || lines > SHORT_TEXT_MAX_LINES
+}
+
+/// Full single-line title for short text entries: all lines are kept and
+/// separated with a visible return mark so nothing is hidden in the row.
+pub fn clipboard_inline_title(text: &str) -> String {
+    let joined = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ⏎ ");
+    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "（空白文本）".to_owned()
+    } else {
+        joined
+    }
 }
 
 /// Single-line preview for the clipboard page rows.

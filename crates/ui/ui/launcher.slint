@@ -82,6 +82,7 @@ export struct PageRow {
     accent: int,
     selected: bool,
     pinned: bool,
+    previewable: bool,
     icon: image,
     has-icon: bool,
 }
@@ -179,6 +180,7 @@ component PageTextEdit inherits Rectangle {
     in property <bool> multiline: true;
     in property <bool> danger: false;
     in property <int> font-size: 12;
+    in property <bool> placeholder-while-focused: false;
     out property <bool> focused: editor.has-focus;
     callback edited(text: string);
     callback escape();
@@ -192,11 +194,15 @@ component PageTextEdit inherits Rectangle {
         editor.focus();
     }
 
+    public function clear-input-focus() {
+        editor.clear-focus();
+    }
+
     public function select-all-text() {
         editor.select-all();
     }
 
-    if root.text.is-empty && !root.placeholder.is-empty && !editor.has-focus : Text {
+    if root.text.is-empty && !root.placeholder.is-empty && (root.placeholder-while-focused || !editor.has-focus) : Text {
         x: 12px;
         y: 10px;
         width: parent.width - 24px;
@@ -508,6 +514,273 @@ component PageBlocksCard inherits Rectangle {
     }
 }
 
+// Clipboard preview dialog: opened on demand for long text or image entries.
+// Short plain-text entries stay inline in the single-column history list.
+component ClipboardPreviewDialog inherits Rectangle {
+    in property <[PageBlock]> blocks;
+    in property <image> preview-image;
+    in property <bool> has-preview-image: false;
+    callback activate-requested();
+    callback close-requested();
+
+    border-radius: 14px;
+    background: Theme.card-bg;
+    clip: true;
+
+    // Swallow clicks on the card surface so only the dimmed backdrop closes.
+    dialog-blocker := TouchArea {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+    }
+
+    SemanticIcon {
+        x: 16px;
+        y: 14px;
+        size: 28px;
+        kind: "clipboard";
+        accent: 4;
+    }
+
+    Text {
+        x: 54px;
+        y: 9px;
+        height: 20px;
+        text: root.has-preview-image ? "图片预览" : "文本预览";
+        color: Theme.text-primary;
+        font-family: "Microsoft YaHei UI";
+        font-size: 14.5px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 54px;
+        y: 28px;
+        height: 17px;
+        text: root.has-preview-image
+            ? "图片仅当前会话有效 · Enter 复制并关闭"
+            : "长文本预览 · Enter 复制并关闭";
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 66px;
+        y: 13px;
+        width: 52px;
+        height: 26px;
+        border-radius: 7px;
+        background: preview-close-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
+
+        Text {
+            text: "Esc";
+            color: Theme.text-secondary;
+            font-family: "Segoe UI";
+            font-size: 10.5px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        preview-close-touch := TouchArea {
+            clicked => { root.close-requested(); }
+        }
+    }
+
+    Rectangle {
+        x: 0;
+        y: 52px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    HorizontalLayout {
+        x: 18px;
+        y: 64px;
+        width: parent.width - 36px;
+        height: 24px;
+        spacing: 6px;
+        alignment: start;
+
+        for block[index] in root.blocks : Rectangle {
+            visible: block.kind == "key_value";
+            width: dialog-meta-text.preferred-width + 20px;
+            height: 24px;
+            border-radius: 7px;
+            background: Theme.pill-bg;
+
+            dialog-meta-text := Text {
+                text: block.text;
+                color: Theme.text-secondary;
+                font-family: "Microsoft YaHei UI";
+                font-size: 10.5px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.has-preview-image : Rectangle {
+        x: 18px;
+        y: 100px;
+        width: parent.width - 36px;
+        height: parent.height - 214px;
+        border-radius: 10px;
+        background: Theme.pill-bg;
+        clip: true;
+
+        Image {
+            x: 8px;
+            y: 8px;
+            width: parent.width - 16px;
+            height: parent.height - 16px;
+            source: root.preview-image;
+            image-fit: contain;
+            image-rendering: smooth;
+        }
+    }
+
+    dialog-text-flick := Flickable {
+        visible: !root.has-preview-image;
+        x: 18px;
+        y: 100px;
+        width: parent.width - 36px;
+        height: parent.height - 164px;
+        interactive: true;
+        content-width: self.width;
+        content-height: max(self.height, dialog-text-col.preferred-height);
+
+        dialog-text-col := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            alignment: start;
+
+            for block[index] in root.blocks : VerticalLayout {
+                visible: block.kind == "paragraph";
+                width: parent.width;
+
+                Text {
+                    width: parent.width;
+                    text: block.text;
+                    color: Theme.text-primary;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if !root.has-preview-image : FloatingScrollbar {
+        x: parent.width - self.width;
+        y: 100px;
+        height: parent.height - 164px;
+        maximum: max(0px, dialog-text-flick.content-height - dialog-text-flick.height);
+        page-size: dialog-text-flick.height;
+        value <=> dialog-text-flick.content-y;
+    }
+
+    if root.has-preview-image : VerticalLayout {
+        x: 18px;
+        y: parent.height - 104px;
+        width: parent.width - 36px;
+        spacing: 4px;
+        alignment: start;
+
+        for block[index] in root.blocks : VerticalLayout {
+            visible: block.kind == "paragraph";
+            width: parent.width;
+
+            Text {
+                width: parent.width;
+                text: block.text;
+                color: Theme.text-muted;
+                font-family: "Microsoft YaHei UI";
+                font-size: 10.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 0;
+        y: parent.height - 54px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
+
+    Text {
+        x: 18px;
+        y: parent.height - 54px;
+        height: 54px;
+        text: "Enter 复制并关闭";
+        color: Theme.text-muted;
+        font-family: "Microsoft YaHei UI";
+        font-size: 10.5px;
+        vertical-alignment: center;
+    }
+
+    HorizontalLayout {
+        x: parent.width - 190px;
+        y: parent.height - 45px;
+        width: 172px;
+        height: 36px;
+        spacing: 8px;
+        alignment: end;
+
+        Rectangle {
+            width: 72px;
+            height: 32px;
+            border-radius: 9px;
+            background: dialog-cancel-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
+
+            Text {
+                text: "关闭";
+                color: Theme.text-secondary;
+                font-family: "Microsoft YaHei UI";
+                font-size: 11.5px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            dialog-cancel-touch := TouchArea {
+                clicked => { root.close-requested(); }
+            }
+        }
+
+        Rectangle {
+            width: 92px;
+            height: 32px;
+            border-radius: 9px;
+            background: dialog-copy-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+            Text {
+                text: "复制并关闭";
+                color: #ffffff;
+                font-family: "Microsoft YaHei UI";
+                font-size: 11.5px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            dialog-copy-touch := TouchArea {
+                clicked => { root.activate-requested(); }
+            }
+        }
+    }
+}
+
 component AboutButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
@@ -754,6 +1027,7 @@ export component LauncherUi inherits Window {
     in property <[LauncherAction]> actions;
     in property <[SearchScopeChip]> scope-chips;
     in property <[SearchScopeChip]> sub-scope-chips;
+    in property <string> active-scope-id: "all";
     in property <string> active-scope-label: "";
     in property <string> active-tool-prefix: "";
     in property <string> active-tool-label: "";
@@ -791,14 +1065,11 @@ export component LauncherUi inherits Window {
     out property <length> results-area-top: root.results-top;
     out property <length> results-area-height: root.height - 24px - root.results-bottom-inset - root.results-top;
     property <bool> show-results: !root.compact-mode || !root.query-text.is-empty || root.scope-active || root.tool-token-active || root.actions-open || root.page-open;
-    // Clipboard page shows the selected item's preview blocks when any exist.
-    // Panel width is root.width - 24px; page content keeps 16px side margins and a 12px column gap.
-    out property <bool> clipboard-preview-visible: root.page-kind == "clipboard" && root.page-blocks.length > 0;
-    property <length> clipboard-left-width: root.clipboard-preview-visible
-        ? max(176px, min(480px, (root.width - 68px) * 0.42))
-        : root.width - 56px;
-    property <length> clipboard-preview-x: 16px + root.clipboard-left-width + 12px;
-    property <length> clipboard-preview-width: max(0px, root.width - 68px - root.clipboard-left-width);
+    // Clipboard preview dialog: opened on demand for long-text / image rows.
+    // Short plain-text rows are shown inline in the single-column list.
+    in-out property <bool> page-preview-open: false;
+    property <bool> clipboard-preview-open: root.page-kind == "clipboard" && root.page-preview-open;
+    property <bool> clipboard-tab-visible: root.app-page == 0 && !root.page-open && !root.tool-token-active && root.active-scope-id == "clipboard" && root.show-results;
     in property <int> selected-index: -1;
     in-out property <bool> selection-at-first: true;
     in property <length> selected-offset-y: 0px;
@@ -840,6 +1111,20 @@ export component LauncherUi inherits Window {
     in property <[PageRow]> page-rows;
     in property <[PageDiffLine]> page-diff-lines;
     in property <[PageBlock]> page-blocks;
+    in property <image> page-preview-image;
+    in property <bool> page-preview-has-image: false;
+    in property <bool> page-persist-enabled: false;
+    // Inline clipboard scope tab (history directly below the search box).
+    in property <[PageRow]> clipboard-tab-rows;
+    in property <int> clipboard-tab-selected-row: -1;
+    in property <bool> clipboard-tab-persist-enabled: false;
+    in property <[PageAction]> clipboard-tab-actions;
+    in property <string> clipboard-tab-summary: "";
+    in property <bool> clipboard-tab-has-history: false;
+    in property <[PageBlock]> clipboard-tab-blocks;
+    in property <image> clipboard-tab-preview-image;
+    in property <bool> clipboard-tab-preview-has-image: false;
+    in-out property <bool> clipboard-tab-preview-open: false;
     in property <int> page-diff-added: 0;
     in property <int> page-diff-removed: 0;
     in property <int> page-selected-row: -1;
@@ -978,6 +1263,9 @@ export component LauncherUi inherits Window {
     callback page-row-activated(index: int);
     callback page-row-secondary-activated(index: int);
     callback page-move-selection(delta: int);
+    callback clipboard-tab-action(key: string);
+    callback clipboard-tab-preview-requested(index: int);
+    callback clipboard-tab-row-secondary(index: int);
     callback page-detail-scroll(direction: int, page: bool);
     callback page-block-copy(index: int);
     callback page-close-requested();
@@ -1078,12 +1366,47 @@ export component LauncherUi inherits Window {
     }
 
     public function focus-page() {
+        root.page-preview-open = false;
         if (root.page-kind == "json" || root.page-kind == "diff") {
             page-input-a.focus-input();
         } else if (root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list") {
             page-filter.focus-input();
         } else {
             search-scope.focus();
+        }
+    }
+
+    public function open-clipboard-preview() {
+        if (!root.page-preview-open) {
+            root.page-preview-open = true;
+            page-filter.clear-input-focus();
+            page-preview-scope.focus();
+        }
+    }
+
+    public function close-clipboard-preview() {
+        root.page-preview-open = false;
+        root.focus-page();
+    }
+
+    public function open-clipboard-tab-preview() {
+        root.clipboard-tab-preview-open = true;
+        search-input.clear-focus();
+        clipboard-tab-preview-scope.focus();
+    }
+
+    public function close-clipboard-tab-preview() {
+        root.clipboard-tab-preview-open = false;
+        search-input.focus();
+    }
+
+    public function scroll-clipboard-tab-row(index: int) {
+        if (index >= 0) {
+            if (index * 62px < -clipboard-tab-flick.content-y) {
+                clipboard-tab-flick.content-y = -(index * 62px);
+            } else if ((index + 1) * 62px > -clipboard-tab-flick.content-y + clipboard-tab-flick.height) {
+                clipboard-tab-flick.content-y = -((index + 1) * 62px - clipboard-tab-flick.height);
+            }
         }
     }
 
@@ -1150,7 +1473,9 @@ export component LauncherUi inherits Window {
         if (delta < 0) {
             if (root.nav-zone == 3) {
                 if (root.selection-at-first || root.selected-index < 0 || root.rows.length == 0) {
-                    if (root.show-sub-scopes) {
+                    if (root.clipboard-tab-visible) {
+                        root.focus-search();
+                    } else if (root.show-sub-scopes) {
                         root.nav-zone = 2;
                     } else if (root.show-scope-bars) {
                         root.nav-zone = 1;
@@ -1177,6 +1502,10 @@ export component LauncherUi inherits Window {
             return false;
         }
         if (root.nav-zone == 0) {
+            if (root.clipboard-tab-visible && root.show-results && root.rows.length > 0) {
+                root.nav-zone = 3;
+                return true;
+            }
             if (root.show-scope-bars) {
                 root.nav-zone = 1;
                 return true;
@@ -1218,7 +1547,13 @@ export component LauncherUi inherits Window {
 
     public function scroll-page-row(index: int) {
         if (index >= 0) {
-            if (index * 48px < -page-rows-flick.content-y) {
+            if (root.page-kind == "clipboard") {
+                if (index * 62px < -clipboard-rows-flick.content-y) {
+                    clipboard-rows-flick.content-y = -(index * 62px);
+                } else if ((index + 1) * 62px > -clipboard-rows-flick.content-y + clipboard-rows-flick.height) {
+                    clipboard-rows-flick.content-y = -((index + 1) * 62px - clipboard-rows-flick.height);
+                }
+            } else if (index * 48px < -page-rows-flick.content-y) {
                 page-rows-flick.content-y = -(index * 48px);
             } else if ((index + 1) * 48px > -page-rows-flick.content-y + page-rows-flick.height) {
                 page-rows-flick.content-y = -((index + 1) * 48px - page-rows-flick.height);
@@ -1876,7 +2211,7 @@ export component LauncherUi inherits Window {
                     Text {
                         x: 124px;
                         y: 8px;
-                        width: parent.width - 220px;
+                        width: root.page-kind == "clipboard" ? parent.width - 330px : parent.width - 220px;
                         height: 20px;
                         text: root.page-title;
                         color: Theme.text-primary;
@@ -1890,7 +2225,7 @@ export component LauncherUi inherits Window {
                     Text {
                         x: 124px;
                         y: 28px;
-                        width: parent.width - 220px;
+                        width: root.page-kind == "clipboard" ? parent.width - 330px : parent.width - 220px;
                         height: 17px;
                         text: root.page-subtitle;
                         color: Theme.text-muted;
@@ -1898,6 +2233,56 @@ export component LauncherUi inherits Window {
                         font-size: 10.5px;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+
+                    if root.page-kind == "clipboard" : Rectangle {
+                        x: parent.width - 190px;
+                        y: 13px;
+                        width: 102px;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: persist-touch.has-hover
+                            ? (root.page-persist-enabled
+                                ? Theme.accent.with-alpha(0.24)
+                                : Theme.card-hover)
+                            : (root.page-persist-enabled ? Theme.accent-soft : Theme.pill-bg);
+                        border-width: 0px;
+
+                        Rectangle {
+                            x: 10px;
+                            y: 8px;
+                            width: 22px;
+                            height: 12px;
+                            border-radius: 6px;
+                            background: root.page-persist-enabled
+                                ? Theme.accent
+                                : Theme.text-muted.with-alpha(0.38);
+
+                            Rectangle {
+                                x: root.page-persist-enabled ? 12px : 2px;
+                                y: 2px;
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: #ffffff;
+                            }
+                        }
+
+                        Text {
+                            x: 38px;
+                            y: 0;
+                            height: 28px;
+                            text: "持久保存";
+                            color: root.page-persist-enabled ? Theme.accent-text : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            font-weight: root.page-persist-enabled ? 600 : 500;
+                            vertical-alignment: center;
+                        }
+
+                        persist-touch := TouchArea {
+                            clicked => { root.page-action("toggle_persist"); }
+                        }
                     }
 
                     Rectangle {
@@ -2021,30 +2406,33 @@ export component LauncherUi inherits Window {
                     }
                 }
 
-                // Clipboard inline actions on the filter row (right side)
+                // Clipboard contextual actions (unpin all / clear history) sit
+                // at the right end of the search row.
                 HorizontalLayout {
-                    visible: root.page-kind == "clipboard";
-                    x: root.clipboard-preview-visible ? root.clipboard-preview-x : 334px;
+                    visible: root.page-kind == "clipboard" && root.page-actions.length > 0;
+                    x: parent.width - 196px;
                     y: 64px;
-                    width: root.clipboard-preview-visible ? root.clipboard-preview-width : parent.width - 350px;
+                    width: 180px;
                     height: 34px;
-                    spacing: 6px;
+                    spacing: 2px;
                     alignment: end;
 
                     for action in root.page-actions : Rectangle {
-                        width: clip-act-text.preferred-width + 22px;
-                        height: 30px;
+                        width: clip-act-text.preferred-width + 20px;
+                        height: 28px;
                         border-radius: 8px;
                         background: action.danger
-                            ? (clip-act-touch.has-hover ? Theme.danger-hover : Theme.danger-bg)
-                            : (clip-act-touch.has-hover ? Theme.card-hover : Theme.pill-bg);
+                            ? (clip-act-touch.has-hover ? Theme.danger-hover : transparent)
+                            : (clip-act-touch.has-hover ? Theme.card-hover : transparent);
                         border-width: 0px;
 
                         clip-act-text := Text {
                             text: action.label;
-                            color: action.danger ? Theme.danger-text : Theme.text-secondary;
+                            color: action.danger
+                                ? Theme.danger-text
+                                : (clip-act-touch.has-hover ? Theme.text-primary : Theme.text-secondary);
                             font-family: "Microsoft YaHei UI";
-                            font-size: 11px;
+                            font-size: 10.5px;
                             font-weight: 500;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -2495,7 +2883,9 @@ export component LauncherUi inherits Window {
                     }
                 }
 
-                // List page filter
+                // List page filter. Clipboard uses a flat borderless field with
+                // a search glyph, inline clear button and Esc-to-clear behavior;
+                // window/plugin lists keep the compact bordered field.
                 Rectangle {
                     visible: root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list";
                     x: 16px;
@@ -2504,33 +2894,80 @@ export component LauncherUi inherits Window {
                         : root.page-kind == "plugin_list"
                             ? (root.page-actions.length > 0 ? 104px : 64px)
                             : 104px;
-                    width: root.clipboard-preview-visible ? root.clipboard-left-width : 308px;
+                    width: root.page-kind == "clipboard"
+                        ? (root.page-actions.length > 0 ? root.width - 204px : root.width - 32px)
+                        : 308px;
                     height: 34px;
                     border-radius: 9px;
-                    background: Theme.input-bg;
-                    border-width: 1px;
+                    background: root.page-kind == "clipboard"
+                        ? (page-filter.focused
+                            ? Theme.card-bg.mix(Theme.text-primary, 0.94)
+                            : Theme.card-bg)
+                        : Theme.input-bg;
+                    border-width: root.page-kind == "clipboard" ? 0px : 1px;
                     border-color: page-filter.focused
                         ? Theme.pill-active-border
                         : Theme.input-border;
                     clip: true;
 
+                    if root.page-kind == "clipboard" : SearchGlyph {
+                        x: 12px;
+                        y: 10px;
+                        size: 14px;
+                        tint: page-filter.focused ? Theme.text-secondary : Theme.text-muted;
+                    }
+
                     page-filter := PageTextEdit {
-                        x: 0;
+                        x: root.page-kind == "clipboard" ? 22px : 0px;
                         y: 1px;
-                        width: parent.width;
+                        width: root.page-kind == "clipboard" ? parent.width - 54px : parent.width;
                         height: parent.height - 2px;
                         text <=> root.page-filter;
                         placeholder: root.page-placeholder-filter;
                         multiline: false;
                         font-size: 12;
+                        placeholder-while-focused: root.page-kind == "clipboard";
                         edited(text) => { root.page-filter-edited(text); }
-                        escape => { root.page-close-requested(); }
+                        escape => {
+                            if (root.page-kind == "clipboard" && !root.page-filter.is-empty) {
+                                root.page-filter = "";
+                                root.page-filter-edited("");
+                            } else {
+                                root.page-close-requested();
+                            }
+                        }
                         submit => {
                             if (root.page-selected-row >= 0) {
                                 root.page-row-activated(root.page-selected-row);
                             }
                         }
                         move(delta) => { root.page-move-selection(delta); }
+                    }
+
+                    if root.page-kind == "clipboard" && !root.page-filter.is-empty : Rectangle {
+                        x: parent.width - 27px;
+                        y: 9px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: filter-clear-touch.has-hover ? Theme.row-hover : Theme.pill-bg;
+
+                        Text {
+                            text: "×";
+                            color: Theme.text-secondary;
+                            font-family: "Segoe UI";
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        filter-clear-touch := TouchArea {
+                            clicked => {
+                                root.page-filter = "";
+                                root.page-filter-edited("");
+                                page-filter.focus-input();
+                            }
+                        }
                     }
                 }
 
@@ -2548,21 +2985,17 @@ export component LauncherUi inherits Window {
                     overflow: elide;
                 }
 
-                // Clipboard / window list
+                // Window / plugin list (clipboard has its own flat list below).
                 Rectangle {
-                    visible: root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list";
+                    visible: root.page-kind == "windows" || root.page-kind == "plugin_list";
                     x: 16px;
-                    y: root.page-kind == "clipboard"
-                        ? 108px
-                        : root.page-kind == "plugin_list"
-                            ? (root.page-actions.length > 0 ? 148px : 108px)
-                            : 148px;
-                    width: root.page-kind == "clipboard" ? root.clipboard-left-width : parent.width - 32px;
-                    height: root.page-kind == "clipboard"
-                        ? parent.height - 122px
-                        : root.page-kind == "plugin_list"
-                            ? (root.page-actions.length > 0 ? parent.height - 162px : parent.height - 122px)
-                            : parent.height - 162px;
+                    y: root.page-kind == "plugin_list"
+                        ? (root.page-actions.length > 0 ? 148px : 108px)
+                        : 148px;
+                    width: parent.width - 32px;
+                    height: root.page-kind == "plugin_list"
+                        ? (root.page-actions.length > 0 ? parent.height - 162px : parent.height - 122px)
+                        : parent.height - 162px;
                     border-radius: 10px;
                     background: Theme.card-bg;
                     border-width: 1px;
@@ -2692,9 +3125,7 @@ export component LauncherUi inherits Window {
                         height: parent.height;
                         text: root.page-kind == "windows"
                             ? "当前没有可管理的窗口"
-                            : root.page-kind == "plugin_list"
-                                ? "没有匹配的条目"
-                                : "暂无剪贴板记录 · 复制文本后会自动出现在这里";
+                            : "没有匹配的条目";
                         color: Theme.text-muted;
                         font-family: "Microsoft YaHei UI";
                         font-size: 11.5px;
@@ -2703,17 +3134,299 @@ export component LauncherUi inherits Window {
                     }
                 }
 
-                // Clipboard selected-item preview: same block card as plugin dynamic detail,
-                // but only rendered when a selected item produced blocks (no empty placeholder).
-                PageBlocksCard {
-                    visible: root.clipboard-preview-visible;
-                    x: root.clipboard-preview-x;
+                // Clipboard history list: single-column flat card. Short text is
+                // shown inline; long text and image rows open the preview dialog.
+                Rectangle {
+                    visible: root.page-kind == "clipboard" && root.page-rows.length > 0;
+                    x: 16px;
                     y: 108px;
-                    width: root.clipboard-preview-width;
+                    width: root.width - 32px;
                     height: parent.height - 122px;
-                    blocks: root.page-blocks;
-                    show-empty-placeholder: false;
-                    copy-requested(index) => { root.page-block-copy(index); }
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    clip: true;
+
+                    clipboard-rows-flick := Flickable {
+                        x: 6px;
+                        y: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height - 12px;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: max(self.height, clipboard-rows-col.preferred-height);
+
+                        clipboard-rows-col := VerticalLayout {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            spacing: 2px;
+                            alignment: start;
+
+                            for row[index] in root.page-rows : Rectangle {
+                                width: clipboard-rows-col.width;
+                                height: 60px;
+                                border-radius: 8px;
+                                background: row.selected
+                                    ? Theme.row-selected
+                                    : (clip-row-touch.has-hover ? Theme.row-hover : transparent);
+                                clip: true;
+
+                                if row.selected : Rectangle {
+                                    x: 0;
+                                    y: 16px;
+                                    width: 3px;
+                                    height: 28px;
+                                    border-radius: 2px;
+                                    background: Theme.accent;
+                                }
+
+                                if row.has-icon : Rectangle {
+                                    x: 14px;
+                                    y: 14px;
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    background: Theme.pill-bg;
+                                    clip: true;
+
+                                    Image {
+                                        x: 2px;
+                                        y: 2px;
+                                        width: parent.width - 4px;
+                                        height: parent.height - 4px;
+                                        source: row.icon;
+                                        image-fit: contain;
+                                        image-rendering: smooth;
+                                    }
+                                }
+
+                                if !row.has-icon : SemanticIcon {
+                                    x: 14px;
+                                    y: 14px;
+                                    size: 32px;
+                                    kind: row.icon-kind;
+                                    fallback-label: row.icon-text;
+                                    accent: row.accent;
+                                }
+
+                                Text {
+                                    x: 56px;
+                                    y: 11px;
+                                    width: parent.width - (row.pinned || row.previewable ? 132px : 72px);
+                                    height: 19px;
+                                    text: row.title;
+                                    color: Theme.text-primary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 12.5px;
+                                    font-weight: row.selected ? 600 : 500;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: 56px;
+                                    y: 32px;
+                                    width: parent.width - (row.pinned || row.previewable ? 132px : 72px);
+                                    height: 16px;
+                                    text: row.subtitle;
+                                    color: Theme.text-muted;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if row.pinned : Rectangle {
+                                    x: parent.width - 56px;
+                                    y: row.previewable ? 8px : 20px;
+                                    width: 42px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    background: Theme.accent-soft;
+
+                                    Text {
+                                        text: "固定";
+                                        color: Theme.accent-text;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 9px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if row.previewable : Rectangle {
+                                    x: parent.width - 56px;
+                                    y: row.pinned ? 30px : 20px;
+                                    width: 42px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    background: Theme.pill-bg;
+
+                                    Text {
+                                        text: "预览";
+                                        color: Theme.text-secondary;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 9px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                clip-row-touch := TouchArea {
+                                    clicked => {
+                                        root.page-row-selected(index);
+                                        if (row.previewable) {
+                                            root.open-clipboard-preview();
+                                        }
+                                    }
+                                    double-clicked => {
+                                        if (!row.previewable) {
+                                            root.page-row-selected(index);
+                                            root.page-row-activated(index);
+                                        }
+                                    }
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                            root.page-row-selected(index);
+                                            root.page-row-secondary-activated(index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FloatingScrollbar {
+                        x: parent.width - self.width;
+                        y: 6px;
+                        height: parent.height - 12px;
+                        maximum: max(0px, clipboard-rows-flick.content-height - clipboard-rows-flick.height);
+                        page-size: clipboard-rows-flick.height;
+                        value <=> clipboard-rows-flick.content-y;
+                    }
+                }
+
+                // Empty clipboard state: explains the memory/persistence mode
+                // and offers the one-click persistence opt-in.
+                if root.page-kind == "clipboard" && root.page-rows.length == 0 : Rectangle {
+                    x: 16px;
+                    y: 108px;
+                    width: root.width - 32px;
+                    height: parent.height - 122px;
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    clip: true;
+
+                    VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 28px;
+                        spacing: 8px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            SemanticIcon {
+                                width: 48px;
+                                height: 48px;
+                                size: 48px;
+                                kind: "clipboard";
+                                accent: 4;
+                            }
+                        }
+
+                        Text {
+                            text: root.page-filter.is-empty
+                                ? "还没有剪贴板记录"
+                                : "没有匹配的剪贴板记录";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            Text {
+                                width: min(parent.width, 380px);
+                                text: root.page-filter.is-empty
+                                    ? (root.page-persist-enabled
+                                        ? "复制文本或截图后会自动出现在这里。\n已开启持久保存：文本记录重启后仍会保留；图片仅当前会话有效。"
+                                        : "复制文本或截图后会自动出现在这里。\n默认仅内存保存、退出清空；开启持久保存可跨重启保留文本。")
+                                    : "试试更短的关键词，或清空筛选条件查看全部历史。";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.page-filter.is-empty && !root.page-persist-enabled : HorizontalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 122px;
+                                height: 30px;
+                                border-radius: 8px;
+                                background: empty-persist-touch.has-hover
+                                    ? Theme.accent.with-alpha(0.24)
+                                    : Theme.accent-soft;
+
+                                Text {
+                                    text: "开启持久保存";
+                                    color: Theme.accent-text;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                empty-persist-touch := TouchArea {
+                                    clicked => { root.page-action("toggle_persist"); }
+                                }
+                            }
+                        }
+
+                        if !root.page-filter.is-empty : HorizontalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 92px;
+                                height: 30px;
+                                border-radius: 8px;
+                                background: empty-clear-filter-touch.has-hover
+                                    ? Theme.card-hover
+                                    : Theme.pill-bg;
+
+                                Text {
+                                    text: "清空筛选";
+                                    color: Theme.text-secondary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                empty-clear-filter-touch := TouchArea {
+                                    clicked => {
+                                        root.page-filter = "";
+                                        root.page-filter-edited("");
+                                        page-filter.focus-input();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Declarative Plugin Detail Page
@@ -2949,7 +3662,7 @@ export component LauncherUi inherits Window {
 
             // Results list (exact multiple of 42px row height to avoid half-clipped bottom rows; no scrollbar chrome)
             rows-container := Rectangle {
-                visible: root.show-results && !root.page-open && root.rows.length > 0;
+                visible: root.show-results && !root.page-open && root.rows.length > 0 && !root.clipboard-tab-visible;
                 x: 10px;
                 y: root.results-area-top;
                 width: parent.width - 20px;
@@ -3103,7 +3816,7 @@ export component LauncherUi inherits Window {
             }
 
             // Empty results state
-            if root.show-results && !root.page-open && root.rows.length == 0 : Rectangle {
+            if root.show-results && !root.page-open && root.rows.length == 0 && !root.clipboard-tab-visible : Rectangle {
                 x: 10px;
                 y: root.results-area-top;
                 width: parent.width - 20px;
@@ -3148,6 +3861,379 @@ export component LauncherUi inherits Window {
                     font-size: 11px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                }
+            }
+
+            // Inline clipboard tab content: history directly below the search
+            // box and scope tabs, with no secondary page header or back button.
+            Rectangle {
+                visible: root.clipboard-tab-visible;
+                x: 14px;
+                y: root.results-area-top;
+                width: parent.width - 28px;
+                height: parent.height - root.results-bottom-inset - root.results-area-top;
+                background: transparent;
+
+                // Toolbar: summary + persistence toggle + history actions.
+                Text {
+                    x: 4px;
+                    y: 0;
+                    width: parent.width - 300px;
+                    height: 30px;
+                    text: root.clipboard-tab-summary;
+                    color: Theme.text-muted;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    x: parent.width - 300px;
+                    y: 1px;
+                    width: 300px;
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: end;
+
+                    Rectangle {
+                        width: 92px;
+                        height: 26px;
+                        border-radius: 8px;
+                        background: tab-persist-touch.has-hover
+                            ? (root.clipboard-tab-persist-enabled
+                                ? Theme.accent.with-alpha(0.24)
+                                : Theme.card-hover)
+                            : (root.clipboard-tab-persist-enabled ? Theme.accent-soft : Theme.pill-bg);
+
+                        Rectangle {
+                            x: 9px;
+                            y: 8px;
+                            width: 20px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: root.clipboard-tab-persist-enabled
+                                ? Theme.accent
+                                : Theme.text-muted.with-alpha(0.38);
+
+                            Rectangle {
+                                x: root.clipboard-tab-persist-enabled ? 11px : 2px;
+                                y: 2px;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #ffffff;
+                            }
+                        }
+
+                        Text {
+                            x: 35px;
+                            y: 0;
+                            height: 26px;
+                            text: "持久保存";
+                            color: root.clipboard-tab-persist-enabled ? Theme.accent-text : Theme.text-secondary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10px;
+                            font-weight: root.clipboard-tab-persist-enabled ? 600 : 500;
+                            vertical-alignment: center;
+                        }
+
+                        tab-persist-touch := TouchArea {
+                            clicked => { root.clipboard-tab-action("toggle_persist"); }
+                        }
+                    }
+
+                    for action in root.clipboard-tab-actions : Rectangle {
+                        width: tab-action-text.preferred-width + 18px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: action.danger
+                            ? (tab-action-touch.has-hover ? Theme.danger-hover : transparent)
+                            : (tab-action-touch.has-hover ? Theme.card-hover : transparent);
+
+                        tab-action-text := Text {
+                            text: action.label;
+                            color: action.danger
+                                ? Theme.danger-text
+                                : (tab-action-touch.has-hover ? Theme.text-primary : Theme.text-secondary);
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        tab-action-touch := TouchArea {
+                            clicked => { root.clipboard-tab-action(action.key); }
+                        }
+                    }
+                }
+
+                // History list card.
+                Rectangle {
+                    visible: root.clipboard-tab-rows.length > 0;
+                    x: 0;
+                    y: 36px;
+                    width: parent.width;
+                    height: parent.height - 36px;
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    clip: true;
+
+                    clipboard-tab-flick := Flickable {
+                        x: 6px;
+                        y: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height - 12px;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: max(self.height, clipboard-tab-col.preferred-height);
+
+                        clipboard-tab-col := VerticalLayout {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            spacing: 2px;
+                            alignment: start;
+
+                            for row[index] in root.clipboard-tab-rows : Rectangle {
+                                width: clipboard-tab-col.width;
+                                height: 60px;
+                                border-radius: 8px;
+                                background: index == root.clipboard-tab-selected-row
+                                    ? Theme.row-selected
+                                    : (tab-row-touch.has-hover ? Theme.row-hover : transparent);
+                                clip: true;
+
+                                if index == root.clipboard-tab-selected-row : Rectangle {
+                                    x: 0;
+                                    y: 16px;
+                                    width: 3px;
+                                    height: 28px;
+                                    border-radius: 2px;
+                                    background: Theme.accent;
+                                }
+
+                                if row.has-icon : Rectangle {
+                                    x: 14px;
+                                    y: 14px;
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    background: Theme.pill-bg;
+                                    clip: true;
+
+                                    Image {
+                                        x: 2px;
+                                        y: 2px;
+                                        width: parent.width - 4px;
+                                        height: parent.height - 4px;
+                                        source: row.icon;
+                                        image-fit: contain;
+                                        image-rendering: smooth;
+                                    }
+                                }
+
+                                if !row.has-icon : SemanticIcon {
+                                    x: 14px;
+                                    y: 14px;
+                                    size: 32px;
+                                    kind: row.icon-kind;
+                                    fallback-label: row.icon-text;
+                                    accent: row.accent;
+                                }
+
+                                Text {
+                                    x: 56px;
+                                    y: 11px;
+                                    width: parent.width - (row.pinned || row.previewable ? 132px : 72px);
+                                    height: 19px;
+                                    text: row.title;
+                                    color: Theme.text-primary;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 12.5px;
+                                    font-weight: index == root.clipboard-tab-selected-row ? 600 : 500;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    x: 56px;
+                                    y: 32px;
+                                    width: parent.width - (row.pinned || row.previewable ? 132px : 72px);
+                                    height: 16px;
+                                    text: row.subtitle;
+                                    color: Theme.text-muted;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if row.pinned : Rectangle {
+                                    x: parent.width - 56px;
+                                    y: row.previewable ? 8px : 20px;
+                                    width: 42px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    background: Theme.accent-soft;
+
+                                    Text {
+                                        text: "固定";
+                                        color: Theme.accent-text;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 9px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if row.previewable : Rectangle {
+                                    x: parent.width - 56px;
+                                    y: row.pinned ? 30px : 20px;
+                                    width: 42px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    background: Theme.pill-bg;
+
+                                    Text {
+                                        text: "预览";
+                                        color: Theme.text-secondary;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 9px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                tab-row-touch := TouchArea {
+                                    clicked => {
+                                        root.nav-zone = 3;
+                                        root.row-selected(index);
+                                        if (row.previewable) {
+                                            root.clipboard-tab-preview-requested(index);
+                                        } else if (root.single-click-open) {
+                                            root.row-clicked();
+                                        } else {
+                                            search-input.focus();
+                                        }
+                                    }
+                                    double-clicked => {
+                                        if (!row.previewable && !root.single-click-open) {
+                                            root.nav-zone = 3;
+                                            root.row-selected(index);
+                                            root.row-clicked();
+                                        }
+                                    }
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                            root.nav-zone = 3;
+                                            root.row-selected(index);
+                                            root.clipboard-tab-row-secondary(index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FloatingScrollbar {
+                        x: parent.width - self.width;
+                        y: 6px;
+                        height: parent.height - 12px;
+                        maximum: max(0px, clipboard-tab-flick.content-height - clipboard-tab-flick.height);
+                        page-size: clipboard-tab-flick.height;
+                        value <=> clipboard-tab-flick.content-y;
+                    }
+                }
+
+                // Empty clipboard history (or no filter matches).
+                if root.clipboard-tab-rows.length == 0 : Rectangle {
+                    x: 0;
+                    y: 36px;
+                    width: parent.width;
+                    height: parent.height - 36px;
+                    border-radius: 12px;
+                    background: Theme.card-bg;
+                    clip: true;
+
+                    VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 20px;
+                        spacing: 8px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            SemanticIcon {
+                                width: 44px;
+                                height: 44px;
+                                size: 44px;
+                                kind: "clipboard";
+                                accent: 4;
+                            }
+                        }
+
+                        Text {
+                            text: root.query-blank ? "还没有剪贴板记录" : "没有匹配的剪贴板记录";
+                            color: Theme.text-primary;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            Text {
+                                width: min(parent.width, 380px);
+                                text: root.query-blank
+                                    ? (root.clipboard-tab-persist-enabled
+                                        ? "复制文本或截图后会自动出现在这里。\n已开启持久保存：文本记录重启后仍会保留；图片仅当前会话有效。"
+                                        : "复制文本或截图后会自动出现在这里。\n默认仅内存保存、退出清空；开启持久保存可跨重启保留文本。")
+                                    : "试试更短的关键词，或清空搜索框查看全部历史。";
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.query-blank && !root.clipboard-tab-persist-enabled : HorizontalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 118px;
+                                height: 28px;
+                                border-radius: 8px;
+                                background: tab-empty-persist-touch.has-hover
+                                    ? Theme.accent.with-alpha(0.24)
+                                    : Theme.accent-soft;
+
+                                Text {
+                                    text: "开启持久保存";
+                                    color: Theme.accent-text;
+                                    font-family: "Microsoft YaHei UI";
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                tab-empty-persist-touch := TouchArea {
+                                    clicked => { root.clipboard-tab-action("toggle_persist"); }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3367,7 +4453,7 @@ export component LauncherUi inherits Window {
                     Hint { x: 118px; y: 0; key-label: "Esc"; action-label: "返回"; }
                 }
 
-                if root.page-open && (root.page-kind == "clipboard" || root.page-kind == "windows" || root.page-kind == "plugin_list") : Rectangle {
+                if root.page-open && (root.page-kind == "windows" || root.page-kind == "plugin_list") : Rectangle {
                     x: parent.width - 252px;
                     y: 9px;
                     width: 238px;
@@ -3377,6 +4463,29 @@ export component LauncherUi inherits Window {
                     Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
                     Hint { x: 74px; y: 0; key-label: "Enter"; action-label: "执行"; }
                     Hint { x: 162px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.page-open && root.page-kind == "clipboard" && !root.page-preview-open : Rectangle {
+                    x: parent.width - 252px;
+                    y: 9px;
+                    width: 238px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
+                    Hint { x: 74px; y: 0; key-label: "Enter"; action-label: "复制"; }
+                    Hint { x: 162px; y: 0; key-label: "Esc"; action-label: "返回"; }
+                }
+
+                if root.page-open && root.page-kind == "clipboard" && root.page-preview-open : Rectangle {
+                    x: parent.width - 252px;
+                    y: 9px;
+                    width: 238px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "Enter"; action-label: "复制并关闭"; }
+                    Hint { x: 148px; y: 0; key-label: "Esc"; action-label: "关闭预览"; }
                 }
 
                 if root.page-open && root.page-kind == "plugin_dynamic_detail" : Rectangle {
@@ -3412,7 +4521,19 @@ export component LauncherUi inherits Window {
                     Hint { x: 144px; y: 0; key-label: "Enter"; action-label: "执行"; }
                 }
 
-                if !root.tool-token-active && !root.actions-open && !root.page-open : Rectangle {
+                if root.clipboard-tab-visible && !root.actions-open : Rectangle {
+                    x: parent.width - 280px;
+                    y: 9px;
+                    width: 266px;
+                    height: 20px;
+                    background: transparent;
+
+                    Hint { x: 0; y: 0; key-label: "↑↓"; action-label: "选择"; }
+                    Hint { x: 74px; y: 0; key-label: "Enter"; action-label: "复制"; }
+                    Hint { x: 162px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
+                }
+
+                if !root.tool-token-active && !root.actions-open && !root.page-open && !root.clipboard-tab-visible : Rectangle {
                     x: parent.width - 280px;
                     y: 9px;
                     width: 266px;
@@ -3424,6 +4545,117 @@ export component LauncherUi inherits Window {
                     Hint { x: 186px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
                 }
             }
+            }
+
+            // Clipboard preview dialog overlay (long text / images). Placed
+            // outside WindowMoveArea so clicks never drag the window.
+            page-preview-scope := FocusScope {
+                visible: root.clipboard-preview-open;
+                enabled: root.clipboard-preview-open;
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.close-clipboard-preview();
+                        return accept;
+                    }
+                    if (event.text == Key.Return && root.page-selected-row >= 0) {
+                        root.page-preview-open = false;
+                        root.page-row-activated(root.page-selected-row);
+                        return accept;
+                    }
+                    return accept;
+                }
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    background: Theme.is-light ? #0f172a52 : #000000a6;
+
+                    preview-backdrop-touch := TouchArea {
+                        clicked => { root.close-clipboard-preview(); }
+                    }
+                }
+
+                ClipboardPreviewDialog {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: min(520px, parent.width - 80px);
+                    height: min(400px, parent.height - 110px);
+                    blocks: root.page-blocks;
+                    preview-image: root.page-preview-image;
+                    has-preview-image: root.page-preview-has-image;
+
+                    activate-requested => {
+                        root.page-preview-open = false;
+                        if (root.page-selected-row >= 0) {
+                            root.page-row-activated(root.page-selected-row);
+                        }
+                    }
+
+                    close-requested => {
+                        root.close-clipboard-preview();
+                    }
+                }
+            }
+
+            // Inline clipboard-tab preview dialog overlay (long text / images).
+            clipboard-tab-preview-scope := FocusScope {
+                visible: root.clipboard-tab-visible && root.clipboard-tab-preview-open;
+                enabled: root.clipboard-tab-visible && root.clipboard-tab-preview-open;
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.close-clipboard-tab-preview();
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        root.clipboard-tab-preview-open = false;
+                        root.row-activated();
+                        return accept;
+                    }
+                    return accept;
+                }
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    background: Theme.is-light ? #0f172a52 : #000000a6;
+
+                    clipboard-tab-preview-backdrop := TouchArea {
+                        clicked => { root.close-clipboard-tab-preview(); }
+                    }
+                }
+
+                ClipboardPreviewDialog {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: min(520px, parent.width - 80px);
+                    height: min(400px, parent.height - 110px);
+                    blocks: root.clipboard-tab-blocks;
+                    preview-image: root.clipboard-tab-preview-image;
+                    has-preview-image: root.clipboard-tab-preview-has-image;
+
+                    activate-requested => {
+                        root.clipboard-tab-preview-open = false;
+                        root.row-activated();
+                    }
+
+                    close-requested => {
+                        root.close-clipboard-tab-preview();
+                    }
+                }
             }
         }
     }

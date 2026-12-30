@@ -18,7 +18,7 @@
 | 第三方插件运行时 | Rust SDK + WIT/WebAssembly Component Model + Wasmtime | 原始二进制 ABI v3/v4（guest 可选导出 `pipit_abi_version()` 探测，v4 为当前）；`wasmi 2.0.6`，独立 `workers/plugin-host`（`pipit-plugin-host`）；`wit/pipit-plugin.wit` 仅为契约文档，不参与构建；SDK v4 位于 `sdk/rust`；宿主↔native worker 按清单版本协商 RPC v3（V1–V4）或 v4（V5） | 部分实现，技术选型不同 |
 | 原生 worker | 受信原生 Provider 独立 Rust Worker | `runtime = native` 首方插件作为独立进程运行（`serve_native` + RPC v3/v4）；原生可执行文件从已校验包释放到 `plugin-workers/<id>.<digest>[.exe]`；不是安全沙箱，权限由宿主 API 检查 | 已实现（首方） |
 | 内置插件 | `plugins/builtin/*` 以 `builtin.*` 打包并走注册流程 | 无 `plugins/builtin/*`；应用/文件/网页/剪贴板/窗口/进程/系统等仍是宿主内置模块（`crates/kernel/src/plugins.rs` 的 `BuiltinPluginId`）；计算/换算/转换与系统设置的内联求值/目录路径已按 ADR-0053 退役，纯求值器归 `plugins/first-party/*` 的独立 `.pipitpkg` 原生 worker；随附受信首方插件通过 V5 scope `inline` 参与全局异步内联搜索；JSON/Diff 交互页面保留为启动器静态页面 | 不同，宿主内置模块 + 首方包 + 受信 inline |
-| 剪贴板 | 独立 `workers/builtin-clipboard` 原生 Worker | 宿主内置：平台事件驱动 `ClipboardWatcher` + kernel 有界条目（内存默认 100 条 / 512 KiB）+ 可选 DPAPI/Keychain `clipboard.dat` 加密保存；默认关闭，不写日志 | 不同，功能已实现 |
+| 剪贴板 | 独立 `workers/builtin-clipboard` 原生 Worker | 宿主内置：平台事件驱动 `ClipboardWatcher` + kernel 有界条目（内存默认 100 条 / 512 KiB）+ 可选明文 `clipboard.dat` 跨重启保存（`PIPITC03`，ADR-0069）；剪贴板历史内联在「剪贴板」标签下（不再有二级页面）；默认关闭，不写日志 | 不同，功能已实现 |
 | 存储 | SQLite WAL `metadata.db` + `crates/storage` + 内容寻址对象存储 | 无 `crates/storage`，无宿主 SQLite 数据库；持久化为配置文件/TSV/二进制（见 §0.4）；`rusqlite` 仅链接进 `agent-sessions`、`ide-projects` 首方 worker 以只读上游会话/IDE 数据库 | 目标未实现（按文件存储替代） |
 | 插件包签名 | 发布者密钥签名、普通/开发模式区别 | `.pipitpkg` 校验容器/清单/目标/大小与哈希，但**未实现签名与发布者密钥校验**，也无开发模式警告 | 目标未实现 |
 | 声明式 View | 任意组合的 List/Grid/Detail/Form/Confirm/Toast/Table/Markdown/Code/Image 组件树 | 声明式 `[page.*]` 仅 list/detail；动态结果可带内嵌详情（6 种纯文本块，见 §0.3）；设置项表单由宿主渲染；插件不能提交任意 View 树 | 部分实现（模型更窄） |
@@ -94,7 +94,7 @@ sdk/rust -> 无外部依赖
 | 文件搜索目录 | `folders.txt` | 每行一个绝对目录（最多 32 个） |
 | 常用度 | `frecency.tsv` | 条目 ID/次数/最后使用时间；最多 500 条；写盘合并间隔 5 秒，退出/清空刷新；不保存查询文本 |
 | 搜索历史 | `search-history.tsv` | 文本记录（有界） |
-| 剪贴板历史（可选加密） | `clipboard.dat` | 默认仅内存；显式开启加密保存后由 DPAPI/Keychain 保护；≤100 条且 ≤512 KiB；关闭/清空即删除 |
+| 剪贴板历史（可选持久保存） | `clipboard.dat` | 默认仅内存；显式开启持久保存后以明文 `PIPITC03` 保存文本（不加密，ADR-0069）；≤100 条且 ≤512 KiB；关闭/清空即删除 |
 | 图标缓存 | `icons/<schema>/` | 磁盘缓存（按格式 schema 隔离并迁移旧缓存） |
 | 已安装插件 | `installed-plugins/` | 校验后的 `.pipitpkg` 包；`state.conf` 启用/停用与 Optional 卸载墓碑（必需插件不写卸载墓碑） |
 | 插件设置与密钥 | `plugin-data/` | `<id>.conf` 非密钥设置（key=value，≤32 KiB）；`<id>.secrets.dat` 平台密钥保护（DPAPI/Keychain） |
@@ -434,7 +434,7 @@ v0.1 默认值，后续通过基准调整：
 
 剪贴板插件默认关闭，首次启用明确说明记录范围。默认忽略 Window 标记为敏感或禁止剪贴板监听的格式，并允许用户暂停记录。MVP 数据保存在当前用户 ACL 保护的应用目录，不进入云同步；静态加密列为后续安全增强项。
 
-**【实现状态】** 已实现默认关闭、敏感格式/禁止历史标记跳过、暂停/清空、只读 `CF_UNICODETEXT`、不写日志；可选加密保存使用 Windows DPAPI（macOS Keychain）写入 `clipboard.dat`（≤100 条/512 KiB），关闭或清空即删除。插件密钥 `secrets` 使用 DPAPI/Keychain 保护写入 `plugin-data/<id>.secrets.dat`，不回显、不进入日志。
+**【实现状态】** 已实现默认关闭、敏感格式/禁止历史标记跳过、暂停/清空、只读 `CF_UNICODETEXT`、不写日志；可选文本持久保存以明文 `PIPITC03` 写入 `clipboard.dat`（≤100 条/512 KiB，含固定状态；图片仅会话内），关闭或清空即删除；剪贴板历史内联显示在「剪贴板」标签下，短文本行内展示，长文本/图片按需弹出预览对话框（ADR-0069）。插件密钥 `secrets` 仍使用 DPAPI/Keychain 保护写入 `plugin-data/<id>.secrets.dat`，不回显、不进入日志。
 
 ## 9. 仓库结构
 

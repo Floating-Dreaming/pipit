@@ -80,7 +80,14 @@ pub(crate) fn on_query_edited(
         if should_spawn_worker {
             spawn_content_search_worker(view.files_handle(), next_generation, cancel_flag, needle);
         }
-        view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
+        let active_id = state.active_scope_id.clone();
+        view.set_scope_state(
+            &active_id,
+            &active_label,
+            &scope_placeholder,
+            primary_chips,
+            sub_chips,
+        );
         view.set_rows(rows, selected_key);
         view.set_status(if too_short {
             "文件内容搜索 · 请至少输入 2 个字符"
@@ -112,7 +119,14 @@ pub(crate) fn on_query_edited(
         .perf
         .record_query(duration_micros(query_started.elapsed()));
 
-    view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
+    let active_id = state.active_scope_id.clone();
+    view.set_scope_state(
+        &active_id,
+        &active_label,
+        &scope_placeholder,
+        primary_chips,
+        sub_chips,
+    );
     view.set_rows(rows, selected_key);
     let status = status_for_state(&state);
     view.set_status(&status);
@@ -146,6 +160,7 @@ pub(crate) fn on_query_edited(
         );
     }
     drop(state);
+    sync_clipboard_tab(&view, &state_owner);
     // K2-A: content scan follows the query text (debounced), not the tab.
     schedule_content_scan_for_query(&view, &state_owner);
 }
@@ -155,11 +170,24 @@ pub(crate) fn on_row_selected(weak_view: &LauncherHandle, state: &Rc<RefCell<App
         let mut state_ref = state.borrow_mut();
         select_result_in_state(&mut state_ref, key)
     };
-    if had_panel
-        && let Some(view) = weak_view.upgrade()
-        && view.is_actions_open()
-    {
-        view.close_actions();
+    if let Some(view) = weak_view.upgrade() {
+        let state_ref = state.borrow();
+        if state_ref.active_scope_id == "clipboard" {
+            let index = state_ref
+                .selected_key
+                .and_then(|selected| {
+                    state_ref
+                        .current_results
+                        .iter()
+                        .position(|result| !result.item.is_header && result.item.id == selected)
+                })
+                .map_or(-1, |index| index as i32);
+            view.set_clipboard_tab_selected_row(index);
+        }
+        drop(state_ref);
+        if had_panel && view.is_actions_open() {
+            view.close_actions();
+        }
     }
 }
 
@@ -453,7 +481,7 @@ pub(crate) fn on_files_ready(
         let mut state = state.borrow_mut();
         if finished {
             state.status_hint = match (&state.clipboard_watcher, state.clipboard_persist) {
-                (Some(_), true) => "剪贴板历史已开启 · 加密保存".to_owned(),
+                (Some(_), true) => "剪贴板历史已开启 · 持久保存".to_owned(),
                 (Some(_), false) => "剪贴板历史已开启 · 仅内存 · 退出清空".to_owned(),
                 (None, _) => {
                     format!("{} 唤起 · Esc 隐藏", hotkey_label(state.settings.hotkey))
@@ -628,11 +656,19 @@ pub(crate) fn on_content_hits_ready(
     else {
         return;
     };
+    let active_id = state.borrow().active_scope_id.clone();
     if should_close_action_overlay(had_action_panel, view.is_actions_open()) {
         view.close_actions();
     }
-    view.set_scope_state(&active_label, &scope_placeholder, primary_chips, sub_chips);
+    view.set_scope_state(
+        &active_id,
+        &active_label,
+        &scope_placeholder,
+        primary_chips,
+        sub_chips,
+    );
     view.set_rows(rows, selected_key);
     view.set_status(&status);
+    sync_clipboard_tab(&view, state);
     view.request_redraw();
 }

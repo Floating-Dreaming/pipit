@@ -108,6 +108,9 @@ pub struct PageRowItem {
     pub accent: u8,
     pub selected: bool,
     pub pinned: bool,
+    /// True when the row's content cannot be shown inline (long text, image)
+    /// and activating it opens the clipboard preview dialog.
+    pub previewable: bool,
     pub icon: Option<IconImage>,
 }
 
@@ -154,6 +157,8 @@ pub struct LauncherPage {
     pub rows: Vec<PageRowItem>,
     pub diff_lines: Vec<PageDiffLineItem>,
     pub blocks: Vec<LauncherPageBlock>,
+    pub preview_image: Option<IconImage>,
+    pub persist_enabled: bool,
     pub diff_added: usize,
     pub diff_removed: usize,
     pub selected_row: i32,
@@ -183,6 +188,8 @@ impl Default for LauncherPage {
             rows: Vec::new(),
             diff_lines: Vec::new(),
             blocks: Vec::new(),
+            preview_image: None,
+            persist_enabled: false,
             diff_added: 0,
             diff_removed: 0,
             selected_row: -1,

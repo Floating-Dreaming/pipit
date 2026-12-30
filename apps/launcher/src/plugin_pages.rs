@@ -71,6 +71,7 @@ pub fn build_plugin_page_model(
                     accent: default_accent,
                     selected: false,
                     pinned: false,
+                    previewable: false,
                     icon: None,
                 });
             }

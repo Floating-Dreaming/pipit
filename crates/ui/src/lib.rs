@@ -354,6 +354,9 @@ pub enum UiEvent {
     },
     PageBlockCopy(usize),
     PageClosed,
+    ClipboardTabAction(String),
+    ClipboardTabPreviewRequested(usize),
+    ClipboardTabRowSecondary(usize),
     OpenPathFailed {
         path: String,
         error: String,
@@ -1451,6 +1454,27 @@ impl LauncherWindow {
             }
         });
 
+        let tab_action_state = Rc::downgrade(&state);
+        ui.on_clipboard_tab_action(move |key| {
+            if let Some(state) = tab_action_state.upgrade() {
+                state.emit(UiEvent::ClipboardTabAction(key.to_string()));
+            }
+        });
+
+        let tab_preview_state = Rc::downgrade(&state);
+        ui.on_clipboard_tab_preview_requested(move |index| {
+            if let Some(state) = tab_preview_state.upgrade() {
+                state.emit(UiEvent::ClipboardTabPreviewRequested(index.max(0) as usize));
+            }
+        });
+
+        let tab_secondary_state = Rc::downgrade(&state);
+        ui.on_clipboard_tab_row_secondary(move |index| {
+            if let Some(state) = tab_secondary_state.upgrade() {
+                state.emit(UiEvent::ClipboardTabRowSecondary(index.max(0) as usize));
+            }
+        });
+
         let scope_state = Rc::downgrade(&state);
         ui.on_scope_selected(move |key| {
             if let Some(state) = scope_state.upgrade() {
@@ -1738,6 +1762,7 @@ impl LauncherWindow {
 
     pub fn set_scope_state(
         &self,
+        active_id: &str,
         active_label: &str,
         placeholder: &str,
         primary_chips: Vec<SearchScopeChipItem>,
@@ -1746,6 +1771,10 @@ impl LauncherWindow {
         if self.ui.get_active_scope_label().as_str() != active_label {
             self.state.focus.borrow_mut().request_scroll_reset();
         }
+        if self.ui.get_active_scope_id().as_str() != active_id {
+            self.ui.set_clipboard_tab_preview_open(false);
+        }
+        self.ui.set_active_scope_id(active_id.into());
         self.ui.set_active_scope_label(active_label.into());
         self.ui.set_search_placeholder(placeholder.into());
         self.set_scope_chips(primary_chips);
@@ -1758,6 +1787,88 @@ impl LauncherWindow {
         // existing zone instead of stranding nav-zone on a region that no longer exists.
         self.ui.invoke_normalize_nav_zone();
         sync_launcher_window_size(&self.ui);
+    }
+
+    /// Applies the inline 剪贴板 scope tab model (rich rows, persistence
+    /// state, context actions and summary) without opening a secondary page.
+    pub fn set_clipboard_tab(
+        &self,
+        rows: Vec<PageRowItem>,
+        selected_row: i32,
+        persist_enabled: bool,
+        actions: Vec<PageActionItem>,
+        summary: &str,
+        has_history: bool,
+    ) {
+        let rows: Vec<PageRow> = rows
+            .iter()
+            .map(|row| {
+                let (icon, has_icon) = row
+                    .icon
+                    .as_ref()
+                    .map(|icon| (icon_to_slint_image(icon), true))
+                    .unwrap_or_default();
+                PageRow {
+                    id: row.id as i32,
+                    title: row.title.as_str().into(),
+                    subtitle: row.subtitle.as_str().into(),
+                    icon_kind: row.icon_kind.as_str().into(),
+                    icon_text: row.icon_text.as_str().into(),
+                    accent: i32::from(row.accent),
+                    selected: row.selected,
+                    pinned: row.pinned,
+                    previewable: row.previewable,
+                    icon,
+                    has_icon,
+                }
+            })
+            .collect();
+        let actions: Vec<PageAction> = actions
+            .iter()
+            .map(|action| PageAction {
+                key: action.key.as_str().into(),
+                label: action.label.as_str().into(),
+                primary: action.primary,
+                danger: action.danger,
+                align_right: action.align_right,
+            })
+            .collect();
+        self.ui
+            .set_clipboard_tab_rows(ModelRc::new(VecModel::from(rows)));
+        self.ui.set_clipboard_tab_selected_row(selected_row);
+        self.ui.set_clipboard_tab_persist_enabled(persist_enabled);
+        self.ui
+            .set_clipboard_tab_actions(ModelRc::new(VecModel::from(actions)));
+        self.ui.set_clipboard_tab_summary(summary.into());
+        self.ui.set_clipboard_tab_has_history(has_history);
+        self.ui.window().request_redraw();
+    }
+
+    pub fn set_clipboard_tab_selected_row(&self, index: i32) {
+        self.ui.set_clipboard_tab_selected_row(index);
+        self.ui.invoke_scroll_clipboard_tab_row(index);
+    }
+
+    /// Shows the clipboard preview dialog for the selected long-text / image
+    /// entry and focuses its key scope.
+    pub fn show_clipboard_tab_preview(
+        &self,
+        blocks: Vec<LauncherPageBlock>,
+        preview_image: Option<IconImage>,
+        has_preview_image: bool,
+    ) {
+        let blocks = page_blocks_to_slint(&blocks);
+        let (preview_image, has_preview_image) = preview_image
+            .as_ref()
+            .map(|icon| (icon_to_slint_image(icon), has_preview_image))
+            .unwrap_or((slint::Image::default(), false));
+        self.ui
+            .set_clipboard_tab_blocks(ModelRc::new(VecModel::from(blocks)));
+        self.ui.set_clipboard_tab_preview_image(preview_image);
+        self.ui
+            .set_clipboard_tab_preview_has_image(has_preview_image);
+        self.ui.invoke_open_clipboard_tab_preview();
+        self.ui.window().request_redraw();
     }
 
     pub fn apply_theme(&self, palette: &UiThemePalette) {
@@ -2215,11 +2326,30 @@ fn set_actions_ui(ui: &LauncherUi, state: &LauncherState, actions: Vec<UiAction>
     true
 }
 
+fn page_blocks_to_slint(blocks: &[LauncherPageBlock]) -> Vec<PageBlock> {
+    blocks
+        .iter()
+        .map(|block| PageBlock {
+            kind: block.kind.as_str().into(),
+            label: block.label.as_str().into(),
+            title: block.title.as_str().into(),
+            text: block.text.as_str().into(),
+            tone: block.tone.as_str().into(),
+            copyable: block.copyable,
+            items: ModelRc::new(VecModel::from(
+                block
+                    .items
+                    .iter()
+                    .map(|item| SharedString::from(item.as_str()))
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect()
+}
+
 fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) {
     if include_inputs {
         ui.set_page_kind(page.kind.as_str().into());
-        ui.set_page_title(page.title.as_str().into());
-        ui.set_page_subtitle(page.subtitle.as_str().into());
         ui.set_page_input_a(page.input_a.as_str().into());
         ui.set_page_input_b(page.input_b.as_str().into());
         ui.set_page_filter(page.filter.as_str().into());
@@ -2228,6 +2358,10 @@ fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) 
         ui.set_page_placeholder_filter(page.placeholder_filter.as_str().into());
         ui.set_page_primary_key(page.primary_key.as_str().into());
     }
+    // Title/subtitle are derived display text (e.g. clipboard counts and storage
+    // mode), so dynamic refreshes keep them in sync with the current state.
+    ui.set_page_title(page.title.as_str().into());
+    ui.set_page_subtitle(page.subtitle.as_str().into());
     ui.set_page_output(page.output.as_str().into());
     ui.set_page_status(page.status.as_str().into());
     ui.set_page_note(page.note.as_str().into());
@@ -2265,6 +2399,7 @@ fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) 
                 accent: i32::from(row.accent),
                 selected: row.selected,
                 pinned: row.pinned,
+                previewable: row.previewable,
                 icon,
                 has_icon,
             }
@@ -2284,26 +2419,16 @@ fn apply_page_to_ui(ui: &LauncherUi, page: &LauncherPage, include_inputs: bool) 
         })
         .collect();
     ui.set_page_diff_lines(ModelRc::new(VecModel::from(diff_lines)));
-    let blocks: Vec<PageBlock> = page
-        .blocks
-        .iter()
-        .map(|block| PageBlock {
-            kind: block.kind.as_str().into(),
-            label: block.label.as_str().into(),
-            title: block.title.as_str().into(),
-            text: block.text.as_str().into(),
-            tone: block.tone.as_str().into(),
-            copyable: block.copyable,
-            items: ModelRc::new(VecModel::from(
-                block
-                    .items
-                    .iter()
-                    .map(|item| SharedString::from(item.as_str()))
-                    .collect::<Vec<_>>(),
-            )),
-        })
-        .collect();
+    let blocks = page_blocks_to_slint(&page.blocks);
     ui.set_page_blocks(ModelRc::new(VecModel::from(blocks)));
+    let (preview_image, preview_has_image) = page
+        .preview_image
+        .as_ref()
+        .map(|icon| (icon_to_slint_image(icon), true))
+        .unwrap_or_default();
+    ui.set_page_preview_image(preview_image);
+    ui.set_page_preview_has_image(preview_has_image);
+    ui.set_page_persist_enabled(page.persist_enabled);
     ui.set_page_diff_added(page.diff_added as i32);
     ui.set_page_diff_removed(page.diff_removed as i32);
 }
@@ -2326,6 +2451,9 @@ fn clear_page_ui(ui: &LauncherUi) {
     ui.set_page_rows(ModelRc::new(VecModel::from(Vec::<PageRow>::new())));
     ui.set_page_diff_lines(ModelRc::new(VecModel::from(Vec::<PageDiffLine>::new())));
     ui.set_page_blocks(ModelRc::new(VecModel::from(Vec::<PageBlock>::new())));
+    ui.set_page_preview_image(slint::Image::default());
+    ui.set_page_preview_has_image(false);
+    ui.set_page_persist_enabled(false);
     ui.set_page_diff_added(0);
     ui.set_page_diff_removed(0);
     ui.set_page_selected_row(-1);
@@ -5974,6 +6102,7 @@ mod tests {
                 accent: 4,
                 selected: true,
                 pinned: false,
+                previewable: false,
                 icon: None,
             }],
             selected_row: 0,
@@ -6013,6 +6142,7 @@ mod tests {
             accent: 4,
             selected: true,
             pinned: false,
+            previewable: false,
             icon: Default::default(),
             has_icon: false,
         }])));
@@ -6200,18 +6330,6 @@ mod tests {
 
     /// Expected absolute card rect (x, y, width, height) of the clipboard preview at
     /// a given window width, mirroring the launcher.slint two-column formula.
-    fn clipboard_preview_geometry(window_width: u32) -> (usize, usize, usize, usize) {
-        let width = window_width as f32;
-        let left = ((width - 68.0) * 0.42).clamp(176.0, 480.0);
-        // Edge-to-edge panel: preview card is x=28+left, y=108 relative to the window.
-        (
-            (28.0 + left).round() as usize,
-            108,
-            (width - 68.0 - left).floor() as usize,
-            306,
-        )
-    }
-
     fn count_dark_pixels(
         buffer: &[PremultipliedRgbaColor],
         width: usize,
@@ -6236,99 +6354,225 @@ mod tests {
         count
     }
 
+    fn count_blue_pixels(
+        buffer: &[PremultipliedRgbaColor],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pixel = buffer[y * width + x];
+                if pixel.alpha == 255
+                    && pixel.blue > 120
+                    && u16::from(pixel.blue) > u16::from(pixel.red) + 60
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn is_opaque_card_white(pixel: PremultipliedRgbaColor) -> bool {
         pixel.alpha == 255 && pixel.red >= 250 && pixel.green >= 250 && pixel.blue >= 250
     }
 
-    fn render_clipboard_preview_checks(
+    fn render_clipboard_page_checks(
         ui: &LauncherUi,
         window: &MinimalSoftwareWindow,
         clock: &Rc<Cell<Duration>>,
     ) {
+        const WIDTH: u32 = 720;
         const HEIGHT: u32 = 490;
-        for width in [420u32, 720, 1100] {
-            window.set_size(slint::PhysicalSize::new(width, HEIGHT));
-            let (card_x, card_y, card_w, card_h) = clipboard_preview_geometry(width);
-            let region_x0 = card_x + 16;
-            let region_x1 = card_x + card_w - 16;
-            let region_y0 = card_y + 12;
-            let region_y1 = card_y + 12 + 90;
-            // Gap between the list card and the preview card.
-            let gap_x = card_x - 6;
+        window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+        ui.set_page_open(false);
+        ui.set_query_text(SharedString::default());
+        ui.set_active_scope_id("clipboard".into());
+        ui.set_active_scope_label("剪贴板".into());
+        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
+            SearchScopeChip {
+                key: "all".into(),
+                label: "全部".into(),
+                count: 20,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "files".into(),
+                label: "文件".into(),
+                count: 15,
+                active: false,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "clipboard".into(),
+                label: "剪贴板".into(),
+                count: 5,
+                active: true,
+                empty: false,
+            },
+            SearchScopeChip {
+                key: "web".into(),
+                label: "网页".into(),
+                count: 2,
+                active: false,
+                empty: false,
+            },
+        ])));
+        ui.set_clipboard_tab_rows(ModelRc::new(VecModel::from(vec![
+            PageRow {
+                id: 2,
+                title: "短文本直接展示内容".into(),
+                subtitle: "9 字符 · 1 行".into(),
+                icon_kind: "clipboard".into(),
+                icon_text: "剪".into(),
+                accent: 4,
+                selected: true,
+                pinned: true,
+                previewable: false,
+                icon: slint::Image::default(),
+                has_icon: false,
+            },
+            PageRow {
+                id: 1,
+                title: "Pipit 剪贴板长文本只显示首行摘要…".into(),
+                subtitle: "长文本 · 268 字符 · 6 行".into(),
+                icon_kind: "clipboard".into(),
+                icon_text: "剪".into(),
+                accent: 4,
+                selected: false,
+                pinned: false,
+                previewable: true,
+                icon: slint::Image::default(),
+                has_icon: false,
+            },
+        ])));
+        ui.set_clipboard_tab_selected_row(0);
+        ui.set_clipboard_tab_persist_enabled(false);
+        ui.set_clipboard_tab_summary("4 条文本 · 1 张图片 · 仅内存 · 退出清空".into());
+        ui.set_clipboard_tab_has_history(true);
+        ui.set_clipboard_tab_actions(ModelRc::new(VecModel::from(vec![
+            PageAction {
+                key: "unpin_all".into(),
+                label: "取消全部固定".into(),
+                primary: false,
+                danger: false,
+                align_right: true,
+            },
+            PageAction {
+                key: "clear".into(),
+                label: "清空历史".into(),
+                primary: false,
+                danger: true,
+                align_right: true,
+            },
+        ])));
+        ui.set_clipboard_tab_preview_open(false);
+        let frame = render_test_frame(window, clock, WIDTH, HEIGHT);
+        // Inline list card spans x=14..706 with symmetric margins and sits below
+        // the search box + scope tabs + toolbar.
+        assert_pixel(&frame, WIDTH as usize, 22, 350, (255, 255, 255));
+        assert_pixel(&frame, WIDTH as usize, 698, 350, (255, 255, 255));
+        let right_margin = frame[350 * WIDTH as usize + 712];
+        assert!(
+            !is_opaque_card_white(right_margin),
+            "right margin must show panel background, not a card: {right_margin:?}"
+        );
+        assert!(
+            count_dark_pixels(&frame, WIDTH as usize, 60, 140, 520, 260) >= 40,
+            "inline clipboard rows must render text"
+        );
 
-            // Text item: 摘要 + 全文预览 render inside the right-hand preview card.
-            let text_page =
-                clipboard_page_with_blocks(clipboard_text_blocks(), vec![clipboard_row(true)]);
-            apply_page_to_ui(ui, &text_page, true);
-            ui.set_page_open(true);
-            assert!(ui.get_clipboard_preview_visible());
-            let frame = render_test_frame(window, clock, width, HEIGHT);
-            assert!(
-                count_dark_pixels(
-                    &frame,
-                    width as usize,
-                    region_x0,
-                    region_y0,
-                    region_x1,
-                    region_y1
-                ) >= 20,
-                "width={width}: text clipboard preview must render block text"
-            );
-            // Preview card corner keeps the card background.
-            assert_pixel(
-                &frame,
-                width as usize,
-                card_x + card_w - 20,
-                card_y + card_h - 20,
-                (255, 255, 255),
-            );
-            // The column gap shows the panel background, not the list card.
-            let gap_pixel = frame[300 * width as usize + gap_x];
-            assert!(
-                !is_opaque_card_white(gap_pixel),
-                "width={width}: column gap must not be covered by a card: {gap_pixel:?}"
-            );
+        // Preview dialog for a long text entry (centered 520x380 dialog at 720x490).
+        ui.set_clipboard_tab_blocks(ModelRc::new(VecModel::from(vec![
+            PageBlock {
+                kind: "key_value".into(),
+                label: "摘要".into(),
+                title: String::new().into(),
+                text: "268 字符 · 6 行 · 已固定".into(),
+                tone: String::new().into(),
+                copyable: false,
+                items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+            },
+            PageBlock {
+                kind: "paragraph".into(),
+                label: "全文预览".into(),
+                title: String::new().into(),
+                text: "长文本预览正文第一行\n第二行".into(),
+                tone: String::new().into(),
+                copyable: true,
+                items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+            },
+        ])));
+        ui.set_clipboard_tab_preview_image(slint::Image::default());
+        ui.set_clipboard_tab_preview_has_image(false);
+        ui.set_clipboard_tab_preview_open(true);
+        let frame = render_test_frame(window, clock, WIDTH, HEIGHT);
+        assert_pixel(&frame, WIDTH as usize, 106, 300, (255, 255, 255));
+        assert_pixel(&frame, WIDTH as usize, 610, 420, (255, 255, 255));
+        let backdrop = frame[40 * WIDTH as usize + 40];
+        assert!(
+            !is_opaque_card_white(backdrop),
+            "modal backdrop must dim the page behind the dialog: {backdrop:?}"
+        );
+        assert!(
+            count_dark_pixels(&frame, WIDTH as usize, 118, 155, 602, 375) >= 20,
+            "preview dialog must render the text body"
+        );
 
-            // Image item: 尺寸 / 大小 / 说明 render in the same preview card.
-            let image_page =
-                clipboard_page_with_blocks(clipboard_image_blocks(), vec![clipboard_row(true)]);
-            apply_page_to_ui(ui, &image_page, false);
-            let frame = render_test_frame(window, clock, width, HEIGHT);
-            assert!(
-                count_dark_pixels(
-                    &frame,
-                    width as usize,
-                    region_x0,
-                    region_y0,
-                    region_x1,
-                    region_y1
-                ) >= 20,
-                "width={width}: image clipboard preview must render block text"
-            );
+        // Preview dialog for an image entry renders the thumbnail.
+        ui.set_clipboard_tab_blocks(ModelRc::new(VecModel::from(vec![
+            PageBlock {
+                kind: "key_value".into(),
+                label: "尺寸".into(),
+                title: String::new().into(),
+                text: "640 × 480".into(),
+                tone: String::new().into(),
+                copyable: false,
+                items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+            },
+            PageBlock {
+                kind: "key_value".into(),
+                label: "大小".into(),
+                title: String::new().into(),
+                text: "2.0 KB".into(),
+                tone: String::new().into(),
+                copyable: false,
+                items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+            },
+            PageBlock {
+                kind: "paragraph".into(),
+                label: "说明".into(),
+                title: String::new().into(),
+                text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".into(),
+                tone: String::new().into(),
+                copyable: false,
+                items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
+            },
+        ])));
+        ui.set_clipboard_tab_preview_image(icon_to_slint_image(&IconImage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                32, 64, 160, 255, 32, 64, 160, 255, 32, 64, 160, 255, 32, 64, 160, 255,
+            ]
+            .into(),
+        }));
+        ui.set_clipboard_tab_preview_has_image(true);
+        let frame = render_test_frame(window, clock, WIDTH, HEIGHT);
+        assert!(
+            count_blue_pixels(&frame, WIDTH as usize, 118, 155, 602, 322) >= 500,
+            "preview dialog must render the image thumbnail"
+        );
 
-            // Empty list: no preview card, no placeholder, list returns to full width.
-            let empty_page = clipboard_page_with_blocks(Vec::new(), Vec::new());
-            apply_page_to_ui(ui, &empty_page, false);
-            assert!(!ui.get_clipboard_preview_visible());
-            let frame = render_test_frame(window, clock, width, HEIGHT);
-            assert_eq!(
-                count_dark_pixels(
-                    &frame,
-                    width as usize,
-                    region_x0,
-                    region_y0,
-                    region_x1,
-                    region_y1
-                ),
-                0,
-                "width={width}: empty clipboard page must not render preview blocks or placeholder"
-            );
-            let gap_pixel = frame[300 * width as usize + gap_x];
-            assert!(
-                is_opaque_card_white(gap_pixel),
-                "width={width}: empty clipboard list must span the full width: {gap_pixel:?}"
-            );
-        }
+        ui.set_clipboard_tab_preview_open(false);
+        ui.set_clipboard_tab_preview_has_image(false);
+        ui.set_active_scope_id("all".into());
+        ui.set_active_scope_label(String::new().into());
     }
 
     #[test]
@@ -6703,7 +6947,7 @@ mod tests {
         // Reuse the single software-render platform installed above to check the
         // clipboard page preview card geometry and pixels at 420/720/1100 widths.
         apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(true));
-        render_clipboard_preview_checks(&ui, &window, &clock);
+        render_clipboard_page_checks(&ui, &window, &clock);
     }
 
     #[test]
@@ -7031,6 +7275,22 @@ mod tests {
             accent: 4,
             selected,
             pinned: false,
+            previewable: false,
+            icon: None,
+        }
+    }
+
+    fn clipboard_previewable_row(selected: bool) -> PageRowItem {
+        PageRowItem {
+            id: 8,
+            title: "长文本首行摘要…".into(),
+            subtitle: "长文本 · 268 字符 · 6 行".into(),
+            icon_kind: "clipboard".into(),
+            icon_text: "剪".into(),
+            accent: 4,
+            selected,
+            pinned: false,
+            previewable: true,
             icon: None,
         }
     }
@@ -7077,44 +7337,92 @@ mod tests {
     }
 
     #[test]
-    fn launcher_slint_renders_clipboard_preview_with_shared_blocks_card() {
+    fn launcher_slint_renders_single_column_clipboard_with_preview_dialog() {
         let launcher = include_str!("../ui/launcher.slint");
 
-        // Preview visibility is guarded by both the clipboard page kind and non-empty blocks.
+        // The persistent side-by-side preview is gone; rows are single-column.
+        assert!(!launcher.contains("clipboard-preview-visible"));
+        assert!(!launcher.contains("clipboard-left-width"));
+        assert!(!launcher.contains("ClipboardPreviewCard"));
+        assert!(launcher.contains("property <bool> clipboard-preview-open: root.page-kind == \"clipboard\" && root.page-preview-open;"));
+        assert!(launcher.contains("width: root.width - 32px;"));
+        assert!(launcher.contains("height: 60px;"));
+        assert!(launcher.contains("text: \"预览\";"));
+        assert!(launcher.contains("if (row.previewable) {"));
+        assert!(launcher.contains("root.open-clipboard-preview();"));
+        assert!(launcher.contains("if (!row.previewable) {"));
+
+        // Preview dialog component: metadata chips, scrollable body, thumbnail, copy/close.
+        assert!(launcher.contains("component ClipboardPreviewDialog inherits Rectangle {"));
+        let dialog_start = launcher.find("component ClipboardPreviewDialog").unwrap();
+        let dialog_end = dialog_start
+            + launcher[dialog_start..]
+                .find("component AboutButton")
+                .unwrap();
+        let dialog = &launcher[dialog_start..dialog_end];
+        assert!(dialog.contains("in property <[PageBlock]> blocks;"));
+        assert!(dialog.contains("in property <image> preview-image;"));
+        assert!(dialog.contains("in property <bool> has-preview-image: false;"));
+        assert!(dialog.contains("callback activate-requested();"));
+        assert!(dialog.contains("callback close-requested();"));
+        assert!(dialog.contains("text: root.has-preview-image ? \"图片预览\" : \"文本预览\";"));
+        assert!(dialog.contains("source: root.preview-image;"));
+        assert!(dialog.contains("image-fit: contain;"));
+        assert!(dialog.contains("block.kind == \"key_value\""));
+        assert!(dialog.contains("block.kind == \"paragraph\""));
+        assert!(dialog.contains("FloatingScrollbar"));
+        assert!(dialog.contains("text: \"复制并关闭\";"));
+        assert!(dialog.contains("text: \"关闭\";"));
+        assert!(dialog.contains("clicked => { root.activate-requested(); }"));
+        assert!(dialog.contains("clicked => { root.close-requested(); }"));
+        assert!(!dialog.contains("page-block-copy"));
+
+        // Overlay: backdrop click / Esc / Enter close the dialog; copy activates row.
+        assert!(launcher.contains("page-preview-scope := FocusScope {"));
+        assert!(launcher.contains("visible: root.clipboard-preview-open;"));
+        assert!(launcher.contains("root.close-clipboard-preview();"));
+        assert!(launcher.contains("root.page-row-activated(root.page-selected-row);"));
+        assert!(launcher.contains("preview-backdrop-touch := TouchArea {"));
+        assert!(launcher.contains("ClipboardPreviewDialog {"));
+
+        // Header persistence toggle uses the page model state, not settings snapshot.
+        assert!(launcher.contains("x: parent.width - 190px;"));
+        assert!(launcher.contains("text: \"持久保存\";"));
+        assert!(launcher.contains("root.page-persist-enabled"));
+        assert!(launcher.contains("clicked => { root.page-action(\"toggle_persist\"); }"));
+        assert!(launcher.contains("text: \"开启持久保存\";"));
+        assert!(!launcher.contains("加密保存"));
+
+        // Flat clipboard filter with glyph, inline clear and Esc-clears-filter behavior.
+        assert!(launcher.contains("if root.page-kind == \"clipboard\" : SearchGlyph {"));
         assert!(launcher.contains(
-            "out property <bool> clipboard-preview-visible: root.page-kind == \"clipboard\" && root.page-blocks.length > 0;"
+            "if root.page-kind == \"clipboard\" && !root.page-filter.is-empty : Rectangle {"
         ));
-        // Two-column widths stay proportional with bounds so 420px keeps both columns usable.
-        assert!(launcher.contains("max(176px, min(480px, (root.width - 68px) * 0.42))"));
-        assert!(launcher.contains(
-            "width: root.clipboard-preview-visible ? root.clipboard-left-width : 308px;"
-        ));
-        assert!(launcher.contains(
-            "width: root.page-kind == \"clipboard\" ? root.clipboard-left-width : parent.width - 32px;"
-        ));
+        assert!(launcher.contains("root.page-filter = \"\";"));
+        assert!(
+            launcher.contains("page-actions.length > 0 ? root.width - 204px : root.width - 32px")
+        );
         assert!(
             launcher
-                .contains("x: root.clipboard-preview-visible ? root.clipboard-preview-x : 334px;")
+                .contains("Hint { x: 74px; y: 0; key-label: \"Enter\"; action-label: \"复制\"; }")
         );
-        assert!(launcher.contains(
-            "width: root.clipboard-preview-visible ? root.clipboard-preview-width : parent.width - 350px;"
-        ));
+        assert!(
+            launcher.contains(
+                "Hint { x: 0; y: 0; key-label: \"Enter\"; action-label: \"复制并关闭\"; }"
+            )
+        );
 
-        // Shared card component renders all six host block kinds with the copy callback.
+        // Plugin dynamic detail keeps the shared PageBlocksCard (only remaining user).
         assert!(launcher.contains("component PageBlocksCard inherits Rectangle {"));
         let card_start = launcher.find("component PageBlocksCard").unwrap();
         let card_end = card_start
             + launcher[card_start..]
-                .find("component AboutButton")
+                .find("component ClipboardPreviewDialog")
                 .unwrap();
         let card = &launcher[card_start..card_end];
         assert!(card.contains("in property <[PageBlock]> blocks;"));
         assert!(card.contains("in property <bool> show-empty-placeholder: true;"));
-        assert!(
-            card.contains("if root.show-empty-placeholder && root.blocks.length == 0 : Text {")
-        );
         assert!(card.contains("root.copy-requested(index)"));
-        assert!(card.contains("FloatingScrollbar"));
         for kind in [
             "heading",
             "paragraph",
@@ -7128,52 +7436,30 @@ mod tests {
                 "PageBlocksCard must render {kind} blocks"
             );
         }
-        // Clipboard paragraph blocks carry a label (全文预览 / 说明); plugin detail
-        // paragraph blocks have an empty label and stay visually unchanged.
-        assert!(card.contains("if !block.label.is-empty : Text {"));
-
-        // Clipboard instance: visible only when blocks exist, no empty placeholder,
-        // same y/height as the list card.
-        let clipboard_start = launcher.find("// Clipboard selected-item preview").unwrap();
-        let clipboard_end = clipboard_start
-            + launcher[clipboard_start..]
-                .find("// Declarative Plugin Detail Page")
-                .unwrap();
-        let clipboard_preview = &launcher[clipboard_start..clipboard_end];
-        assert!(clipboard_preview.contains("visible: root.clipboard-preview-visible;"));
-        assert!(clipboard_preview.contains("x: root.clipboard-preview-x;"));
-        assert!(clipboard_preview.contains("y: 108px;"));
-        assert!(clipboard_preview.contains("width: root.clipboard-preview-width;"));
-        assert!(clipboard_preview.contains("height: parent.height - 122px;"));
-        assert!(clipboard_preview.contains("blocks: root.page-blocks;"));
-        assert!(clipboard_preview.contains("show-empty-placeholder: false;"));
-        assert!(
-            clipboard_preview.contains("copy-requested(index) => { root.page-block-copy(index); }")
-        );
-
-        // Plugin dynamic detail keeps its exact visibility and default empty placeholder.
         let detail_start = launcher.find("// V5 dynamic detail page").unwrap();
         let detail = &launcher[detail_start..];
         assert!(detail.contains("detail-blocks-card := PageBlocksCard {"));
         assert!(detail.contains("visible: root.page-kind == \"plugin_dynamic_detail\";"));
         assert!(detail.contains("blocks: root.page-blocks;"));
         assert!(!detail.contains("show-empty-placeholder: false;"));
-        assert_eq!(launcher.matches("PageBlocksCard {").count(), 2);
+        assert_eq!(launcher.matches("PageBlocksCard {").count(), 1);
     }
 
     #[test]
-    fn clipboard_page_preview_blocks_follow_selection_and_hide_when_empty() {
+    fn clipboard_page_maps_blocks_preview_image_and_persist_state() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
         ui.set_page_open(true);
 
         // Text item selected: 摘要 key/value + 全文预览 paragraph (with newline preserved).
-        let text_page =
+        let mut text_page =
             clipboard_page_with_blocks(clipboard_text_blocks(), vec![clipboard_row(true)]);
+        text_page.persist_enabled = true;
         apply_page_to_ui(&ui, &text_page, true);
         assert_eq!(ui.get_page_kind().as_str(), "clipboard");
         assert_eq!(ui.get_page_selected_row(), 0);
-        assert!(ui.get_clipboard_preview_visible());
+        assert!(ui.get_page_persist_enabled());
+        assert!(!ui.get_page_preview_has_image());
         let blocks = ui.get_page_blocks();
         assert_eq!(blocks.row_count(), 2);
         let summary = blocks.row_data(0).unwrap();
@@ -7186,12 +7472,19 @@ mod tests {
         assert_eq!(body.text, "第一行\n第二行预览正文");
         assert!(body.copyable);
 
-        // Moving the selection (dynamic refresh keeps page inputs) swaps in image blocks.
-        let image_page =
+        // Moving the selection (dynamic refresh keeps user inputs) swaps in image blocks
+        // and the thumbnail image preview flag.
+        let mut image_page =
             clipboard_page_with_blocks(clipboard_image_blocks(), vec![clipboard_row(true)]);
+        image_page.preview_image = Some(IconImage {
+            width: 2,
+            height: 2,
+            rgba: vec![1u8; 16].into(),
+        });
         apply_page_to_ui(&ui, &image_page, false);
         assert_eq!(ui.get_page_kind().as_str(), "clipboard");
-        assert!(ui.get_clipboard_preview_visible());
+        assert!(ui.get_page_preview_has_image());
+        assert!(!ui.get_page_persist_enabled());
         let blocks = ui.get_page_blocks();
         assert_eq!(blocks.row_count(), 3);
         let labels: Vec<String> = (0..blocks.row_count())
@@ -7208,21 +7501,117 @@ mod tests {
             "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。"
         );
 
-        // Empty list / filter without matches: no blocks, no preview card, no dynamic-detail placeholder.
-        let empty_page = clipboard_page_with_blocks(Vec::new(), Vec::new());
-        apply_page_to_ui(&ui, &empty_page, false);
+        // Clear resets preview image, blocks and persistence state.
+        clear_page_ui(&ui);
         assert_eq!(ui.get_page_blocks().row_count(), 0);
-        assert!(!ui.get_clipboard_preview_visible());
+        assert!(!ui.get_page_preview_has_image());
+        assert!(!ui.get_page_persist_enabled());
+    }
 
-        // Blocks on another page kind must never light up the clipboard preview.
-        let detail_page = LauncherPage {
-            kind: "plugin_dynamic_detail".into(),
-            blocks: clipboard_text_blocks(),
+    #[test]
+    fn clipboard_previewable_row_click_opens_dialog_and_escape_closes_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherUi::new().unwrap();
+        let window = ui.window();
+        window.set_size(slint::PhysicalSize::new(720, 640));
+        let page = LauncherPage {
+            kind: "clipboard".into(),
+            rows: vec![clipboard_row(false), clipboard_previewable_row(true)],
+            selected_row: 1,
             ..Default::default()
         };
-        apply_page_to_ui(&ui, &detail_page, true);
-        assert_eq!(ui.get_page_blocks().row_count(), 2);
-        assert!(!ui.get_clipboard_preview_visible());
+        apply_page_to_ui(&ui, &page, true);
+        ui.set_page_open(true);
+        ui.set_page_preview_open(false);
+        ui.show().unwrap();
+        let click = |y: f32| {
+            let position = slint::LogicalPosition::new(200.0, y);
+            window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+            window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        };
+
+        // Row 0 (short text, y 114..174) only selects; no dialog.
+        click(140.0);
+        assert!(!ui.get_page_preview_open());
+        // Row 1 (long text, y 176..236) opens the preview dialog.
+        click(200.0);
+        assert!(ui.get_page_preview_open());
+        // Escape closes the dialog without closing the page.
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert!(!ui.get_page_preview_open());
+        assert!(ui.get_page_open());
+    }
+
+    #[test]
+    fn launcher_slint_renders_inline_clipboard_scope_tab() {
+        let launcher = include_str!("../ui/launcher.slint");
+        let settings = include_str!("../ui/settings.slint");
+        assert!(launcher.contains("in property <string> active-scope-id: \"all\";"));
+        assert!(launcher.contains(
+            "property <bool> clipboard-tab-visible: root.app-page == 0 && !root.page-open && !root.tool-token-active && root.active-scope-id == \"clipboard\" && root.show-results;"
+        ));
+        for needle in [
+            "in property <[PageRow]> clipboard-tab-rows;",
+            "in property <int> clipboard-tab-selected-row: -1;",
+            "in property <bool> clipboard-tab-persist-enabled: false;",
+            "in property <[PageAction]> clipboard-tab-actions;",
+            "in property <string> clipboard-tab-summary: \"\";",
+            "in property <bool> clipboard-tab-has-history: false;",
+            "in property <[PageBlock]> clipboard-tab-blocks;",
+            "callback clipboard-tab-action(key: string);",
+            "callback clipboard-tab-preview-requested(index: int);",
+            "callback clipboard-tab-row-secondary(index: int);",
+            "public function open-clipboard-tab-preview()",
+            "public function close-clipboard-tab-preview()",
+            "public function scroll-clipboard-tab-row(index: int)",
+        ] {
+            assert!(launcher.contains(needle), "launcher.slint missing {needle}");
+        }
+        // Inline tab lives directly under the search box / scope tabs, with its own
+        // compact toolbar and no secondary-page back/Esc header.
+        assert!(launcher.contains("visible: root.clipboard-tab-visible;"));
+        assert!(launcher.contains("clipboard-tab-flick := Flickable {"));
+        assert!(launcher.contains("if root.clipboard-tab-rows.length == 0 : Rectangle {"));
+        assert!(launcher.contains("text: root.clipboard-tab-summary;"));
+        assert!(launcher.contains("text: \"持久保存\";"));
+        assert!(launcher.contains("clicked => { root.clipboard-tab-action(\"toggle_persist\"); }"));
+        assert!(launcher.contains("text: \"开启持久保存\";"));
+        assert!(launcher.contains("root.row-selected(index);"));
+        assert!(launcher.contains("root.clipboard-tab-preview-requested(index);"));
+        assert!(launcher.contains("root.clipboard-tab-row-secondary(index);"));
+        assert!(launcher.contains("root.row-clicked();"));
+        assert!(launcher.contains("clipboard-tab-preview-scope := FocusScope {"));
+        assert!(
+            launcher.contains(
+                "visible: root.clipboard-tab-visible && root.clipboard-tab-preview-open;"
+            )
+        );
+        assert!(launcher.contains("blocks: root.clipboard-tab-blocks;"));
+        assert!(launcher.contains("preview-image: root.clipboard-tab-preview-image;"));
+        assert!(launcher.contains("root.row-activated();"));
+        assert!(
+            launcher.contains("if root.clipboard-tab-visible && !root.actions-open : Rectangle {")
+        );
+        // Generic results/empty containers yield to the inline clipboard tab.
+        assert!(launcher.contains(
+            "visible: root.show-results && !root.page-open && root.rows.length > 0 && !root.clipboard-tab-visible;"
+        ));
+        assert!(launcher.contains(
+            "if root.show-results && !root.page-open && root.rows.length == 0 && !root.clipboard-tab-visible : Rectangle {"
+        ));
+        // Settings no longer expose the removed clipboard secondary page / encryption wording.
+        assert!(!settings.contains("启用剪贴板二级页面"));
+        assert!(!settings.contains("加密保存剪贴板历史"));
+        assert!(settings.contains("明文保存在本机数据目录（不加密"));
     }
 
     #[test]

@@ -845,9 +845,9 @@ impl Catalog {
             &mut commands,
             &mut keyword_table,
             31,
-            "开启剪贴板历史（加密保存）",
-            "使用当前用户的系统密钥加密保存",
-            "主动开启后，只保存通过敏感格式过滤的文本；使用系统密钥加密，最多 100 条、512 KiB，关闭或清空时删除存储。",
+            "开启剪贴板历史（持久保存）",
+            "跨重启保存文本历史",
+            "主动开启后，只保存通过敏感格式过滤的文本；文本以明文保存在本机数据目录，最多 100 条、512 KiB，关闭或清空时删除存储。",
             "Pipit",
             "存",
             2,
@@ -857,7 +857,7 @@ impl Catalog {
                 "clipboard history",
                 "剪贴板",
                 "剪切板",
-                "加密保存",
+                "持久保存",
                 "持久化",
                 "jianqieban",
                 "jqb",
@@ -2489,9 +2489,6 @@ impl Catalog {
             rest.trim()
         };
         let mut results = Vec::new();
-        if exact_keyword && self.clipboard_page_enabled {
-            results.extend(self.clipboard_page_result());
-        }
         if !exact_keyword
             && !lower.starts_with("clip ")
             && !lower.starts_with("clipboard ")
@@ -2504,13 +2501,10 @@ impl Catalog {
             return None;
         }
         // A bare clipboard keyword lists the newest history directly below the
-        // page entry (fixed first, newest to oldest, text and images). The
-        // page switch only hides the page entry; history still shows.
-        let limit = if exact_keyword {
-            20
-        } else {
-            100usize.saturating_sub(results.len())
-        };
+        // search box (fixed first, newest to oldest, text and images). The
+        // clipboard tab shows the same history inline with rich rows; the
+        // legacy page command simply selects that tab.
+        let limit = if exact_keyword { 20 } else { 100 };
         // `clip <filter>` keeps its old behavior: text only. Only the bare
         // keyword (no filter) lists image entries among the newest history.
         let include_images = exact_keyword;
@@ -2518,17 +2512,15 @@ impl Catalog {
         (!results.is_empty()).then_some(results)
     }
 
-    fn clipboard_page_result(&self) -> Option<SearchResult> {
-        self.commands
-            .iter()
-            .find(|command| matches!(command.action, Action::OpenClipboardPage))
-            .map(|command| SearchResult {
-                item: command.item.clone(),
-                action: command.action.clone(),
-                plugin_id: command.plugin_id.clone(),
-                telemetry_id: Some("builtin.clipboard".to_owned()),
-                secondary_actions: Vec::new(),
-            })
+    /// Filtered clipboard history rows for the inline 剪贴板 scope tab.
+    /// Mirrors page-model filtering (text terms, images for bare query or
+    /// `图片`/`img` keyword), sorted pinned first then newest.
+    pub fn clipboard_history_results(&self, filter: &str, limit: usize) -> Vec<SearchResult> {
+        if !self.clipboard_enabled {
+            return Vec::new();
+        }
+        let include_images = filter_allows_images(filter);
+        self.clipboard_results(filter, limit, include_images)
     }
 
     fn clipboard_results(
@@ -4184,27 +4176,24 @@ mod tests {
         // 完整标题与非关键词族查询仍可检索到既有启用命令。
         let by_title = catalog.search("开启剪贴板历史");
         assert!(by_title.iter().any(|r| r.action == Action::EnableClipboard));
-        let persistent = catalog.search("开启剪贴板历史（加密保存）");
+        let persistent = catalog.search("开启剪贴板历史（持久保存）");
         assert!(
             persistent
                 .iter()
                 .any(|r| r.action == Action::EnableClipboardPersistent)
         );
 
-        // 启用后同一关键词回到直出：页面入口 + 历史，且不再出现启用引导。
+        // 启用后同一关键词直接直出历史（不再有独立的剪贴板页面入口），且不再出现启用引导。
         catalog.set_clipboard_enabled(true);
         catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
             1,
             "first copied value".into(),
         )]);
         let enabled = catalog.search("剪贴板");
-        assert_eq!(enabled[0].action, Action::OpenClipboardPage);
-        assert!(
-            enabled
-                .iter()
-                .any(|r| r.item.title.contains("first copied value"))
-        );
-        assert!(enabled.iter().all(|r| r.action != Action::EnableClipboard
+        assert_eq!(enabled[0].action, Action::CopyClipboardEntry(1));
+        assert!(enabled[0].item.title.contains("first copied value"));
+        assert!(enabled.iter().all(|r| r.action != Action::OpenClipboardPage
+            && r.action != Action::EnableClipboard
             && r.action != Action::EnableClipboardPersistent));
     }
 
@@ -4228,10 +4217,14 @@ mod tests {
         );
 
         catalog.set_clipboard_enabled(true);
+        catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
+            1,
+            "first copied value".into(),
+        )]);
         let results = catalog.search("clip");
 
-        assert_eq!(results[0].action, Action::OpenClipboardPage);
-        assert_eq!(results[0].item.title, "打开剪贴板历史");
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
+        assert!(results[0].item.title.contains("first copied value"));
     }
 
     #[test]
@@ -4245,15 +4238,15 @@ mod tests {
         catalog.pin_clipboard(1);
 
         let results = catalog.search("clip");
-        assert_eq!(results[0].action, Action::OpenClipboardPage);
-        assert_eq!(results[1].action, Action::CopyClipboardEntry(1));
-        assert!(results[1].item.subtitle.contains("已固定"));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(1));
+        assert!(results[0].item.subtitle.contains("已固定"));
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(2));
 
         catalog.remove_clipboard_entry(1);
         let results = catalog.search("clip");
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].action, Action::OpenClipboardPage);
-        assert_eq!(results[1].action, Action::CopyClipboardEntry(2));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(2));
     }
 
     #[test]
@@ -4591,10 +4584,9 @@ mod tests {
             "hello pipit".into(),
         )]);
         let jqb = catalog.search("jqb");
-        assert_eq!(jqb.len(), 2);
-        assert_eq!(jqb[0].action, Action::OpenClipboardPage);
+        assert_eq!(jqb.len(), 1);
+        assert_eq!(jqb[0].action, Action::CopyClipboardEntry(1));
         assert_eq!(jqb[0].item.group, "剪贴板");
-        assert_eq!(jqb[1].action, Action::CopyClipboardEntry(1));
 
         let b64 = catalog.search("base64");
         assert!(
@@ -4902,7 +4894,7 @@ value = https://example.com/?q={setting.tag}-{query}
     }
 
     #[test]
-    fn clipboard_page_switch_only_hides_the_page_entry() {
+    fn clipboard_keywords_list_history_directly_without_a_page_entry() {
         let mut catalog = Catalog::new();
         catalog.set_clipboard_enabled(true);
         catalog.set_clipboard_entries(vec![crate::kernel::clipboard::text_entry(
@@ -4914,23 +4906,13 @@ value = https://example.com/?q={setting.tag}-{query}
             let results = catalog.search(query);
             assert_eq!(
                 results[0].action,
-                Action::OpenClipboardPage,
-                "query {query:?} should open the clipboard page first"
+                Action::CopyClipboardEntry(1),
+                "query {query:?} must list history directly below the search box"
             );
-        }
-        assert_eq!(
-            catalog.search("clip hello")[0].action,
-            Action::CopyClipboardEntry(1)
-        );
-
-        catalog.set_clipboard_page_enabled(false);
-        for query in ["剪切", "剪切板", "剪贴板"] {
-            let results = catalog.search(query);
             assert!(
-                !results
+                results
                     .iter()
-                    .any(|result| result.action == Action::OpenClipboardPage),
-                "query {query:?} must not expose the page when disabled"
+                    .all(|r| r.action != Action::OpenClipboardPage)
             );
         }
         assert_eq!(
@@ -4938,9 +4920,13 @@ value = https://example.com/?q={setting.tag}-{query}
             Action::CopyClipboardEntry(1)
         );
 
-        catalog.set_clipboard_page_enabled(true);
         catalog.set_clipboard_entries(Vec::new());
-        assert_eq!(catalog.search("剪切")[0].action, Action::OpenClipboardPage);
+        assert!(
+            catalog
+                .search("剪切")
+                .iter()
+                .all(|result| !matches!(result.action, Action::CopyClipboardEntry(_)))
+        );
     }
 
     #[test]
@@ -4955,16 +4941,15 @@ value = https://example.com/?q={setting.tag}-{query}
         catalog.set_clipboard_entries(entries);
 
         let results = catalog.search("clip");
-        assert_eq!(results[0].action, Action::OpenClipboardPage);
-        assert_eq!(results.len(), 21, "page entry + 20 newest history rows");
-        assert_eq!(results[1].action, Action::CopyClipboardEntry(25));
-        assert_eq!(results[20].action, Action::CopyClipboardEntry(6));
+        assert_eq!(results.len(), 20, "20 newest history rows directly");
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(25));
+        assert_eq!(results[19].action, Action::CopyClipboardEntry(6));
 
         catalog.pin_clipboard(3);
         let results = catalog.search("clip");
-        assert_eq!(results[1].action, Action::CopyClipboardEntry(3));
-        assert!(results[1].item.subtitle.contains("已固定"));
-        assert_eq!(results[2].action, Action::CopyClipboardEntry(25));
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(3));
+        assert!(results[0].item.subtitle.contains("已固定"));
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(25));
     }
 
     #[test]
@@ -5004,12 +4989,12 @@ value = https://example.com/?q={setting.tag}-{query}
         ]);
 
         let results = catalog.search("clip");
-        assert_eq!(results[1].action, Action::CopyClipboardEntry(2));
-        assert_eq!(results[1].item.title, "图片 800×600");
-        assert_eq!(results[1].item.description, "仅本地暂存，退出清空");
-        assert!(results[1].item.subtitle.contains("图片"));
-        assert!(results[1].item.subtitle.contains("2.0 KB"));
-        assert_eq!(results[2].action, Action::CopyClipboardEntry(1));
+        assert_eq!(results[0].action, Action::CopyClipboardEntry(2));
+        assert_eq!(results[0].item.title, "图片 800×600");
+        assert_eq!(results[0].item.description, "仅本地暂存，退出清空");
+        assert!(results[0].item.subtitle.contains("图片"));
+        assert!(results[0].item.subtitle.contains("2.0 KB"));
+        assert_eq!(results[1].action, Action::CopyClipboardEntry(1));
 
         // `clip <filter>` keeps its text-only behavior.
         let filtered = catalog.search("clip 图片");

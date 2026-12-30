@@ -2727,7 +2727,7 @@ export component PipitSettings inherits Rectangle {
                         }
                         if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-clipboard : PluginCard {
                             title: "剪贴板历史";
-                            subtitle: "记录新复制的文本，跳过敏感标记，可选加密保存";
+                            subtitle: "记录新复制的文本，跳过敏感标记，可选跨重启保存";
                             tag-label: "内置";
                             icon-kind: "clipboard"; icon-accent: 4;
                             configurable: true;
@@ -2861,10 +2861,9 @@ export component PipitSettings inherits Rectangle {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
                         HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
                         SettingToggleRow { title: "启用剪贴板监听"; subtitle: "只记录开启后复制的文本，忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
-                        SettingToggleRow { title: "加密保存剪贴板历史"; subtitle: "重启后保留最多 100 条历史，使用当前用户的系统密钥加密存储"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
-                        SettingToggleRow { title: "启用剪贴板二级页面"; subtitle: "搜索「剪贴 / 剪贴板」回车打开可筛选、固定和删除的完整历史页面（由内置剪贴板插件提供）"; icon-kind: "plugin"; icon-accent: 4; checked: root.clipboard-page-enabled; toggled(v) => { root.toggle-clipboard-page(v); } }
+                        SettingToggleRow { title: "持久保存剪贴板历史"; subtitle: "重启后保留最多 100 条文本历史，明文保存在本机数据目录（不加密；图片仅当前会话有效）"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
                         ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪切板、剪贴板，或加关键词过滤。"; }
-                        ToolDocCard { title: "剪贴板页面"; trigger: "剪贴板 → 回车"; desc: "搜索「剪切」或「剪贴板」后回车进入下方页面；支持筛选、复制、固定与删除，可在上方关闭页面入口。"; }
+                        ToolDocCard { title: "剪贴板标签页"; trigger: "剪贴板 Tab"; desc: "在搜索框下方切到「剪贴板」标签即可筛选、复制、固定和删除历史；短文本直接展示，长文本或图片点击弹出预览。"; }
                         HorizontalLayout { alignment: start; ActionButton { label: "清空当前剪贴板历史"; danger: true; clicked => { root.clear-clipboard(); } } }
                     }
                 }

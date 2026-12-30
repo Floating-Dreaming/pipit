@@ -1,3 +1,10 @@
+## 2026-12-30 剪贴板持久保存与内联标签页（分支 `fix/ui-perf-v0.13.4`，追加于 `19ad5de` 之后；ADR-0069）
+
+- 去加密：`clipboard.dat` 改为明文格式 `PIPITC03`（长度前缀 + `captured_at` + `pinned` 标志 + UTF-8 文本；≤100 条 / 单条 ≤64 KiB / 总量 ≤512 KiB），不再对剪贴板历史调用 DPAPI/Keychain（插件 `secret` 加密不变）；默认仍仅内存，可一键开启「持久保存」；保存/恢复保留新→旧顺序与固定状态（修复恢复顺序翻转）。
+- 内联剪贴板标签页：移除独立二级页面入口与流程（`OpenClipboardPage`/托盘快捷项改为选中「剪贴板」scope 并清空查询），搜索 `clip`/`剪贴板` 直接显示历史；`active-scope-id == clipboard` 时在搜索框与 scope 标签下方显示单列历史卡片（摘要 + 持久保存开关 + 取消全部固定/清空历史）；关闭分组标题保证 RowStore/current_results 索引对齐；上下键跳过 tab 区直接选历史、Enter 复制、右键切换固定。
+- 按需预览：短文本（≤100 字符且 ≤2 行）行内完整展示（多行用 ` ⏎ ` 连接）；长文本/图片行带「预览」标记，点击弹出居中 `ClipboardPreviewDialog`（元信息 chips、最多 2000 字符可滚动正文或缩略图、「关闭」/「复制并关闭」；背景/Esc 关闭，Enter 复制并隐藏）；移除常驻分栏预览。
+- 设置页移除「启用剪贴板二级页面」开关；「持久保存剪贴板历史」说明为明文保存；`docs/decisions.md` ADR-0069 同步更新。门禁与真机验证记录见提交与隔离实例截图。
+
 ## v0.13.3 后内存 / 性能与界面修复（2026-12-30，分支 `fix/ui-perf-v0.13.4`，基于 `origin/main` `0fffdd5`）
 
 - 内存与性能（ADR-0068）：inline lane 5s 短空闲 + 队列让位/隐藏立即释放（`release_idle_workers`）；空 inline 结果跳过界面刷新；查询级内容扫描 debounce 650ms、预算 300 文件 / 160 KiB（显式 `in:` / `find:` 仍 1500 文件 / 512 KiB）；设置页移除 9s/13s 定时器、漂移光晕与扫光条，改为静止 accent 光晕；`PerfMonitor.tree_ws_mb` 汇总子进程工作集（Windows Toolhelp32）。
