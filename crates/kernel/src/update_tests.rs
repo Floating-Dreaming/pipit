@@ -1840,46 +1840,75 @@ fn check_and_install_cli_outcomes_and_formatting() {
         format_update_check(&version_only)
     );
 
+    // The in-app install CLI outcomes below only apply to the Windows manifest/install flow.
+    #[cfg(target_os = "windows")]
+    {
+        let outcome =
+            run_update_cli_with_host(&host, UpdateSubcommand::Check, &install_dir, "0.10.0")
+                .unwrap();
+        assert_eq!(outcome, UpdateCommandOutcome::UpdateAvailable);
+
+        let outcome =
+            run_update_cli_with_host(&host, UpdateSubcommand::Install, &install_dir, "0.10.0")
+                .unwrap();
+        assert_eq!(outcome, UpdateCommandOutcome::Installed);
+        assert_eq!(
+            std::fs::read(install_dir.join("pipit.exe")).unwrap(),
+            b"new-exe"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("plugin-packages/com.pipit.agent-sessions.pipitpkg"))
+                .unwrap(),
+            b"new-plugin"
+        );
+        assert!(
+            !root.join("data").join("update").join("0.11.0").exists(),
+            "staging directory is removed after apply"
+        );
+        assert_eq!(manifest.version, "0.11.0");
+
+        let outcome =
+            run_update_cli_with_host(&host, UpdateSubcommand::Check, &install_dir, "0.11.0")
+                .unwrap();
+        assert_eq!(outcome, UpdateCommandOutcome::UpToDate);
+        let outcome =
+            run_update_cli_with_host(&host, UpdateSubcommand::Install, &install_dir, "0.11.0")
+                .unwrap();
+        assert_eq!(outcome, UpdateCommandOutcome::UpToDate);
+
+        // Install without a data directory fails before downloading anything.
+        let host_without_data =
+            FakeHost::new().respond(MANIFEST_URL, 200, manifest.format().into_bytes());
+        let error = run_update_cli_with_host(
+            &host_without_data,
+            UpdateSubcommand::Install,
+            &install_dir,
+            "0.10.0",
+        )
+        .unwrap_err();
+        assert!(error.contains("数据目录"), "{error}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_cli_check_only_uses_release_feed() {
+    let feed = r#"<feed>
+<entry><link rel="alternate" href="https://github.com/Floating-Dreaming/pipit/releases/tag/v0.11.0"/></entry>
+</feed>"#;
+    let host = FakeHost::new().respond(RELEASES_FEED_URL, 200, feed);
+    let root = temp_root("cli-macos");
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+
     let outcome =
         run_update_cli_with_host(&host, UpdateSubcommand::Check, &install_dir, "0.10.0").unwrap();
     assert_eq!(outcome, UpdateCommandOutcome::UpdateAvailable);
+    assert_eq!(host.requests()[0].0, RELEASES_FEED_URL);
 
-    let outcome =
-        run_update_cli_with_host(&host, UpdateSubcommand::Install, &install_dir, "0.10.0").unwrap();
-    assert_eq!(outcome, UpdateCommandOutcome::Installed);
-    assert_eq!(
-        std::fs::read(install_dir.join("pipit.exe")).unwrap(),
-        b"new-exe"
-    );
-    assert_eq!(
-        std::fs::read(install_dir.join("plugin-packages/com.pipit.agent-sessions.pipitpkg"))
-            .unwrap(),
-        b"new-plugin"
-    );
-    assert!(
-        !root.join("data").join("update").join("0.11.0").exists(),
-        "staging directory is removed after apply"
-    );
-    assert_eq!(manifest.version, "0.11.0");
-
-    let outcome =
-        run_update_cli_with_host(&host, UpdateSubcommand::Check, &install_dir, "0.11.0").unwrap();
-    assert_eq!(outcome, UpdateCommandOutcome::UpToDate);
-    let outcome =
-        run_update_cli_with_host(&host, UpdateSubcommand::Install, &install_dir, "0.11.0").unwrap();
-    assert_eq!(outcome, UpdateCommandOutcome::UpToDate);
-
-    // Install without a data directory fails before downloading anything.
-    let host_without_data =
-        FakeHost::new().respond(MANIFEST_URL, 200, manifest.format().into_bytes());
-    let error = run_update_cli_with_host(
-        &host_without_data,
-        UpdateSubcommand::Install,
-        &install_dir,
-        "0.10.0",
-    )
-    .unwrap_err();
-    assert!(error.contains("数据目录"), "{error}");
+    let error = run_update_cli_with_host(&host, UpdateSubcommand::Install, &install_dir, "0.10.0")
+        .unwrap_err();
+    assert!(error.contains("暂不支持应用内自动安装更新"), "{error}");
 }
 
 #[test]
