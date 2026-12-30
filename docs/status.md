@@ -1,3 +1,9 @@
+## v0.13.4 发布准备（2026-12-30）
+
+- 版本：0.13.3 → 0.13.4；来源：origin/main 自 v0.13.3 起共 4 个提交（`8ab8ca4`、`19ad5de`、`f5018d2`、`a371c43`）。
+- 发布说明：`docs/release-notes/v0.13.4.md`；发布资产仍为 Windows 安装程序（`Pipit-v0.13.4-windows-x64-Setup.exe`）与 macOS DMG（`Pipit-v0.13.4-macOS-arm64.dmg`）。
+- 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过；打包、静默安装验证与最终 SHA-256 由 tag `v0.13.4` 触发的 `Release package` 工作流完成。
+
 ## 2026-12-30 剪贴板持久保存与内联标签页（分支 `fix/ui-perf-v0.13.4`，追加于 `19ad5de` 之后；ADR-0069）
 
 - 去加密：`clipboard.dat` 改为明文格式 `PIPITC03`（长度前缀 + `captured_at` + `pinned` 标志 + UTF-8 文本；≤100 条 / 单条 ≤64 KiB / 总量 ≤512 KiB），不再对剪贴板历史调用 DPAPI/Keychain（插件 `secret` 加密不变）；默认仍仅内存，可一键开启「持久保存」；保存/恢复保留新→旧顺序与固定状态（修复恢复顺序翻转）。
