@@ -949,7 +949,7 @@ export component PipitSettings inherits Rectangle {
     in property <string> perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
     in property <string> perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
 
-    private property <length> shell-radius: min(8px, Theme.panel-radius);
+    private property <length> shell-radius: min(12px, Theme.panel-radius);
 
     callback back-requested();
     callback tab-changed(tab: int);

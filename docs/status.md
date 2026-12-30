@@ -1,7 +1,7 @@
 ## v0.13.3 后内存 / 性能与界面修复（2026-12-30，分支 `fix/ui-perf-v0.13.4`，基于 `origin/main` `0fffdd5`）
 
 - 内存与性能（ADR-0068）：inline lane 5s 短空闲 + 队列让位/隐藏立即释放（`release_idle_workers`）；空 inline 结果跳过界面刷新；查询级内容扫描 debounce 650ms、预算 300 文件 / 160 KiB（显式 `in:` / `find:` 仍 1500 文件 / 512 KiB）；设置页移除 9s/13s 定时器、漂移光晕与扫光条，改为静止 accent 光晕；`PerfMonitor.tree_ws_mb` 汇总子进程工作集（Windows Toolhelp32）。
-- 界面（ADR-0068）：launcher/settings/about 面板填充窗口，去掉 1px 外描边、玻璃内描边与偏移投影；面板圆角上限 8px（内建主题统一 8，scope 条圆角 8）；搜索框改为 56px 扁平色带 + 2px accent 下划线（无边框盒、无第二条分隔线）；scope 条/chip 仅键盘选中时描边；整面板 `WindowMoveArea` 包裹实现任意位置拖动（点击/输入/清空/设置按钮仍可用）；`appearance.shadow` 仅控制弹出菜单投影。
+- 界面（ADR-0068，参考 Raycast）：launcher/settings/about 面板填充窗口，去掉 1px 外描边、玻璃内描边与偏移投影；面板圆角上限 **12px**（内建主题统一 12）；搜索栏改为完全透明 Raycast 风格顶栏（无输入框盒/色带/焦点线：图标 20px、文本 18px + 单条 hairline 分隔线）；scope 条改为无边框扁平文本标签行（去掉容器底色/描边/动画）；整面板 `WindowMoveArea` 包裹实现任意位置拖动（点击/输入/清空/设置按钮仍可用）；`appearance.shadow` 仅控制弹出菜单投影。
 - macOS：`tools/build-macos.sh` 支持 `PIPIT_SIGN_IDENTITY`；README 说明 ad-hoc 构建 CDHash 变化导致 TCC 每次更新重新授权，需稳定证书 / Developer ID + 公证。
 - 排查结论：用户 v0.13.2 浏览器历史恒 0 是 `f0525ee` 已修的深扫 bug（随 v0.13.3 修复；当前分支隔离实测可读出 Chrome/Edge 历史记录，但 Pipit 无浏览器「当前打开的标签页」数据源）；Agent 会话搜不到是用户 `state.conf` 中 `com.pipit.agent-sessions=disabled`（12/27 遗留），启用后实测可搜到 Codex/Claude/OpenCode 会话。
 - 门禁（Windows 11 x64，本 worktree）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 通过；真机隔离实例验证与基准记录见 `docs/benchmarks/2026-12-30-ui-perf-memory-windows.md`。

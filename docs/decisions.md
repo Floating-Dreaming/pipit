@@ -8,15 +8,15 @@
 
 **决策：**
 
-- **无边框外壳与统一圆角**：launcher / settings / about 面板填充窗口（`x:0;y:0;width:root.width;height:root.height`），去掉面板 1px 描边、内侧玻璃描边与偏移投影层；面板圆角 `min(8px, Theme.panel-radius)`（小圆角），内建主题 `panel_radius` 统一 8（主题包声明值仍受 UI 上限 8 约束），一级/二级 scope 条圆角 12→8；`appearance.shadow` 仅用于右键操作菜单投影（设置项改名「弹出菜单投影」）。
-- **搜索输入框重设计（ui-ux-pro-max：Minimalism & Swiss，低动效）**：`SearchFieldSurface` 改为铺满 56px 顶栏的扁平色带（无边框、无圆角盒），idle/hover/focus 仅改变填充色（`search-field-bg` / `-hover` / `-focus`），焦点仅由底部一条 2px `search-field-focus-line` 表示，并去掉顶栏下分隔线避免双线；`DarkTextField` 同步为无 idle 边框、聚焦单描边；scope 条与 chip 仅在键盘 nav 选中时显示 accent 边框，去掉默认外壳描边。
+- **无边框外壳与小圆角（参考 Raycast）**：launcher / settings / about 面板填充窗口（`x:0;y:0;width:root.width;height:root.height`），去掉面板 1px 描边、内侧玻璃描边与偏移投影层；面板圆角 `min(12px, Theme.panel-radius)`，内建主题 `panel_radius` 统一 12（主题包声明值仍受 UI 上限 12 约束）；`appearance.shadow` 仅用于右键操作菜单投影（设置项改名「弹出菜单投影」）。
+- **Raycast 风格搜索栏（ui-ux-pro-max：Minimalism & Swiss，低动效）**：`SearchFieldSurface` 改为完全透明（与面板同底色，无填充色带、无边框、无圆角、无下划线/动画），顶栏 56px：搜索图标 20px（x22/y18）、占位与输入文本 18px（start x54）、清空按钮 24px 圆（右距 20、y16），顶栏下只保留一条 `Theme.divider` 细线；一级/二级 scope 条去掉容器底色/描边/动画，改为无边框扁平文本标签行（激活项 `accent-text` + 600，键盘 nav-zone 选中项仅浅 accent 底 6px 圆角，chip 无描边）；`DarkTextField` 同步为无 idle 边框、聚焦单描边。
 - **整面板拖拽**：面板内容统一包在 `WindowMoveArea { ... }` 内（Slint 1.19.1 会向子元素转发普通点击，超过拖动阈值才拦截移动窗口），移除分散的空 `WindowMoveArea {}`；设置页同构。点击输入框、清空按钮、结果行、设置按钮保持可用，拖动输入框/底栏/空白区均可移动窗口。
 - **静态背景光晕**：删除 `aura-drift*` 属性与两个 Timer、三条漂移径向渐变与 210px 宽扫光条；改为两条固定位置、accent 派生的低透明度径向光晕（仅 `liquid-glass && frosted`），不再有持续动画与定时重绘。
 - **inline worker 生命周期**：`PluginServiceConfig` 增加 `inline_idle_timeout = 5s`；lane 跟踪 `starts_inline` 与最近工作类型，inline batch 后按 5s 空闲退出并卸载 worker，普通 scoped 查询/动作仍保持 30s；调度队列有等待项且 lane 满时向各 lane 发 `yield_if_idle`，空闲 lane 立即退出释放槽位；`release_idle_workers()` 在窗口隐藏与「释放空闲缓存」时立即释放空闲 lane（不取消正在执行的工作）；`cancel_inline_batches` 清理空队列项。ADR-0049 的 max_lanes=4 与 scoped idle=30s 不变。
 - **减少主进程无效刷新与扫描**：`on_plugin_query_finished` 仅在 inline 结果非空（确实新增行）时调用 `refresh_current_view_cached`，空结果只入缓存不重算/重排；查询级隐式内容扫描 debounce 从 300ms 提到 650ms（`QUERY_CONTENT_SCAN_DEBOUNCE`），预算从 1500 文件 / 512 KiB 降到 300 文件 / 160 KiB（`QUERY_CONTENT_SEARCH_LIMITS`），显式 `in:` / `find:` 仍用完整预算 `FULL_CONTENT_SEARCH_LIMITS`。
 - **内存指标与 macOS 权限说明**：`PerfMonitor` 的 `tree_ws_mb` 改为经 `KernelHost::process_tree_working_set_bytes` 汇总当前进程与所有子 worker 的工作集（Windows Toolhelp32 枚举；其他平台回退单进程），设置页「可见总驻留内存」不再只显示主进程；`tools/build-macos.sh` 支持 `PIPIT_SIGN_IDENTITY`（默认仍 `-` ad-hoc），README 说明 ad-hoc 每次构建 CDHash 变化导致 TCC 重新授权及使用稳定证书/Developer ID + 公证的解决方式。
 
-**后果：** 设置页空闲 CPU 从 100% 降为 0%；窗口无描边、无底部空隙、小圆角 8px；点击输入框/底栏/设置内容区均可拖动窗口且点击/输入/清空仍工作；inline worker 在最后一次输入后约 5s 退出，隐藏时立即释放；查询级内容扫描不再在正常打字时阻塞主进程。已验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全绿；独立 LOCALAPPDATA 隔离实例真机验证见 `docs/benchmarks/2026-12-30-ui-perf-memory-windows.md`。**未验证边界：** macOS Swift `PIPIT_SIGN_IDENTITY` 签名路径与真机 TCC 行为未在 Windows 验证；macOS 面板圆角/字体渲染仅通过 Slint 单测与 Windows 预览确认。
+**后果：** 设置页空闲 CPU 从 100% 降为 0%；窗口无描边、无底部空隙、圆角 12px；点击输入框/底栏/设置内容区均可拖动窗口且点击/输入/清空仍工作；inline worker 在最后一次输入后约 5s 退出，隐藏时立即释放；查询级内容扫描不再在正常打字时阻塞主进程。已验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全绿；独立 LOCALAPPDATA 隔离实例真机验证见 `docs/benchmarks/2026-12-30-ui-perf-memory-windows.md`。**未验证边界：** macOS Swift `PIPIT_SIGN_IDENTITY` 签名路径与真机 TCC 行为未在 Windows 验证；macOS 面板圆角/字体渲染仅通过 Slint 单测与 Windows 预览确认。
 
 ## ADR-0067：macOS 仅检查更新的版本提示与原生 HTTPS 适配（不做应用内替换）
 

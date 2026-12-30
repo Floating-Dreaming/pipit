@@ -6153,20 +6153,6 @@ mod tests {
         contrast_ratio(composite_rgb(border, field_bg), rgb(field_bg))
     }
 
-    fn expected_border_pixel(border: slint::Color, field_bg: slint::Color) -> (u8, u8, u8) {
-        let alpha = border.alpha() as f32 / 255.0;
-        let mix = |top: u8, bottom: u8| {
-            (top as f32 * alpha + bottom as f32 * (1.0 - alpha))
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
-        (
-            mix(border.red(), field_bg.red()),
-            mix(border.green(), field_bg.green()),
-            mix(border.blue(), field_bg.blue()),
-        )
-    }
-
     fn assert_pixel(
         buffer: &[PremultipliedRgbaColor],
         width: usize,
@@ -6346,32 +6332,25 @@ mod tests {
     }
 
     #[test]
-    fn search_field_component_uses_flat_band_and_focus_underline_only() {
+    fn search_field_component_is_transparent_raycast_style_command_bar() {
         let source = include_str!("../ui/search_field.slint");
         assert!(source.contains("export component SearchFieldSurface inherits Rectangle"));
-        assert_eq!(source.matches("Rectangle").count(), 2);
-        assert_eq!(source.matches("background:").count(), 2);
+        assert_eq!(source.matches("Rectangle").count(), 1);
+        assert_eq!(source.matches("background:").count(), 1);
         assert_eq!(source.matches("border-width:").count(), 1);
+        assert!(source.contains("background: transparent;"));
         assert!(source.contains("border-width: 0px;"));
-        assert!(source.contains("border-radius: 0px;"));
-        assert!(!source.contains("border-color"));
-        assert!(source.contains("visible: root.focused;"));
-        assert!(source.contains("height: 2px;"));
-        assert!(source.contains("background: Theme.search-field-focus-line;"));
-        let focus_position = source.find("Theme.search-field-bg-focus").unwrap();
-        let hover_position = source.find("Theme.search-field-bg-hover").unwrap();
-        let idle_position = source.find(": Theme.search-field-bg);").unwrap();
-        assert!(focus_position < hover_position && hover_position < idle_position);
         for forbidden in [
+            "border-color",
+            "border-radius",
             "gradient",
             "shadow",
             "blur",
             "glow",
             "outline",
             "opacity",
-            "border-width: 1px",
-            "border-width: 2px",
-            "Theme.search-field-border-focus",
+            "Theme.accent",
+            "Theme.search-field",
             "animate ",
         ] {
             assert!(
@@ -6470,7 +6449,7 @@ mod tests {
         assert!(panel_prefix.contains("y: 0px;"));
         assert!(panel_prefix.contains("width: root.width;"));
         assert!(panel_prefix.contains("height: root.height;"));
-        assert!(panel_prefix.contains("border-radius: min(8px, Theme.panel-radius);"));
+        assert!(panel_prefix.contains("border-radius: min(12px, Theme.panel-radius);"));
         for forbidden in [
             "glass-rim",
             "Symmetric outer elevation halo",
@@ -6522,7 +6501,7 @@ mod tests {
         assert!(panel_prefix.contains("border-radius: root.shell-radius;"));
         assert!(
             settings
-                .contains("private property <length> shell-radius: min(8px, Theme.panel-radius);")
+                .contains("private property <length> shell-radius: min(12px, Theme.panel-radius);")
         );
     }
 
@@ -6627,76 +6606,64 @@ mod tests {
 
         const WIDTH: u32 = 720;
         const HEIGHT: u32 = 490;
-        // Edge-to-edge panel: the search band spans the full 56px header.
-        const FIELD_LEFT_X: usize = 0;
-        const FIELD_RIGHT_X: usize = 719;
-        const FIELD_TOP_Y: usize = 0;
-        const FIELD_BOTTOM_Y: usize = 55;
-        const FIELD_CENTER_Y: usize = 28;
-        const FIELD_UNDERLINE_Y: usize = 55;
+        let pixel_rgba = |frame: &[PremultipliedRgbaColor], x: usize, y: usize| {
+            let pixel = frame[y * WIDTH as usize + x];
+            (pixel.red, pixel.green, pixel.blue, pixel.alpha)
+        };
+        let close = |left: u8, right: u8| (i32::from(left) - i32::from(right)).abs() <= 2;
+        // The Raycast-style command bar has no boxed surface, stroke or focus
+        // underline: idle / hover / focus keep the exact same panel pixels across
+        // the header (points avoid the icon, text, caret and clear button).
+        const HEADER_PROBES: [(usize, usize); 9] = [
+            (18, 28),
+            (360, 28),
+            (704, 28),
+            (20, 54),
+            (360, 54),
+            (20, 55),
+            (360, 55),
+            (700, 55),
+            (360, 8),
+        ];
+        let assert_same_header = |expected: &[PremultipliedRgbaColor],
+                                  actual: &[PremultipliedRgbaColor],
+                                  label: &str| {
+            for (x, y) in HEADER_PROBES {
+                let reference = pixel_rgba(expected, x, y);
+                let observed = pixel_rgba(actual, x, y);
+                assert!(
+                    close(observed.0, reference.0)
+                        && close(observed.1, reference.1)
+                        && close(observed.2, reference.2)
+                        && close(observed.3, reference.3),
+                    "{label}: header pixel ({x},{y}) changed from {reference:?} to {observed:?}"
+                );
+            }
+        };
 
         for light in [false, true] {
             apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(light));
-            let theme = ui.global::<Theme>();
-            let background = theme.get_search_field_bg();
-            let hover_bg = theme.get_search_field_bg_hover();
-            let focus_bg = theme.get_search_field_bg_focus();
-            let focus_line = theme.get_search_field_focus_line();
-            let background_rgb = (background.red(), background.green(), background.blue());
-            let hover_rgb = (hover_bg.red(), hover_bg.green(), hover_bg.blue());
-            let focus_rgb = (focus_bg.red(), focus_bg.green(), focus_bg.blue());
-            let focus_line_pixel = expected_border_pixel(focus_line, focus_bg);
-            assert_ne!(background_rgb, hover_rgb);
-            assert_ne!(hover_rgb, focus_rgb);
 
             ui.set_nav_zone(3);
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::PointerExited);
             let idle_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
-            // Idle band is a flat fill with no stroke anywhere (including the bottom edge).
-            for (x, y) in [
-                (FIELD_LEFT_X, FIELD_CENTER_Y),
-                (FIELD_RIGHT_X, FIELD_CENTER_Y),
-                (360, FIELD_TOP_Y),
-                (360, FIELD_BOTTOM_Y),
-                (360, FIELD_CENTER_Y),
-            ] {
-                assert_pixel(&idle_frame, WIDTH as usize, x, y, background_rgb);
-            }
+            let reference = pixel_rgba(&idle_frame, 360, 28);
+            assert!(
+                reference.3 >= 200,
+                "header reference pixel must be visible, got {reference:?}"
+            );
 
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::PointerMoved {
                     position: slint::LogicalPosition::new(360.0, 28.0),
                 });
             let hover_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
-            for (x, y) in [
-                (FIELD_LEFT_X, FIELD_CENTER_Y),
-                (FIELD_RIGHT_X, FIELD_CENTER_Y),
-                (360, FIELD_TOP_Y),
-                (360, FIELD_BOTTOM_Y),
-                (360, FIELD_CENTER_Y),
-            ] {
-                assert_pixel(&hover_frame, WIDTH as usize, x, y, hover_rgb);
-            }
+            assert_same_header(&idle_frame, &hover_frame, "hover");
 
             ui.set_nav_zone(0);
             let focus_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
-            for (x, y) in [
-                (FIELD_LEFT_X, FIELD_CENTER_Y),
-                (FIELD_RIGHT_X, FIELD_CENTER_Y),
-                (360, FIELD_TOP_Y),
-                (360, FIELD_CENTER_Y),
-            ] {
-                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_rgb);
-            }
-            // The only focus decoration is one 2px accent underline.
-            for (x, y) in [
-                (10, FIELD_UNDERLINE_Y),
-                (360, FIELD_UNDERLINE_Y),
-                (700, FIELD_UNDERLINE_Y),
-            ] {
-                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_line_pixel);
-            }
+            assert_same_header(&idle_frame, &focus_frame, "focus");
         }
 
         // The hover-tracking wrapper must not swallow presses meant for the input or clear button.
@@ -6716,7 +6683,7 @@ mod tests {
             .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "x".into() });
         assert_eq!(ui.get_query_text().as_str(), "pipitx");
 
-        let clear_position = slint::LogicalPosition::new(689.0, 28.0);
+        let clear_position = slint::LogicalPosition::new(688.0, 28.0);
         ui.window()
             .dispatch_event(slint::platform::WindowEvent::PointerMoved {
                 position: clear_position,

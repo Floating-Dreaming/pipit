@@ -593,7 +593,7 @@ component PipitAbout inherits Rectangle {
             y: 0;
             width: parent.width;
             height: parent.height;
-            border-radius: min(8px, Theme.panel-radius);
+            border-radius: min(12px, Theme.panel-radius);
             background: Theme.panel-bg-bottom;
             clip: true;
 
@@ -1410,7 +1410,7 @@ export component LauncherUi inherits Window {
             y: 0px;
             width: root.width;
             height: root.height;
-            border-radius: min(8px, Theme.panel-radius);
+            border-radius: min(12px, Theme.panel-radius);
             background: @linear-gradient(180deg, Theme.panel-bg 0%, Theme.panel-bg-bottom 100%);
             clip: true;
 
@@ -1483,9 +1483,9 @@ export component LauncherUi inherits Window {
                 }
 
                 SearchGlyph {
-                    x: 20px;
-                    y: 19px;
-                    size: 18px;
+                    x: 22px;
+                    y: 18px;
+                    size: 20px;
                     tint: root.search-field-focused || root.search-field-hovered
                         ? Theme.text-secondary
                         : Theme.text-muted;
@@ -1493,7 +1493,7 @@ export component LauncherUi inherits Window {
 
                 scope-badge := Rectangle {
                     visible: root.scope-active;
-                    x: 48px;
+                    x: 52px;
                     y: 15px;
                     width: badge-text.preferred-width + 26px;
                     height: 26px;
@@ -1537,9 +1537,9 @@ export component LauncherUi inherits Window {
                 }
 
                 search-box := Rectangle {
-                    x: root.scope-active ? (scope-badge.x + scope-badge.width + 8px) : 50px;
+                    x: root.scope-active ? (scope-badge.x + scope-badge.width + 8px) : 54px;
                     y: 0;
-                    width: parent.width - self.x - 54px;
+                    width: parent.width - self.x - 62px;
                     height: 56px;
                     background: transparent;
                     clip: true;
@@ -1555,7 +1555,7 @@ export component LauncherUi inherits Window {
                         text: root.tool-token-active ? "输入参数后按 Enter 执行…" : root.search-placeholder;
                         color: Theme.text-muted;
                         font-family: "Microsoft YaHei UI";
-                        font-size: 17px;
+                        font-size: 18px;
                         vertical-alignment: center;
                     }
 
@@ -1647,7 +1647,7 @@ export component LauncherUi inherits Window {
                                 vertical-alignment: center;
                                 color: Theme.text-primary;
                                 font-family: "Microsoft YaHei UI";
-                                font-size: 17px;
+                                font-size: 18px;
                                 font-weight: 400;
                                 text <=> root.query-text;
 
@@ -1787,11 +1787,11 @@ export component LauncherUi inherits Window {
 
                 clear-button := Rectangle {
                     visible: !root.query-text.is-empty;
-                    x: parent.width - 42px;
-                    y: 17px;
-                    width: 22px;
-                    height: 22px;
-                    border-radius: 11px;
+                    x: parent.width - 44px;
+                    y: 16px;
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
                     background: clear-touch.has-hover ? Theme.card-hover : Theme.pill-bg;
 
                     clear-touch := TouchArea {
@@ -2763,9 +2763,15 @@ export component LauncherUi inherits Window {
                 }
             }
 
-            // The search band fill separates the header from results; when the
-            // field owns focus its single 2px accent underline is the only line
-            // under the header (no second divider stacked beneath it).
+            // Single hairline between the Raycast-style command bar and results.
+            Rectangle {
+                visible: root.show-results && !root.page-open;
+                x: 0;
+                y: 55px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
 
             // Empty-query section caption
             Text {
@@ -2796,26 +2802,20 @@ export component LauncherUi inherits Window {
                 vertical-alignment: center;
             }
 
-            // Primary scope track
+            // Primary scope track: borderless flat tabs (Raycast-like), no
+            // outer pill container; only keyboard zone 1 marks the focused tab.
             if root.show-scope-bars : Rectangle {
                 x: 16px;
                 y: 62px;
                 width: parent.width - 32px;
                 height: 32px;
-                border-radius: 8px;
                 clip: true;
-                background: root.nav-zone == 1
-                    ? Theme.accent.with-alpha(0.11)
-                    : Theme.pill-bg;
-                border-width: root.nav-zone == 1 ? 1px : 0px;
-                border-color: Theme.accent.with-alpha(0.62);
-                animate background { duration: 110ms; }
-                animate border-color { duration: 110ms; }
+                background: transparent;
 
                 Flickable {
-                    x: 4px;
+                    x: 0;
                     y: 4px;
-                    width: parent.width - 8px;
+                    width: parent.width;
                     height: 24px;
                     interactive: true;
                     content-width: max(self.width, scope-chips-row.preferred-width);
@@ -2829,18 +2829,15 @@ export component LauncherUi inherits Window {
 
                         for chip[index] in root.scope-chips : Rectangle {
                             property <bool> nav-selected: root.nav-zone == 1 && index == root.nav-primary-chip-index;
-                            width: chip-text.preferred-width + 20px;
+                            width: chip-text.preferred-width + 18px;
                             height: 24px;
-                            border-radius: 8px;
-                            background: chip.active
-                                ? Theme.card-bg
+                            border-radius: 6px;
+                            background: nav-selected
+                                ? Theme.accent.with-alpha(0.14)
                                 : (chip-touch.has-hover
-                                    ? Theme.card-hover.with-alpha(0.72)
+                                    ? Theme.card-hover.with-alpha(0.6)
                                     : transparent);
-                            border-width: nav-selected ? 1px : 0px;
-                            border-color: Theme.accent;
-
-                            animate background { duration: 100ms; }
+                            border-width: 0px;
 
                             chip-text := Text {
                                 text: chip.count > 0
@@ -2850,7 +2847,7 @@ export component LauncherUi inherits Window {
                                     ? Theme.text-muted
                                     : (chip.active ? Theme.accent-text : Theme.text-secondary);
                                 font-family: "Microsoft YaHei UI";
-                                font-size: 11px;
+                                font-size: 11.5px;
                                 font-weight: chip.active ? 600 : 400;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -2869,26 +2866,19 @@ export component LauncherUi inherits Window {
                 }
             }
 
-            // Secondary scope track
+            // Secondary scope track: same borderless flat tabs.
             if root.show-sub-scopes : Rectangle {
                 x: 16px;
                 y: 100px;
                 width: parent.width - 32px;
                 height: 32px;
-                border-radius: 8px;
                 clip: true;
-                background: root.nav-zone == 2
-                    ? Theme.accent.with-alpha(0.11)
-                    : Theme.pill-bg;
-                border-width: root.nav-zone == 2 ? 1px : 0px;
-                border-color: Theme.accent.with-alpha(0.62);
-                animate background { duration: 110ms; }
-                animate border-color { duration: 110ms; }
+                background: transparent;
 
                 Flickable {
-                    x: 4px;
+                    x: 0;
                     y: 3px;
-                    width: parent.width - 8px;
+                    width: parent.width;
                     height: 26px;
                     interactive: true;
                     content-width: max(self.width, sub-chips-row.preferred-width);
@@ -2905,15 +2895,13 @@ export component LauncherUi inherits Window {
                             width: sub-label.preferred-width
                                 + (sub.count > 0 ? sub-count.preferred-width + 20px : 18px);
                             height: 26px;
-                            border-radius: 8px;
-                            background: sub.active
-                                ? Theme.card-bg
+                            border-radius: 6px;
+                            background: nav-selected
+                                ? Theme.accent.with-alpha(0.14)
                                 : (sub-touch.has-hover
-                                    ? Theme.card-hover.with-alpha(0.72)
+                                    ? Theme.card-hover.with-alpha(0.6)
                                     : transparent);
-                            border-width: nav-selected ? 1px : 0px;
-                            border-color: Theme.accent;
-                            animate background { duration: 90ms; }
+                            border-width: 0px;
 
                             sub-label := Text {
                                 x: 9px;
