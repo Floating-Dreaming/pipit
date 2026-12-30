@@ -837,6 +837,11 @@ const MAX_PLUGIN_LANES: usize = 4;
 /// Idle time after which an idle lane's thread exits and shuts down its worker,
 /// releasing its slot for queued plugins.
 const PLUGIN_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter idle time for lanes whose latest work was an inline global-query
+/// batch. Inline queries are triggered by ordinary typing and can start several
+/// native worker processes; releasing them a few seconds after typing stops
+/// keeps idle memory bounded without penalising scoped plugin use.
+const INLINE_PLUGIN_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of distinct plugins waiting for a lane slot in the global
 /// dispatch queue. When a command for a new plugin arrives while the queue is
 /// full, the oldest queued plugin entry is evicted and its pending work is
@@ -901,6 +906,10 @@ struct LaneMailboxState {
     unload_all: bool,
     shutdown: bool,
     reap_check: bool,
+    /// Set when the scheduler or shell wants idle lanes to release their
+    /// worker as soon as they run out of work (frees a lane slot for queued
+    /// plugins or releases workers after the launcher hides).
+    yield_if_idle: bool,
 }
 
 struct LaneMailbox {
@@ -923,6 +932,7 @@ impl LaneMailbox {
                 unload_all: false,
                 shutdown: false,
                 reap_check: false,
+                yield_if_idle: false,
             }),
             wake: Condvar::new(),
         }
@@ -974,6 +984,7 @@ impl LaneMailbox {
         state.pending_unload = None;
         state.unload_all = false;
         state.reap_check = false;
+        state.yield_if_idle = false;
         state.shutdown = true;
         self.wake.notify_all();
     }
@@ -981,6 +992,12 @@ impl LaneMailbox {
     fn request_reap_check(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.reap_check = true;
+        self.wake.notify_all();
+    }
+
+    fn request_yield_if_idle(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.yield_if_idle = true;
         self.wake.notify_all();
     }
 }
@@ -1175,6 +1192,7 @@ type LaneBackendFactory = Arc<dyn Fn(&str) -> Box<dyn PluginLaneBackend> + Send 
 struct PluginServiceConfig {
     max_lanes: usize,
     idle_timeout: Duration,
+    inline_idle_timeout: Duration,
     max_queued_plugins: usize,
     supervisor: SupervisorConfig,
     storage_dir: PathBuf,
@@ -1186,6 +1204,7 @@ impl PluginServiceConfig {
         Self {
             max_lanes: MAX_PLUGIN_LANES,
             idle_timeout: PLUGIN_LANE_IDLE_TIMEOUT,
+            inline_idle_timeout: INLINE_PLUGIN_LANE_IDLE_TIMEOUT,
             max_queued_plugins: MAX_QUEUED_PLUGINS,
             supervisor: SupervisorConfig {
                 idle_timeout: PLUGIN_LANE_IDLE_TIMEOUT,
@@ -1538,6 +1557,13 @@ impl PluginServiceHandle {
                 entry.pending_batch = None;
             }
         }
+        // Drop queue entries left without any pending work so a later lane
+        // spawn never starts a worker just to sit idle.
+        state.queue.retain(|entry| {
+            entry.pending_query.is_some()
+                || entry.pending_batch.is_some()
+                || entry.pending_action.is_some()
+        });
     }
 
     pub fn unload_plugin(&self, plugin_id: String, purge_storage: bool) {
@@ -1609,6 +1635,20 @@ impl PluginServiceHandle {
         }
     }
 
+    /// Releases every idle lane (and therefore its worker process) as soon as
+    /// it has no pending work. Used when the launcher hides or the user asks to
+    /// free idle caches. Busy lanes finish their current call first; queued
+    /// work is never cancelled.
+    pub fn release_idle_workers(&self) {
+        let state = lock_scheduler(&self.shared.state);
+        if !state.accepting {
+            return;
+        }
+        for lane in state.lanes.values() {
+            lane.mailbox.request_yield_if_idle();
+        }
+    }
+
     pub fn shutdown(&self) {
         {
             let mut state = lock_scheduler(&self.shared.state);
@@ -1661,7 +1701,21 @@ fn run_plugin_scheduler(shared: Arc<SchedulerShared>) {
             let Some(entry) = state.queue.pop_front() else {
                 break;
             };
+            if entry.pending_query.is_none()
+                && entry.pending_batch.is_none()
+                && entry.pending_action.is_none()
+            {
+                continue;
+            }
             spawn_lane_locked(&mut state, &shared, entry);
+        }
+        // A queued plugin needs a lane slot: ask idle lanes to release their
+        // worker after their current batch so the queue cannot wait a full
+        // idle timeout behind unrelated plugins.
+        if !state.queue.is_empty() && state.lanes.len() >= shared.config.max_lanes.max(1) {
+            for lane in state.lanes.values() {
+                lane.mailbox.request_yield_if_idle();
+            }
         }
         if !state.retired.is_empty() || !state.pending_purges.is_empty() {
             continue;
@@ -1680,6 +1734,9 @@ fn spawn_lane_locked(
 ) {
     let plugin_id = entry.plugin_id;
     let tokens = entry.tokens;
+    let starts_inline = entry.pending_batch.is_some()
+        && entry.pending_query.is_none()
+        && entry.pending_action.is_none();
     let mailbox = Arc::new(LaneMailbox::new(
         entry.pending_query,
         entry.pending_batch,
@@ -1691,8 +1748,15 @@ fn spawn_lane_locked(
     let lane_mailbox = Arc::clone(&mailbox);
     let join = match thread::Builder::new()
         .name(format!("pipit-plugin-lane-{plugin_id}"))
-        .spawn(move || run_plugin_lane(lane_shared, lane_plugin_id, lane_tokens, lane_mailbox))
-    {
+        .spawn(move || {
+            run_plugin_lane(
+                lane_shared,
+                lane_plugin_id,
+                lane_tokens,
+                lane_mailbox,
+                starts_inline,
+            )
+        }) {
         Ok(join) => join,
         Err(_) => return,
     };
@@ -1727,6 +1791,7 @@ fn run_plugin_lane(
     plugin_id: String,
     tokens: Arc<PluginTokens>,
     mailbox: Arc<LaneMailbox>,
+    starts_inline: bool,
 ) {
     let mut backend: Box<dyn PluginLaneBackend> = match &shared.config.backend_factory {
         Some(factory) => factory(&plugin_id),
@@ -1735,13 +1800,22 @@ fn run_plugin_lane(
             storage_dir: shared.config.storage_dir.clone(),
         }),
     };
-    let idle_timeout = shared.config.idle_timeout;
+    // Inline-only lanes shut down their worker after the short inline idle
+    // timeout; any scoped query or action upgrades the lane to the full idle
+    // timeout so user-invoked plugin scopes stay warm.
+    let mut inline_only = starts_inline;
     let mut idle_since = Instant::now();
     loop {
+        let idle_timeout = if inline_only {
+            shared.config.inline_idle_timeout
+        } else {
+            shared.config.idle_timeout
+        };
         let step = lane_take_work(&shared, &plugin_id, &mailbox, idle_timeout, idle_since);
         match step {
             LaneLoopStep::Exit => break,
             LaneLoopStep::Run(LaneWork::Query(query)) => {
+                inline_only = false;
                 if tokens.latest_query.load(Ordering::SeqCst) == query.request_id {
                     let result = backend.query(
                         &query.plugin,
@@ -1764,6 +1838,7 @@ fn run_plugin_lane(
                 idle_since = Instant::now();
             }
             LaneLoopStep::Run(LaneWork::QueryBatch(batch)) => {
+                inline_only = true;
                 for query in batch.requests {
                     if tokens.latest_batch.load(Ordering::SeqCst) != batch.token {
                         break;
@@ -1790,6 +1865,7 @@ fn run_plugin_lane(
                 idle_since = Instant::now();
             }
             LaneLoopStep::Run(LaneWork::Execute(action)) => {
+                inline_only = false;
                 if tokens.latest_action.load(Ordering::SeqCst) == action.request_id {
                     let result = backend.execute(
                         &action.plugin,
@@ -1877,6 +1953,11 @@ fn lane_take_work(
         if mb.reap_check {
             mb.reap_check = false;
             return LaneLoopStep::Run(LaneWork::ReapCheck);
+        }
+        if mb.yield_if_idle {
+            mb.yield_if_idle = false;
+            detach_current_lane(&mut state, plugin_id, mailbox, &shared.wake);
+            return LaneLoopStep::Exit;
         }
         let now = Instant::now();
         if now >= idle_deadline {
@@ -2527,6 +2608,22 @@ mod tests {
         idle_timeout: Duration,
         max_queued_plugins: usize,
     ) -> (PluginServiceHandle, Arc<FakeLog>, Arc<EventLog>, PathBuf) {
+        fake_service_with_inline_idle(
+            test_name,
+            max_lanes,
+            idle_timeout,
+            idle_timeout,
+            max_queued_plugins,
+        )
+    }
+
+    fn fake_service_with_inline_idle(
+        test_name: &str,
+        max_lanes: usize,
+        idle_timeout: Duration,
+        inline_idle_timeout: Duration,
+        max_queued_plugins: usize,
+    ) -> (PluginServiceHandle, Arc<FakeLog>, Arc<EventLog>, PathBuf) {
         let storage_dir = std::env::temp_dir().join(format!(
             "pipit-plugin-runtime-{test_name}-{}",
             std::process::id()
@@ -2538,6 +2635,7 @@ mod tests {
         let config = PluginServiceConfig {
             max_lanes,
             idle_timeout,
+            inline_idle_timeout,
             max_queued_plugins,
             supervisor: SupervisorConfig::default(),
             storage_dir: storage_dir.clone(),
@@ -2552,6 +2650,7 @@ mod tests {
         let config = PluginServiceConfig::production(PathBuf::from("plugin-data"));
         assert_eq!(config.max_lanes, 4);
         assert_eq!(config.idle_timeout, Duration::from_secs(30));
+        assert_eq!(config.inline_idle_timeout, Duration::from_secs(5));
         assert_eq!(config.max_queued_plugins, 64);
         assert_eq!(config.supervisor.max_active_workers, 1);
         assert_eq!(config.supervisor.execute_timeout, Duration::from_secs(5));
@@ -2979,6 +3078,115 @@ mod tests {
         });
         handle.shutdown();
         log.wait_until("all lanes exited", |state| state.active_lanes == 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn inline_batch_lane_exits_on_short_inline_idle_timeout() {
+        let (handle, log, events, storage_dir) = fake_service_with_inline_idle(
+            "inline-idle-exit",
+            1,
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+            8,
+        );
+        let plugin = Arc::new(plugin_with_id("com.example.aaa"));
+        let ids = handle.query_batch(
+            Arc::clone(&plugin),
+            HashMap::new(),
+            vec![("scope".to_owned(), "a".to_owned())],
+            10,
+        );
+        events.wait_for_query(ids[0]);
+        log.wait_until(
+            "inline lane exits after short inline idle timeout",
+            |state| state.lane_dropped.iter().any(|id| id == "com.example.aaa"),
+        );
+        handle.shutdown();
+        log.wait_until("all lanes exited", |state| state.active_lanes == 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn queued_plugin_preempts_idle_lane_without_waiting_full_idle_timeout() {
+        let (handle, log, events, storage_dir) =
+            fake_service("queued-preempts-idle", 1, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "a".to_owned(),
+            10,
+        );
+        events.wait_for_query(a1);
+        let started = Instant::now();
+        let ids = handle.query_batch(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            vec![("scope".to_owned(), "b".to_owned())],
+            10,
+        );
+        events.wait_for_query(ids[0]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "queued plugin waited {:?} behind an idle lane",
+            started.elapsed()
+        );
+        log.wait_until("idle lane A yielded for queued B", |state| {
+            state.lane_dropped.iter().any(|id| id == "com.example.aaa")
+        });
+        handle.shutdown();
+        log.wait_until("all lanes exited", |state| state.active_lanes == 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn release_idle_workers_releases_idle_lanes_without_cancelling_busy_work() {
+        let (handle, log, events, storage_dir) =
+            fake_service("release-idle-workers", 2, Duration::from_secs(30), 8);
+        let plugin_a = Arc::new(plugin_with_id("com.example.aaa"));
+        let plugin_b = Arc::new(plugin_with_id("com.example.bbb"));
+        let a1 = handle.query(
+            Arc::clone(&plugin_a),
+            HashMap::new(),
+            "test".to_owned(),
+            "block-until-release".to_owned(),
+            10,
+        );
+        log.wait_until("busy query started", |state| {
+            state
+                .query_started
+                .iter()
+                .any(|(id, q)| id == "com.example.aaa" && q == "block-until-release")
+        });
+        let b1 = handle.query(
+            Arc::clone(&plugin_b),
+            HashMap::new(),
+            "test".to_owned(),
+            "b".to_owned(),
+            10,
+        );
+        events.wait_for_query(b1);
+
+        handle.release_idle_workers();
+        log.wait_until("idle lane B released", |state| {
+            state.lane_dropped.iter().any(|id| id == "com.example.bbb")
+        });
+        assert!(
+            !log.with(|state| {
+                state
+                    .query_cancelled
+                    .iter()
+                    .any(|(_, q)| q == "block-until-release")
+            }),
+            "release_idle_workers must not cancel a busy lane"
+        );
+        log.release("com.example.aaa");
+        events.wait_for_query(a1);
+        log.wait_until("both lanes released", |state| state.active_lanes == 0);
+        handle.shutdown();
         let _ = std::fs::remove_dir_all(&storage_dir);
     }
 
@@ -4020,6 +4228,7 @@ pub(crate) mod cold_start_lane {
         let config = PluginServiceConfig {
             max_lanes: MAX_PLUGIN_LANES,
             idle_timeout: Duration::from_secs(30),
+            inline_idle_timeout: INLINE_PLUGIN_LANE_IDLE_TIMEOUT,
             max_queued_plugins: MAX_QUEUED_PLUGINS,
             supervisor: SupervisorConfig::default(),
             storage_dir: std::env::temp_dir().join("pipit-cold-start-lane-test"),

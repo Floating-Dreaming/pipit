@@ -87,8 +87,15 @@ cat >"$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$contents/Info.plist"
-codesign -f -s - "$contents/MacOS/pipit-plugin-host"
-codesign -f -s - "$app"
+# Default is ad-hoc signing (`-`), which gives every build a new CDHash. macOS
+# TCC binds Accessibility/Screen Recording/File permissions to the code
+# signature, so ad-hoc updates look like a different app and re-request
+# permissions. Set PIPIT_SIGN_IDENTITY to a stable certificate (Developer ID
+# Application, or a fixed self-signed code-signing identity) to keep the
+# designated requirement stable across versions.
+sign_identity="${PIPIT_SIGN_IDENTITY:--}"
+codesign -f -s "$sign_identity" "$contents/MacOS/pipit-plugin-host"
+codesign -f -s "$sign_identity" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 for spec in "${packages[@]}"; do
     IFS='|' read -r crate id source binary <<<"$spec"
@@ -106,8 +113,8 @@ cp docs/plugin-sdk-guide.md docs/plugin-package-spec.md "$package_root/"
 zip="Pipit-$label-macOS-$arch.zip"
 ditto -c -k --keepParent "$package_root" "$stage/$zip"
 # DMG for drag-to-Applications installation; the zip stays for automation and
-# users who prefer extracting it manually. Built from the already ad-hoc signed
-# app bundle, with an /Applications symlink beside Pipit.app.
+# users who prefer extracting it manually. Built from the already signed app
+# bundle, with an /Applications symlink beside Pipit.app.
 dmg="Pipit-$label-macOS-$arch.dmg"
 dmg_root="$stage/dmg"
 mkdir -p "$dmg_root"

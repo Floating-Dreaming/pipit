@@ -1,15 +1,24 @@
 import { Theme } from "theme.slint";
 
+// Flat search band spanning the header: no boxed frame and no nested edges.
+// State is expressed by the fill plus one 2px accent underline that only
+// appears while the search field owns focus.
 export component SearchFieldSurface inherits Rectangle {
     in property <bool> focused: false;
     in property <bool> hovered: false;
 
-    background: Theme.search-field-bg;
-    border-width: 1px;
-    border-radius: 12px;
-    border-color: root.focused
-        ? Theme.search-field-border-focus
-        : (root.hovered ? Theme.search-field-border-hover : Theme.search-field-border);
+    background: root.focused
+        ? Theme.search-field-bg-focus
+        : (root.hovered ? Theme.search-field-bg-hover : Theme.search-field-bg);
+    border-width: 0px;
+    border-radius: 0px;
 
-    animate border-color { duration: 110ms; }
+    Rectangle {
+        visible: root.focused;
+        x: 0px;
+        y: parent.height - 2px;
+        width: parent.width;
+        height: 2px;
+        background: Theme.search-field-focus-line;
+    }
 }

@@ -6,6 +6,8 @@ pub(crate) fn on_launcher_hidden(weak_view: &LauncherHandle, state: &Rc<RefCell<
     state_ref.content_cancel.store(true, Ordering::Relaxed);
     invalidate_action_panel(view.as_ref(), &mut state_ref);
     state_ref.plugin_service.reap_idle();
+    // Hidden launchers should not keep inline worker processes resident.
+    state_ref.plugin_service.release_idle_workers();
     let cancelled_pending = {
         let mut fields = dynamic_query_fields(&mut state_ref);
         let cancelled = fields.cancel_pending().is_some();

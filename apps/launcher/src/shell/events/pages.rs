@@ -115,6 +115,7 @@ pub(crate) fn on_plugin_query_finished(
     let Some(view) = weak_view.upgrade() else {
         return;
     };
+    let inline_has_rows = !items.is_empty();
     let (accepted, scoped_accepted) = {
         let mut state_ref = state.borrow_mut();
         let scoped_accepted = {
@@ -177,10 +178,12 @@ pub(crate) fn on_plugin_query_finished(
     if accepted {
         if scoped_accepted {
             refresh_current_view(&view, state);
-        } else {
+        } else if inline_has_rows {
             // Inline completions only add rows to the local results already
             // computed for this keystroke; reusing the cached base avoids
             // re-running the full catalog search for every responding scope.
+            // Empty inline answers leave the model unchanged, so skip the
+            // rebuild/relayout entirely (most scopes answer empty).
             refresh_current_view_cached(&view, state, true);
         }
         if scoped_accepted && let Some(error) = error {

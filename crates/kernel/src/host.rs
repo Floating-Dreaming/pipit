@@ -104,6 +104,15 @@ pub trait KernelHost: Send + Sync {
     fn process_sample(&self) -> Result<ProcessSample, String>;
     fn current_process_handle_count(&self) -> u32;
 
+    /// Working-set bytes of the current process plus every child worker
+    /// process it spawned. Falls back to the current process alone when the
+    /// platform cannot enumerate children.
+    fn process_tree_working_set_bytes(&self) -> u64 {
+        self.process_sample()
+            .map(|sample| sample.working_set_bytes)
+            .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_http_request(
         &self,
@@ -275,6 +284,10 @@ impl KernelHost for DefaultHost {
     }
 
     fn current_process_handle_count(&self) -> u32 {
+        0
+    }
+
+    fn process_tree_working_set_bytes(&self) -> u64 {
         0
     }
 

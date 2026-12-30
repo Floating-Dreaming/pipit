@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 use pipit_catalog::SearchText;
@@ -13,6 +14,31 @@ const MAX_SCANNED_FILES: usize = 1_500;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_HITS: usize = 50;
 const MAX_SNIPPET_CHARS: usize = 96;
+
+/// Debounce before the implicit query-level content scan starts. Longer than
+/// the plugin/query debounce so ordinary typing never launches a scan in the
+/// main process; the scan only runs when the user pauses on a query.
+pub const QUERY_CONTENT_SCAN_DEBOUNCE: Duration = Duration::from_millis(650);
+
+/// Bounded scan budget for one content search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentSearchLimits {
+    pub max_scanned_files: usize,
+    pub max_file_bytes: u64,
+}
+
+/// Full budget for explicit `in:` / `find:` content searches.
+pub const FULL_CONTENT_SEARCH_LIMITS: ContentSearchLimits = ContentSearchLimits {
+    max_scanned_files: MAX_SCANNED_FILES,
+    max_file_bytes: MAX_FILE_BYTES,
+};
+
+/// Smaller budget for the implicit all-scope scan that keeps tab counts fresh
+/// in the background; keeps the main process responsive on large home folders.
+pub const QUERY_CONTENT_SEARCH_LIMITS: ContentSearchLimits = ContentSearchLimits {
+    max_scanned_files: 300,
+    max_file_bytes: 160 * 1024,
+};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -46,6 +72,14 @@ pub fn parse_content_query(query: &str) -> Option<&str> {
 }
 
 pub fn search_content(needle: &str, cancelled: &AtomicBool) -> Vec<ContentMatch> {
+    search_content_with_limits(needle, cancelled, FULL_CONTENT_SEARCH_LIMITS)
+}
+
+pub fn search_content_with_limits(
+    needle: &str,
+    cancelled: &AtomicBool,
+    limits: ContentSearchLimits,
+) -> Vec<ContentMatch> {
     let needle = needle.trim();
     if needle.chars().count() < 2 {
         return Vec::new();
@@ -57,8 +91,16 @@ pub fn search_content(needle: &str, cancelled: &AtomicBool) -> Vec<ContentMatch>
     let mut hits = Vec::new();
     let mut scanned_files = 0usize;
     for root in file_index::search_roots() {
-        search_directory(&root, 0, &terms, cancelled, &mut scanned_files, &mut hits);
-        if cancelled.load(Ordering::Relaxed) || scanned_files >= MAX_SCANNED_FILES {
+        search_directory(
+            &root,
+            0,
+            &terms,
+            cancelled,
+            &mut scanned_files,
+            &mut hits,
+            limits,
+        );
+        if cancelled.load(Ordering::Relaxed) || scanned_files >= limits.max_scanned_files {
             break;
         }
     }
@@ -73,6 +115,7 @@ pub fn search_content(needle: &str, cancelled: &AtomicBool) -> Vec<ContentMatch>
     hits
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_directory(
     dir: &Path,
     depth: usize,
@@ -80,8 +123,11 @@ fn search_directory(
     cancelled: &AtomicBool,
     scanned_files: &mut usize,
     hits: &mut Vec<ContentMatch>,
+    limits: ContentSearchLimits,
 ) {
-    if depth > MAX_DEPTH || cancelled.load(Ordering::Relaxed) || *scanned_files >= MAX_SCANNED_FILES
+    if depth > MAX_DEPTH
+        || cancelled.load(Ordering::Relaxed)
+        || *scanned_files >= limits.max_scanned_files
     {
         return;
     }
@@ -90,7 +136,7 @@ fn search_directory(
         return;
     };
     for entry in entries.take(500).flatten() {
-        if cancelled.load(Ordering::Relaxed) || *scanned_files >= MAX_SCANNED_FILES {
+        if cancelled.load(Ordering::Relaxed) || *scanned_files >= limits.max_scanned_files {
             return;
         }
         let file_name = entry.file_name();
@@ -106,7 +152,15 @@ fn search_directory(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            search_directory(&path, depth + 1, terms, cancelled, scanned_files, hits);
+            search_directory(
+                &path,
+                depth + 1,
+                terms,
+                cancelled,
+                scanned_files,
+                hits,
+                limits,
+            );
             continue;
         }
         if !file_type.is_file() || !is_text_extension(&path) {
@@ -115,7 +169,7 @@ fn search_directory(
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if metadata.len() == 0 || metadata.len() > MAX_FILE_BYTES {
+        if metadata.len() == 0 || metadata.len() > limits.max_file_bytes {
             continue;
         }
         *scanned_files += 1;
@@ -359,7 +413,8 @@ mod tests {
     };
 
     use super::{
-        find_in_file, is_text_extension, line_matches, parse_content_query, search_directory,
+        ContentSearchLimits, FULL_CONTENT_SEARCH_LIMITS, QUERY_CONTENT_SEARCH_LIMITS, find_in_file,
+        is_text_extension, line_matches, parse_content_query, search_directory,
     };
 
     #[test]
@@ -400,10 +455,82 @@ mod tests {
         let mut scanned = 0;
         let mut hits = Vec::new();
         let terms = vec!["pipit".to_owned()];
-        search_directory(&dir, 0, &terms, &cancel, &mut scanned, &mut hits);
+        search_directory(
+            &dir,
+            0,
+            &terms,
+            &cancel,
+            &mut scanned,
+            &mut hits,
+            FULL_CONTENT_SEARCH_LIMITS,
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "meeting.txt");
         assert_eq!(hits[0].line_number, 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn query_level_limits_bound_scanned_files_and_file_size() {
+        const {
+            assert!(
+                QUERY_CONTENT_SEARCH_LIMITS.max_scanned_files
+                    < FULL_CONTENT_SEARCH_LIMITS.max_scanned_files
+            );
+            assert!(
+                QUERY_CONTENT_SEARCH_LIMITS.max_file_bytes
+                    < FULL_CONTENT_SEARCH_LIMITS.max_file_bytes
+            );
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pipit-content-limits-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..6 {
+            fs::write(
+                dir.join(format!("note-{index}.txt")),
+                format!("Pipit note number {index}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("huge.txt"), format!("Pipit {}", "x".repeat(4096))).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut scanned = 0;
+        let mut hits = Vec::new();
+        let terms = vec!["pipit".to_owned()];
+        let limits = ContentSearchLimits {
+            max_scanned_files: 2,
+            max_file_bytes: 1024,
+        };
+        search_directory(&dir, 0, &terms, &cancel, &mut scanned, &mut hits, limits);
+        assert_eq!(scanned, 2, "scan must stop at the configured file budget");
+        assert!(hits.len() <= 2);
+
+        // A tiny file-size budget skips even matching files instead of reading them.
+        let mut scanned = 0;
+        let mut hits = Vec::new();
+        search_directory(
+            &dir,
+            0,
+            &terms,
+            &cancel,
+            &mut scanned,
+            &mut hits,
+            ContentSearchLimits {
+                max_scanned_files: 10,
+                max_file_bytes: 8,
+            },
+        );
+        assert_eq!(scanned, 0);
+        assert!(hits.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -452,7 +579,15 @@ mod tests {
         let mut scanned = 0;
         let mut hits = Vec::new();
         let terms = vec!["pi".to_owned()];
-        search_directory(&dir, 0, &terms, &cancel, &mut scanned, &mut hits);
+        search_directory(
+            &dir,
+            0,
+            &terms,
+            &cancel,
+            &mut scanned,
+            &mut hits,
+            FULL_CONTENT_SEARCH_LIMITS,
+        );
         hits.sort_by_key(|left| std::cmp::Reverse(left.score));
 
         assert_eq!(hits.len(), 1);

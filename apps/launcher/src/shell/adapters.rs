@@ -2516,6 +2516,7 @@ pub(crate) fn open_plugin_page(
 pub(crate) fn release_idle_caches(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
     let mut state_ref = state.borrow_mut();
     state_ref.content_cancel.store(true, Ordering::Relaxed);
+    state_ref.plugin_service.release_idle_workers();
     invalidate_action_panel(Some(view), &mut state_ref);
     let windows_page_open = matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
     if session::should_clear_volatile_on_hide(windows_page_open)
@@ -2660,7 +2661,7 @@ pub(crate) fn schedule_content_scan_for_query(
         .get_or_insert_with(Timer::default);
     timer.start(
         TimerMode::SingleShot,
-        pipit_kernel::dynamic_query::DYNAMIC_QUERY_DEBOUNCE,
+        content_search::QUERY_CONTENT_SCAN_DEBOUNCE,
         move || {
             let Some(state) = weak_state.upgrade() else {
                 return;
@@ -2677,11 +2678,12 @@ pub(crate) fn schedule_content_scan_for_query(
                     matches_pending
                 };
             if should_spawn {
-                spawn_content_search_worker(
+                spawn_content_search_worker_with_limits(
                     files_handle.clone(),
                     next_gen,
                     Arc::clone(&cancel_flag),
                     needle.clone(),
+                    content_search::QUERY_CONTENT_SEARCH_LIMITS,
                 );
             }
         },
@@ -2694,10 +2696,26 @@ pub(crate) fn spawn_content_search_worker(
     cancel_flag: Arc<AtomicBool>,
     needle: String,
 ) {
+    spawn_content_search_worker_with_limits(
+        files_handle,
+        next_gen,
+        cancel_flag,
+        needle,
+        content_search::FULL_CONTENT_SEARCH_LIMITS,
+    );
+}
+
+pub(crate) fn spawn_content_search_worker_with_limits(
+    files_handle: pipit_ui::LauncherFilesHandle,
+    next_gen: u64,
+    cancel_flag: Arc<AtomicBool>,
+    needle: String,
+    limits: content_search::ContentSearchLimits,
+) {
     let _ = std::thread::Builder::new()
         .name("pipit-content-search".to_owned())
         .spawn(move || {
-            let hits = content_search::search_content(&needle, &cancel_flag)
+            let hits = content_search::search_content_with_limits(&needle, &cancel_flag, limits)
                 .into_iter()
                 .map(|m| pipit_ui::ContentHit {
                     id: m.id,

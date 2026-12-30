@@ -63,7 +63,73 @@ pub fn sample_current_process() -> Result<ProcessSample, String> {
     Err("Windows process metrics are unavailable on this target".to_owned())
 }
 
-#[cfg(all(test, windows))]
+/// Working set of this process plus every descendant process (plugin worker
+/// processes launched by the supervisor). Mirrors the 65 MB process-tree gate.
+#[cfg(windows)]
+pub fn process_tree_working_set_bytes() -> u64 {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut total = sample_current_process()
+        .map(|sample| sample.working_set_bytes)
+        .unwrap_or(0);
+    // SAFETY: the snapshot handle is checked and closed on every path; entries
+    // are zero-initialised with their declared size before each call.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return total;
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    // SAFETY: `entry` is a live, correctly sized PROCESSENTRY32W and the
+    // snapshot handle is valid until CloseHandle below.
+    let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) };
+    while more != 0 {
+        if entry.th32ProcessID != 0 && entry.th32ParentProcessID != 0 {
+            children
+                .entry(entry.th32ParentProcessID)
+                .or_default()
+                .push(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &raw mut entry) };
+    }
+    // SAFETY: snapshot came from CreateToolhelp32Snapshot and is closed once.
+    unsafe { CloseHandle(snapshot) };
+
+    let root = std::process::id();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if pid != root
+            && let Ok(sample) = sample_process_by_pid(pid)
+        {
+            total = total.saturating_add(sample.working_set_bytes);
+        }
+        if let Some(kids) = children.get(&pid) {
+            queue.extend(kids.iter().copied());
+        }
+    }
+    total
+}
+
+#[cfg(not(windows))]
+pub fn process_tree_working_set_bytes() -> u64 {
+    sample_current_process()
+        .map(|sample| sample.working_set_bytes)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
 pub fn sample_process_by_pid(pid: u32) -> Result<ProcessSample, String> {
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -191,6 +257,11 @@ mod tests {
         let by_pid = sample_process_by_pid(std::process::id()).expect("pid sample should work");
         assert!(by_pid.working_set_bytes > 0);
         assert!(current_process_handle_count() > 0);
+        let tree = process_tree_working_set_bytes();
+        assert!(
+            tree >= sample.private_working_set_bytes,
+            "tree working set {tree} must at least cover this process"
+        );
     }
 
     #[test]

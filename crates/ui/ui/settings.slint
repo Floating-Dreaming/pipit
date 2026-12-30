@@ -781,9 +781,9 @@ component DarkTextField inherits Rectangle {
 
     height: 32px;
     border-radius: 10px;
-    background: Theme.input-bg.with-alpha(Theme.is-light ? 0.72 : 0.58);
+    background: input.has-focus ? Theme.search-field-bg-focus : Theme.search-field-bg;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.pill-active-border : Theme.input-border;
+    border-color: input.has-focus ? Theme.search-field-border-focus : transparent;
     clip: true;
 
     Text {
@@ -949,9 +949,7 @@ export component PipitSettings inherits Rectangle {
     in property <string> perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
     in property <string> perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
 
-    private property <bool> aura-drift: false;
-    private property <bool> aura-drift-slow: false;
-    private property <length> shell-radius: max(20px, Theme.panel-radius + 4px);
+    private property <length> shell-radius: min(8px, Theme.panel-radius);
 
     callback back-requested();
     callback tab-changed(tab: int);
@@ -1025,22 +1023,6 @@ export component PipitSettings inherits Rectangle {
         width: 100%;
         height: 100%;
 
-        Timer {
-            interval: 9s;
-            running: root.visible && Theme.liquid-glass && root.frosted;
-            triggered => {
-                root.aura-drift = !root.aura-drift;
-            }
-        }
-
-        Timer {
-            interval: 13s;
-            running: root.visible && Theme.liquid-glass && root.frosted;
-            triggered => {
-                root.aura-drift-slow = !root.aura-drift-slow;
-            }
-        }
-
         key-pressed(event) => {
             if (root.recording-hotkey) {
                 if (event.text == Key.Escape) {
@@ -1055,122 +1037,57 @@ export component PipitSettings inherits Rectangle {
             return reject;
         }
 
-        // Lightweight layered outer elevation halo (no software Gaussian blur)
-        if root.shadow-enabled : Rectangle {
-            x: 8px;
-            y: 8px;
-            width: root.width - 16px;
-            height: root.height - 16px;
-            border-radius: root.shell-radius + 5px;
-            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.07 : 0.14);
-        }
-
-        if root.shadow-enabled : Rectangle {
-            x: 10px;
-            y: 10px;
-            width: root.width - 20px;
-            height: root.height - 20px;
-            border-radius: root.shell-radius + 3px;
-            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.11 : 0.22);
-        }
-
-        if root.shadow-enabled : Rectangle {
-            x: 12px;
-            y: 12px;
-            width: root.width - 24px;
-            height: root.height - 24px;
-            border-radius: root.shell-radius + 1px;
-            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.16 : 0.34);
-        }
-
+        // Frameless panel: fills the window edge to edge, no outer stroke and
+        // no nested halo rings.
         panel := Rectangle {
-            x: 12px;
-            y: 10px;
-            width: root.width - 24px;
-            height: root.height - 24px;
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
             border-radius: root.shell-radius;
             background: @linear-gradient(180deg, Theme.panel-bg 0%, Theme.panel-bg-bottom 100%);
-            border-width: 1px;
-            border-color: Theme.panel-border;
             clip: true;
 
+            // Drag anywhere: plain clicks still reach rows, inputs and buttons.
+            WindowMoveArea {
+            // Static accent-derived ambient glow: two fixed soft lights in the
+            // top-right and bottom-left corners. No timers or drifting motion, so
+            // an idle settings window never repaints (and burns no CPU).
             if Theme.liquid-glass && root.frosted : Rectangle {
-                x: 0;
-                y: 0;
+                x: 0px;
+                y: 0px;
                 width: parent.width;
                 height: parent.height;
                 clip: true;
 
                 Rectangle {
-                    width: 560px;
-                    height: 560px;
-                    x: root.aura-drift ? parent.width - 380px : -190px;
-                    y: root.aura-drift ? -190px : 80px;
-                    border-radius: 280px;
+                    x: parent.width - 380px;
+                    y: -170px;
+                    width: 520px;
+                    height: 520px;
+                    border-radius: 260px;
                     background: @radial-gradient(
                         circle,
-                        #60a5fa46 0%,
-                        #22d3ee28 42%,
-                        transparent 74%
+                        Theme.accent.with-alpha(0.15) 0%,
+                        Theme.accent.with-alpha(0.05) 45%,
+                        transparent 72%
                     );
-                    opacity: Theme.is-light ? 0.64 : 0.82;
-
-                    animate x { duration: 9000ms; easing: ease-in-out; }
-                    animate y { duration: 9000ms; easing: ease-in-out; }
+                    opacity: Theme.is-light ? 0.55 : 0.8;
                 }
 
                 Rectangle {
-                    width: 500px;
-                    height: 500px;
-                    x: root.aura-drift-slow ? 70px : parent.width - 320px;
-                    y: root.aura-drift-slow ? parent.height - 230px : -110px;
-                    border-radius: 250px;
+                    x: -200px;
+                    y: parent.height - 310px;
+                    width: 460px;
+                    height: 460px;
+                    border-radius: 230px;
                     background: @radial-gradient(
                         circle,
-                        #a78bfa40 0%,
-                        #ec489928 44%,
-                        transparent 74%
+                        Theme.accent-hover.with-alpha(0.1) 0%,
+                        transparent 68%
                     );
-                    opacity: Theme.is-light ? 0.6 : 0.78;
-
-                    animate x { duration: 13000ms; easing: ease-in-out; }
-                    animate y { duration: 13000ms; easing: ease-in-out; }
+                    opacity: Theme.is-light ? 0.5 : 0.72;
                 }
-
-                Rectangle {
-                    width: 440px;
-                    height: 440px;
-                    x: root.aura-drift ? parent.width - 280px : 210px;
-                    y: root.aura-drift ? 190px : parent.height - 280px;
-                    border-radius: 220px;
-                    background: @radial-gradient(
-                        circle,
-                        #34d39930 0%,
-                        #38bdf822 45%,
-                        transparent 74%
-                    );
-                    opacity: Theme.is-light ? 0.58 : 0.74;
-
-                    animate x { duration: 11000ms; easing: ease-in-out; }
-                    animate y { duration: 11000ms; easing: ease-in-out; }
-                }
-            }
-
-            if Theme.liquid-glass && root.frosted : Rectangle {
-                x: root.aura-drift-slow ? parent.width - 270px : -90px;
-                y: -120px;
-                width: 210px;
-                height: parent.height + 240px;
-                background: @linear-gradient(
-                    90deg,
-                    transparent 0%,
-                    #ffffff0a 36%,
-                    #ffffff20 50%,
-                    #ffffff0a 64%,
-                    transparent 100%
-                );
-                opacity: Theme.is-light ? 0.7 : 0.8;
-                animate x { duration: 13000ms; easing: ease-in-out; }
             }
 
             if Theme.liquid-glass : Rectangle {
@@ -1211,17 +1128,6 @@ export component PipitSettings inherits Rectangle {
                 );
             }
 
-            if Theme.liquid-glass : Rectangle {
-                x: 1px;
-                y: 1px;
-                width: parent.width - 2px;
-                height: parent.height - 2px;
-                border-radius: max(1px, root.shell-radius - 1px);
-                background: transparent;
-                border-width: 1px;
-                border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
-            }
-
             // Full-height seamless sidebar (5 categories, no harsh top header slice)
             Rectangle {
                 x: 0;
@@ -1249,8 +1155,6 @@ export component PipitSettings inherits Rectangle {
                     width: parent.width;
                     height: 48px;
                     background: transparent;
-
-                    WindowMoveArea {}
 
                     Text {
                         x: 18px;
@@ -1343,15 +1247,14 @@ export component PipitSettings inherits Rectangle {
                 background: Theme.divider;
             }
 
-            // Right-side minimal draggable top bar (no horizontal divider)
+            // Right-side minimal top bar (no horizontal divider; the panel-level
+            // WindowMoveArea makes the whole surface draggable)
             Rectangle {
                 x: 177px;
                 y: 0;
                 width: parent.width - 177px;
                 height: 40px;
                 background: transparent;
-
-                WindowMoveArea {}
 
                 if !root.feedback-text.is-empty : Text {
                     x: 20px;
@@ -2160,8 +2063,8 @@ export component PipitSettings inherits Rectangle {
                         }
 
                         SettingToggleRow {
-                            title: "窗口外框投影";
-                            subtitle: "在窗口外缘绘制轻量层次描边，无软件模糊开销";
+                            title: "弹出菜单投影";
+                            subtitle: "为右键操作菜单绘制轻量投影，无软件模糊开销";
                             icon-kind: "theme-warm";
                             checked: root.shadow-enabled;
                             toggled(value) => { root.toggle-shadow(value); }
@@ -3304,6 +3207,7 @@ export component PipitSettings inherits Rectangle {
                         }
                     }
                 }
+            }
             }
         }
     }

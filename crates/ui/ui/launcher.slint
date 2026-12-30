@@ -548,7 +548,7 @@ component AboutButton inherits Rectangle {
 component PipitAbout inherits Rectangle {
     width: 100%;
     height: 100%;
-    background: Theme.panel-bg-bottom;
+    background: transparent;
 
     in property <string> app-version: "";
     in property <string> update-status: "";
@@ -593,14 +593,13 @@ component PipitAbout inherits Rectangle {
             y: 0;
             width: parent.width;
             height: parent.height;
+            border-radius: min(8px, Theme.panel-radius);
             background: Theme.panel-bg-bottom;
+            clip: true;
 
             WindowMoveArea {
-                x: 0;
-                y: 0;
                 width: parent.width;
-                height: 44px;
-            }
+                height: parent.height;
 
             Text {
                 x: 28px;
@@ -725,6 +724,7 @@ component PipitAbout inherits Rectangle {
                 font-size: 11px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+            }
             }
         }
     }
@@ -1403,37 +1403,20 @@ export component LauncherUi inherits Window {
             return reject;
         }
 
-        // Lightweight layered outer elevation halo (no software Gaussian blur)
-        if Theme.shadow-enabled : Rectangle {
-            x: 8px;
-            y: 9px;
-            width: root.width - 16px;
-            height: root.height - 16px;
-            border-radius: Theme.panel-radius + 4px;
-            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.08 : 0.18);
-        }
-
-        if Theme.shadow-enabled : Rectangle {
-            x: 10px;
-            y: 11px;
-            width: root.width - 20px;
-            height: root.height - 20px;
-            border-radius: Theme.panel-radius + 2px;
-            background: Theme.shadow-color.with-alpha(Theme.is-light ? 0.12 : 0.28);
-        }
-
-        // Main panel surface with optional iOS 26 Liquid Glass gradient + specular rim
+        // Main panel surface: fills the window edge to edge, no outer stroke,
+        // no nested halo rings, one fill per material mode.
         panel := Rectangle {
-            x: 12px;
-            y: 10px;
-            width: root.width - 24px;
-            height: root.height - 24px;
-            border-radius: Theme.panel-radius;
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
+            border-radius: min(8px, Theme.panel-radius);
             background: @linear-gradient(180deg, Theme.panel-bg 0%, Theme.panel-bg-bottom 100%);
-            border-width: 1px;
-            border-color: Theme.panel-border;
             clip: true;
 
+            // Drag anywhere on the launcher: WindowMoveArea forwards plain clicks
+            // to child controls and only intercepts once the drag threshold is crossed.
+            WindowMoveArea {
             // Frosted surface layer (single gradient, no per-row scanline rectangles)
             if Theme.frosted && !Theme.is-light : Rectangle {
                 x: 0;
@@ -1474,18 +1457,6 @@ export component LauncherUi inherits Window {
                 background: @linear-gradient(180deg, Theme.glass-sheen 0%, transparent 100%);
             }
 
-            // Inner diagonal glass rim highlight
-            if Theme.liquid-glass : Rectangle {
-                x: 1px;
-                y: 1px;
-                width: parent.width - 2px;
-                height: parent.height - 2px;
-                border-radius: max(1px, Theme.panel-radius - 1px);
-                background: transparent;
-                border-width: 1px;
-                border-color: @linear-gradient(145deg, Theme.glass-rim-top 0%, transparent 45%, Theme.glass-rim-bottom 100%);
-            }
-
             // Search bar header (hidden while a full secondary page is open)
             Rectangle {
                 visible: !root.page-open;
@@ -1496,22 +1467,20 @@ export component LauncherUi inherits Window {
                 background: transparent;
 
                 SearchFieldSurface {
-                    x: 12px;
-                    y: 7px;
-                    width: parent.width - 24px;
-                    height: 42px;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 56px;
                     focused: root.search-field-focused;
                     hovered: root.search-field-hovered;
                 }
 
                 search-field-hover := TouchArea {
-                    x: 12px;
-                    y: 7px;
-                    width: parent.width - 24px;
-                    height: 42px;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 56px;
                 }
-
-                WindowMoveArea {}
 
                 SearchGlyph {
                     x: 20px;
@@ -1818,7 +1787,7 @@ export component LauncherUi inherits Window {
 
                 clear-button := Rectangle {
                     visible: !root.query-text.is-empty;
-                    x: parent.width - 38px;
+                    x: parent.width - 42px;
                     y: 17px;
                     width: 22px;
                     height: 22px;
@@ -1856,15 +1825,13 @@ export component LauncherUi inherits Window {
                 height: parent.height - 38px;
                 background: transparent;
 
-                // Top page header (draggable)
+                // Top page header (dragging works through the panel-level WindowMoveArea)
                 Rectangle {
                     x: 0;
                     y: 0;
                     width: parent.width;
                     height: 54px;
                     background: Theme.header-bg;
-
-                    WindowMoveArea {}
 
                     Rectangle {
                         x: 14px;
@@ -2796,14 +2763,9 @@ export component LauncherUi inherits Window {
                 }
             }
 
-            Rectangle {
-                visible: root.show-results && !root.page-open;
-                x: 0;
-                y: 55px;
-                width: parent.width;
-                height: 1px;
-                background: Theme.divider;
-            }
+            // The search band fill separates the header from results; when the
+            // field owns focus its single 2px accent underline is the only line
+            // under the header (no second divider stacked beneath it).
 
             // Empty-query section caption
             Text {
@@ -2840,15 +2802,13 @@ export component LauncherUi inherits Window {
                 y: 62px;
                 width: parent.width - 32px;
                 height: 32px;
-                border-radius: 12px;
+                border-radius: 8px;
                 clip: true;
                 background: root.nav-zone == 1
                     ? Theme.accent.with-alpha(0.11)
                     : Theme.pill-bg;
-                border-width: 1px;
-                border-color: root.nav-zone == 1
-                    ? Theme.accent.with-alpha(0.62)
-                    : Theme.card-border;
+                border-width: root.nav-zone == 1 ? 1px : 0px;
+                border-color: Theme.accent.with-alpha(0.62);
                 animate background { duration: 110ms; }
                 animate border-color { duration: 110ms; }
 
@@ -2877,10 +2837,8 @@ export component LauncherUi inherits Window {
                                 : (chip-touch.has-hover
                                     ? Theme.card-hover.with-alpha(0.72)
                                     : transparent);
-                            border-width: (chip.active || nav-selected) ? 1px : 0px;
-                            border-color: nav-selected
-                                ? Theme.accent
-                                : (chip.active ? Theme.pill-active-border : transparent);
+                            border-width: nav-selected ? 1px : 0px;
+                            border-color: Theme.accent;
 
                             animate background { duration: 100ms; }
 
@@ -2917,15 +2875,13 @@ export component LauncherUi inherits Window {
                 y: 100px;
                 width: parent.width - 32px;
                 height: 32px;
-                border-radius: 12px;
+                border-radius: 8px;
                 clip: true;
                 background: root.nav-zone == 2
                     ? Theme.accent.with-alpha(0.11)
                     : Theme.pill-bg;
-                border-width: 1px;
-                border-color: root.nav-zone == 2
-                    ? Theme.accent.with-alpha(0.62)
-                    : Theme.card-border;
+                border-width: root.nav-zone == 2 ? 1px : 0px;
+                border-color: Theme.accent.with-alpha(0.62);
                 animate background { duration: 110ms; }
                 animate border-color { duration: 110ms; }
 
@@ -2955,10 +2911,8 @@ export component LauncherUi inherits Window {
                                 : (sub-touch.has-hover
                                     ? Theme.card-hover.with-alpha(0.72)
                                     : transparent);
-                            border-width: (sub.active || nav-selected) ? 1px : 0px;
-                            border-color: nav-selected
-                                ? Theme.accent
-                                : (sub.active ? Theme.pill-active-border : transparent);
+                            border-width: nav-selected ? 1px : 0px;
+                            border-color: Theme.accent;
                             animate background { duration: 90ms; }
 
                             sub-label := Text {
@@ -3481,6 +3435,7 @@ export component LauncherUi inherits Window {
                     Hint { x: 106px; y: 0; key-label: "Enter"; action-label: "打开"; }
                     Hint { x: 186px; y: 0; key-label: "Ctrl K"; action-label: "操作"; }
                 }
+            }
             }
         }
     }

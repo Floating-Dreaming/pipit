@@ -178,7 +178,7 @@ fn dark_base(glass: bool) -> UiThemePalette {
         warning_text: 0xFFFBBF24,
         scrollbar_thumb: 0x00FFFFFF,
         scrollbar_thumb_hover: 0x00FFFFFF,
-        panel_radius: if glass { 16.0 } else { 12.0 },
+        panel_radius: 8.0,
         row_radius: 8.0,
     }
 }
@@ -228,7 +228,7 @@ fn light_base(glass: bool) -> UiThemePalette {
         warning_text: 0xFFB45309,
         scrollbar_thumb: 0x000F172A,
         scrollbar_thumb_hover: 0x000F172A,
-        panel_radius: if glass { 16.0 } else { 12.0 },
+        panel_radius: 8.0,
         row_radius: 8.0,
     }
 }
@@ -657,7 +657,7 @@ mod tests {
         assert!(!dark.is_light);
         assert!(!dark.liquid_glass);
         assert!(!dark.frosted);
-        assert_eq!(dark.panel_radius, 12.0);
+        assert_eq!(dark.panel_radius, 8.0);
         assert_eq!(dark.accent, 0xFF3B82F6);
         assert_eq!(dark.panel_bg >> 24, 0xFF);
 
@@ -672,7 +672,7 @@ mod tests {
         );
         assert!(sys_light.is_light);
         assert!(sys_light.liquid_glass);
-        assert_eq!(sys_light.panel_radius, 16.0);
+        assert_eq!(sys_light.panel_radius, 8.0);
         assert!((sys_light.panel_bg >> 24) as u8 >= MIN_READABLE_PANEL_ALPHA);
 
         let flat = resolve_theme(

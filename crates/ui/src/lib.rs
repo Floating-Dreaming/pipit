@@ -6217,9 +6217,10 @@ mod tests {
     fn clipboard_preview_geometry(window_width: u32) -> (usize, usize, usize, usize) {
         let width = window_width as f32;
         let left = ((width - 68.0) * 0.42).clamp(176.0, 480.0);
+        // Edge-to-edge panel: preview card is x=28+left, y=108 relative to the window.
         (
-            (40.0 + left).round() as usize,
-            118,
+            (28.0 + left).round() as usize,
+            108,
             (width - 68.0 - left).floor() as usize,
             306,
         )
@@ -6345,19 +6346,21 @@ mod tests {
     }
 
     #[test]
-    fn search_field_component_keeps_single_surface_one_pixel_border_and_controlled_states() {
+    fn search_field_component_uses_flat_band_and_focus_underline_only() {
         let source = include_str!("../ui/search_field.slint");
         assert!(source.contains("export component SearchFieldSurface inherits Rectangle"));
-        assert_eq!(source.matches("Rectangle").count(), 1);
-        assert_eq!(source.matches("background:").count(), 1);
+        assert_eq!(source.matches("Rectangle").count(), 2);
+        assert_eq!(source.matches("background:").count(), 2);
         assert_eq!(source.matches("border-width:").count(), 1);
-        assert_eq!(source.matches("border-color:").count(), 1);
-        assert!(source.contains("background: Theme.search-field-bg;"));
-        assert!(source.contains("border-width: 1px;"));
-        assert!(source.contains("border-radius: 12px;"));
-        let focus_position = source.find("Theme.search-field-border-focus").unwrap();
-        let hover_position = source.find("Theme.search-field-border-hover").unwrap();
-        let idle_position = source.find(": Theme.search-field-border)").unwrap();
+        assert!(source.contains("border-width: 0px;"));
+        assert!(source.contains("border-radius: 0px;"));
+        assert!(!source.contains("border-color"));
+        assert!(source.contains("visible: root.focused;"));
+        assert!(source.contains("height: 2px;"));
+        assert!(source.contains("background: Theme.search-field-focus-line;"));
+        let focus_position = source.find("Theme.search-field-bg-focus").unwrap();
+        let hover_position = source.find("Theme.search-field-bg-hover").unwrap();
+        let idle_position = source.find(": Theme.search-field-bg);").unwrap();
         assert!(focus_position < hover_position && hover_position < idle_position);
         for forbidden in [
             "gradient",
@@ -6366,29 +6369,16 @@ mod tests {
             "glow",
             "outline",
             "opacity",
+            "border-width: 1px",
             "border-width: 2px",
-            "border-width: 0px",
-            "Theme.accent",
+            "Theme.search-field-border-focus",
+            "animate ",
         ] {
             assert!(
                 !source.contains(forbidden),
                 "search_field.slint must not contain {forbidden}"
             );
         }
-        let animations: Vec<_> = source
-            .lines()
-            .filter(|line| line.contains("animate "))
-            .collect();
-        assert_eq!(animations.len(), 1);
-        assert!(animations[0].contains("animate border-color"));
-        let duration_start = animations[0].find("duration:").unwrap() + "duration:".len();
-        let duration_text = &animations[0][duration_start..];
-        let duration_end = duration_text.find("ms").unwrap();
-        let duration_ms: u32 = duration_text[..duration_end].trim().parse().unwrap();
-        assert!(
-            duration_ms <= 120,
-            "border transition must stay short, got {duration_ms}ms"
-        );
     }
 
     #[test]
@@ -6407,20 +6397,20 @@ mod tests {
         let region = &launcher[start..end];
         let surface_position = region.find("SearchFieldSurface {").unwrap();
         let hover_position = region.find("search-field-hover := TouchArea").unwrap();
-        let move_area_position = region.find("WindowMoveArea {}").unwrap();
-        assert!(surface_position < hover_position && hover_position < move_area_position);
+        assert!(surface_position < hover_position);
         let input_hover_position = region.find("search-input-hover := TouchArea").unwrap();
         let input_clip_position = region.find("input-clip := Rectangle").unwrap();
         assert!(input_hover_position < input_clip_position);
-        assert!(region.contains("x: 12px;"));
-        assert!(region.contains("y: 7px;"));
-        assert!(region.contains("width: parent.width - 24px;"));
-        assert!(region.contains("height: 42px;"));
+        assert!(region.contains("x: 0px;"));
+        assert!(region.contains("y: 0px;"));
+        assert!(region.contains("width: parent.width;"));
+        assert!(region.contains("height: 56px;"));
         assert!(region.contains("focused: root.search-field-focused;"));
         assert!(region.contains("hovered: root.search-field-hovered;"));
         assert!(region.contains("scope-dismiss-touch := TouchArea {"));
         assert!(region.contains("tool-dismiss-touch := TouchArea {"));
         assert!(region.contains("clear-touch := TouchArea {"));
+        assert!(!region.contains("WindowMoveArea"));
 
         let surface_end = surface_position
             + region[surface_position..]
@@ -6464,6 +6454,79 @@ mod tests {
     }
 
     #[test]
+    fn launcher_panel_is_frameless_edge_to_edge_and_drag_anywhere() {
+        let launcher = include_str!("../ui/launcher.slint");
+        let panel_start = launcher.find("panel := Rectangle {").unwrap();
+        let move_area = panel_start + launcher[panel_start..].find("WindowMoveArea {").unwrap();
+        let header = launcher.find("// Search bar header").unwrap();
+        assert!(
+            panel_start < move_area && move_area < header,
+            "the launcher panel must wrap its content in one WindowMoveArea"
+        );
+        let panel_prefix = &launcher[panel_start..move_area];
+        assert!(!panel_prefix.contains("border-width"));
+        assert!(!panel_prefix.contains("Theme.panel-border"));
+        assert!(panel_prefix.contains("x: 0px;"));
+        assert!(panel_prefix.contains("y: 0px;"));
+        assert!(panel_prefix.contains("width: root.width;"));
+        assert!(panel_prefix.contains("height: root.height;"));
+        assert!(panel_prefix.contains("border-radius: min(8px, Theme.panel-radius);"));
+        for forbidden in [
+            "glass-rim",
+            "Symmetric outer elevation halo",
+            "shadow-enabled ? 4px",
+            "shadow-enabled ? 8px",
+        ] {
+            assert!(
+                !launcher.contains(forbidden),
+                "launcher shell must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_panel_is_frameless_static_and_drag_anywhere() {
+        let settings = include_str!("../ui/settings.slint");
+        for forbidden in [
+            "aura-drift",
+            "animate x { duration: 9000ms",
+            "animate y { duration: 9000ms",
+            "duration: 13000ms",
+            "duration: 11000ms",
+            "glass-rim",
+            "Theme.panel-border",
+            "Symmetric outer elevation halo",
+            "shadow-enabled ? 4px",
+            "shadow-enabled ? 8px",
+        ] {
+            assert!(
+                !settings.contains(forbidden),
+                "settings shell must not contain {forbidden}"
+            );
+        }
+        assert!(
+            settings.contains("Theme.accent.with-alpha(0.15) 0%")
+                && settings.contains("Theme.accent-hover.with-alpha(0.1) 0%"),
+            "settings ambient glow should stay static and accent-derived"
+        );
+        assert!(!settings.contains("easing: ease-in-out"));
+        let panel_start = settings.find("panel := Rectangle {").unwrap();
+        let move_area = panel_start + settings[panel_start..].find("WindowMoveArea {").unwrap();
+        assert!(panel_start < move_area);
+        let panel_prefix = &settings[panel_start..move_area];
+        assert!(!panel_prefix.contains("border-width"));
+        assert!(panel_prefix.contains("x: 0px;"));
+        assert!(panel_prefix.contains("y: 0px;"));
+        assert!(panel_prefix.contains("width: root.width;"));
+        assert!(panel_prefix.contains("height: root.height;"));
+        assert!(panel_prefix.contains("border-radius: root.shell-radius;"));
+        assert!(
+            settings
+                .contains("private property <length> shell-radius: min(8px, Theme.panel-radius);")
+        );
+    }
+
+    #[test]
     fn search_field_theme_tokens_are_controlled_in_dark_and_light() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = LauncherUi::new().unwrap();
@@ -6471,19 +6534,21 @@ mod tests {
             apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(light));
             let theme = ui.global::<Theme>();
             let background = theme.get_search_field_bg();
-            let idle = theme.get_search_field_border();
-            let hover = theme.get_search_field_border_hover();
+            let hover = theme.get_search_field_bg_hover();
+            let focus_bg = theme.get_search_field_bg_focus();
             let focus = theme.get_search_field_border_focus();
+            let focus_line = theme.get_search_field_focus_line();
             assert_eq!(background, theme.get_input_bg());
-            assert_eq!(idle, theme.get_input_border());
             assert_eq!(background.alpha(), 255);
-            assert_ne!(idle, hover);
-            assert_ne!(idle, focus);
-            assert_ne!(hover, focus);
+            assert_eq!(hover.alpha(), 255);
+            assert_eq!(focus_bg.alpha(), 255);
+            assert_ne!(background, hover);
+            assert_ne!(hover, focus_bg);
+            assert_ne!(background, focus_bg);
 
             assert!(
                 (100..200).contains(&focus.alpha()),
-                "focus border must blend accent without full strength: alpha {}",
+                "focus ring must blend accent without full strength: alpha {}",
                 focus.alpha()
             );
             let accent = theme.get_accent();
@@ -6494,36 +6559,52 @@ mod tests {
             assert!(focus.blue() > focus.red() && focus.blue() > focus.green());
             assert!(
                 i32::from(focus.blue()) - i32::from(focus.red()) > 80,
-                "focus border must keep a visible accent hue"
-            );
-            assert!(
-                i32::from(hover.blue()) - i32::from(hover.red()) <= 32,
-                "hover border must stay neutral"
+                "focus ring must keep a visible accent hue"
             );
 
-            let idle_contrast = displayed_border_contrast(idle, background);
-            let hover_contrast = displayed_border_contrast(hover, background);
-            let focus_contrast = displayed_border_contrast(focus, background);
-            let primary_contrast = contrast_ratio(rgb(theme.get_text_primary()), rgb(background));
             assert!(
-                idle_contrast >= 1.15,
-                "light={light}: idle border must stay visible ({idle_contrast})"
+                (100..200).contains(&focus_line.alpha()),
+                "focus underline must blend accent without full strength: alpha {}",
+                focus_line.alpha()
             );
             assert!(
-                hover_contrast >= idle_contrast + 0.25,
-                "light={light}: hover border must strengthen idle ({hover_contrast} vs {idle_contrast})"
+                focus_line.blue() > focus_line.red() && focus_line.blue() > focus_line.green(),
+                "focus underline must keep the accent hue"
+            );
+
+            let focus_contrast = displayed_border_contrast(focus, focus_bg);
+            let focus_line_contrast = displayed_border_contrast(focus_line, focus_bg);
+            let primary_contrast = contrast_ratio(rgb(theme.get_text_primary()), rgb(focus_bg));
+            assert!(
+                focus_contrast >= 1.35,
+                "light={light}: focus ring must stay visible ({focus_contrast})"
             );
             assert!(
-                focus_contrast >= hover_contrast + 0.15,
-                "light={light}: focus border must read beyond hover ({focus_contrast} vs {hover_contrast})"
+                focus_line_contrast >= 1.4,
+                "light={light}: focus underline must stay visible ({focus_line_contrast})"
             );
             assert!(
-                focus_contrast <= 3.5,
-                "light={light}: focus border must stay controlled ({focus_contrast})"
+                focus_contrast <= 3.5 && focus_line_contrast <= 3.5,
+                "light={light}: focus indicators must stay controlled ({focus_contrast}, {focus_line_contrast})"
             );
             assert!(
-                focus_contrast < primary_contrast,
-                "light={light}: focus border must not overpower primary text ({focus_contrast} vs {primary_contrast})"
+                focus_contrast < primary_contrast && focus_line_contrast < primary_contrast,
+                "light={light}: focus indicators must not overpower primary text ({focus_contrast}, {focus_line_contrast} vs {primary_contrast})"
+            );
+            assert!(
+                primary_contrast >= 4.5,
+                "light={light}: text must stay readable on the field ({primary_contrast})"
+            );
+
+            let hover_lift = contrast_ratio(rgb(hover), rgb(background));
+            let focus_lift = contrast_ratio(rgb(focus_bg), rgb(background));
+            assert!(
+                hover_lift > 1.01,
+                "light={light}: hover fill must lift off the idle fill ({hover_lift})"
+            );
+            assert!(
+                focus_lift > hover_lift,
+                "light={light}: focus fill must read beyond hover ({focus_lift} vs {hover_lift})"
             );
         }
     }
@@ -6546,43 +6627,39 @@ mod tests {
 
         const WIDTH: u32 = 720;
         const HEIGHT: u32 = 490;
-        const FIELD_LEFT_X: usize = 24;
-        const FIELD_RIGHT_X: usize = 695;
-        const FIELD_TOP_Y: usize = 17;
-        const FIELD_BOTTOM_Y: usize = 58;
+        // Edge-to-edge panel: the search band spans the full 56px header.
+        const FIELD_LEFT_X: usize = 0;
+        const FIELD_RIGHT_X: usize = 719;
+        const FIELD_TOP_Y: usize = 0;
+        const FIELD_BOTTOM_Y: usize = 55;
+        const FIELD_CENTER_Y: usize = 28;
+        const FIELD_UNDERLINE_Y: usize = 55;
 
         for light in [false, true] {
             apply_palette_to_global(ui.global::<Theme>(), &test_theme_palette(light));
             let theme = ui.global::<Theme>();
             let background = theme.get_search_field_bg();
+            let hover_bg = theme.get_search_field_bg_hover();
+            let focus_bg = theme.get_search_field_bg_focus();
+            let focus_line = theme.get_search_field_focus_line();
             let background_rgb = (background.red(), background.green(), background.blue());
-            let idle = theme.get_search_field_border();
-            let hover = theme.get_search_field_border_hover();
-            let focus = theme.get_search_field_border_focus();
-            let idle_border = expected_border_pixel(idle, background);
-            let hover_border = expected_border_pixel(hover, background);
-            let focus_border = expected_border_pixel(focus, background);
-            assert_ne!(idle_border, hover_border);
-            assert_ne!(hover_border, focus_border);
+            let hover_rgb = (hover_bg.red(), hover_bg.green(), hover_bg.blue());
+            let focus_rgb = (focus_bg.red(), focus_bg.green(), focus_bg.blue());
+            let focus_line_pixel = expected_border_pixel(focus_line, focus_bg);
+            assert_ne!(background_rgb, hover_rgb);
+            assert_ne!(hover_rgb, focus_rgb);
 
             ui.set_nav_zone(3);
             ui.window()
                 .dispatch_event(slint::platform::WindowEvent::PointerExited);
             let idle_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
+            // Idle band is a flat fill with no stroke anywhere (including the bottom edge).
             for (x, y) in [
-                (FIELD_LEFT_X, 28),
-                (FIELD_RIGHT_X, 28),
+                (FIELD_LEFT_X, FIELD_CENTER_Y),
+                (FIELD_RIGHT_X, FIELD_CENTER_Y),
                 (360, FIELD_TOP_Y),
                 (360, FIELD_BOTTOM_Y),
-            ] {
-                assert_pixel(&idle_frame, WIDTH as usize, x, y, idle_border);
-            }
-            for (x, y) in [
-                (FIELD_LEFT_X + 1, 28),
-                (FIELD_RIGHT_X - 1, 28),
-                (360, FIELD_TOP_Y + 1),
-                (360, FIELD_BOTTOM_Y - 1),
-                (360, 44),
+                (360, FIELD_CENTER_Y),
             ] {
                 assert_pixel(&idle_frame, WIDTH as usize, x, y, background_rgb);
             }
@@ -6593,40 +6670,33 @@ mod tests {
                 });
             let hover_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
             for (x, y) in [
-                (FIELD_LEFT_X, 28),
-                (FIELD_RIGHT_X, 28),
+                (FIELD_LEFT_X, FIELD_CENTER_Y),
+                (FIELD_RIGHT_X, FIELD_CENTER_Y),
                 (360, FIELD_TOP_Y),
                 (360, FIELD_BOTTOM_Y),
+                (360, FIELD_CENTER_Y),
             ] {
-                assert_pixel(&hover_frame, WIDTH as usize, x, y, hover_border);
+                assert_pixel(&hover_frame, WIDTH as usize, x, y, hover_rgb);
             }
-            assert_pixel(
-                &hover_frame,
-                WIDTH as usize,
-                FIELD_LEFT_X + 1,
-                28,
-                background_rgb,
-            );
-            assert_pixel(&hover_frame, WIDTH as usize, 360, 44, background_rgb);
 
             ui.set_nav_zone(0);
             let focus_frame = render_test_frame(&window, &clock, WIDTH, HEIGHT);
             for (x, y) in [
-                (FIELD_LEFT_X, 28),
-                (FIELD_RIGHT_X, 28),
+                (FIELD_LEFT_X, FIELD_CENTER_Y),
+                (FIELD_RIGHT_X, FIELD_CENTER_Y),
                 (360, FIELD_TOP_Y),
-                (360, FIELD_BOTTOM_Y),
+                (360, FIELD_CENTER_Y),
             ] {
-                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_border);
+                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_rgb);
             }
-            assert_pixel(
-                &focus_frame,
-                WIDTH as usize,
-                FIELD_LEFT_X + 1,
-                28,
-                background_rgb,
-            );
-            assert_pixel(&focus_frame, WIDTH as usize, 360, 44, background_rgb);
+            // The only focus decoration is one 2px accent underline.
+            for (x, y) in [
+                (10, FIELD_UNDERLINE_Y),
+                (360, FIELD_UNDERLINE_Y),
+                (700, FIELD_UNDERLINE_Y),
+            ] {
+                assert_pixel(&focus_frame, WIDTH as usize, x, y, focus_line_pixel);
+            }
         }
 
         // The hover-tracking wrapper must not swallow presses meant for the input or clear button.
@@ -6646,7 +6716,7 @@ mod tests {
             .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "x".into() });
         assert_eq!(ui.get_query_text().as_str(), "pipitx");
 
-        let clear_position = slint::LogicalPosition::new(681.0, 38.0);
+        let clear_position = slint::LogicalPosition::new(689.0, 28.0);
         ui.window()
             .dispatch_event(slint::platform::WindowEvent::PointerMoved {
                 position: clear_position,

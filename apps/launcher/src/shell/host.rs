@@ -134,6 +134,10 @@ impl KernelHost for ShellHost {
         crate::windows_metrics::current_process_handle_count()
     }
 
+    fn process_tree_working_set_bytes(&self) -> u64 {
+        crate::windows_metrics::process_tree_working_set_bytes()
+    }
+
     fn send_http_request(
         &self,
         method: &str,

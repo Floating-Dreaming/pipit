@@ -98,6 +98,12 @@ impl PerfMonitor {
             (0.0, 0.0, 0.0)
         };
         let handles = host::host().current_process_handle_count();
+        let tree_bytes = host::host().process_tree_working_set_bytes();
+        let tree_mb = if tree_bytes == 0 {
+            ws_mb
+        } else {
+            bytes_to_mb(tree_bytes)
+        };
         let uptime_secs = self.started_at.elapsed().as_secs();
         let (query_last_us, query_avg_us, query_p95_us) = self.query_stats();
 
@@ -105,7 +111,7 @@ impl PerfMonitor {
             private_ws_mb: private_mb,
             working_set_mb: ws_mb,
             private_commit_mb: commit_mb,
-            tree_ws_mb: ws_mb,
+            tree_ws_mb: tree_mb,
             cpu_percent: self.last_cpu_percent,
             handles,
             uptime_text: format_uptime(uptime_secs),
