@@ -1,3 +1,11 @@
+## v0.13.3 自动发布准备（2026-12-30）
+
+- 版本：0.13.2 → 0.13.3；来源：origin/main 自 v0.13.2 起共 2 个提交。
+- 变更摘要：
+- e0a5788 feat(update): add macOS check-only release notifications
+- f0525ee fix: address v0.13.2 acceptance findings (theme modes, spacing, confirm dialog, inline duplicates, history discovery)
+- 门禁与打包：由每 3 小时定时任务在独立 worktree 执行，结果见发布工作流与自动化日志。
+
 # 项目状态
 
 ## macOS 仅检查更新与原生 HTTPS（2026-12-30，分支 `feat/macos-update-check`）
