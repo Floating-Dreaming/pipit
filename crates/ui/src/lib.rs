@@ -7578,6 +7578,13 @@ mod tests {
         }
         // Inline tab lives directly under the search box / scope tabs, with its own
         // compact toolbar and no secondary-page back/Esc header.
+        assert!(launcher.contains(
+            "property <length> clipboard-tab-top: root.show-scope-bars ? root.results-area-top : 58px;"
+        ));
+        assert!(launcher.contains("y: root.clipboard-tab-top;"));
+        assert!(launcher.contains(
+            "height: parent.height - root.results-bottom-inset - root.clipboard-tab-top;"
+        ));
         assert!(launcher.contains("visible: root.clipboard-tab-visible;"));
         assert!(launcher.contains("clipboard-tab-flick := Flickable {"));
         assert!(launcher.contains("if root.clipboard-tab-rows.length == 0 : Rectangle {"));

@@ -1070,6 +1070,9 @@ export component LauncherUi inherits Window {
     in-out property <bool> page-preview-open: false;
     property <bool> clipboard-preview-open: root.page-kind == "clipboard" && root.page-preview-open;
     property <bool> clipboard-tab-visible: root.app-page == 0 && !root.page-open && !root.tool-token-active && root.active-scope-id == "clipboard" && root.show-results;
+    // When the scope tab bar is hidden (blank clipboard scope), start right
+    // under the search header instead of leaving the recent-caption gap.
+    property <length> clipboard-tab-top: root.show-scope-bars ? root.results-area-top : 58px;
     in property <int> selected-index: -1;
     in-out property <bool> selection-at-first: true;
     in property <length> selected-offset-y: 0px;
@@ -3869,9 +3872,9 @@ export component LauncherUi inherits Window {
             Rectangle {
                 visible: root.clipboard-tab-visible;
                 x: 14px;
-                y: root.results-area-top;
+                y: root.clipboard-tab-top;
                 width: parent.width - 28px;
-                height: parent.height - root.results-bottom-inset - root.results-area-top;
+                height: parent.height - root.results-bottom-inset - root.clipboard-tab-top;
                 background: transparent;
 
                 // Toolbar: summary + persistence toggle + history actions.
@@ -3879,7 +3882,7 @@ export component LauncherUi inherits Window {
                     x: 4px;
                     y: 0;
                     width: parent.width - 300px;
-                    height: 30px;
+                    height: 28px;
                     text: root.clipboard-tab-summary;
                     color: Theme.text-muted;
                     font-family: "Microsoft YaHei UI";
@@ -3890,7 +3893,7 @@ export component LauncherUi inherits Window {
 
                 HorizontalLayout {
                     x: parent.width - 300px;
-                    y: 1px;
+                    y: 0px;
                     width: 300px;
                     height: 28px;
                     spacing: 6px;
@@ -3973,9 +3976,9 @@ export component LauncherUi inherits Window {
                 Rectangle {
                     visible: root.clipboard-tab-rows.length > 0;
                     x: 0;
-                    y: 36px;
+                    y: 30px;
                     width: parent.width;
-                    height: parent.height - 36px;
+                    height: parent.height - 30px;
                     border-radius: 12px;
                     background: Theme.card-bg;
                     clip: true;
@@ -4152,9 +4155,9 @@ export component LauncherUi inherits Window {
                 // Empty clipboard history (or no filter matches).
                 if root.clipboard-tab-rows.length == 0 : Rectangle {
                     x: 0;
-                    y: 36px;
+                    y: 30px;
                     width: parent.width;
-                    height: parent.height - 36px;
+                    height: parent.height - 30px;
                     border-radius: 12px;
                     background: Theme.card-bg;
                     clip: true;

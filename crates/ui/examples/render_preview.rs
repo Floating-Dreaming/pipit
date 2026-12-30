@@ -1138,44 +1138,10 @@ fn main() {
         ui.set_query_text(SharedString::default());
         ui.set_active_scope_id("clipboard".into());
         ui.set_active_scope_label("剪贴板".into());
-        ui.set_search_placeholder("筛选剪贴板内容…".into());
-        ui.set_scope_chips(ModelRc::new(VecModel::from(vec![
-            SearchScopeChip {
-                key: "all".into(),
-                label: "全部".into(),
-                count: 20,
-                active: false,
-                empty: false,
-            },
-            SearchScopeChip {
-                key: "apps".into(),
-                label: "应用".into(),
-                count: 2,
-                active: false,
-                empty: false,
-            },
-            SearchScopeChip {
-                key: "files".into(),
-                label: "文件".into(),
-                count: 15,
-                active: false,
-                empty: false,
-            },
-            SearchScopeChip {
-                key: "clipboard".into(),
-                label: "剪贴板".into(),
-                count: 5,
-                active: true,
-                empty: false,
-            },
-            SearchScopeChip {
-                key: "web".into(),
-                label: "网页".into(),
-                count: 2,
-                active: false,
-                empty: false,
-            },
-        ])));
+        ui.set_search_placeholder("搜索剪贴板历史…".into());
+        // Blank clipboard scope does not render the scope chip bar in the real
+        // app; mirror that here so the compact spacing is visible.
+        ui.set_scope_chips(ModelRc::new(VecModel::from(Vec::<SearchScopeChip>::new())));
         let tab_rows = if query == "clipboard-tab-empty" {
             Vec::new()
         } else {
