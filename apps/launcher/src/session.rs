@@ -1,23 +1,59 @@
 use std::time::{Duration, Instant};
 
 /// Minimum interval before an automatic background file snapshot refresh runs
-/// when the launcher is shown again.
-pub const FILE_REFRESH_COOLDOWN: Duration = Duration::from_secs(120);
+/// on show/query edits. Explicit tab entry forces a refresh regardless.
+pub const FILE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Minimum interval before the hot app index refreshes while the launcher is
+/// shown repeatedly.
+pub const APP_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Returns `true` when the launcher should trigger an incremental file index
-/// refresh on show.
+/// refresh on show or on entering a files scope.
 pub fn should_refresh_files(
     files_enabled: bool,
     in_flight: bool,
     last_refresh: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if !files_enabled || in_flight {
+    should_refresh_snapshot(
+        files_enabled,
+        in_flight,
+        last_refresh,
+        now,
+        FILE_REFRESH_COOLDOWN,
+    )
+}
+
+/// Returns `true` when the hot app index should be refreshed.
+pub fn should_refresh_apps(
+    apps_enabled: bool,
+    in_flight: bool,
+    last_refresh: Option<Instant>,
+    now: Instant,
+) -> bool {
+    should_refresh_snapshot(
+        apps_enabled,
+        in_flight,
+        last_refresh,
+        now,
+        APP_REFRESH_COOLDOWN,
+    )
+}
+
+fn should_refresh_snapshot(
+    enabled: bool,
+    in_flight: bool,
+    last_refresh: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    if !enabled || in_flight {
         return false;
     }
     match last_refresh {
         None => true,
-        Some(prev) => now.saturating_duration_since(prev) >= FILE_REFRESH_COOLDOWN,
+        Some(prev) => now.saturating_duration_since(prev) >= cooldown,
     }
 }
 
@@ -40,13 +76,33 @@ mod tests {
         assert!(!should_refresh_files(
             true,
             false,
-            Some(now - Duration::from_secs(30)),
+            Some(now - Duration::from_secs(2)),
             now
         ));
         assert!(should_refresh_files(
             true,
             false,
             Some(now - FILE_REFRESH_COOLDOWN),
+            now
+        ));
+    }
+
+    #[test]
+    fn app_refresh_respects_enabled_in_flight_and_cooldown() {
+        let now = Instant::now();
+        assert!(!should_refresh_apps(false, false, None, now));
+        assert!(!should_refresh_apps(true, true, None, now));
+        assert!(should_refresh_apps(true, false, None, now));
+        assert!(!should_refresh_apps(
+            true,
+            false,
+            Some(now - Duration::from_secs(2)),
+            now
+        ));
+        assert!(should_refresh_apps(
+            true,
+            false,
+            Some(now - APP_REFRESH_COOLDOWN),
             now
         ));
     }

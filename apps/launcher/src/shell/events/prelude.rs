@@ -1,11 +1,6 @@
 //! Names shared by the per-domain UI event handlers.
 
-pub(crate) use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+pub(crate) use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering, time::Instant};
 
 pub(crate) use crate::commands::{AppEntry, ClipboardEntry, FileEntry, ProcessEntry, WindowEntry};
 pub(crate) use crate::context_actions::CONTEXT_ACTION_STALE_MESSAGE;

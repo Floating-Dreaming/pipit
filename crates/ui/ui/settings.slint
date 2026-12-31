@@ -38,6 +38,7 @@ export struct SettingsInstalledPluginRow {
     runtime: string,
     host-api: string,
     permissions-summary: string,
+    permission-issue: string,
     commands-summary: string,
     scopes-summary: string,
     pages-summary: string,
@@ -96,6 +97,13 @@ export struct SettingsScopeRow {
     icon-accent: int,
     pinned: bool,
     hotkey: string,
+}
+
+export struct SettingsDefaultSourceRow {
+    key: string,
+    label: string,
+    description: string,
+    enabled: bool,
 }
 
 export struct SettingsPriorityRow {
@@ -921,6 +929,7 @@ export component PipitSettings inherits Rectangle {
     in property <bool> source-hints: true;
     in property <bool> update-auto-check: true;
     in property <[SettingsScopeRow]> scopes;
+    in property <[SettingsDefaultSourceRow]> default-search-sources;
     in property <[SettingsPriorityRow]> match-priority;
     in property <[SettingsQuickLinkRow]> quicklinks;
     in-out property <string> new-folder-path: "";
@@ -983,6 +992,7 @@ export component PipitSettings inherits Rectangle {
     callback remove-folder(path: string);
     callback refresh-file-index();
     callback toggle-scope-pinned(id: string, pinned: bool);
+    callback toggle-default-search-source(key: string, enabled: bool);
     callback toggle-hide-empty-tabs(enabled: bool);
     callback toggle-source-hints(enabled: bool);
     callback toggle-update-auto-check(enabled: bool);
@@ -1516,14 +1526,6 @@ export component PipitSettings inherits Rectangle {
                             badge: "已停用";
                         }
 
-                        SettingToggleRow {
-                            title: "隐藏无结果的分类 Tab";
-                            subtitle: "当前查询没有任何结果的分类会自动收起，固定「全部」始终保留";
-                            icon-kind: "search";
-                            icon-accent: 0;
-                            checked: root.hide-empty-tabs;
-                            toggled(value) => { root.toggle-hide-empty-tabs(value); }
-                        }
                         }
 
                         if root.general-section == 1 : VerticalLayout {
@@ -1766,18 +1768,6 @@ export component PipitSettings inherits Rectangle {
                             PillButton { label: "5"; active: root.section-limit == 5; clicked => { root.set-section-limit(5); } }
                             PillButton { label: "8"; active: root.section-limit == 8; clicked => { root.set-section-limit(8); } }
                             PillButton { label: "10"; active: root.section-limit == 10; clicked => { root.set-section-limit(10); } }
-                        }
-
-                        // K2‴: the tab bar shows only with at least two hit categories and
-                        // at least this many total hits (default 10, range 1..=100).
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Text { text: "标签条最少结果数："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
-                            PillButton { label: "5"; active: root.scope-tabs-min-results == 5; clicked => { root.set-scope-tabs-min-results(5); } }
-                            PillButton { label: "10"; active: root.scope-tabs-min-results == 10; clicked => { root.set-scope-tabs-min-results(10); } }
-                            PillButton { label: "15"; active: root.scope-tabs-min-results == 15; clicked => { root.set-scope-tabs-min-results(15); } }
-                            PillButton { label: "20"; active: root.scope-tabs-min-results == 20; clicked => { root.set-scope-tabs-min-results(20); } }
                         }
 
                         Rectangle { height: 4px; background: transparent; }
@@ -2325,10 +2315,62 @@ export component PipitSettings inherits Rectangle {
                             toggled(value) => { root.toggle-source-hints(value); }
                         }
 
+                        Text { text: "默认搜索范围（全部）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+
+                        Text {
+                            text: "开启后参与「全部」搜索；关闭后仍可从顶部 Tab 进入，只在进入该分类或使用显式前缀时检索。文件、内容、进程与插件深度搜索默认关闭，避免每次按键扫描。";
+                            color: Theme.text-muted;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 10.5px;
+                            wrap: word-wrap;
+                        }
+
+                        for src in root.default-search-sources : Rectangle {
+                            height: 50px;
+                            border-radius: 10px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            Text {
+                                x: 12px;
+                                y: 6px;
+                                width: parent.width - 72px;
+                                height: 18px;
+                                text: src.label;
+                                color: Theme.text-primary;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                x: 12px;
+                                y: 25px;
+                                width: parent.width - 72px;
+                                height: 16px;
+                                text: src.description;
+                                color: Theme.text-muted;
+                                font-family: "Microsoft YaHei UI";
+                                font-size: 10px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            ToggleSwitch {
+                                x: parent.width - 50px;
+                                y: 14px;
+                                checked: src.enabled;
+                                toggled(v) => { root.toggle-default-search-source(src.key, v); }
+                            }
+                        }
+
                         Text { text: "分类范围"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
 
                         Text {
-                            text: "每个分类对应一类搜索范围。输入「快捷前缀 + 空格」可把当前查询锁定到该分类；「全部」固定首位，其余可排序、固定或停用。";
+                            text: "顶部 Tab 始终显示已启用的分类，可直接进入按需搜索；输入「快捷前缀 + 空格」也可锁定到分类。其余分类可排序、固定或停用。";
                             color: Theme.text-muted;
                             font-family: "Microsoft YaHei UI";
                             font-size: 10.5px;
@@ -2774,7 +2816,7 @@ export component PipitSettings inherits Rectangle {
                                     padding-bottom: 10px;
                                     PluginCard {
                                         title: plugin.name;
-                                        subtitle: plugin.description.is-empty ? plugin.id : plugin.description;
+                                        subtitle: plugin.permission-issue.is-empty ? (plugin.description.is-empty ? plugin.id : plugin.description) : ("⚠ 缺少系统权限，已停用：" + plugin.permission-issue);
                                         tag-label: plugin.bundled ? (plugin.bundled-optional ? "随附可选" : "随附首方") : "第三方";
                                         tag-accent: true;
                                         icon-kind: plugin.icon-kind;
@@ -2982,6 +3024,7 @@ export component PipitSettings inherits Rectangle {
                                         Text { text: "ID：" + plugin.id + "    作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    模式：" + plugin.runtime + (plugin.host-api.is-empty ? "" : "    API：" + plugin.host-api); color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
                                         Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; wrap: word-wrap; }
 
+                                        if !plugin.permission-issue.is-empty : Text { text: "⚠ 缺少系统权限，插件已自动停用：" + plugin.permission-issue + "。授权后可在本页重新启用。"; color: Theme.danger-text; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
                                         if !plugin.permissions-summary.is-empty : Text { text: "权限：" + plugin.permissions-summary; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
                                         if !plugin.commands-summary.is-empty : Rectangle { height: 1px; background: Theme.divider; }
                                         if !plugin.commands-summary.is-empty : Text { text: "提供命令："; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 600; }

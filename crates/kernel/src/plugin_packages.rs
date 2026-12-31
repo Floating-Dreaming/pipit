@@ -1084,6 +1084,39 @@ pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
     set_plugin_enabled_in(&installed_dir, id, enabled)
 }
 
+/// Returns operating-system permission problems for a plugin's declared
+/// capabilities (for example macOS TCC denying a browser-history root).
+pub fn plugin_permission_issues(installed: &InstalledPlugin) -> Vec<String> {
+    crate::host::host().plugin_permission_issues(&installed.package.permissions)
+}
+
+/// Auto-disables every enabled plugin whose declared capabilities are blocked
+/// by missing OS permissions, persisting the disabled state so it does not
+/// keep failing silently on every launch. Returns the affected plugins with
+/// their issues so the caller can log or surface a reminder.
+pub fn disable_plugins_missing_permissions(
+    installed: &mut [InstalledPlugin],
+) -> Vec<(String, String, Vec<String>)> {
+    let mut disabled = Vec::new();
+    for plugin in installed.iter_mut() {
+        if !plugin.enabled {
+            continue;
+        }
+        let issues = plugin_permission_issues(plugin);
+        if issues.is_empty() {
+            continue;
+        }
+        let _ = set_plugin_enabled(&plugin.package.id, false);
+        plugin.enabled = false;
+        disabled.push((
+            plugin.package.id.clone(),
+            plugin.package.name.clone(),
+            issues,
+        ));
+    }
+    disabled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

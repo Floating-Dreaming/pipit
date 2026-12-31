@@ -139,6 +139,10 @@ impl PipitSettings {
         self.ui.set_settings_scopes(value);
     }
 
+    pub fn set_default_search_sources(&self, value: ModelRc<SettingsDefaultSourceRow>) {
+        self.ui.set_settings_default_search_sources(value);
+    }
+
     pub fn set_quicklinks(&self, value: ModelRc<SettingsQuickLinkRow>) {
         self.ui.set_settings_quicklinks(value);
     }
@@ -311,6 +315,10 @@ pub enum UiEvent {
         pinned: bool,
     },
     SettingsToggleHideEmptyTabs(bool),
+    SettingsToggleDefaultSearchSource {
+        key: String,
+        enabled: bool,
+    },
     SettingsToggleSourceHints(bool),
     SettingsToggleUpdateAutoCheck(bool),
     SettingsCheckUpdate,
@@ -3433,6 +3441,12 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
             pinned,
         }
     }));
+    ui.on_settings_toggle_default_search_source(emit_event!(state, |key, enabled| {
+        UiEvent::SettingsToggleDefaultSearchSource {
+            key: key.to_string(),
+            enabled,
+        }
+    }));
     ui.on_settings_toggle_hide_empty_tabs(emit_event!(state, |enabled| {
         UiEvent::SettingsToggleHideEmptyTabs(enabled)
     }));
@@ -3620,6 +3634,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
                 runtime: plugin.runtime.into(),
                 host_api: plugin.host_api.into(),
                 permissions_summary: plugin.permissions_summary.into(),
+                permission_issue: plugin.permission_issue.into(),
                 commands_summary: plugin.commands_summary.into(),
                 scopes_summary: plugin.scopes_summary.into(),
                 pages_summary: plugin.pages_summary.into(),
@@ -3711,6 +3726,18 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
         })
         .collect::<Vec<_>>();
     ui.set_settings_scopes(ModelRc::new(VecModel::from(scope_rows)));
+
+    let default_source_rows = snapshot
+        .default_search_sources
+        .into_iter()
+        .map(|source| SettingsDefaultSourceRow {
+            key: source.key.into(),
+            label: source.label.into(),
+            description: source.description.into(),
+            enabled: source.enabled,
+        })
+        .collect::<Vec<_>>();
+    ui.set_settings_default_search_sources(ModelRc::new(VecModel::from(default_source_rows)));
 
     let priority_rows = snapshot
         .match_priority
@@ -5039,6 +5066,7 @@ mod tests {
                             runtime: "declarative".into(),
                             host_api: "^1".into(),
                             permissions_summary: "无额外权限".into(),
+                            permission_issue: String::new(),
                             commands_summary: "Open Docs (rs)".into(),
                             scopes_summary: String::new(),
                             pages_summary: String::new(),
@@ -5062,6 +5090,7 @@ mod tests {
                             runtime: "native".into(),
                             host_api: "^3".into(),
                             permissions_summary: "network".into(),
+                            permission_issue: String::new(),
                             commands_summary: String::new(),
                             scopes_summary: "翻译".into(),
                             pages_summary: String::new(),
@@ -5106,6 +5135,20 @@ mod tests {
                         pinned: true,
                         hotkey: "Alt+F".into(),
                     }],
+                    default_search_sources: vec![
+                        SettingsDefaultSourceItem {
+                            key: "apps".into(),
+                            label: "应用".into(),
+                            description: "开始菜单与 Store 应用".into(),
+                            enabled: true,
+                        },
+                        SettingsDefaultSourceItem {
+                            key: "files".into(),
+                            label: "文件与文件夹".into(),
+                            description: "文件与文件夹名称".into(),
+                            enabled: false,
+                        },
+                    ],
                     quicklinks: vec![SettingsQuickLinkItem {
                         keyword: "gh".into(),
                         title: "GitHub".into(),
@@ -5202,6 +5245,14 @@ mod tests {
         assert!(!ui.get_update_busy());
         assert!(ui.get_update_available());
         assert_eq!(ui.get_settings_scopes().row_count(), 1);
+        assert_eq!(ui.get_settings_default_search_sources().row_count(), 2);
+        let default_sources = ui.get_settings_default_search_sources();
+        let apps_source = default_sources.row_data(0).unwrap();
+        assert_eq!(apps_source.key.as_str(), "apps");
+        assert!(apps_source.enabled);
+        let files_source = default_sources.row_data(1).unwrap();
+        assert_eq!(files_source.key.as_str(), "files");
+        assert!(!files_source.enabled);
         assert_eq!(ui.get_settings_quicklinks().row_count(), 1);
     }
 
@@ -5414,6 +5465,38 @@ mod tests {
             events.borrow().as_slice(),
             &[UiEvent::SettingsToggleSourceHints(false)]
         );
+    }
+
+    #[test]
+    fn settings_toggle_default_search_source_callback_emits_event() {
+        let (ui, _state, events) = wire_test_ui();
+        ui.invoke_settings_toggle_default_search_source("files".into(), true);
+        ui.invoke_settings_toggle_default_search_source("processes".into(), false);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                UiEvent::SettingsToggleDefaultSearchSource {
+                    key: "files".into(),
+                    enabled: true,
+                },
+                UiEvent::SettingsToggleDefaultSearchSource {
+                    key: "processes".into(),
+                    enabled: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_slint_exposes_default_search_source_list_in_search_page() {
+        let settings = include_str!("../ui/settings.slint");
+        assert!(settings.contains("SettingsDefaultSourceRow"));
+        assert!(settings.contains("default-search-sources"));
+        assert!(settings.contains("toggle-default-search-source"));
+        assert!(settings.contains("默认搜索范围"));
+        assert!(settings.contains("只在进入该分类或使用显式前缀时检索"));
+        assert!(!settings.contains("隐藏无结果的分类 Tab"));
+        assert!(!settings.contains("标签条最少结果数"));
     }
 
     #[test]

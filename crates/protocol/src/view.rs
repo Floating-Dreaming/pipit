@@ -275,6 +275,14 @@ pub struct SettingsPriorityItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsDefaultSourceItem {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsQuickLinkItem {
     pub keyword: String,
     pub title: String,
@@ -406,6 +414,10 @@ pub struct SettingsInstalledPluginItem {
     pub runtime: String,
     pub host_api: String,
     pub permissions_summary: String,
+    /// OS-level permission problems (for example missing macOS Full Disk
+    /// Access) that prevent this plugin's declared capabilities from working.
+    /// Non-empty plugins are auto-disabled and show a warning in 插件中心.
+    pub permission_issue: String,
     pub commands_summary: String,
     pub scopes_summary: String,
     pub pages_summary: String,
@@ -487,6 +499,7 @@ pub struct SettingsSnapshot {
     pub source_hints: bool,
     pub update_auto_check: bool,
     pub scopes: Vec<SettingsScopeItem>,
+    pub default_search_sources: Vec<SettingsDefaultSourceItem>,
     pub quicklinks: Vec<SettingsQuickLinkItem>,
     pub keyword_conflicts_summary: String,
 }

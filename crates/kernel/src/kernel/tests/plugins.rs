@@ -871,7 +871,15 @@ fn v5_dynamic_query_result_unknown_action_kind_maps_to_unsupported_action() {
 
 fn inline_state_with(installed: Vec<crate::plugin_packages::InstalledPlugin>) -> KernelState {
     let mut state = test_kernel_state();
-    state.scope_registry = crate::scopes::ScopeRegistry::build(&installed, &AppSettings::default());
+    // These tests exercise the inline lane mechanics; opt the deep plugin
+    // sources into global search explicitly (product defaults are tab-only).
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_IDE_PROJECTS, true);
+    state.scope_registry = crate::scopes::ScopeRegistry::build(&installed, &state.settings);
     state.installed_plugins = installed;
     state.backend = crate::kernel::state::SearchBackend::Commands(Box::default());
     state

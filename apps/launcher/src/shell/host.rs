@@ -22,6 +22,7 @@ use pipit_kernel::host::{
 use pipit_kernel::kernel::effects::ActionEffects;
 use pipit_kernel::settings::LaunchBehavior;
 use pipit_platform_windows as platform;
+use pipit_protocol::plugin::PluginPermissions;
 use pipit_protocol::rpc::WindowControlAction;
 use pipit_ui::LauncherWindow;
 
@@ -356,6 +357,78 @@ impl KernelHost for ShellHost {
     fn open_settings_uri(&self, uri: &str) -> Result<(), String> {
         platform::open_settings_uri(uri)
     }
+
+    fn plugin_permission_issues(&self, permissions: &PluginPermissions) -> Vec<String> {
+        let mut issues = Vec::new();
+        let home = platform::home_dir();
+        for root in &permissions.filesystem_read {
+            if let Some(issue) = filesystem_read_permission_issue(root, home.as_deref()) {
+                issues.push(issue);
+            }
+        }
+        issues
+    }
+}
+
+fn expand_declared_root(root: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if trimmed == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        home?.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// Probes a declared `filesystem_read` root. A missing path means the
+/// application is not installed and is not an error. Existing paths that the
+/// OS refuses to read (macOS TCC returns EPERM, exposed as PermissionDenied)
+/// are real permission problems that would otherwise make a plugin silently
+/// return empty results.
+fn filesystem_read_permission_issue(root: &str, home: Option<&Path>) -> Option<String> {
+    let path = expand_declared_root(root, home)?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Some(permission_denied_message(root));
+        }
+        Err(_) => return None,
+    };
+    let denied = if metadata.is_dir() {
+        match std::fs::read_dir(&path) {
+            Ok(mut entries) => matches!(
+                entries.next(),
+                Some(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        }
+    } else {
+        matches!(
+            std::fs::File::open(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    };
+    denied.then(|| permission_denied_message(root))
+}
+
+#[cfg(target_os = "macos")]
+fn permission_denied_message(root: &str) -> String {
+    format!(
+        "缺少「完全磁盘访问权限」，无法读取 {root}：请在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 中允许 Pipit"
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn permission_denied_message(root: &str) -> String {
+    format!("系统拒绝读取 {root}，请检查该路径的访问权限")
 }
 
 /// Slint + platform implementation of the kernel's action effect port.
@@ -569,5 +642,64 @@ impl ActionEffects for ShellActionEffects<'_> {
 
     fn refresh_file_index(&mut self) -> bool {
         adapters::start_file_index_refresh(self.view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_declared_root, filesystem_read_permission_issue};
+    use std::path::PathBuf;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let unique = format!(
+            "pipit-permission-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn declared_root_expansion_handles_home_missing_and_absolute_paths() {
+        let home = unique_temp_dir("home");
+        assert_eq!(
+            expand_declared_root("~/Library/Safari", Some(&home)),
+            Some(home.join("Library").join("Safari"))
+        );
+        assert_eq!(
+            expand_declared_root("~\\AppData", Some(&home)),
+            Some(home.join("AppData"))
+        );
+        let absolute = home.join("absolute");
+        assert_eq!(
+            expand_declared_root(absolute.to_string_lossy().as_ref(), None),
+            Some(absolute)
+        );
+        assert_eq!(expand_declared_root("~/x", None), None);
+        assert_eq!(expand_declared_root("relative/path", Some(&home)), None);
+        assert_eq!(expand_declared_root("", Some(&home)), None);
+    }
+
+    #[test]
+    fn missing_declared_root_is_not_a_permission_issue() {
+        let missing = unique_temp_dir("missing");
+        let root = missing.to_string_lossy().into_owned();
+        assert_eq!(filesystem_read_permission_issue(&root, None), None);
+    }
+
+    #[test]
+    fn readable_declared_root_is_not_a_permission_issue() {
+        let dir = unique_temp_dir("readable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.db");
+        std::fs::write(&file, b"data").unwrap();
+        assert_eq!(filesystem_read_permission_issue("~/", Some(&dir)), None);
+        assert_eq!(
+            filesystem_read_permission_issue(file.to_string_lossy().as_ref(), None),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

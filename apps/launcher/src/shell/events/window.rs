@@ -4,6 +4,7 @@ pub(crate) fn on_launcher_hidden(weak_view: &LauncherHandle, state: &Rc<RefCell<
     let view = weak_view.upgrade();
     let mut state_ref = state.borrow_mut();
     state_ref.content_cancel.store(true, Ordering::Relaxed);
+    cancel_pending_content_scan(&mut state_ref);
     invalidate_action_panel(view.as_ref(), &mut state_ref);
     state_ref.plugin_service.reap_idle();
     // Hidden launchers should not keep inline worker processes resident.
@@ -23,10 +24,31 @@ pub(crate) fn on_launcher_hidden(weak_view: &LauncherHandle, state: &Rc<RefCell<
         stop_dynamic_query_timer(&state_ref);
     }
     let windows_page_open = matches!(state_ref.active_page, Some(ActivePage::Windows { .. }));
-    if session::should_clear_volatile_on_hide(windows_page_open)
-        && let SearchBackend::Commands(catalog) = &mut state_ref.backend
-    {
-        catalog.clear_volatile();
+    let clear_files = !state_ref
+        .settings
+        .default_search_enabled(crate::settings::DEFAULT_SEARCH_SOURCE_FILES);
+    let clear_content = !state_ref
+        .settings
+        .default_search_enabled(crate::settings::DEFAULT_SEARCH_SOURCE_CONTENT);
+    if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
+        if session::should_clear_volatile_on_hide(windows_page_open) {
+            catalog.clear_volatile();
+        }
+        // Deep sources are tab-only by default: drop the file snapshot while
+        // hidden so the launcher does not keep its memory.
+        if clear_files {
+            catalog.clear_files();
+        }
+    }
+    if clear_files {
+        state_ref.last_file_refresh = None;
+        state_ref.full_results.clear();
+        state_ref.full_results_query.clear();
+        state_ref.full_results_scope.clear();
+    }
+    if clear_content {
+        state_ref.content_hits.clear();
+        state_ref.content_hit_count = 0;
     }
     if !state_ref.settings.preserve_session {
         state_ref.active_page = None;
@@ -53,7 +75,7 @@ pub(crate) fn on_launcher_shown(weak_view: &LauncherHandle, state: &Rc<RefCell<A
     let Some(view) = weak_view.upgrade() else {
         return;
     };
-    let (reset_tool, active_page_kind, should_refresh_files, file_in_flight) = {
+    let (reset_tool, active_page_kind) = {
         let mut state_ref = state.borrow_mut();
         let preserve = state_ref.settings.preserve_session;
         let reset_tool = if preserve {
@@ -79,25 +101,7 @@ pub(crate) fn on_launcher_shown(weak_view: &LauncherHandle, state: &Rc<RefCell<A
             Some(ActivePage::DynamicDetail { .. }) => Some("plugin_dynamic_detail"),
             None => None,
         };
-        let now = Instant::now();
-        let should_refresh_files = session::should_refresh_files(
-            state_ref.settings.plugins.files,
-            state_ref.file_refresh_in_flight.load(Ordering::Relaxed),
-            state_ref.last_file_refresh,
-            now,
-        );
-        if should_refresh_files {
-            state_ref.last_file_refresh = Some(now);
-            state_ref
-                .file_refresh_in_flight
-                .store(true, Ordering::Relaxed);
-        }
-        (
-            reset_tool,
-            active_page_kind,
-            should_refresh_files,
-            Arc::clone(&state_ref.file_refresh_in_flight),
-        )
+        (reset_tool, active_page_kind)
     };
     if reset_tool {
         view.set_active_tool("", "");
@@ -115,33 +119,15 @@ pub(crate) fn on_launcher_shown(weak_view: &LauncherHandle, state: &Rc<RefCell<A
         Some("json") | Some("diff") | Some("plugin_dynamic_detail") => {}
         _ => {
             refresh_current_view(&view, state);
-        }
-    }
-    if should_refresh_files {
-        let files_handle = view.files_handle();
-        let thread_in_flight = Arc::clone(&file_in_flight);
-        if let Err(error) = std::thread::Builder::new()
-            .name("pipit-file-incremental".to_owned())
-            .spawn(move || {
-                let files = file_index::scan_common_files(3_000)
-                    .into_iter()
-                    .take(300)
-                    .map(|file| pipit_ui::FileHit {
-                        id: file.id,
-                        name: file.name,
-                        path: file.path.to_string_lossy().into_owned(),
-                        group: file.group,
-                        is_directory: file.is_directory,
-                        is_app: false,
-                        icon: None,
-                    })
-                    .collect::<Vec<_>>();
-                files_handle.report_appended(files);
-                thread_in_flight.store(false, Ordering::Relaxed);
-            })
-        {
-            file_in_flight.store(false, Ordering::Relaxed);
-            eprintln!("pipit: unable to refresh file snapshot: {error}");
+            // Hot app index refreshes on show with a short cooldown; deep
+            // sources only refresh when the active query/tab actually needs
+            // them. Files remain unscanned while their default-search toggle
+            // is off and the files tab was never opened.
+            schedule_app_refresh_if_needed(&view, state);
+            schedule_scope_source_refreshes(&view, state, false);
+            if !state.borrow().query.trim().is_empty() {
+                schedule_content_scan_for_query(&view, state);
+            }
         }
     }
 }
@@ -186,6 +172,8 @@ pub(crate) fn on_launcher_shown_with_scope(
         );
     } else {
         refresh_current_view(&view, state);
+        schedule_scope_source_refreshes(&view, state, true);
+        schedule_content_scan_for_query(&view, state);
     }
 }
 

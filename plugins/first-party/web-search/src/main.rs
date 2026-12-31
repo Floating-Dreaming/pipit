@@ -126,9 +126,6 @@ impl PipitPlugin for WebSearchPlugin {
             return Vec::new();
         }
         if scope == "history" {
-            if query.is_empty() {
-                return Vec::new();
-            }
             let limit = usize::from(req.limit).clamp(1, MAX_HISTORY_RESULTS);
             return search_history(query, limit);
         }
@@ -314,16 +311,18 @@ fn search_source(kind: DbKind, path: &str, query: &str) -> Vec<HistoryHit> {
         return Vec::new();
     };
     let resolved = Path::new(&resolved);
-    if let Some(connection) = open_read_only(resolved) {
-        return query_database(kind, &connection, query);
+    if let Some(connection) = open_read_only(resolved)
+        && let Some(hits) = query_database_checked(kind, &connection, query)
+    {
+        return hits;
     }
-    // The live database is locked (browser running). Copy a bounded snapshot
-    // to a temporary file and query that instead.
+    // The live database is locked or being written by a running browser. Copy
+    // a bounded snapshot to a temporary file and query that instead.
     let Some(snapshot) = copy_snapshot(resolved) else {
         return Vec::new();
     };
     let hits = open_read_only(&snapshot)
-        .map(|connection| query_database(kind, &connection, query))
+        .and_then(|connection| query_database_checked(kind, &connection, query))
         .unwrap_or_default();
     let _ = std::fs::remove_file(&snapshot);
     let _ = std::fs::remove_file(format!("{}-wal", snapshot.display()));
@@ -364,7 +363,20 @@ fn copy_snapshot(path: &Path) -> Option<std::path::PathBuf> {
     Some(target)
 }
 
+#[cfg(test)]
 fn query_database(kind: DbKind, connection: &Connection, query: &str) -> Vec<HistoryHit> {
+    query_database_checked(kind, connection, query).unwrap_or_default()
+}
+
+/// Runs the per-browser history query. `None` means the database could not be
+/// read (for example `database is locked` while the browser is writing), so
+/// the caller can fall back to a snapshot copy; `Some(vec![])` is a successful
+/// query with no matches.
+fn query_database_checked(
+    kind: DbKind,
+    connection: &Connection,
+    query: &str,
+) -> Option<Vec<HistoryHit>> {
     let sql = match kind {
         DbKind::Chromium => {
             "SELECT title, url, CAST(COALESCE(last_visit_time, 0) AS INTEGER) FROM urls \
@@ -384,7 +396,7 @@ fn query_database(kind: DbKind, connection: &Connection, query: &str) -> Vec<His
         }
     };
     let Ok(mut statement) = connection.prepare(sql) else {
-        return Vec::new();
+        return None;
     };
     let pattern = like_pattern(query);
     let Ok(rows) = statement.query_map(params![pattern, MAX_SQL_SCAN_ROWS as i64], |row| {
@@ -394,12 +406,14 @@ fn query_database(kind: DbKind, connection: &Connection, query: &str) -> Vec<His
             row.get::<_, Option<i64>>(2)?.unwrap_or(0),
         ))
     }) else {
-        return Vec::new();
+        return None;
     };
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
-    for row in rows.flatten() {
-        let (title, url, raw_time) = row;
+    for row in rows {
+        let Ok((title, url, raw_time)) = row else {
+            return None;
+        };
         let url = url.unwrap_or_default().trim().to_owned();
         if !is_http_url(&url) {
             continue;
@@ -422,7 +436,7 @@ fn query_database(kind: DbKind, connection: &Connection, query: &str) -> Vec<His
             break;
         }
     }
-    hits
+    Some(hits)
 }
 
 fn like_pattern(query: &str) -> String {
@@ -655,6 +669,25 @@ mod tests {
         assert_eq!(items[0].action_kind, "open_url");
         assert_eq!(items[0].action_value, "https://www.new.test/path?x=1");
         assert_eq!(items[1].title, "Old");
+    }
+
+    #[test]
+    fn empty_query_lists_recent_history_newest_first() {
+        let connection = open_memory();
+        connection
+            .execute_batch(
+                "CREATE TABLE urls (title TEXT, url TEXT, last_visit_time INTEGER);\
+                 INSERT INTO urls VALUES ('Older', 'https://older.test/', 100);\
+                 INSERT INTO urls VALUES ('Newest', 'https://newest.test/', 300);\
+                 INSERT INTO urls VALUES ('Middle', 'https://middle.test/', 200);\
+                 INSERT INTO urls VALUES ('Internal', 'chrome://settings/', 400);",
+            )
+            .unwrap();
+        let hits = query_database(DbKind::Chromium, &connection, "");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].title, "Newest");
+        assert_eq!(hits[1].title, "Middle");
+        assert_eq!(hits[2].title, "Older");
     }
 
     #[test]

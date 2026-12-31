@@ -32,6 +32,119 @@ pub const MAX_SCOPE_ORDER: usize = 64;
 pub const MAX_SCOPE_HOTKEYS: usize = 16;
 pub const MAX_SCOPE_KEYWORD_OVERRIDES: usize = 32;
 pub const MAX_TRAY_ITEM_OVERRIDES: usize = 64;
+pub const MAX_DEFAULT_SEARCH_OVERRIDES: usize = 32;
+
+pub const DEFAULT_SEARCH_SOURCE_APPS: &str = "apps";
+pub const DEFAULT_SEARCH_SOURCE_DEVELOPER_TOOLS: &str = "developer_tools";
+pub const DEFAULT_SEARCH_SOURCE_SYSTEM_SETTINGS: &str = "system_settings";
+pub const DEFAULT_SEARCH_SOURCE_WEB: &str = "web";
+pub const DEFAULT_SEARCH_SOURCE_FILES: &str = "files";
+pub const DEFAULT_SEARCH_SOURCE_CONTENT: &str = "content";
+pub const DEFAULT_SEARCH_SOURCE_WINDOWS: &str = "windows";
+pub const DEFAULT_SEARCH_SOURCE_PROCESSES: &str = "processes";
+pub const DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS: &str = "agent_sessions";
+pub const DEFAULT_SEARCH_SOURCE_IDE_PROJECTS: &str = "ide_projects";
+pub const DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY: &str = "browser_history";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultSearchSourceSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub default_enabled: bool,
+}
+
+/// Sources that can be included in the global "全部" search. Deep sources
+/// (files, content, windows, processes, plugin scans) default to tab-only so
+/// ordinary keystrokes never enumerate them.
+pub const DEFAULT_SEARCH_SOURCES: &[DefaultSearchSourceSpec] = &[
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_APPS,
+        label: "应用",
+        description: "开始菜单、桌面快捷方式与 Store / UWP 应用",
+        default_enabled: true,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_DEVELOPER_TOOLS,
+        label: "开发者工具",
+        description: "计算、换算、编解码、生成、JSON / Diff",
+        default_enabled: true,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_SYSTEM_SETTINGS,
+        label: "系统设置",
+        description: "Windows / macOS 系统设置页面",
+        default_enabled: true,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_WEB,
+        label: "网页与快捷链接",
+        description: "快捷链接与网页搜索入口",
+        default_enabled: true,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_FILES,
+        label: "文件与文件夹",
+        description: "常用目录与自定义目录的文件 / 文件夹名称",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_CONTENT,
+        label: "文件内容",
+        description: "在文本与代码中检索（也可用 in: / find: 显式触发）",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_WINDOWS,
+        label: "运行中窗口",
+        description: "已打开窗口列表（进入系统工具时按需枚举）",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_PROCESSES,
+        label: "运行中进程",
+        description: "进程名与 PID（进入系统工具时按需枚举）",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS,
+        label: "Agent 会话",
+        description: "Codex、Claude Code、OpenCode 本地会话",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_IDE_PROJECTS,
+        label: "IDE 项目",
+        description: "VS Code、JetBrains、Zed、Sublime 最近项目",
+        default_enabled: false,
+    },
+    DefaultSearchSourceSpec {
+        key: DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY,
+        label: "浏览器历史",
+        description: "Chrome、Edge、Firefox 等浏览器历史",
+        default_enabled: false,
+    },
+];
+
+pub fn default_search_source_spec(key: &str) -> Option<&'static DefaultSearchSourceSpec> {
+    DEFAULT_SEARCH_SOURCES.iter().find(|spec| spec.key == key)
+}
+
+pub fn default_search_source_for_plugin_scope(
+    plugin_id: &str,
+    raw_scope_id: &str,
+) -> Option<&'static str> {
+    match (plugin_id, raw_scope_id) {
+        ("com.pipit.developer-tools", _) => Some(DEFAULT_SEARCH_SOURCE_DEVELOPER_TOOLS),
+        ("com.pipit.system-tools", "settings") => Some(DEFAULT_SEARCH_SOURCE_SYSTEM_SETTINGS),
+        ("com.pipit.agent-sessions", "agent-sessions") => {
+            Some(DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS)
+        }
+        ("com.pipit.ide-projects", "ide-projects") => Some(DEFAULT_SEARCH_SOURCE_IDE_PROJECTS),
+        ("com.pipit.web-search", "history") => Some(DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MatchPriorityRule {
@@ -345,6 +458,9 @@ pub struct AppSettings {
     pub match_priority: Vec<MatchPriorityRule>,
     pub web_search: WebSearchSettings,
     pub plugins: PluginSettings,
+    /// Per-source overrides for whether a source participates in the global
+    /// "全部" search. Missing keys use [`DEFAULT_SEARCH_SOURCES`] defaults.
+    pub default_search_sources: HashMap<String, bool>,
     pub pinned_scopes: HashMap<String, bool>,
     pub scope_order: Vec<String>,
     pub scope_hotkeys: HashMap<String, HotkeySpec>,
@@ -395,6 +511,7 @@ impl Default for AppSettings {
             match_priority: default_match_priority(),
             web_search: WebSearchSettings::default(),
             plugins: PluginSettings::default(),
+            default_search_sources: HashMap::new(),
             pinned_scopes: HashMap::new(),
             scope_order: Vec::new(),
             scope_hotkeys: HashMap::new(),
@@ -412,6 +529,38 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Whether `key` participates in the global "全部" search by default.
+    pub fn default_search_enabled(&self, key: &str) -> bool {
+        self.default_search_sources
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| {
+                default_search_source_spec(key).is_some_and(|spec| spec.default_enabled)
+            })
+    }
+
+    pub fn default_search_enabled_for_plugin_scope(
+        &self,
+        plugin_id: &str,
+        raw_scope_id: &str,
+    ) -> bool {
+        default_search_source_for_plugin_scope(plugin_id, raw_scope_id)
+            .is_some_and(|key| self.default_search_enabled(key))
+    }
+
+    pub fn set_default_search_source(&mut self, key: &str, enabled: bool) -> bool {
+        if default_search_source_spec(key).is_none() {
+            return false;
+        }
+        if !self.default_search_sources.contains_key(key)
+            && self.default_search_sources.len() >= MAX_DEFAULT_SEARCH_OVERRIDES
+        {
+            return false;
+        }
+        self.default_search_sources.insert(key.to_owned(), enabled);
+        true
+    }
+
     pub fn set_hotkey(&mut self, spec: HotkeySpec) {
         self.hotkey = spec;
         self.hotkey_persisted = true;
@@ -692,6 +841,18 @@ pub fn parse_for(platform: HotkeyPlatform, text: &str) -> AppSettings {
             "search.source_hints" => {
                 if let Some(flag) = parse_bool(value) {
                     settings.source_hints = flag;
+                }
+            }
+            _ if key.starts_with("search.default_source.") => {
+                if let Some(source_key) = key.strip_prefix("search.default_source.")
+                    && default_search_source_spec(source_key).is_some()
+                    && let Some(flag) = parse_bool(value)
+                    && (settings.default_search_sources.contains_key(source_key)
+                        || settings.default_search_sources.len() < MAX_DEFAULT_SEARCH_OVERRIDES)
+                {
+                    settings
+                        .default_search_sources
+                        .insert(source_key.to_owned(), flag);
                 }
             }
             "update.auto_check" | "update_auto_check" => {
@@ -1060,6 +1221,19 @@ pub fn serialize_for(platform: HotkeyPlatform, settings: &AppSettings) -> String
     if let Some(id) = legacy_system_settings_plugin_id() {
         lines.push(format!("plugin.{id}={}", settings.plugins.system_settings));
     }
+    let mut default_search_keys: Vec<&String> = settings.default_search_sources.keys().collect();
+    default_search_keys.sort();
+    for key in default_search_keys
+        .into_iter()
+        .take(MAX_DEFAULT_SEARCH_OVERRIDES)
+    {
+        if default_search_source_spec(key).is_some() {
+            lines.push(format!(
+                "search.default_source.{key}={}",
+                settings.default_search_sources[key]
+            ));
+        }
+    }
     let mut pinned_keys: Vec<&String> = settings.pinned_scopes.keys().collect();
     pinned_keys.sort();
     for key in pinned_keys.into_iter().take(MAX_PINNED_SCOPE_OVERRIDES) {
@@ -1164,6 +1338,71 @@ mod tests {
         let text = serialize(&parsed);
         assert!(text.contains("search.scope_tabs_min_results=15"));
         assert_eq!(parse(&text).scope_tabs_min_results, 15);
+    }
+
+    #[test]
+    fn default_search_sources_default_to_hot_sources_and_round_trip() {
+        let mut settings = AppSettings::default();
+        for hot in [
+            DEFAULT_SEARCH_SOURCE_APPS,
+            DEFAULT_SEARCH_SOURCE_DEVELOPER_TOOLS,
+            DEFAULT_SEARCH_SOURCE_SYSTEM_SETTINGS,
+            DEFAULT_SEARCH_SOURCE_WEB,
+        ] {
+            assert!(settings.default_search_enabled(hot), "{hot}");
+        }
+        for deep in [
+            DEFAULT_SEARCH_SOURCE_FILES,
+            DEFAULT_SEARCH_SOURCE_CONTENT,
+            DEFAULT_SEARCH_SOURCE_WINDOWS,
+            DEFAULT_SEARCH_SOURCE_PROCESSES,
+            DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS,
+            DEFAULT_SEARCH_SOURCE_IDE_PROJECTS,
+            DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY,
+        ] {
+            assert!(!settings.default_search_enabled(deep), "{deep}");
+        }
+        assert!(!settings.default_search_enabled("unknown"));
+        assert!(!settings.set_default_search_source("unknown", true));
+
+        assert!(
+            settings
+                .default_search_enabled_for_plugin_scope("com.pipit.developer-tools", "calculate")
+        );
+        assert!(
+            settings.default_search_enabled_for_plugin_scope("com.pipit.system-tools", "settings")
+        );
+        assert!(
+            !settings.default_search_enabled_for_plugin_scope(
+                "com.pipit.agent-sessions",
+                "agent-sessions"
+            )
+        );
+        assert!(!settings.default_search_enabled_for_plugin_scope("com.example.unknown", "scan"));
+
+        assert!(settings.set_default_search_source(DEFAULT_SEARCH_SOURCE_FILES, true));
+        assert!(settings.set_default_search_source(DEFAULT_SEARCH_SOURCE_CONTENT, true));
+        assert!(settings.set_default_search_source(DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true));
+        let text = serialize(&settings);
+        assert!(text.contains("search.default_source.files=true\n"));
+        assert!(text.contains("search.default_source.content=true\n"));
+        assert!(text.contains("search.default_source.agent_sessions=true\n"));
+        let decoded = parse(&text);
+        assert!(decoded.default_search_enabled(DEFAULT_SEARCH_SOURCE_FILES));
+        assert!(decoded.default_search_enabled(DEFAULT_SEARCH_SOURCE_CONTENT));
+        assert!(decoded.default_search_enabled(DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS));
+        assert!(
+            decoded.default_search_enabled_for_plugin_scope(
+                "com.pipit.agent-sessions",
+                "agent-sessions"
+            )
+        );
+        assert!(!decoded.default_search_enabled(DEFAULT_SEARCH_SOURCE_PROCESSES));
+
+        let ignored =
+            parse("search.default_source.unknown=true\nsearch.default_source.files=not-bool\n");
+        assert!(!ignored.default_search_enabled("unknown"));
+        assert!(!ignored.default_search_enabled(DEFAULT_SEARCH_SOURCE_FILES));
     }
 
     #[test]

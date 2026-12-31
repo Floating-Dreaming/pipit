@@ -18,6 +18,8 @@ use windows_sys::Win32::UI::{
 };
 
 const ROOT_GROUP: &str = "Start Menu";
+const DESKTOP_GROUP: &str = "桌面";
+const SHELL_APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
 const MAX_RESULTS: usize = 2_000;
 const MAX_CANDIDATES: usize = 4_096;
 const MAX_SCAN_DEPTH: usize = 4;
@@ -26,6 +28,8 @@ const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_ENTRIES_PER_DIRECTORY: usize = 2_000;
 const MAX_URL_BYTES: usize = 2_048;
 const MAX_SHORTCUT_BYTES: u64 = 256 * 1024;
+const MAX_APPS_FOLDER_ENTRIES: usize = 2_000;
+const MAX_SHELL_APP_ID_BYTES: usize = 512;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -55,11 +59,42 @@ pub fn scan_installed_apps(limit: usize) -> Vec<InstalledApp> {
             break;
         }
     }
+    scan_desktop_shortcuts(&mut budget, &mut candidates);
+    scan_apps_folder(&mut candidates);
 
     finalize_candidates(candidates, limit)
 }
 
+/// True for synthetic app entries returned by the Start-menu AppsFolder
+/// enumeration (UWP/MSIX and packaged Win32 apps). Such entries have no real
+/// filesystem path; their `path` is `shell:AppsFolder\<AppUserModelID>` and
+/// must only be launched through the shell.
+pub fn is_shell_app_path(path: &Path) -> bool {
+    shell_app_id_from_path(path).is_some()
+}
+
+fn shell_app_id_from_path(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    let prefix = text.get(..SHELL_APPS_FOLDER_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(SHELL_APPS_FOLDER_PREFIX) {
+        return None;
+    }
+    let id = text.get(SHELL_APPS_FOLDER_PREFIX.len()..)?;
+    if id.is_empty()
+        || id.len() > MAX_SHELL_APP_ID_BYTES
+        || id
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '"' | '\0'))
+    {
+        return None;
+    }
+    Some(id)
+}
+
 pub fn open_path(path: &Path) -> Result<(), String> {
+    if let Some(app_id) = shell_app_id_from_path(path) {
+        return open_shell_app(app_id);
+    }
     validate_open_path_syntax(path)?;
     if !path.exists() {
         return Err("path does not exist".to_owned());
@@ -237,6 +272,71 @@ fn application_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+fn desktop_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(profile).join("Desktop"));
+    }
+    if let Some(public) = env::var_os("PUBLIC") {
+        roots.push(PathBuf::from(public).join("Desktop"));
+    }
+    roots
+}
+
+fn scan_desktop_shortcuts(budget: &mut ScanBudget, candidates: &mut Vec<InstalledApp>) {
+    for root in desktop_roots() {
+        let mut found = Vec::new();
+        scan_directory(&root, DESKTOP_GROUP, 0, budget, &mut found);
+        append_new_names(candidates, found);
+        if candidates.len() >= MAX_CANDIDATES {
+            return;
+        }
+    }
+}
+
+fn append_new_names(candidates: &mut Vec<InstalledApp>, extra: Vec<InstalledApp>) {
+    let mut known: HashSet<String> = candidates
+        .iter()
+        .map(|app| app.name.trim().to_lowercase())
+        .collect();
+    for app in extra {
+        if candidates.len() >= MAX_CANDIDATES {
+            return;
+        }
+        if known.insert(app.name.trim().to_lowercase()) {
+            candidates.push(app);
+        }
+    }
+}
+
+fn scan_apps_folder(candidates: &mut Vec<InstalledApp>) {
+    let mut known: HashSet<String> = candidates
+        .iter()
+        .map(|app| app.name.trim().to_lowercase())
+        .collect();
+    for (name, app_id) in apps_folder::enumerate_apps(MAX_APPS_FOLDER_ENTRIES) {
+        if candidates.len() >= MAX_CANDIDATES {
+            return;
+        }
+        let name = name.trim().to_owned();
+        if name.is_empty() || should_skip_shortcut(&name) {
+            continue;
+        }
+        // The AppsFolder list also contains every classic Start-menu
+        // shortcut; keep the existing file-backed entry in that case.
+        if !known.insert(name.to_lowercase()) {
+            continue;
+        }
+        let path = PathBuf::from(format!("{SHELL_APPS_FOLDER_PREFIX}{app_id}"));
+        candidates.push(InstalledApp {
+            key: app_key(&path),
+            name,
+            path,
+            group: ROOT_GROUP.to_owned(),
+        });
+    }
 }
 
 fn scan_directory(
@@ -804,6 +904,338 @@ fn starts_with_ascii_case_insensitive(value: &str, prefix: &str) -> bool {
         .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+fn open_shell_app(app_id: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let target = wide_null(&format!("\"{SHELL_APPS_FOLDER_PREFIX}{app_id}\""));
+        let explorer = wide_null("explorer.exe");
+        let operation = wide_null("open");
+        // SAFETY: All UTF-16 buffers are live and NUL-terminated for this call;
+        // ShellExecuteW receives `explorer.exe` with the shell target as its
+        // single parameter and does not retain any pointer after returning.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                explorer.as_ptr(),
+                target.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let error_code = result as usize;
+        if error_code <= 32 {
+            Err(format!(
+                "ShellExecuteW failed to open Start-menu app (code {error_code})"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app_id;
+        Err("Start-menu apps are only available on Windows".to_owned())
+    }
+}
+
+#[cfg(windows)]
+mod apps_folder {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    type HResult = i32;
+    type Pwstr = *mut u16;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_AppsFolder {1e87508d-89c2-42f0-8a7e-645a0f50ca58}
+    const FOLDERID_APPS_FOLDER: Guid = Guid {
+        data1: 0x1e87_508d,
+        data2: 0x89c2,
+        data3: 0x42f0,
+        data4: [0x8a, 0x7e, 0x64, 0x5a, 0x0f, 0x50, 0xca, 0x58],
+    };
+    // IID_IShellItem {43826d1e-e718-42ee-bc55-a1e261c37bfe}
+    const IID_ISHELL_ITEM: Guid = Guid {
+        data1: 0x4382_6d1e,
+        data2: 0xe718,
+        data3: 0x42ee,
+        data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+    };
+    // IID_IShellFolder {000214e6-0000-0000-c000-000000000046}
+    const IID_ISHELL_FOLDER: Guid = Guid {
+        data1: 0x0002_14e6,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // BHID_SFObject {3981e224-f559-11d3-8e3a-00c04f6837d5}
+    const BHID_SFOBJECT: Guid = Guid {
+        data1: 0x3981_e224,
+        data2: 0xf559,
+        data3: 0x11d3,
+        data4: [0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5],
+    };
+
+    const SIGDN_NORMALDISPLAY: i32 = 0;
+    const SIGDN_DESKTOPABSOLUTEPARSING: i32 = -2147319808;
+    const SIGDN_PARENTRELATIVEPARSING: i32 = -2147385343;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const MAX_NAME_CHARS: usize = 160;
+    const MAX_ID_CHARS: usize = 512;
+
+    #[repr(C)]
+    struct IShellItemVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        bind_to_handler: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> HResult,
+        get_parent: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
+        get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut Pwstr) -> HResult,
+        get_attributes: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HResult,
+        compare: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut i32) -> HResult,
+    }
+
+    #[repr(C)]
+    struct IShellFolderVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        parse_display_name: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+            *mut *mut c_void,
+            *mut u32,
+            *mut u32,
+        ) -> HResult,
+        enum_objects:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> HResult,
+    }
+
+    #[repr(C)]
+    struct IEnumIDListVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HResult,
+        skip: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+        reset: unsafe extern "system" fn(*mut c_void) -> HResult,
+        clone: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderItem(
+            rfid: *const Guid,
+            flags: u32,
+            htoken: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HResult;
+        fn SHCreateItemWithParent(
+            parent_pidl: *const c_void,
+            parent_folder: *mut c_void,
+            child_pidl: *const c_void,
+            riid: *const Guid,
+            item: *mut *mut c_void,
+        ) -> HResult;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HResult;
+        fn CoUninitialize();
+        fn CoTaskMemFree(ptr: *const c_void);
+    }
+
+    fn take_interface(vtable: *const IShellItemVtbl, item: *mut c_void) {
+        // SAFETY: `item` is a live COM interface pointer and `vtable` points to
+        // its immutable vtable; Release drops this reference exactly once.
+        unsafe {
+            ((*vtable).release)(item);
+        }
+    }
+
+    fn take_folder(vtable: *const IShellFolderVtbl, folder: *mut c_void) {
+        // SAFETY: `folder` is a live COM interface pointer; Release drops this
+        // reference exactly once.
+        unsafe {
+            ((*vtable).release)(folder);
+        }
+    }
+
+    fn take_enumerator(vtable: *const IEnumIDListVtbl, enumerator: *mut c_void) {
+        // SAFETY: `enumerator` is a live COM interface pointer; Release drops
+        // this reference exactly once.
+        unsafe {
+            ((*vtable).release)(enumerator);
+        }
+    }
+
+    fn display_name(vtable: *const IShellItemVtbl, item: *mut c_void, kind: i32) -> Option<String> {
+        let mut raw: Pwstr = null_mut();
+        // SAFETY: `item` is live and `raw` is a valid out-pointer; on success
+        // the shell allocates a NUL-terminated UTF-16 string owned by us.
+        let result = unsafe { ((*vtable).get_display_name)(item, kind, &mut raw) };
+        if result < 0 || raw.is_null() {
+            return None;
+        }
+        let mut length = 0usize;
+        // SAFETY: The returned string is NUL-terminated; scan with a cap so a
+        // malformed result cannot run away.
+        let limit = if kind == SIGDN_NORMALDISPLAY {
+            MAX_NAME_CHARS
+        } else {
+            MAX_ID_CHARS
+        };
+        while length < limit {
+            // SAFETY: `raw` points to at least `length + 1` readable units
+            // until the terminator we are searching for.
+            let unit = unsafe { *raw.add(length) };
+            if unit == 0 {
+                break;
+            }
+            length += 1;
+        }
+        let text = {
+            // SAFETY: `length` units were verified readable above.
+            let slice = unsafe { std::slice::from_raw_parts(raw, length) };
+            String::from_utf16_lossy(slice)
+        };
+        // SAFETY: `raw` was allocated by the shell with CoTaskMemAlloc.
+        unsafe {
+            CoTaskMemFree(raw.cast());
+        }
+        Some(text)
+    }
+
+    /// Enumerates the shell `AppsFolder` (the same list the Windows Start menu
+    /// uses). Returns `(display name, AppsFolder parsing name/AUMID)` pairs.
+    pub(super) fn enumerate_apps(limit: usize) -> Vec<(String, String)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut apps = Vec::new();
+        // SAFETY: COM is initialized on this thread for the duration of the
+        // enumeration, every out-pointer is a live stack variable, and all
+        // interface pointers are released before returning. All failures fall
+        // back to an empty list.
+        unsafe {
+            let init = CoInitializeEx(
+                null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            let initialized = init >= 0;
+            let mut root: *mut c_void = null_mut();
+            if SHGetKnownFolderItem(
+                &FOLDERID_APPS_FOLDER,
+                0,
+                null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut root,
+            ) >= 0
+                && !root.is_null()
+            {
+                let root_vtable = *(root as *const *const IShellItemVtbl);
+                let mut folder: *mut c_void = null_mut();
+                if ((*root_vtable).bind_to_handler)(
+                    root,
+                    null_mut(),
+                    &BHID_SFOBJECT,
+                    &IID_ISHELL_FOLDER,
+                    &mut folder,
+                ) >= 0
+                    && !folder.is_null()
+                {
+                    let folder_vtable = *(folder as *const *const IShellFolderVtbl);
+                    let mut enumerator: *mut c_void = null_mut();
+                    // SHCONTF_FOLDERS (0x20) | SHCONTF_NONFOLDERS (0x40)
+                    if ((*folder_vtable).enum_objects)(folder, null_mut(), 0x60, &mut enumerator)
+                        >= 0
+                        && !enumerator.is_null()
+                    {
+                        let enum_vtable = *(enumerator as *const *const IEnumIDListVtbl);
+                        while apps.len() < limit {
+                            let mut pidl: *mut c_void = null_mut();
+                            let mut fetched = 0u32;
+                            let result =
+                                ((*enum_vtable).next)(enumerator, 1, &mut pidl, &mut fetched);
+                            if result < 0 || fetched == 0 || pidl.is_null() {
+                                break;
+                            }
+                            let mut child: *mut c_void = null_mut();
+                            let child_hr = SHCreateItemWithParent(
+                                std::ptr::null(),
+                                folder,
+                                pidl,
+                                &IID_ISHELL_ITEM,
+                                &mut child,
+                            );
+                            // SAFETY: EnumObjects allocated this child PIDL with
+                            // the shell task allocator.
+                            CoTaskMemFree(pidl.cast());
+                            if child_hr >= 0 && !child.is_null() {
+                                let child_vtable = *(child as *const *const IShellItemVtbl);
+                                let name = display_name(child_vtable, child, SIGDN_NORMALDISPLAY);
+                                let mut id =
+                                    display_name(child_vtable, child, SIGDN_DESKTOPABSOLUTEPARSING);
+                                if id
+                                    .as_deref()
+                                    .is_none_or(|value| value.is_empty() || value.starts_with("::"))
+                                {
+                                    id = display_name(
+                                        child_vtable,
+                                        child,
+                                        SIGDN_PARENTRELATIVEPARSING,
+                                    );
+                                }
+                                take_interface(child_vtable, child);
+                                if let (Some(name), Some(id)) = (name, id)
+                                    && !name.trim().is_empty()
+                                    && !id.trim().is_empty()
+                                {
+                                    apps.push((name, id));
+                                }
+                            }
+                        }
+                        take_enumerator(enum_vtable, enumerator);
+                    }
+                    take_folder(folder_vtable, folder);
+                }
+                take_interface(root_vtable, root);
+            }
+            if initialized {
+                CoUninitialize();
+            }
+        }
+        apps
+    }
+}
+
+#[cfg(not(windows))]
+mod apps_folder {
+    pub(super) fn enumerate_apps(_limit: usize) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str()
@@ -868,6 +1300,26 @@ mod tests {
             path: PathBuf::from(path),
             group: group.to_owned(),
         }
+    }
+
+    #[test]
+    fn shell_app_paths_are_recognized_and_validated() {
+        let calculator =
+            Path::new(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        assert!(is_shell_app_path(calculator));
+        assert_eq!(
+            shell_app_id_from_path(calculator),
+            Some(r"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+        );
+        assert!(is_shell_app_path(Path::new(
+            r"SHELL:APPSFOLDER\Example.Package_123!App"
+        )));
+        assert!(!is_shell_app_path(Path::new(
+            r"C:\ProgramData\Apps\demo.lnk"
+        )));
+        assert!(!is_shell_app_path(Path::new(r"shell:AppsFolder\")));
+        assert!(!is_shell_app_path(Path::new("shell:AppsFolder\\bad\"id")));
+        assert!(!is_shell_app_path(Path::new("shell:AppsFolder\\a\nb")));
     }
 
     #[test]

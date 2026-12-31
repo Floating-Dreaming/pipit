@@ -57,9 +57,6 @@ pub(crate) fn on_query_edited(
             .scope_registry
             .parse_scoped_query(&text, &state.active_scope_id)
     };
-    if !text.trim().is_empty() {
-        schedule_volatile_refresh_if_needed(&view, &mut state);
-    }
     if let Some(needle) = explicit_content {
         cancel_pending_content_scan(&mut state);
         let plan = prepare_explicit_content_search(&mut state, needle);
@@ -161,7 +158,12 @@ pub(crate) fn on_query_edited(
     }
     drop(state);
     sync_clipboard_tab(&view, &state_owner);
-    // K2-A: content scan follows the query text (debounced), not the tab.
+    // Lazy sources are driven by the resolved scope: global "全部" only runs
+    // configured hot sources, while files/processes/windows only refresh when
+    // the query routes to their scope.
+    schedule_scope_source_refreshes(&view, &state_owner, false);
+    // Implicit content scans are gated to the files/content scopes (or when
+    // 文件内容 is explicitly enabled for global search).
     schedule_content_scan_for_query(&view, &state_owner);
 }
 

@@ -1,0 +1,10 @@
+schema=real-catalog-dataset-v1
+target=20000
+real_apps=166
+real_files=1764
+real_windows=3
+real_processes=300
+synthetic_apps=3834
+synthetic_files=14236
+total=20000
+pinyin_entries=10696

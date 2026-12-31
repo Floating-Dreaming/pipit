@@ -38,8 +38,25 @@ const MAX_TITLE_BYTES: usize = 256;
 const MAX_SUBTITLE_BYTES: usize = 512;
 const MAX_QUERY_ID_BYTES: usize = 128;
 const MAX_ACTION_ARGUMENT_BYTES: usize = 8 * 1024;
-const OPENCODE_DB_PATH: &str = "~/.local/share/opencode/opencode.db";
-const OPENCODE_LEGACY_SESSION_DIR: &str = "~/.local/share/opencode/storage/session";
+/// OpenCode stores its SQLite database under the platform data directory:
+/// `%APPDATA%\opencode` on Windows, `~/Library/Application Support/opencode`
+/// on macOS and `~/.local/share/opencode` on Linux/XDG. Each candidate is
+/// declared exactly in `[permissions] filesystem_read`; missing candidates are
+/// skipped by the host path resolver.
+const OPENCODE_DB_PATHS: &[&str] = &[
+    #[cfg(target_os = "windows")]
+    "~/AppData/Roaming/opencode/opencode.db",
+    #[cfg(target_os = "macos")]
+    "~/Library/Application Support/opencode/opencode.db",
+    "~/.local/share/opencode/opencode.db",
+];
+const OPENCODE_LEGACY_SESSION_DIRS: &[&str] = &[
+    #[cfg(target_os = "windows")]
+    "~/AppData/Roaming/opencode/storage/session",
+    #[cfg(target_os = "macos")]
+    "~/Library/Application Support/opencode/storage/session",
+    "~/.local/share/opencode/storage/session",
+];
 const MAX_OPENCODE_SESSIONS: usize = 400;
 const OPENCODE_DB_BUSY_TIMEOUT_MS: u64 = 50;
 
@@ -1101,13 +1118,21 @@ fn scan_opencode() -> Vec<Session> {
 }
 
 fn scan_opencode_legacy_json() -> Vec<Session> {
-    let Ok(entries) = host::list_files(OPENCODE_LEGACY_SESSION_DIR, 5, 1000) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| !entry.is_directory && extension_eq(&entry.path, "json"))
-        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for directory in OPENCODE_LEGACY_SESSION_DIRS {
+        let Ok(entries) = host::list_files(directory, 5, 1000) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.is_directory
+                && extension_eq(&entry.path, "json")
+                && seen.insert(entry.path.clone())
+            {
+                files.push(entry);
+            }
+        }
+    }
     files.sort_by_key(|entry| std::cmp::Reverse(entry.modified_unix_ms));
     files
         .into_iter()
@@ -1126,15 +1151,17 @@ fn load_opencode_database_from_host() -> Vec<Session> {
 
 fn load_opencode_database_from_host_with(
     available: bool,
-    resolve: impl FnOnce(&str) -> Result<String, String>,
+    mut resolve: impl FnMut(&str) -> Result<String, String>,
 ) -> Vec<Session> {
     if !available {
         return Vec::new();
     }
-    let Ok(path) = resolve(OPENCODE_DB_PATH) else {
-        return Vec::new();
-    };
-    load_opencode_database(Path::new(&path))
+    for candidate in OPENCODE_DB_PATHS {
+        if let Ok(path) = resolve(candidate) {
+            return load_opencode_database(Path::new(&path));
+        }
+    }
+    Vec::new()
 }
 
 fn open_opencode_connection(path: &Path) -> Option<Connection> {
@@ -3128,11 +3155,13 @@ mod tests {
             let merged = merge_opencode_sessions(legacy.clone(), database);
             assert_eq!(merged, legacy);
 
+            let mut requested = Vec::new();
             let unavailable = load_opencode_database_from_host_with(true, |path| {
-                assert_eq!(path, OPENCODE_DB_PATH);
+                requested.push(path.to_owned());
                 Err("path service unavailable".to_owned())
             });
             assert!(unavailable.is_empty());
+            assert_eq!(requested, OPENCODE_DB_PATHS);
         }
 
         #[test]
@@ -3151,12 +3180,48 @@ mod tests {
                     42,
                 );
             }
+            let mut first_request = None;
             let sessions = load_opencode_database_from_host_with(true, |requested| {
-                assert_eq!(requested, "~/.local/share/opencode/opencode.db");
-                Ok(path.to_string_lossy().into_owned())
+                if first_request.is_none() {
+                    first_request = Some(requested.to_owned());
+                }
+                if requested == OPENCODE_DB_PATHS[0] {
+                    Ok(path.to_string_lossy().into_owned())
+                } else {
+                    Err("path does not exist".to_owned())
+                }
             });
+            assert_eq!(first_request.as_deref(), Some(OPENCODE_DB_PATHS[0]));
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].id, "ses-host");
+        }
+
+        #[test]
+        fn opencode_database_falls_back_to_next_platform_candidate() {
+            if OPENCODE_DB_PATHS.len() < 2 {
+                return;
+            }
+            let dir = TempDir::new("host-resolve-fallback");
+            let path = dir.path().join("opencode.db");
+            {
+                let conn = Connection::open(&path).expect("create db");
+                create_session_table(&conn, "session");
+                insert_session_row(&conn, "session", "ses-fallback", "Fallback", "/work", 7);
+            }
+            let mut requested = Vec::new();
+            let sessions = load_opencode_database_from_host_with(true, |candidate| {
+                requested.push(candidate.to_owned());
+                if candidate == OPENCODE_DB_PATHS[0] {
+                    Err("missing".to_owned())
+                } else {
+                    Ok(path.to_string_lossy().into_owned())
+                }
+            });
+            assert_eq!(requested.len(), 2);
+            assert_eq!(requested[0], OPENCODE_DB_PATHS[0]);
+            assert_eq!(requested[1], OPENCODE_DB_PATHS[1]);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "ses-fallback");
         }
 
         #[test]
@@ -3176,6 +3241,10 @@ mod tests {
                 .collect();
             assert!(roots.contains(&"~/.local/share/opencode/opencode.db"));
             assert!(roots.contains(&"~/.local/share/opencode/storage/session"));
+            assert!(roots.contains(&"~/Library/Application Support/opencode/opencode.db"));
+            assert!(roots.contains(&"~/Library/Application Support/opencode/storage/session"));
+            assert!(roots.contains(&"~/AppData/Roaming/opencode/opencode.db"));
+            assert!(roots.contains(&"~/AppData/Roaming/opencode/storage/session"));
             let opencode_roots: Vec<_> = roots
                 .iter()
                 .copied()
@@ -3184,6 +3253,10 @@ mod tests {
             assert_eq!(
                 opencode_roots,
                 [
+                    "~/AppData/Roaming/opencode/storage/session",
+                    "~/AppData/Roaming/opencode/opencode.db",
+                    "~/Library/Application Support/opencode/storage/session",
+                    "~/Library/Application Support/opencode/opencode.db",
                     "~/.local/share/opencode/storage/session",
                     "~/.local/share/opencode/opencode.db"
                 ]

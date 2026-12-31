@@ -10,11 +10,11 @@ use pipit_protocol::hotkey::HotkeySpec;
 use pipit_protocol::hotkey_presentation::{HotkeyPlatform, hotkey_label_for, hotkey_presets_for};
 use pipit_protocol::view::SettingsSnapshot as BaseSettingsSnapshot;
 use pipit_protocol::view::{
-    SettingsHotkeyPreset, SettingsHotkeySnapshot, SettingsInstalledPluginItem, SettingsPluginItem,
-    SettingsPluginSettingItem, SettingsPriorityItem, SettingsQuickLinkItem,
-    SettingsRestorableBundledPlugin, SettingsScopeItem, SettingsSuggestionsState,
-    SettingsThemeItem, SettingsUiSnapshot as SettingsSnapshot, SettingsWebSearchState,
-    UpdateUiSnapshot,
+    SettingsDefaultSourceItem, SettingsHotkeyPreset, SettingsHotkeySnapshot,
+    SettingsInstalledPluginItem, SettingsPluginItem, SettingsPluginSettingItem,
+    SettingsPriorityItem, SettingsQuickLinkItem, SettingsRestorableBundledPlugin,
+    SettingsScopeItem, SettingsSuggestionsState, SettingsThemeItem,
+    SettingsUiSnapshot as SettingsSnapshot, SettingsWebSearchState, UpdateUiSnapshot,
 };
 
 use crate::bundled_plugins;
@@ -242,6 +242,9 @@ pub fn build_settings_snapshot_for(
                 .join(" · ");
             let host_api = pkg.host_api.unwrap_or_default();
             let permissions_summary = pkg.permissions.summary();
+            let permission_issue = crate::host::host()
+                .plugin_permission_issues(&pkg.permissions)
+                .join("；");
             SettingsInstalledPluginItem {
                 id: pkg.id,
                 name: pkg.name,
@@ -253,6 +256,7 @@ pub fn build_settings_snapshot_for(
                 runtime: pkg.runtime.label().to_owned(),
                 host_api,
                 permissions_summary,
+                permission_issue,
                 commands_summary,
                 scopes_summary,
                 pages_summary,
@@ -379,6 +383,15 @@ pub fn build_settings_snapshot_for(
                         .scope_hotkeys
                         .get(&sc.id)
                         .map_or_else(String::new, |spec| hotkey_label_for(platform, *spec)),
+                })
+                .collect(),
+            default_search_sources: crate::settings::DEFAULT_SEARCH_SOURCES
+                .iter()
+                .map(|spec| SettingsDefaultSourceItem {
+                    key: spec.key.to_owned(),
+                    label: spec.label.to_owned(),
+                    description: spec.description.to_owned(),
+                    enabled: state.settings.default_search_enabled(spec.key),
                 })
                 .collect(),
             quicklinks,

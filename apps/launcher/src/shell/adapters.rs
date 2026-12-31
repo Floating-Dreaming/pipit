@@ -2630,7 +2630,14 @@ pub(crate) fn clear_clipboard(view: &LauncherWindow, state: &Rc<RefCell<AppState
 }
 
 pub(crate) fn reload_installed_plugins(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
-    let installed = plugin_packages::load_installed();
+    let mut installed = plugin_packages::load_installed();
+    for (id, _name, issues) in plugin_packages::disable_plugins_missing_permissions(&mut installed)
+    {
+        eprintln!(
+            "pipit: plugin {id} disabled for missing permission: {}",
+            issues.join("; ")
+        );
+    }
     let cache = plugin_packages::build_settings_cache(&installed);
     let mut state_ref = state.borrow_mut();
     if let SearchBackend::Commands(catalog) = &mut state_ref.backend {
@@ -2744,11 +2751,180 @@ pub(crate) fn release_idle_caches(view: &LauncherWindow, state: &Rc<RefCell<AppS
     }
 }
 
+/// Converts a fresh platform app scan into UI/file hits used by the catalog.
+pub(crate) fn scan_app_hits(limit: usize) -> Vec<pipit_ui::FileHit> {
+    pipit_platform_windows::scan_installed_apps(limit)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, app)| {
+            let parsed = app
+                .key
+                .strip_prefix("app-")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())?;
+            let key = parsed | (1_u64 << 63);
+            let path = app.path.to_string_lossy().into_owned();
+            Some(pipit_ui::FileHit {
+                id: key,
+                name: app.name,
+                path,
+                group: app.group,
+                is_directory: false,
+                is_app: true,
+                icon: (index < if cfg!(target_os = "macos") { 512 } else { 64 })
+                    .then(|| icon_from_path(&app.path, key))
+                    .flatten(),
+            })
+        })
+        .collect()
+}
+
+/// Refreshes the hot app index in the background when it is enabled and stale.
+pub(crate) fn schedule_app_refresh_if_needed(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {
+    let (should, in_flight) = {
+        let mut state_ref = state.borrow_mut();
+        let policy = {
+            let resolved = state_ref
+                .scope_registry
+                .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
+            catalog_source_policy_for_scope(
+                &state_ref.scope_registry,
+                &state_ref.settings,
+                &resolved.scope_id,
+            )
+        };
+        let enabled = policy.apps;
+        let now = Instant::now();
+        let should = session::should_refresh_apps(
+            enabled,
+            state_ref.app_refresh_in_flight.load(Ordering::Relaxed),
+            state_ref.last_app_refresh,
+            now,
+        );
+        if should {
+            state_ref.last_app_refresh = Some(now);
+            state_ref
+                .app_refresh_in_flight
+                .store(true, Ordering::Relaxed);
+        }
+        (should, Arc::clone(&state_ref.app_refresh_in_flight))
+    };
+    if !should {
+        return;
+    }
+    let files_handle = view.files_handle();
+    let in_flight_for_thread = Arc::clone(&in_flight);
+    if let Err(error) = std::thread::Builder::new()
+        .name("pipit-apps-refresh".to_owned())
+        .spawn(move || {
+            let apps = scan_app_hits(2_000);
+            files_handle.report(apps);
+            in_flight_for_thread.store(false, Ordering::Relaxed);
+        })
+    {
+        in_flight.store(false, Ordering::Relaxed);
+        eprintln!("pipit: unable to refresh app snapshot: {error}");
+    }
+}
+
+/// Refreshes the file/folder name index in the background when files are
+/// enabled and the snapshot is stale (or `force` on explicit tab entry). Uses
+/// a full replace snapshot so removed or renamed entries disappear.
+pub(crate) fn schedule_file_refresh_if_needed(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    force: bool,
+) {
+    let (should, in_flight) = {
+        let mut state_ref = state.borrow_mut();
+        let enabled = state_ref.settings.plugins.files;
+        let now = Instant::now();
+        let in_flight_now = state_ref.file_refresh_in_flight.load(Ordering::Relaxed);
+        let should = enabled
+            && !in_flight_now
+            && (force
+                || session::should_refresh_files(
+                    enabled,
+                    in_flight_now,
+                    state_ref.last_file_refresh,
+                    now,
+                ));
+        if should {
+            state_ref.last_file_refresh = Some(now);
+            state_ref
+                .file_refresh_in_flight
+                .store(true, Ordering::Relaxed);
+        }
+        (should, Arc::clone(&state_ref.file_refresh_in_flight))
+    };
+    if !should {
+        return;
+    }
+    let files_handle = view.files_handle();
+    let in_flight_for_thread = Arc::clone(&in_flight);
+    if let Err(error) = std::thread::Builder::new()
+        .name("pipit-file-refresh".to_owned())
+        .spawn(move || {
+            let files = file_index::scan_common_files(6_000)
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| pipit_ui::FileHit {
+                    id: file.id,
+                    name: file.name,
+                    path: file.path.to_string_lossy().into_owned(),
+                    group: file.group,
+                    is_directory: file.is_directory,
+                    is_app: false,
+                    icon: (index < 80)
+                        .then(|| icon_from_path(&file.path, file.id))
+                        .flatten(),
+                })
+                .collect::<Vec<_>>();
+            files_handle.report(files);
+            files_handle.report_finished();
+            in_flight_for_thread.store(false, Ordering::Relaxed);
+        })
+    {
+        in_flight.store(false, Ordering::Relaxed);
+        eprintln!("pipit: unable to refresh file snapshot: {error}");
+    }
+}
+
+/// Schedules only the lazy sources required by the current resolved scope:
+/// files (name index) plus volatile windows/processes. Called on query edits
+/// and tab switches; global "全部" defaults skip deep sources entirely.
+pub(crate) fn schedule_scope_source_refreshes(
+    view: &LauncherWindow,
+    state: &Rc<RefCell<AppState>>,
+    force_files: bool,
+) {
+    let policy = {
+        let state_ref = state.borrow();
+        let resolved = state_ref
+            .scope_registry
+            .parse_scoped_query(&state_ref.query, &state_ref.active_scope_id);
+        catalog_source_policy_for_scope(
+            &state_ref.scope_registry,
+            &state_ref.settings,
+            &resolved.scope_id,
+        )
+    };
+    if policy.files {
+        schedule_file_refresh_if_needed(view, state, force_files);
+    }
+    schedule_volatile_refresh_if_needed(view, &mut state.borrow_mut());
+}
+
 pub(crate) fn schedule_volatile_refresh_if_needed(view: &LauncherWindow, state: &mut AppState) {
+    let policy = {
+        let resolved = state
+            .scope_registry
+            .parse_scoped_query(&state.query, &state.active_scope_id);
+        catalog_source_policy_for_scope(&state.scope_registry, &state.settings, &resolved.scope_id)
+    };
     let (need_windows, need_processes) = match &state.backend {
         SearchBackend::Commands(catalog) => (
-            state.settings.plugins.windows && !catalog.has_windows(),
-            state.settings.plugins.processes && !catalog.has_processes(),
+            policy.windows && !catalog.has_windows(),
+            policy.processes && !catalog.has_processes(),
         ),
         SearchBackend::Demo(_) => (false, false),
     };
@@ -2823,11 +2999,17 @@ pub(crate) fn content_scan_needle(
     if content_search::parse_content_query(query).is_some() {
         return None;
     }
-    let needle = state
+    let resolved = state
         .scope_registry
-        .parse_scoped_query(query, "all")
-        .effective_query;
-    let trimmed = needle.trim();
+        .parse_scoped_query(query, &state.active_scope_id);
+    if !scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        &resolved.scope_id,
+    ) {
+        return None;
+    }
+    let trimmed = resolved.effective_query.trim();
     (trimmed.chars().count() >= 2).then(|| trimmed.to_owned())
 }
 
@@ -3307,9 +3489,8 @@ pub(crate) fn cycle_visible_scope(
         view.set_query("");
     }
     refresh_current_view_cached(view, state, true);
-    if clear_keyword {
-        schedule_content_scan_for_query(view, state);
-    }
+    schedule_scope_source_refreshes(view, state, true);
+    schedule_content_scan_for_query(view, state);
 }
 
 /// K7″: cycling onto the 剪贴板 scope while the query is exactly a clipboard
@@ -3361,9 +3542,11 @@ pub(crate) fn select_scope(view: &LauncherWindow, state: &Rc<RefCell<AppState>>,
         view.focus_search();
     }
     refresh_current_view_cached(view, state, true);
-    if plan.replaced_query {
-        schedule_content_scan_for_query(view, state);
+    if plan.target_scope_id == "apps" || plan.target_scope_id == "all" {
+        schedule_app_refresh_if_needed(view, state);
     }
+    schedule_scope_source_refreshes(view, state, true);
+    schedule_content_scan_for_query(view, state);
 }
 
 pub(crate) fn refresh_current_view(view: &LauncherWindow, state: &Rc<RefCell<AppState>>) {

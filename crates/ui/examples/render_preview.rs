@@ -737,6 +737,7 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
             runtime: "declarative".into(),
             host_api: "^1".into(),
             permissions_summary: "open".into(),
+            permission_issue: "".into(),
             commands_summary: "rs · Rust 标准库文档\ncr · Crates.io 搜索\n复制 Cargo 校验命令"
                 .into(),
             scopes_summary: "".into(),
@@ -762,6 +763,7 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
             runtime: "declarative".into(),
             host_api: "^1".into(),
             permissions_summary: "无额外权限".into(),
+            permission_issue: "".into(),
             commands_summary: "".into(),
             scopes_summary: "".into(),
             pages_summary: "".into(),

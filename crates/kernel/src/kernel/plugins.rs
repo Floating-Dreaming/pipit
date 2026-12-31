@@ -334,6 +334,17 @@ fn inline_query_targets(
             if scope_filter.is_some_and(|(_, raw_scope)| scope.id != raw_scope) {
                 continue;
             }
+            // Global "全部" search only queries sources the user configured as
+            // default-search sources. Entering a tab still queries its scope
+            // through the scoped dynamic lane; explicit colon/prefix tools
+            // (web history) pass a scope_filter and keep working either way.
+            if scope_filter.is_none()
+                && !state
+                    .settings
+                    .default_search_enabled_for_plugin_scope(&installed.package.id, &scope.id)
+            {
+                continue;
+            }
             // K6′ fallback: a scope whose cold first scan timed out stays out
             // of inline routing until it completes a scan / cache hit.
             if state

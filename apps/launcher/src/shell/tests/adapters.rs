@@ -60,10 +60,13 @@ fn test_kernel_state() -> KernelState {
         dynamic_query_cache: DynamicQueryCache::new(),
         inline_query: Default::default(),
         full_results_query: String::new(),
+        full_results_scope: String::new(),
         content_hit_count: 0,
         content_hits: Vec::new(),
         last_file_refresh: None,
         file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        last_app_refresh: None,
+        app_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -86,29 +89,45 @@ fn compute_view_via_kernel(
 }
 
 #[test]
-fn content_scan_needle_depends_only_on_query_text() {
+fn content_scan_needle_is_gated_to_files_scopes_or_explicit_opt_in() {
     let mut state = test_kernel_state();
-    assert_eq!(
-        super::content_scan_needle(&state, "code"),
-        Some("code".to_owned())
-    );
-    // Same text, different active tabs -> same scan needle.
-    for scope in ["all", "apps", "files", "clipboard"] {
+    // Global 全部: content is deep/tab-only by default -> no implicit scan.
+    assert_eq!(super::content_scan_needle(&state, "code"), None);
+    // Files / content tabs schedule the debounced content scan.
+    for scope in ["files", "files:content"] {
         state.active_scope_id = scope.to_owned();
         assert_eq!(
             super::content_scan_needle(&state, "  code  "),
             Some("code".to_owned()),
-            "active scope {scope} must not change the scan needle"
+            "active scope {scope} must trigger content scan"
         );
     }
-    // An unscoped scope keyword routes like the 全部 view.
-    state.active_scope_id = "files".into();
+    for scope in ["all", "apps", "clipboard", "files:folders"] {
+        state.active_scope_id = scope.to_owned();
+        assert_eq!(
+            super::content_scan_needle(&state, "code"),
+            None,
+            "active scope {scope} must not scan content"
+        );
+    }
+    // Opting 文件内容 into default search enables the scan in 全部.
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_CONTENT, true);
+    state.active_scope_id = "all".into();
+    assert_eq!(
+        super::content_scan_needle(&state, "code"),
+        Some("code".to_owned())
+    );
+    state.settings.default_search_sources.clear();
+    // An unscoped files keyword routes into the files branch and scans.
     assert_eq!(
         super::content_scan_needle(&state, "文件 报告"),
         Some("报告".to_owned())
     );
     // Too short, blank, explicit content queries and disabled files plugin
     // never schedule a query-level scan.
+    state.active_scope_id = "files".into();
     assert_eq!(super::content_scan_needle(&state, "c"), None);
     assert_eq!(super::content_scan_needle(&state, "   "), None);
     assert_eq!(super::content_scan_needle(&state, "内容: code"), None);
@@ -341,8 +360,7 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     }]);
     state.backend = SearchBackend::Commands(Box::new(catalog));
 
-    // K2‴/K2⁴：0 命中不回落，active 保留；9 条命中低于默认阈值 10，整条 tab 栏隐藏，
-    // 且 0 命中的 active scope 不发 chip。
+    // 0 命中不回落，active 保留；顶栏始终作为入口展示，active scope 显示为空 chip。
     state.active_scope_id = "apps".into();
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -354,8 +372,10 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
     assert_eq!(active_label, "应用");
     assert!(results.is_empty());
     assert!(
-        primary_chips.is_empty(),
-        "below-threshold bar hides and zero-hit scope emits no chip: {:?}",
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "apps" && chip.active && chip.empty),
+        "zero-hit active scope keeps an empty active chip: {:?}",
         primary_chips
             .iter()
             .map(|chip| chip.key.as_str())
@@ -375,18 +395,27 @@ fn zero_hit_active_scope_stays_active_and_unavailable_scope_falls_back() {
             crate::dynamic_query::DynamicQueryMode::Immediate,
         );
     assert_eq!(state.active_scope_id, "all");
-    assert!(primary_chips.is_empty(), "9 hits stay below threshold 10");
-    assert!(primary_chips.iter().all(|chip| chip.key != "clipboard"));
     assert!(
-        results
+        primary_chips
             .iter()
-            .any(|result| result.item.title.to_lowercase().contains("src_file"))
+            .any(|chip| chip.key == "all" && chip.active)
+    );
+    assert!(primary_chips.iter().all(|chip| chip.key != "clipboard"));
+    // 文件/窗口默认不参与 全部 搜索，只有进入对应 Tab 才枚举。
+    assert!(
+        results.is_empty(),
+        "deep sources stay out of 全部 by default"
     );
     assert!(
         rows.iter()
-            .any(|row| !row.is_header && row.title.to_lowercase().contains("src_file"))
+            .all(|row| !row.title.to_lowercase().contains("src_file"))
     );
     assert_eq!(active_label, "");
+    assert!(
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "files" && chip.empty)
+    );
 }
 
 fn dynamic_scope_state(scope_id: &str) -> KernelState {
@@ -428,12 +457,12 @@ fn dynamic_scope_state(scope_id: &str) -> KernelState {
 }
 
 #[test]
-fn inline_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
+fn deep_scope_tab_submits_scoped_dynamic_query_and_keeps_active_tab() {
     let scope_id = "com.pipit.agent-sessions:agent-sessions";
 
-    // K2⁗: an inline-enabled tab reuses the query's inline lane instead of
-    // issuing a second scoped dynamic query; while the slot is in flight the
-    // active tab stays active with zero rows (no fallback to all).
+    // Entering the Agent Sessions tab activates the plugin scoped lane; it no
+    // longer relies on the global inline lane, and the tab stays active while
+    // the query is in flight.
     let mut state = dynamic_scope_state(scope_id);
     let (rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -443,41 +472,34 @@ fn inline_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
         );
     assert!(
         results.is_empty(),
-        "in-flight inline scope has no rows yet: {:?}",
+        "scoped query has no rows yet: {:?}",
         rows.iter()
             .map(|row| row.title.as_str())
             .collect::<Vec<_>>()
     );
     assert_eq!(
         state.active_scope_id, scope_id,
-        "inline scope must stay active while its query is in flight"
+        "scope must stay active while its scoped query is in flight"
     );
+    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert_eq!(state.dynamic_plugin_query, "src");
     assert!(
-        state.dynamic_plugin_scope_id.is_empty(),
-        "inline scope must not submit a scoped dynamic query"
-    );
-    let slot = state
-        .inline_query
-        .slots
-        .iter()
-        .find(|slot| slot.request.resolved_scope_id == scope_id)
-        .expect("inline slot for the selected scope");
-    assert_eq!(slot.request.query, "src");
-    assert!(
-        slot.request_id.is_some(),
-        "immediate mode submits the inline slot request"
+        state.inline_query.slots.is_empty(),
+        "deep tab must not create a global inline slot"
     );
     assert_eq!(active_label, "Agent 会话");
     assert!(
-        primary_chips.is_empty(),
-        "9 base hits stay below default threshold 10: {:?}",
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == scope_id && chip.active),
+        "active deep tab chip must remain visible: {:?}",
         primary_chips
             .iter()
             .map(|chip| chip.key.as_str())
             .collect::<Vec<_>>()
     );
 
-    // Debounced mode schedules the inline slot request; the active tab holds.
+    // Debounced mode schedules the scoped dynamic query; the active tab holds.
     let mut state = dynamic_scope_state(scope_id);
     let (_rows, results, _primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -487,7 +509,8 @@ fn inline_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
         );
     assert!(results.is_empty());
     assert_eq!(state.active_scope_id, scope_id);
-    assert!(state.dynamic_plugin_scope_id.is_empty());
+    assert_eq!(state.dynamic_plugin_scope_id, scope_id);
+    assert!(state.inline_query.slots.is_empty());
     assert!(
         state
             .dynamic_query_debounce
@@ -509,8 +532,10 @@ fn inline_scope_keeps_active_tab_while_query_is_pending_or_submitted() {
     assert_eq!(active_label, "应用");
     assert!(results.is_empty());
     assert!(
-        primary_chips.iter().all(|chip| chip.key != "apps"),
-        "zero-hit active scope emits no chip"
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "apps" && chip.active && chip.empty),
+        "zero-hit active scope keeps an empty active chip"
     );
 }
 
@@ -532,8 +557,10 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert_eq!(state.active_scope_id, "all");
     assert_eq!(active_label, "剪贴板");
     assert!(
-        primary_chips.is_empty(),
-        "zero-hit scope emits no chip: {:?}",
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "clipboard" && chip.active && chip.empty),
+        "zero-hit clipboard scope keeps an empty active chip: {:?}",
         primary_chips
             .iter()
             .map(|chip| chip.key.as_str())
@@ -558,7 +585,7 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert_eq!(state.active_scope_id, "all");
     assert_eq!(active_label, "剪贴板");
 
-    // 用户主动切到 clipboard tab 后 0 命中：active 保持 clipboard 且不发 chip。
+    // 用户主动切到 clipboard tab 后 0 命中：active 保持 clipboard，chip 仍可见（空计数）。
     state.active_scope_id = "clipboard".into();
     let (_rows, results, primary_chips, _sub_chips, active_label, _placeholder) =
         compute_view_via_kernel(
@@ -570,8 +597,10 @@ fn clipboard_keyword_zero_hits_does_not_lock_query() {
     assert_eq!(state.active_scope_id, "clipboard");
     assert_eq!(active_label, "剪贴板");
     assert!(
-        primary_chips.is_empty(),
-        "zero-hit locked clipboard emits no chip: {:?}",
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "clipboard" && chip.active && chip.empty),
+        "zero-hit locked clipboard keeps an empty active chip: {:?}",
         primary_chips
             .iter()
             .map(|chip| chip.key.as_str())

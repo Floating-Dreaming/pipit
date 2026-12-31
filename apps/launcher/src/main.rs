@@ -370,11 +370,21 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
         }
         warning
     };
-    let installed_plugins = if demo_mode {
+    let mut installed_plugins = if demo_mode {
         Vec::new()
     } else {
         plugin_packages::load_installed()
     };
+    if !demo_mode {
+        for (id, _name, issues) in
+            plugin_packages::disable_plugins_missing_permissions(&mut installed_plugins)
+        {
+            eprintln!(
+                "pipit: plugin {id} disabled for missing permission: {}",
+                issues.join("; ")
+            );
+        }
+    }
     view.set_single_click_open(settings.single_click_open);
     view.set_hide_on_focus_lost(settings.hide_on_focus_lost);
     view.set_preserve_session(settings.preserve_session);
@@ -578,10 +588,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
             dynamic_query_cache: DynamicQueryCache::new(),
             inline_query: Default::default(),
             full_results_query: initial_query_key,
+            full_results_scope: String::new(),
             content_hit_count: 0,
             content_hits: Vec::new(),
             last_file_refresh: None,
             file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            last_app_refresh: None,
+            app_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         },
     }));
@@ -716,15 +729,32 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
     }
 
     if !demo_mode {
-        let (scan_apps, scan_files, file_in_flight) = {
+        let (scan_apps, scan_files, file_in_flight, app_in_flight) = {
             let mut s = state.borrow_mut();
-            let scan_apps = s.settings.plugins.apps;
-            let scan_files = s.settings.plugins.files;
+            // Only scan hot sources at startup. Deep sources (files/content,
+            // processes, plugin scans) stay unloaded until their tab or an
+            // explicit query needs them.
+            let scan_apps = s.settings.plugins.apps
+                && s.settings
+                    .default_search_enabled(crate::settings::DEFAULT_SEARCH_SOURCE_APPS);
+            let scan_files = s.settings.plugins.files
+                && s.settings
+                    .default_search_enabled(crate::settings::DEFAULT_SEARCH_SOURCE_FILES);
+            let now = Instant::now();
+            if scan_apps {
+                s.last_app_refresh = Some(now);
+                s.app_refresh_in_flight.store(true, Ordering::Relaxed);
+            }
             if scan_files {
-                s.last_file_refresh = Some(Instant::now());
+                s.last_file_refresh = Some(now);
                 s.file_refresh_in_flight.store(true, Ordering::Relaxed);
             }
-            (scan_apps, scan_files, Arc::clone(&s.file_refresh_in_flight))
+            (
+                scan_apps,
+                scan_files,
+                Arc::clone(&s.file_refresh_in_flight),
+                Arc::clone(&s.app_refresh_in_flight),
+            )
         };
         let files_handle = view.files_handle();
         if let Err(error) = std::thread::Builder::new()
@@ -842,13 +872,13 @@ fn run(main_started_at: Instant) -> Result<(), Box<dyn Error>> {
                     eprintln!("pipit: background file index failed");
                 }
                 file_in_flight.store(false, Ordering::Relaxed);
+                app_in_flight.store(false, Ordering::Relaxed);
                 files_handle.report_finished();
             })
         {
-            state
-                .borrow()
-                .file_refresh_in_flight
-                .store(false, Ordering::Relaxed);
+            let s = state.borrow();
+            s.file_refresh_in_flight.store(false, Ordering::Relaxed);
+            s.app_refresh_in_flight.store(false, Ordering::Relaxed);
             eprintln!("pipit: unable to start background file index: {error}");
         }
     }

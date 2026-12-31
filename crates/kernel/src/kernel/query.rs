@@ -14,7 +14,7 @@ use std::{
 
 use pipit_protocol::view::LauncherItem;
 
-use crate::commands::{Action, SearchResult};
+use crate::commands::{Action, CatalogSourcePolicy, SearchResult};
 use crate::dynamic_query::{
     DynamicQueryDecision, DynamicQueryMode, DynamicQueryRequest, InlineQuerySlot,
     MAX_INLINE_RESULTS_PER_SCOPE, decide_dynamic_query,
@@ -50,6 +50,64 @@ fn inline_result_group(plugin_id: &str, raw_scope_id: &str) -> &'static str {
     } else {
         INLINE_PLUGIN_GROUP
     }
+}
+
+/// Host-owned catalog sources that may run for `scope_id`. Global `all`
+/// follows the configurable default-search toggles; a locked tab enables only
+/// its own source so deep searches stay lazy and fast.
+pub fn catalog_source_policy_for_scope(
+    registry: &scopes::ScopeRegistry,
+    settings: &AppSettings,
+    scope_id: &str,
+) -> CatalogSourcePolicy {
+    let normalized = registry.normalize_scope_id(scope_id);
+    let is_all = normalized == "all";
+    let in_apps = normalized == "apps";
+    let in_files = normalized == "files" || normalized.starts_with("files:");
+    let plugin_scope = match registry.get(&normalized).map(|scope| &scope.provider) {
+        Some(scopes::ScopeProvider::PluginScoped {
+            plugin_id,
+            scope_id,
+            ..
+        }) => Some((plugin_id.as_str(), scope_id.as_str())),
+        _ => None,
+    };
+    let in_windows = plugin_scope == Some(("com.pipit.system-tools", "windows"));
+    let in_processes = plugin_scope == Some(("com.pipit.system-tools", "processes"));
+    CatalogSourcePolicy {
+        apps: settings.plugins.apps
+            && ((is_all && settings.default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_APPS))
+                || in_apps),
+        files: settings.plugins.files
+            && ((is_all && settings.default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_FILES))
+                || in_files),
+        windows: settings.plugins.windows
+            && ((is_all
+                && settings.default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_WINDOWS))
+                || in_windows),
+        processes: settings.plugins.processes
+            && ((is_all
+                && settings.default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_PROCESSES))
+                || in_processes),
+    }
+}
+
+/// Implicit (debounced) content scans only run in the files/content scopes or
+/// when the user explicitly includes 文件内容 in the global default search.
+/// Explicit `in:` / `find:` queries are handled separately and always work.
+pub fn scope_allows_implicit_content_scan(
+    registry: &scopes::ScopeRegistry,
+    settings: &AppSettings,
+    scope_id: &str,
+) -> bool {
+    if !settings.plugins.files {
+        return false;
+    }
+    let normalized = registry.normalize_scope_id(scope_id);
+    normalized == "files"
+        || normalized == "files:content"
+        || (normalized == "all"
+            && settings.default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_CONTENT))
 }
 
 fn plugin_result_for_item(
@@ -258,6 +316,26 @@ pub fn search_backend_with_home(
     query: &str,
     home: bool,
 ) -> (Vec<LauncherItem>, Vec<SearchResult>) {
+    search_backend_with_policy(
+        backend,
+        frecency,
+        search_history,
+        settings,
+        query,
+        home,
+        CatalogSourcePolicy::ALL,
+    )
+}
+
+pub fn search_backend_with_policy(
+    backend: &SearchBackend,
+    frecency: &Frecency,
+    search_history: &search_history::SearchHistory,
+    settings: &AppSettings,
+    query: &str,
+    home: bool,
+    policy: CatalogSourcePolicy,
+) -> (Vec<LauncherItem>, Vec<SearchResult>) {
     match backend {
         SearchBackend::Demo(items) => (demo_data::filter(items, query), Vec::new()),
         SearchBackend::Commands(catalog) => {
@@ -267,10 +345,10 @@ pub fn search_backend_with_home(
                     true,
                 )
             } else if query.trim().is_empty() {
-                (catalog.browse_with_settings(settings), false)
+                (catalog.browse_with_source_policy(settings, policy), false)
             } else {
                 (
-                    catalog.search_with_settings(query, frecency, settings),
+                    catalog.search_with_source_policy(query, frecency, settings, policy),
                     false,
                 )
             };
@@ -702,10 +780,20 @@ fn scoped_web_links(state: &KernelState, effective_query: &str) -> Vec<SearchRes
     crate::commands::enabled_web_search_results(effective_query.trim(), &state.settings.web_search)
 }
 
+fn global_content_enabled(state: &KernelState) -> bool {
+    state.settings.plugins.files
+        && state
+            .settings
+            .default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_CONTENT)
+}
+
 fn scope_row_count(base: &ScopeBase<'_>, scope_id: &str) -> usize {
     if scope_id == "all" {
-        return (base.inline.len() + base.local.len() + base.state.content_hits.len())
-            .min(base.limit);
+        let mut count = base.inline.len() + base.local.len();
+        if global_content_enabled(base.state) {
+            count += base.state.content_hits.len();
+        }
+        return count.min(base.limit);
     }
     if scope_id == "clipboard" {
         return base.clipboard.len().min(base.limit);
@@ -743,7 +831,9 @@ fn scope_rows_for(base: &ScopeBase<'_>, scope_id: &str) -> Vec<SearchResult> {
     if scope_id == "all" {
         let mut rows = base.inline.to_vec();
         rows.extend(base.local.iter().cloned());
-        rows.extend(base.state.content_hits.iter().cloned());
+        if global_content_enabled(base.state) {
+            rows.extend(base.state.content_hits.iter().cloned());
+        }
         return rows;
     }
     if scope_id == "clipboard" {
@@ -838,22 +928,23 @@ fn compute_scoped_view_inner(
     String,
 ) {
     if show_home {
-        let (all_rows, all_results) = search_backend_with_home(
+        let policy = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "all");
+        let (all_rows, all_results) = search_backend_with_policy(
             &state.backend,
             &state.frecency,
             &state.search_history,
             &state.settings,
             raw_query,
             true,
+            policy,
         );
         state.full_results = all_results.clone();
         state.full_results_query.clear();
+        state.full_results_scope.clear();
         state.more_scopes.clear();
         state.source_hints.clear();
         state.content_hit_count = 0;
         state.content_hits.clear();
-        state.visible_primary_scope_ids.clear();
-        state.visible_sub_scope_ids.clear();
         if !state.dynamic_plugin_scope_id.is_empty()
             || state.dynamic_plugin_owner.is_some()
             || state.dynamic_query_debounce.pending().is_some()
@@ -863,11 +954,20 @@ fn compute_scoped_view_inner(
             fields.reset_snapshot();
             fields.reset_inline();
         }
+        let scope_view = scopes::ScopeView::compute(
+            &state.scope_registry,
+            &state.settings,
+            &all_results,
+            &[],
+            "all",
+            true,
+        );
+        write_scope_view(state, &scope_view);
         return (
             all_rows,
             all_results,
-            Vec::new(),
-            Vec::new(),
+            scope_view.primary,
+            scope_view.sub,
             String::new(),
             scopes::DEFAULT_PLACEHOLDER.to_owned(),
         );
@@ -943,70 +1043,84 @@ fn compute_scoped_view_inner(
         );
     }
 
-    // K2⁗: the cache key is the trimmed raw query text, not the scoped needle;
-    // select/cycle reuse this base snapshot without touching full_results.
+    // K2⁗: the cache key is the trimmed raw query text plus the resolved scope,
+    // because global "全部" and locked tabs now search different source sets.
     let query_key = raw_query.trim();
     // The needle comes from the resolved query: an unscoped keyword routes to
     // its stripped effective query, while a locked non-clipboard scope keeps
     // its keywords verbatim as filter words.
     let base_query = resolved.effective_query.as_str();
+    let source_policy =
+        catalog_source_policy_for_scope(&state.scope_registry, &state.settings, &resolved.scope_id);
+    let allows_content = scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        &resolved.scope_id,
+    );
+    let cache_scope = resolved.scope_id.clone();
     // A non-empty query with zero local hits is still a valid cached base;
     // otherwise inline completions would re-run the catalog search each time.
     let can_reuse = reuse_cached_base
         && state.full_results_query == query_key
+        && (state.full_results_scope == cache_scope || state.full_results_scope.is_empty())
         && (!query_key.is_empty() || !state.full_results.is_empty());
     let clipboard_blank_lock = resolved.scope_id == "clipboard" && base_query.trim().is_empty();
     let base_results = if can_reuse {
+        // Lock in the scope once a seeded/wildcard cache is consumed so the
+        // next tab switch recomputes results for its own source set.
+        state.full_results_scope = cache_scope.clone();
         state.full_results.clone()
     } else {
         let all_results = if clipboard_blank_lock {
             Vec::new()
         } else {
-            let (_, all_results) = search_backend_with_home(
+            let (_, all_results) = search_backend_with_policy(
                 &state.backend,
                 &state.frecency,
                 &state.search_history,
                 &state.settings,
                 base_query,
                 false,
+                source_policy,
             );
             all_results
         };
-        // K2⁗: content hits are cleared only when the query text changes.
-        if state.full_results_query != query_key {
+        // Content hits belong to the query text and only stay alive while the
+        // active scope can show them (files/content, or explicitly enabled in 全部).
+        if state.full_results_query != query_key || !allows_content {
             state.content_hit_count = 0;
             state.content_hits.clear();
         }
         state.full_results = all_results.clone();
         state.full_results_query = query_key.to_owned();
+        state.full_results_scope = cache_scope.clone();
         all_results
     };
 
     let query_blank = query_key.is_empty();
-    // K2⁗: inline results belong to the query text, never to the selected tab.
-    // They are evaluated unless the query is blank, a tool token is active, or
-    // an explicit keyword already routed to an inline-enabled plugin scope.
     if resolved.scope_id == "all"
         && (!state.dynamic_plugin_scope_id.is_empty() || state.dynamic_plugin_owner.is_some())
     {
         dynamic_query_fields(state).reset_snapshot();
     }
+    // Global inline plugin results only belong to the "全部" view. Locked tabs
+    // use the scoped dynamic lane below so entering a tab wakes only that
+    // plugin/scope (and leaving it cancels any inline workers).
     let mut inline_results: Vec<SearchResult> = Vec::new();
-    if can_reuse && (state.active_tool.is_some() || state.inline_query.is_active()) {
-        // K2⁗: select/cycle reuse the query's cached base snapshot; the inline
-        // lane is not reset or re-targeted for the same raw query text.
-        if state.active_tool.is_some() {
+    if resolved.scope_id != "all" || state.active_tool.is_some() {
+        if state.inline_query.is_active() {
             state.dynamic_query_debounce.cancel();
             cancel_inline_batches_for_state(state);
             state.inline_query.reset();
-        } else {
-            inline_results = build_inline_results(state);
         }
+    } else if can_reuse && state.inline_query.is_active() {
+        // K2⁗: select/cycle reuse the query's cached global snapshot.
+        inline_results = build_inline_results(state);
     } else {
         let inline_text = resolved.effective_query.trim();
         let skip_inline_for_inline_scope =
             resolved.inline_triggered && inline_scope_is_enabled(state, &resolved.scope_id);
-        if state.active_tool.is_some() || inline_text.is_empty() || skip_inline_for_inline_scope {
+        if inline_text.is_empty() || skip_inline_for_inline_scope {
             if state.inline_query.is_active() {
                 state.dynamic_query_debounce.cancel();
                 cancel_inline_batches_for_state(state);
@@ -1017,7 +1131,15 @@ fn compute_scoped_view_inner(
             inline_results = build_inline_results(state);
         }
     }
-    let web_links = scoped_web_links(state, &resolved.effective_query);
+    let web_links = if resolved.scope_id == "all"
+        && !state
+            .settings
+            .default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_WEB)
+    {
+        Vec::new()
+    } else {
+        scoped_web_links(state, &resolved.effective_query)
+    };
     let clipboard_rows = clipboard_scope_rows(state, &resolved.effective_query);
     // K2⁗: rows and counts come from one base snapshot keyed by the query text.
     let (mut filtered, owned_counts) = {
@@ -1347,17 +1469,22 @@ pub fn prepare_explicit_content_search(
     state.content_cancel = Arc::clone(&cancel_flag);
     state.content_hit_count = 0;
     state.content_hits.clear();
-    if state.full_results_query != needle {
-        let (_, base_results) = search_backend_with_home(
+    let content_scope = "files:content";
+    let content_policy =
+        catalog_source_policy_for_scope(&state.scope_registry, &state.settings, content_scope);
+    if state.full_results_query != needle || state.full_results_scope != content_scope {
+        let (_, base_results) = search_backend_with_policy(
             &state.backend,
             &state.frecency,
             &state.search_history,
             &state.settings,
             &needle,
             false,
+            content_policy,
         );
         state.full_results = base_results;
         state.full_results_query = needle.clone();
+        state.full_results_scope = content_scope.to_owned();
     }
     let placeholder = content_search_placeholder(&needle);
     let rows = vec![placeholder.item.clone()];
@@ -1465,17 +1592,16 @@ pub fn apply_content_hits(
         .scope_registry
         .parse_scoped_query(&query, &state.active_scope_id);
     let explicit_content = crate::content_search::parse_content_query(&query).map(str::to_owned);
-    let in_files_scope = scope_needs_content_scan(&resolved.scope_id);
-    // K2-A: content scans belong to the query text, so hits may land while any
-    // tab (including 全部) is active.
     let global_needle = state
         .scope_registry
         .parse_scoped_query(&query, "all")
         .effective_query;
-    let query_scan_active = state.settings.plugins.files
-        && global_needle.trim().chars().count() >= 2
-        && crate::content_search::parse_content_query(&query).is_none();
-    if explicit_content.is_none() && !in_files_scope && !query_scan_active {
+    let implicit_allowed = scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        &resolved.scope_id,
+    );
+    if explicit_content.is_none() && !implicit_allowed {
         return None;
     }
     let active_scope_id = if explicit_content.is_some() {
@@ -1513,14 +1639,22 @@ pub fn apply_content_hits(
     let had_action_panel = super::actions::clear_action_panel(state);
     state.content_hits = content_results.clone();
     let needle = explicit_content.clone().unwrap_or(global_needle);
-    // K2: content hits land in the same query-scoped base snapshot as the main
-    // search; inline results stay in the snapshot so their chips never drop
-    // when the content scan finishes.
-    if state.active_tool.is_none() && !needle.trim().is_empty() {
+    // Content hits land in the same query-scoped base snapshot as the main
+    // search. Only the global 全部 view maintains inline plugin slots; locked
+    // tabs use their scoped dynamic query lane instead.
+    if state.active_tool.is_none() && resolved.scope_id == "all" && !needle.trim().is_empty() {
         update_inline_query(state, &needle, DynamicQueryMode::Immediate);
     }
     let inline_results = build_inline_results(state);
-    let web_links = scoped_web_links(state, &needle);
+    let web_links = if resolved.scope_id == "all"
+        && !state
+            .settings
+            .default_search_enabled(settings::DEFAULT_SEARCH_SOURCE_WEB)
+    {
+        Vec::new()
+    } else {
+        scoped_web_links(state, &needle)
+    };
     let clipboard_rows = clipboard_scope_rows(state, &needle);
     let (owned_counts, snapshot_rows): (Vec<(String, usize)>, Vec<SearchResult>) = {
         let base_ctx = ScopeBase {

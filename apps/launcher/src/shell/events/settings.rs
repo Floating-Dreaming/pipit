@@ -506,6 +506,47 @@ pub(crate) fn on_settings_toggle_scope_pinned(
     }
 }
 
+pub(crate) fn on_settings_toggle_default_search_source(
+    weak_view: &LauncherHandle,
+    state: &Rc<RefCell<AppState>>,
+    key: String,
+    enabled: bool,
+) {
+    let Some(view) = weak_view.upgrade() else {
+        return;
+    };
+    let label = settings::default_search_source_spec(&key)
+        .map_or(key.clone(), |spec| spec.label.to_owned());
+    let updated = {
+        let mut state_ref = state.borrow_mut();
+        let updated = state_ref.settings.set_default_search_source(&key, enabled);
+        if updated {
+            state_ref.full_results_query.clear();
+            state_ref.full_results_scope.clear();
+            save_settings_with_feedback(
+                &view,
+                &state_ref.settings,
+                &if enabled {
+                    format!("「{label}」已加入默认搜索")
+                } else {
+                    format!("「{label}」已改为仅在对应 Tab 搜索")
+                },
+            );
+        }
+        updated
+    };
+    if !updated {
+        return;
+    }
+    refresh_current_view(&view, state);
+    if enabled && key == settings::DEFAULT_SEARCH_SOURCE_APPS {
+        schedule_app_refresh_if_needed(&view, state);
+    }
+    schedule_scope_source_refreshes(&view, state, true);
+    schedule_content_scan_for_query(&view, state);
+    view.update_settings(build_settings_snapshot(&state.borrow()));
+}
+
 pub(crate) fn on_settings_toggle_hide_empty_tabs(
     weak_view: &LauncherHandle,
     state: &Rc<RefCell<AppState>>,

@@ -70,6 +70,19 @@ pub(crate) fn on_settings_toggle_third_party_plugin(
     enabled: bool,
 ) {
     if let Some(view) = weak_view.upgrade() {
+        if enabled {
+            let issues = state
+                .borrow()
+                .installed_plugins
+                .iter()
+                .find(|plugin| plugin.package.id == id)
+                .map(plugin_packages::plugin_permission_issues)
+                .unwrap_or_default();
+            if !issues.is_empty() {
+                view.set_settings_feedback(&format!("无法启用插件：{}", issues.join("；")), true);
+                return;
+            }
+        }
         match plugin_packages::set_plugin_enabled(&id, enabled) {
             Ok(()) => {
                 reload_installed_plugins(&view, state);

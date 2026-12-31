@@ -1038,7 +1038,7 @@ fn compute_scope_pass(
     all_results: &[SearchResult],
     count_overrides: &[(&str, usize)],
     active: &str,
-    query_blank: bool,
+    _query_blank: bool,
 ) -> ScopePass {
     let count_for = |id: &str| {
         count_overrides.iter().find(|(k, _)| *k == id).map_or_else(
@@ -1046,75 +1046,50 @@ fn compute_scope_pass(
             |(_, count)| *count,
         )
     };
-    let all_count = count_for("all");
     let active_primary = registry
         .active_ancestor_id(active)
         .unwrap_or("all")
         .to_owned();
 
     // 候选集：all + 已启用且可用内置 scope + 已启用非 declarative 插件顶层 scope。
+    // 顶栏是「进入按需搜索」的入口：即使某个来源默认不参与全部搜索、当前
+    // 查询也没有命中，仍保留其 Tab（无命中时不显示数量），否则深度来源
+    // 在全局搜索里没有任何可点击入口。
     let primary_candidates: Vec<&ScopeDescriptor> = registry
         .scopes
         .iter()
         .filter(|scope| scope.parent_id.is_none() && registry.scope_available(scope, settings))
         .collect();
-    // K2‴ global gate: the bar shows only with at least two hit categories
-    // (excluding all) and, for non-blank queries, total hits at the configured
-    // threshold. No active/plugin exemption; hidden bar keeps the active scope.
-    let hit_categories = primary_candidates
-        .iter()
-        .filter(|scope| scope.id != "all" && count_for(&scope.id) > 0)
-        .count();
-    let hits_ok = query_blank || all_count >= settings.scope_tabs_min_results;
-    let bar_visible = hits_ok && hit_categories >= 2;
-    let mut primary = Vec::new();
-    if bar_visible {
-        for scope in primary_candidates {
-            let count = count_for(&scope.id);
-            // K2⁴: only tabs with hits are shown (no zero-hit chips, not even
-            // the active one; hide_empty_tabs only used to gray them).
-            if count == 0 {
-                continue;
-            }
-            let is_active = scope.id == active || scope.id == active_primary;
-            primary.push(SearchScopeChipItem {
-                key: scope.id.clone(),
-                label: scope.label.clone(),
-                count,
-                active: is_active,
-                empty: false,
-            });
-        }
+    let mut primary = Vec::with_capacity(primary_candidates.len());
+    for scope in primary_candidates {
+        let count = count_for(&scope.id);
+        let is_active = scope.id == active || scope.id == active_primary;
+        primary.push(SearchScopeChipItem {
+            key: scope.id.clone(),
+            label: scope.label.clone(),
+            count,
+            active: is_active,
+            empty: count == 0,
+        });
     }
 
-    // 二级候选 = active 一级的子 scope（配置顺序）；同门槛：sub 栏需要一级栏可见
-    // 且有命中的子 scope 至少 2 个。
+    // 二级候选 = active 一级的全部可用子 scope，同样作为「进入后按需查询」
+    // 的静态入口展示（如 Agent 会话下的 Codex / Claude / OpenCode）。
     let mut sub = Vec::new();
-    if bar_visible && active_primary != "all" {
-        let child_candidates: Vec<&ScopeDescriptor> = registry
+    if active_primary != "all" {
+        for child in registry
             .children_of(&active_primary)
             .into_iter()
             .filter(|child| registry.scope_available(child, settings))
-            .collect();
-        let hit_children = child_candidates
-            .iter()
-            .filter(|child| count_for(&child.id) > 0)
-            .count();
-        if hit_children >= 2 {
-            for child in child_candidates {
-                let count = count_for(&child.id);
-                if count == 0 {
-                    continue;
-                }
-                let is_active = child.id == active;
-                sub.push(SearchScopeChipItem {
-                    key: child.id.clone(),
-                    label: child.label.clone(),
-                    count,
-                    active: is_active,
-                    empty: false,
-                });
-            }
+        {
+            let count = count_for(&child.id);
+            sub.push(SearchScopeChipItem {
+                key: child.id.clone(),
+                label: child.label.clone(),
+                count,
+                active: child.id == active,
+                empty: count == 0,
+            });
         }
     }
 
@@ -1369,16 +1344,21 @@ value = codex:{query}
                 .any(|c| c.key == "com.example.agent:opencode")
         );
 
-        // Sub bar gate: fewer than two hit children hides the whole sub bar.
+        // Sub scopes are static entry tabs: every available child stays visible
+        // even with zero hits, with `empty` marking the hit-less chips.
         let one_child = [("com.example.agent:opencode", 4usize)];
-        let hidden = reg.sub_scope_chips_with_overrides(
+        let with_one = reg.sub_scope_chips_with_overrides(
             &settings,
             &results,
             "com.example.agent:agent",
             &one_child,
             false,
         );
-        assert!(hidden.is_empty());
+        assert_eq!(with_one.len(), 2);
+        assert_eq!(with_one[0].count, 4);
+        assert!(!with_one[0].empty);
+        assert_eq!(with_one[1].count, 0);
+        assert!(with_one[1].empty);
 
         let no_hits = reg.sub_scope_chips_with_overrides(
             &settings,
@@ -1387,7 +1367,8 @@ value = codex:{query}
             &[],
             false,
         );
-        assert!(no_hits.is_empty());
+        assert_eq!(no_hits.len(), 2);
+        assert!(no_hits.iter().all(|chip| chip.empty && chip.count == 0));
     }
 
     #[test]
@@ -1662,26 +1643,26 @@ value = {setting.prefix} {query}
         assert_eq!(count_of("files"), Some(8));
         assert_eq!(count_of("tools"), Some(1));
         assert_eq!(count_of("clipboard"), Some(2));
-        assert_eq!(count_of("system"), None);
-        assert_eq!(count_of("web"), None);
+        assert_eq!(count_of("system"), Some(0));
+        assert_eq!(count_of("web"), Some(0));
         assert!(
             chips
                 .iter()
                 .all(|chip| chip.active == (chip.key == "tools"))
         );
+        assert!(
+            chips
+                .iter()
+                .filter(|chip| chip.count == 0)
+                .all(|chip| chip.empty)
+        );
 
-        // hide_empty_tabs=false no longer shows zero-hit chips (K2⁴): same keys.
+        // Legacy hide_empty_tabs/threshold settings no longer hide entry tabs.
         let mut shown_settings = settings.clone();
         shown_settings.hide_empty_tabs = false;
         let shown =
             reg.primary_chips_with_overrides(&shown_settings, &base, "tools", &overrides, false);
-        assert_eq!(
-            keys_of(&shown),
-            vec!["all", "apps", "files", "tools", "clipboard"]
-        );
-        assert!(shown.iter().all(|chip| !chip.empty));
-
-        // hide_empty_tabs=false does not waive the gate: 9 hits hides the bar.
+        assert_eq!(keys_of(&shown), keys_of(&chips));
         let low_overrides = [("all", 9), ("files", 8), ("clipboard", 1)];
         let low = reg.primary_chips_with_overrides(
             &shown_settings,
@@ -1690,38 +1671,56 @@ value = {setting.prefix} {query}
             &low_overrides,
             false,
         );
-        assert!(low.is_empty());
+        assert_eq!(keys_of(&low), keys_of(&chips));
+        assert_eq!(
+            low.iter()
+                .find(|chip| chip.key == "system")
+                .map(|c| c.count),
+            Some(0)
+        );
     }
 
     #[test]
-    fn pinned_scope_is_an_entry_only_for_blank_queries() {
+    fn primary_tabs_are_static_entry_points_with_optional_counts() {
         let reg = ScopeRegistry::default();
         let settings = AppSettings::default();
         assert!(!settings.plugins.clipboard);
 
-        // K2⁴: only tabs with hits are shown; zero-hit pinned tabs never appear.
+        // Top-level tabs always exist as entry points even with zero hits;
+        // empty chips carry empty=true so the UI omits their count.
         let chips = reg.primary_chips_with_overrides(&settings, &[], "all", &[], false);
-        assert!(chips.is_empty());
+        assert_eq!(
+            keys_of(&chips),
+            vec!["all", "apps", "files", "tools", "system", "web"]
+        );
+        assert!(chips.iter().all(|chip| chip.empty && chip.count == 0));
         let chips = reg.primary_chips_with_overrides(&settings, &[], "all", &[], true);
-        assert!(chips.is_empty());
+        assert_eq!(chips.len(), 6);
 
-        // Blank query with two hit categories: only the hit categories show
-        // (zero-hit pinned entries such as tools/system/web stay hidden) and
-        // the hit-count threshold does not apply to blank queries.
         let mut results: Vec<SearchResult> = (0..8).map(|i| group_result(1 + i, "应用")).collect();
         results.extend((0..8).map(|i| group_result(20 + i, "文件")));
         let chips = reg.primary_chips_with_overrides(&settings, &results, "all", &[], true);
-        assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
-        assert!(chips.iter().all(|chip| !chip.empty));
+        assert_eq!(
+            keys_of(&chips),
+            vec!["all", "apps", "files", "tools", "system", "web"]
+        );
+        let count_of = |key: &str| chips.iter().find(|c| c.key == key).map(|c| c.count);
+        assert_eq!(count_of("apps"), Some(8));
+        assert_eq!(count_of("files"), Some(8));
+        assert_eq!(count_of("tools"), Some(0));
+        assert!(chips.iter().filter(|c| c.count == 0).all(|c| c.empty));
 
-        // Unpinning changes nothing now: visibility is count based.
+        // Legacy unpin/hide_empty settings do not remove navigation entries.
         let mut unpinned = AppSettings::default();
         unpinned.pinned_scopes.insert("web".into(), false);
         unpinned.hide_empty_tabs = false;
         let reg_unpinned = ScopeRegistry::build(&[], &unpinned);
         let chips =
             reg_unpinned.primary_chips_with_overrides(&unpinned, &results, "all", &[], true);
-        assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
+        assert_eq!(
+            keys_of(&chips),
+            vec!["all", "apps", "files", "tools", "system", "web"]
+        );
     }
 
     #[test]
@@ -1732,22 +1731,25 @@ value = {setting.prefix} {query}
         results.extend((0..8).map(|i| group_result(10 + i, "文件")));
         results.push(group_result(100, "其他"));
 
-        // Non-blank query: zero-hit plugin scopes have no chip (no exemption).
+        // Zero-hit plugin scopes remain visible as entry tabs (empty count).
         let view = ScopeView::compute(&reg, &settings, &results, &[], "all", false);
-        assert!(!keys_of(&view.primary).contains(&"com.example.agent:agent"));
+        let agent = chip_of(&view.primary, "com.example.agent:agent").expect("plugin tab");
+        assert_eq!(agent.count, 0);
+        assert!(agent.empty);
 
-        // Blank query: zero-hit chips never show either (K2⁴).
+        // Blank query keeps the same entry tabs.
         let view = ScopeView::compute(&reg, &settings, &results, &[], "all", true);
-        assert!(!keys_of(&view.primary).contains(&"com.example.agent:agent"));
+        assert!(chip_of(&view.primary, "com.example.agent:agent").is_some());
 
-        // A single hit category hides the whole bar.
+        // A single hit category no longer hides the bar.
         let few: Vec<SearchResult> = (0..2).map(|i| group_result(1 + i, "应用")).collect();
         let view = ScopeView::compute(&reg, &settings, &few, &[], "all", true);
-        assert!(view.primary.is_empty());
+        assert!(chip_of(&view.primary, "apps").is_some());
+        assert!(chip_of(&view.primary, "com.example.agent:agent").is_some());
         let view = ScopeView::compute(&reg, &settings, &few, &[], "all", false);
-        assert!(view.primary.is_empty());
+        assert!(chip_of(&view.primary, "apps").is_some());
 
-        // Locked zero-hit plugin scope: active stays put but gets no chip.
+        // Locked zero-hit plugin scope stays active with an empty active chip.
         let view = ScopeView::compute(
             &reg,
             &settings,
@@ -1756,7 +1758,10 @@ value = {setting.prefix} {query}
             "com.example.agent:agent",
             false,
         );
-        assert!(!keys_of(&view.primary).contains(&"com.example.agent:agent"));
+        let active = chip_of(&view.primary, "com.example.agent:agent").expect("active tab");
+        assert!(active.active);
+        assert_eq!(active.count, 0);
+        assert!(active.empty);
         assert!(!view.active_changed);
         assert_eq!(view.active_scope_id, "com.example.agent:agent");
 
@@ -1798,7 +1803,10 @@ value = {setting.prefix} {query}
             ],
             false,
         );
-        assert_eq!(keys_of(&chips), vec!["files:names", "files:content"]);
+        assert_eq!(
+            keys_of(&chips),
+            vec!["files:folders", "files:names", "files:content"]
+        );
 
         let only_one = reg.sub_scope_chips_with_overrides(
             &settings,
@@ -1811,9 +1819,13 @@ value = {setting.prefix} {query}
             ],
             false,
         );
-        assert!(only_one.is_empty());
+        assert_eq!(
+            keys_of(&only_one),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(only_one[0].empty && only_one[2].empty);
 
-        // K2⁴: a zero-hit active child gets no chip; hit children remain.
+        // Active zero-hit child stays visible as the active empty chip.
         let active = reg.sub_scope_chips_with_overrides(
             &settings,
             &base,
@@ -1825,9 +1837,17 @@ value = {setting.prefix} {query}
             ],
             false,
         );
-        assert_eq!(keys_of(&active), vec!["files:folders", "files:names"]);
+        assert_eq!(
+            keys_of(&active),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(
+            active
+                .iter()
+                .any(|chip| chip.key == "files:content" && chip.active && chip.empty)
+        );
 
-        // Blank query uses the same hit-children gate and count-only table.
+        // Blank query keeps all child entry tabs.
         let blank_two = reg.sub_scope_chips_with_overrides(
             &settings,
             &base,
@@ -1835,11 +1855,27 @@ value = {setting.prefix} {query}
             &[("files:names", 5), ("files:content", 3)],
             true,
         );
-        assert_eq!(keys_of(&blank_two), vec!["files:names", "files:content"]);
+        assert_eq!(
+            keys_of(&blank_two),
+            vec!["files:folders", "files:names", "files:content"]
+        );
         let blank_none = reg.sub_scope_chips_with_overrides(&settings, &base, "files", &[], true);
-        assert!(blank_none.is_empty());
+        assert_eq!(
+            keys_of(&blank_none),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(
+            blank_none
+                .iter()
+                .any(|chip| chip.key == "files:names" && chip.count == 6)
+        );
+        assert!(
+            blank_none
+                .iter()
+                .any(|chip| chip.key == "files:folders" && chip.empty)
+        );
 
-        // Plugin child scopes follow the same gate (no unconditional retention).
+        // Plugin child scopes are static entry tabs too.
         let plugin_reg = agent_registry(false);
         let mut plugin_base: Vec<SearchResult> =
             (0..6).map(|i| group_result(1 + i, "应用")).collect();
@@ -1851,7 +1887,11 @@ value = {setting.prefix} {query}
             &[],
             false,
         );
-        assert!(plugin_none.is_empty());
+        assert_eq!(
+            keys_of(&plugin_none),
+            vec!["com.example.agent:opencode", "com.example.agent:codex"]
+        );
+        assert!(plugin_none.iter().all(|chip| chip.empty));
         let plugin_two = plugin_reg.sub_scope_chips_with_overrides(
             &settings,
             &plugin_base,
@@ -1866,6 +1906,8 @@ value = {setting.prefix} {query}
             keys_of(&plugin_two),
             vec!["com.example.agent:opencode", "com.example.agent:codex"]
         );
+        assert_eq!(plugin_two[0].count, 2);
+        assert_eq!(plugin_two[1].count, 1);
     }
 
     fn first_party_agent_and_ide_registry(settings: &AppSettings) -> ScopeRegistry {
@@ -1893,29 +1935,40 @@ value = {setting.prefix} {query}
         assert!(reg.get(agent).is_some_and(|scope| scope.pinned));
         assert!(reg.get(ide).is_some_and(|scope| scope.pinned));
 
-        // K2‴ gate: a short single-category query hides the whole bar.
+        // Every enabled top-level scope (including first-party plugin tabs) is
+        // always present as a navigation entry, even for short/empty queries.
         for count in 1..=3u64 {
             let results: Vec<SearchResult> =
                 (0..count).map(|i| group_result(i + 1, "应用")).collect();
             let chips = reg.primary_chips_with_overrides(&settings, &results, "all", &[], false);
-            assert!(chips.is_empty(), "short query {count}");
+            assert!(chip_of(&chips, "apps").is_some(), "short query {count}");
+            assert!(chip_of(&chips, agent).is_some(), "agent tab {count}");
+            assert!(chip_of(&chips, ide).is_some(), "ide tab {count}");
         }
 
-        // Empty query with no hit categories: the bar is hidden too.
         let chips = reg.primary_chips_with_overrides(&settings, &[], "all", &[], true);
-        assert!(chips.is_empty());
+        assert!(chip_of(&chips, agent).is_some());
+        assert!(chip_of(&chips, ide).is_some());
+        assert!(chips.iter().all(|chip| chip.empty));
 
-        // Blank query with two hit categories: pinned entries + plugins show.
         let mut browse: Vec<SearchResult> = (0..8).map(|i| group_result(1 + i, "应用")).collect();
         browse.extend((0..8).map(|i| group_result(20 + i, "文件")));
         let chips = reg.primary_chips_with_overrides(&settings, &browse, "all", &[], true);
-        // K2⁴: zero-hit plugin entries get no chip; only the hit categories show.
-        assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
-        let _ = (agent, ide);
+        assert!(chip_of(&chips, "apps").is_some_and(|chip| chip.count == 8));
+        assert!(chip_of(&chips, "files").is_some_and(|chip| chip.count == 8));
+        assert!(chip_of(&chips, agent).is_some_and(|chip| chip.empty));
 
-        // Sub bar: no hit children -> hidden; two hit children -> shown.
+        // Sub bar: all available children are static entries regardless of hits.
         let agent_subs = reg.sub_scope_chips_with_overrides(&settings, &browse, agent, &[], true);
-        assert!(agent_subs.is_empty());
+        assert_eq!(
+            keys_of(&agent_subs),
+            vec![
+                "com.pipit.agent-sessions:codex",
+                "com.pipit.agent-sessions:claude",
+                "com.pipit.agent-sessions:opencode"
+            ]
+        );
+        assert!(agent_subs.iter().all(|chip| chip.empty));
         let agent_two = reg.sub_scope_chips_with_overrides(
             &settings,
             &browse,
@@ -1926,65 +1979,32 @@ value = {setting.prefix} {query}
             ],
             false,
         );
-        assert_eq!(
-            keys_of(&agent_two),
-            vec![
-                "com.pipit.agent-sessions:codex",
-                "com.pipit.agent-sessions:claude"
-            ]
-        );
-
-        // Two hit categories and >= 10 hits: built-in hit tabs show, empty ones hide.
-        let mut mixed: Vec<SearchResult> = (0..8).map(|i| group_result(i + 1, "应用")).collect();
-        mixed.extend((0..8).map(|i| group_result(100 + i, "文件")));
-        let chips = reg.primary_chips_with_overrides(&settings, &mixed, "all", &[], false);
-        let keys = keys_of(&chips);
-        assert_eq!(keys, vec!["all", "apps", "files"]);
+        assert_eq!(agent_two[0].count, 2);
+        assert_eq!(agent_two[1].count, 1);
+        assert!(agent_two[2].empty);
     }
 
     #[test]
-    fn threshold_constrains_only_non_active_builtin_scopes() {
+    fn tabs_stay_visible_and_active_scope_never_depends_on_hit_counts() {
         let reg = ScopeRegistry::default();
         let settings = AppSettings::default();
 
-        // Single hit category: the whole bar hides, even with many hits.
         let apps: Vec<SearchResult> = (0..8).map(|i| group_result(100 + i, "应用")).collect();
         let chips = reg.primary_chips_with_overrides(&settings, &apps, "all", &[], false);
-        assert!(chips.is_empty());
+        assert!(chip_of(&chips, "apps").is_some_and(|chip| chip.count == 8));
+        assert!(chip_of(&chips, "files").is_some_and(|chip| chip.empty));
 
-        // Two hit categories but only 9 hits (< default 10): hidden.
-        let mut nine = apps.clone();
-        nine.push(group_result(200, "文件"));
-        let chips = reg.primary_chips_with_overrides(&settings, &nine, "all", &[], false);
-        assert!(chips.is_empty());
-
-        // 9 hits with the threshold configured to 9: shown (hits >= threshold).
-        let mut lowered = settings.clone();
-        lowered.scope_tabs_min_results = 9;
-        let chips = reg.primary_chips_with_overrides(&lowered, &nine, "all", &[], false);
-        assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
-
-        // Exactly 10 hits with two categories: shown.
-        let mut ten = apps.clone();
-        ten.extend((0..2).map(|i| group_result(200 + i, "文件")));
-        let chips = reg.primary_chips_with_overrides(&settings, &ten, "all", &[], false);
-        assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
-        assert!(chips.iter().all(|chip| !chip.empty));
-
-        // Locked zero-hit active scope: the bar shows the hit tabs only; the
-        // active scope itself stays put (K2⁴ + hidden bar keeps active).
-        let view = ScopeView::compute(&reg, &settings, &ten, &[], "web", false);
-        assert_eq!(keys_of(&view.primary), vec!["all", "apps", "files"]);
-        assert!(chip_of(&view.primary, "web").is_none());
+        // A locked zero-hit active scope remains active and visible as an empty chip.
+        let view = ScopeView::compute(&reg, &settings, &apps, &[], "web", false);
+        assert!(chip_of(&view.primary, "web").is_some_and(|chip| chip.active && chip.empty));
         assert!(!view.active_changed);
         assert_eq!(view.active_scope_id, "web");
         assert!(chip_of(&view.primary, "all").is_some_and(|chip| !chip.active));
 
-        // A hidden bar keeps the locked active scope too (no fallback to all).
-        let hidden = ScopeView::compute(&reg, &settings, &apps, &[], "web", false);
-        assert!(hidden.primary.is_empty());
-        assert!(!hidden.active_changed);
-        assert_eq!(hidden.active_scope_id, "web");
+        // No results still keeps every enabled top-level tab available.
+        let empty = ScopeView::compute(&reg, &settings, &[], &[], "web", false);
+        assert!(empty.primary.len() >= 6);
+        assert!(chip_of(&empty.primary, "web").is_some_and(|chip| chip.active));
     }
 
     #[test]
@@ -2006,15 +2026,17 @@ value = {setting.prefix} {query}
             "files:content",
             false,
         );
-        // K2⁴: the active child has 0 hits, so it no longer gets a chip; the
-        // active scope itself is preserved (label/placeholder) and not rewritten.
+        // The active child keeps its chip (empty count) alongside all siblings.
         assert!(!view.active_changed);
         assert_eq!(view.active_scope_id, "files:content");
         assert_eq!(view.active_primary, "files");
         let files_chip = chip_of(&view.primary, "files").expect("parent chip");
         assert!(files_chip.active);
-        assert_eq!(keys_of(&view.sub), vec!["files:folders", "files:names"]);
-        assert!(chip_of(&view.sub, "files:content").is_none());
+        assert_eq!(
+            keys_of(&view.sub),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(chip_of(&view.sub, "files:content").is_some_and(|chip| chip.active && chip.empty));
     }
 
     #[test]
@@ -2145,7 +2167,8 @@ pinned = true
         assert!(view.active_changed);
         assert_eq!(view.fell_back_from.as_deref(), Some("does-not-exist"));
         assert_eq!(view.active_scope_id, "all");
-        assert!(view.primary.is_empty());
+        assert!(chip_of(&view.primary, "all").is_some_and(|chip| chip.active));
+        assert!(view.primary.len() >= 6);
 
         let mut results: Vec<SearchResult> = (0..8).map(|i| group_result(1 + i, "应用")).collect();
         results.extend((0..8).map(|i| group_result(20 + i, "文件")));
@@ -2160,9 +2183,11 @@ pinned = true
         assert_eq!(view.active_scope_id, "files:folders");
         assert_eq!(view.active_primary, "files");
         assert!(chip_of(&view.primary, "files").is_some_and(|chip| chip.active));
-        // K2⁴: the zero-hit active child (folders) gets no chip; hit children do.
-        assert!(chip_of(&view.sub, "files:folders").is_none());
-        assert_eq!(keys_of(&view.sub), vec!["files:names", "files:content"]);
+        assert_eq!(
+            keys_of(&view.sub),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(chip_of(&view.sub, "files:folders").is_some_and(|chip| chip.active && chip.empty));
     }
 
     #[test]
@@ -2178,15 +2203,20 @@ pinned = true
             ("files:content", 1),
         ];
         let view = ScopeView::compute(&reg, &settings, &base, &overrides, "files", false);
-        // K2⁴: zero-hit children never show, even with hide_empty_tabs=false.
-        assert_eq!(keys_of(&view.sub), vec!["files:names", "files:content"]);
+        assert_eq!(
+            keys_of(&view.sub),
+            vec!["files:folders", "files:names", "files:content"]
+        );
+        assert!(chip_of(&view.sub, "files:folders").is_some_and(|chip| chip.empty));
 
-        // hide_empty_tabs=false does not waive the gate: 9 hits hides both bars.
         let mut low: Vec<SearchResult> = (0..5).map(|i| group_result(1 + i, "应用")).collect();
         low.extend((0..4).map(|i| group_result(20 + i, "文件")));
         let view = ScopeView::compute(&reg, &settings, &low, &overrides, "files", false);
-        assert!(view.primary.is_empty());
-        assert!(view.sub.is_empty());
+        assert!(chip_of(&view.primary, "files").is_some());
+        assert_eq!(
+            keys_of(&view.sub),
+            vec!["files:folders", "files:names", "files:content"]
+        );
     }
 
     #[test]
@@ -2267,7 +2297,7 @@ pinned = true
         results.extend((0..4).map(|i| group_result(60 + i, "网页")));
         let view = ScopeView::compute(&reg, &settings, &results, &[], "all", false);
         let ring = view.primary_keys();
-        assert_eq!(ring, vec!["all", "apps", "files", "system", "web"]);
+        assert_eq!(ring, vec!["all", "apps", "files", "tools", "system", "web"]);
 
         let mut current = "all".to_owned();
         let mut visited = vec![current.clone()];
@@ -2277,7 +2307,7 @@ pinned = true
         }
         assert_eq!(
             visited,
-            vec!["all", "apps", "files", "system", "web", "all"]
+            vec!["all", "apps", "files", "tools", "system", "web", "all"]
         );
 
         let mut backward = "all".to_owned();
@@ -2288,11 +2318,11 @@ pinned = true
         }
         assert_eq!(
             back_visited,
-            vec!["all", "web", "system", "files", "apps", "all"]
+            vec!["all", "web", "system", "tools", "files", "apps", "all"]
         );
 
         // A sub scope resolves through its primary ancestor.
-        assert_eq!(view.cycle_primary(&reg, "files:content", 1), "system");
+        assert_eq!(view.cycle_primary(&reg, "files:content", 1), "tools");
         assert_eq!(view.cycle_primary(&reg, "files:content", -1), "apps");
 
         // Current id missing from the ring: delta>0 -> first, delta<0 -> last.
@@ -2307,7 +2337,7 @@ pinned = true
         assert_eq!(reg.cycle_visible_scope(&empty, "files", 1), "files");
 
         // Sub ring: the primary parent is not in the ring so it lands by the
-        // non-matching rule; sub bars need two hit children.
+        // non-matching rule; all available children are in the ring.
         let sub_overrides = [
             ("files:folders", 3usize),
             ("files:names", 3),

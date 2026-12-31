@@ -1,3 +1,19 @@
+## 2027-01-01 默认搜索分层 / Tab 按需搜索 / 深度来源懒加载（分支 `fix/ui-perf-v0.13.4`，ADR-0071）
+
+- 默认「全部」只保留热来源：应用、开发者工具、系统设置、网页与快捷链接、内置命令/搜索历史；文件/文件夹、文件内容、窗口、进程、Agent 会话、IDE 项目、浏览器历史默认不参与全局搜索，可在「设置 → 搜索 → 分类管理 → 默认搜索范围（全部）」逐项配置（`search.default_source.<key>`）。
+- 深度来源按 Tab 懒加载：启动默认不扫文件、不枚举窗口/进程；进入文件/文件夹/内容 Tab 强制后台替换刷新文件索引（10s 冷却 + 在途去重），隐式内容扫描仅在文件/内容 Tab（或显式开启来源）debounce 650ms 启动；窗口/进程只在系统工具的窗口/进程子 Tab 枚举；Agent/IDE/浏览器历史只在对应 Tab 走 scoped dynamic 查询并唤醒插件，不再随全局输入启动 inline worker（开发者工具、系统设置仍在全局 inline）。隐藏时清空 volatile，并在文件/内容非默认来源时释放文件快照与内容命中。
+- 一级/二级 Tab 始终作为入口展示（0 命中显示空 chip 不显示数量，激活项保留），空白首页也显示一级 Tab；旧 `hide_empty_tabs`/`scope_tabs_min_results` 保留解析兼容但不再隐藏入口，设置页对应旧控件移除。`full_results` 缓存按「查询文本 + scope」复用，避免跨 Tab 串用结果。
+- 应用索引改为热来源：唤出/进入应用 Tab 时 10s 冷却后台重扫（开始菜单 + 桌面 + `AppsFolder`）；启动/切回/隐藏清理逻辑与默认来源开关联动。协议与 UI 新增 `SettingsDefaultSourceItem` / `SettingsDefaultSourceRow` / `SettingsToggleDefaultSearchSource`。
+- 验证（Windows 11 x64，本 worktree）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1142 passed / 0 failed / 2 ignored**；real-catalog 20k release 基准 `docs/benchmarks/2027-01-01-default-search-windows.md`（360 查询 P95 0.456 ms，真实应用扫描 166）。未在 Windows 主机验证 macOS 真机行为。
+
+## 2026-12-30 应用搜索 / 浏览器历史 / Agent 会话 / 插件权限修复（分支 `fix/ui-perf-v0.13.4`，ADR-0070）
+
+- Windows 应用搜索：开始菜单 + 桌面快捷方式 + Shell `AppsFolder`（UWP/MSIX/打包 Win32）枚举；虚拟条目 `shell:AppsFolder\<AUMID>` 经 `explorer.exe` 启动，文件型动作隐藏；应用品牌别名（微信→wechat、夸克→quark、Visual Studio Code→vscode 等）与可执行文件 stem 进入关键词。本机 `scan_installed_apps` 由 95 增至 166 个应用（新增 设置/计算器/记事本/终端/截图工具/画图/相机/Outlook/ChatGPT/Microsoft Store 等），`微信` 可由 `微信/wx/weixin/wechat` 命中。
+- 浏览器历史：`web-search` 的 `history` scope 空查询返回最近历史（新→旧、去重、≤10 条）；实时库被锁/查询出错时回退到有界快照副本（`query_database_checked`）。
+- Agent 会话：`agent-sessions` 的 OpenCode DB/旧 JSON 支持平台候选路径（Windows `~/AppData/Roaming/opencode`、macOS `~/Library/Application Support/opencode`、Linux `~/.local/share/opencode` 兜底），manifest `filesystem_read` 精确声明 9 条（6 条 OpenCode + Codex/Claude 3 条）；本机真实 `~/.local/share/opencode/opencode.db` 实测读出 137 条会话。
+- 插件权限：新增 `KernelHost::plugin_permission_issues`，探测已声明 `filesystem_read` 根的真实读取权限；缺失权限的已启用插件在启动/重载时自动停用，插件中心列表与详情显示原因与系统设置指引，重新启用前再次校验拒绝；macOS 上 Full Disk Access 不足（如 Safari 历史目录被拒）会触发。
+- 验证（Windows 11 x64，本 worktree）：`cargo fmt --all`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` 通过（含新增 apps shell path / 应用别名 / 历史空查询 / OpenCode 候选回退 / 权限探测单测）。macOS 真机权限拒绝与 AppsFolder 真机启动未在 Windows 验证。
+
 ## v0.13.4 发布准备（2026-12-30）
 
 - 版本：0.13.3 → 0.13.4；来源：origin/main 自 v0.13.3 起共 4 个提交（`8ab8ca4`、`19ad5de`、`f5018d2`、`a371c43`）。

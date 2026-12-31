@@ -14,6 +14,7 @@ import {
     SettingsQuickLinkRow,
     SettingsRestorableBundledPluginRow,
     SettingsScopeRow,
+    SettingsDefaultSourceRow,
     SettingsThemeRow,
     SettingsTrayRow,
 } from "settings.slint";
@@ -28,6 +29,7 @@ export {
     SettingsQuickLinkRow,
     SettingsRestorableBundledPluginRow,
     SettingsScopeRow,
+    SettingsDefaultSourceRow,
     SettingsThemeRow,
     SettingsTrayRow,
     Theme,
@@ -1049,17 +1051,19 @@ export component LauncherUi inherits Window {
     property <bool> search-field-hovered: search-field-hover.has-hover || search-input-hover.has-hover || scope-dismiss-touch.has-hover || tool-dismiss-touch.has-hover || clear-touch.has-hover;
     // 仅空格/换行/全角空格的查询按空查询处理（Slint 的 is-empty 不忽略空白）。
     property <bool> query-blank: root.query-text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{3000}", "").is-empty;
-    // K2: the bar renders only with "all" plus at least two hit categories
-    // (the kernel emits empty chips below the gate).
-    property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && (!root.query-blank || root.scope-active) && root.scope-chips.length > 2;
+    // Entry tabs are always shown for all enabled primary scopes (zero-hit
+    // chips keep their label without a count) so deep sources stay reachable.
+    property <bool> show-scope-bars: root.show-results && !root.page-open && !root.tool-token-active && root.scope-chips.length > 2;
     property <bool> show-sub-scopes: root.show-scope-bars && root.sub-scope-chips.length > 1;
     out property <bool> scope-bars-visible: root.show-scope-bars;
+    property <bool> show-home-caption: root.show-results && !root.page-open && root.query-blank && !root.scope-active && !root.tool-token-active;
     // 结果区与空状态共用的纵向布局：头部/分隔线在 55px 结束；无标签条且非空查询时
-    // 结果紧贴分隔线下方（60px）。空查询保留 66..84px 的「最近使用」标题区（84px）。
+    // 结果紧贴分隔线下方（60px）。空查询保留「最近使用」标题区；首页同时显示
+    // 一级标签条时标题下移到标签条下方（100..118px，结果从 122px 开始）。
     property <length> results-top: root.show-sub-scopes
         ? 138px
         : (root.show-scope-bars
-            ? 100px
+            ? (root.show-home-caption ? 122px : 100px)
             : (root.query-blank ? 84px : 60px));
     property <length> results-bottom-inset: 42px;
     out property <length> results-area-top: root.results-top;
@@ -1206,6 +1210,7 @@ export component LauncherUi inherits Window {
     in property <bool> settings-source-hints: true;
     in property <bool> settings-update-auto-check: true;
     in property <[SettingsScopeRow]> settings-scopes;
+    in property <[SettingsDefaultSourceRow]> settings-default-search-sources;
     in property <[SettingsPriorityRow]> settings-match-priority;
     in property <[SettingsQuickLinkRow]> settings-quicklinks;
     in property <string> settings-feedback-text: "";
@@ -1304,6 +1309,7 @@ export component LauncherUi inherits Window {
     callback settings-remove-folder(path: string);
     callback settings-refresh-file-index();
     callback settings-toggle-scope-pinned(id: string, pinned: bool);
+    callback settings-toggle-default-search-source(key: string, enabled: bool);
     callback settings-toggle-hide-empty-tabs(enabled: bool);
     callback settings-toggle-source-hints(enabled: bool);
     callback settings-toggle-update-auto-check(enabled: bool);
@@ -3491,9 +3497,9 @@ export component LauncherUi inherits Window {
 
             // Empty-query section caption
             Text {
-                visible: root.show-results && !root.page-open && root.query-blank && !root.scope-active && !root.tool-token-active;
+                visible: root.show-home-caption;
                 x: 20px;
-                y: 66px;
+                y: root.show-scope-bars ? 100px : 66px;
                 width: 200px;
                 height: 18px;
                 text: "最近使用";
@@ -3505,9 +3511,9 @@ export component LauncherUi inherits Window {
             }
 
             Text {
-                visible: root.show-results && !root.page-open && root.query-blank && !root.scope-active && !root.tool-token-active;
+                visible: root.show-home-caption;
                 x: parent.width - 120px;
-                y: 66px;
+                y: root.show-scope-bars ? 100px : 66px;
                 width: 100px;
                 height: 18px;
                 text: "\{root.rows.length} 项";
@@ -3559,9 +3565,9 @@ export component LauncherUi inherits Window {
                                 text: chip.count > 0
                                     ? chip.label + " " + chip.count
                                     : chip.label;
-                                color: chip.empty
-                                    ? Theme.text-muted
-                                    : (chip.active ? Theme.accent-text : Theme.text-secondary);
+                                color: chip.active
+                                    ? Theme.accent-text
+                                    : (chip.empty ? Theme.text-muted : Theme.text-secondary);
                                 font-family: "Microsoft YaHei UI";
                                 font-size: 11.5px;
                                 font-weight: chip.active ? 600 : 400;
@@ -3625,9 +3631,9 @@ export component LauncherUi inherits Window {
                                 width: self.preferred-width;
                                 height: parent.height;
                                 text: sub.label;
-                                color: sub.empty
-                                    ? Theme.text-muted
-                                    : (sub.active ? Theme.accent-text : Theme.text-secondary);
+                                color: sub.active
+                                    ? Theme.accent-text
+                                    : (sub.empty ? Theme.text-muted : Theme.text-secondary);
                                 font-family: "Microsoft YaHei UI";
                                 font-size: 11.5px;
                                 font-weight: sub.active ? 600 : 500;
@@ -4746,6 +4752,7 @@ export component LauncherUi inherits Window {
         source-hints: root.settings-source-hints;
         update-auto-check: root.settings-update-auto-check;
         scopes: root.settings-scopes;
+        default-search-sources: root.settings-default-search-sources;
         match-priority: root.settings-match-priority;
         quicklinks: root.settings-quicklinks;
         feedback-text: root.settings-feedback-text;
@@ -4805,6 +4812,7 @@ export component LauncherUi inherits Window {
         remove-folder(path) => { root.settings-remove-folder(path); }
         refresh-file-index => { root.settings-refresh-file-index(); }
         toggle-scope-pinned(id, pinned) => { root.settings-toggle-scope-pinned(id, pinned); }
+        toggle-default-search-source(key, enabled) => { root.settings-toggle-default-search-source(key, enabled); }
         toggle-hide-empty-tabs(enabled) => { root.settings-toggle-hide-empty-tabs(enabled); }
         toggle-source-hints(enabled) => { root.settings-toggle-source-hints(enabled); }
         toggle-update-auto-check(enabled) => { root.settings-toggle-update-auto-check(enabled); }

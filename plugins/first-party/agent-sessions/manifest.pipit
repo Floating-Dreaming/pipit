@@ -11,7 +11,7 @@ host_api = ^1
 
 [permissions]
 storage = true
-filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/.local/share/opencode/storage/session, ~/.local/share/opencode/opencode.db
+filesystem_read = ~/.codex/sessions, ~/.codex/session_index.jsonl, ~/.claude/projects, ~/AppData/Roaming/opencode/storage/session, ~/AppData/Roaming/opencode/opencode.db, ~/Library/Application Support/opencode/storage/session, ~/Library/Application Support/opencode/opencode.db, ~/.local/share/opencode/storage/session, ~/.local/share/opencode/opencode.db
 process_spawn = codex, claude, opencode, opencode-desktop, code, cursor, wt
 
 [setting.codex_mode]

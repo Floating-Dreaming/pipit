@@ -68,10 +68,13 @@ pub fn test_kernel_state() -> crate::kernel::state::KernelState {
         dynamic_query_cache: crate::dynamic_query::DynamicQueryCache::new(),
         inline_query: Default::default(),
         full_results_query: String::new(),
+        full_results_scope: String::new(),
         content_hit_count: 0,
         content_hits: Vec::new(),
         last_file_refresh: None,
         file_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        last_app_refresh: None,
+        app_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         volatile_refresh_in_flight: Arc::new(AtomicBool::new(false)),
     }
 }

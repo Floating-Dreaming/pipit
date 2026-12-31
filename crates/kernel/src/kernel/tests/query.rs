@@ -569,6 +569,116 @@ fn web_search_state() -> KernelState {
 }
 
 #[test]
+fn default_search_policy_is_hot_by_default_and_scope_policies_enable_their_sources() {
+    use crate::commands::CatalogSourcePolicy;
+    use crate::settings::{
+        DEFAULT_SEARCH_SOURCE_CONTENT, DEFAULT_SEARCH_SOURCE_FILES,
+        DEFAULT_SEARCH_SOURCE_PROCESSES, DEFAULT_SEARCH_SOURCE_WINDOWS,
+    };
+
+    let mut state = test_kernel_state();
+    let all = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "all");
+    assert_eq!(
+        all,
+        CatalogSourcePolicy {
+            apps: true,
+            files: false,
+            windows: false,
+            processes: false,
+        }
+    );
+    let apps = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "apps");
+    assert!(apps.apps && !apps.files && !apps.windows && !apps.processes);
+
+    let files = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "files");
+    assert!(files.files && !files.apps && !files.windows && !files.processes);
+    let content =
+        catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "files:content");
+    assert!(content.files);
+    let system = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "system");
+    assert!(!system.windows && !system.processes);
+
+    // Opting deep sources into default search turns them on for 全部 too.
+    state
+        .settings
+        .set_default_search_source(DEFAULT_SEARCH_SOURCE_FILES, true);
+    state
+        .settings
+        .set_default_search_source(DEFAULT_SEARCH_SOURCE_WINDOWS, true);
+    state
+        .settings
+        .set_default_search_source(DEFAULT_SEARCH_SOURCE_PROCESSES, true);
+    let all_enabled =
+        catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "all");
+    assert!(all_enabled.files && all_enabled.windows && all_enabled.processes);
+    assert!(all_enabled.apps);
+
+    // System-tools child tabs own window/process enumeration; opening the
+    // generic system tab alone or settings sub-tab must not enumerate them.
+    const SYSTEM: &str =
+        include_str!("../../../../../plugins/first-party/system-tools/manifest.pipit");
+    let plugin = crate::plugin_packages::InstalledPlugin {
+        package: crate::plugin_packages::parse_package(SYSTEM).expect("valid system-tools"),
+        enabled: true,
+        bundled: true,
+        bundled_policy: None,
+    };
+    let mut state = test_kernel_state();
+    state.scope_registry =
+        crate::scopes::ScopeRegistry::build(std::slice::from_ref(&plugin), &state.settings);
+    let system = catalog_source_policy_for_scope(&state.scope_registry, &state.settings, "system");
+    assert!(!system.windows && !system.processes);
+    let windows = catalog_source_policy_for_scope(
+        &state.scope_registry,
+        &state.settings,
+        "com.pipit.system-tools:windows",
+    );
+    assert!(windows.windows && !windows.processes && !windows.apps);
+    let processes = catalog_source_policy_for_scope(
+        &state.scope_registry,
+        &state.settings,
+        "com.pipit.system-tools:processes",
+    );
+    assert!(processes.processes && !processes.windows && !processes.apps);
+    let settings = catalog_source_policy_for_scope(
+        &state.scope_registry,
+        &state.settings,
+        "com.pipit.system-tools:settings",
+    );
+    assert!(!settings.windows && !settings.processes);
+
+    // Implicit content scan gate: files/content tabs only unless opted into 全部.
+    assert!(!scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        "all"
+    ));
+    assert!(scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        "files"
+    ));
+    assert!(scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        "files:content"
+    ));
+    assert!(!scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        "apps"
+    ));
+    state
+        .settings
+        .set_default_search_source(DEFAULT_SEARCH_SOURCE_CONTENT, true);
+    assert!(scope_allows_implicit_content_scan(
+        &state.scope_registry,
+        &state.settings,
+        "all"
+    ));
+}
+
+#[test]
 fn first_party_agent_and_ide_inline_scopes_search_globally_and_report_counts() {
     use crate::kernel::plugins::{
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
@@ -608,9 +718,16 @@ fn first_party_agent_and_ide_inline_scopes_search_globally_and_report_counts() {
             .any(|scope| scope.id != "agent-sessions" && scope.inline)
     );
     let mut state = test_kernel_state();
-    state.settings.scope_tabs_min_results = 2;
+    // Deep plugin sources are tab-only by default; opt them in to exercise the
+    // global inline lane and chip counts.
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_IDE_PROJECTS, true);
     state.scope_registry =
-        crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &AppSettings::default());
+        crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &state.settings);
     state.installed_plugins = vec![agent.clone(), ide.clone()];
 
     let query = "fix plugin";
@@ -817,16 +934,14 @@ fn locked_clipboard_scope_lists_history_and_keeps_filters() {
             .iter()
             .all(|r| r.action != Action::OpenClipboardPage)
     );
-    // K2‴/K2⁴: a single hit category hides the whole tab bar, while the
-    // locked scope keeps its label and placeholder.
-    assert!(
-        primary_chips.is_empty(),
-        "single locked category emits no chip: {:?}",
-        primary_chips
-            .iter()
-            .map(|chip| chip.key.as_str())
-            .collect::<Vec<_>>()
-    );
+    // Tab entries stay visible; the locked clipboard chip stays active with
+    // its full-history count, and the label/placeholder are preserved.
+    let clipboard_chip = primary_chips
+        .iter()
+        .find(|chip| chip.key == "clipboard")
+        .expect("clipboard chip");
+    assert!(clipboard_chip.active);
+    assert_eq!(clipboard_chip.count, 3);
     assert_eq!(active_label, "剪贴板");
     assert_eq!(
         placeholder,
@@ -910,10 +1025,13 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
         rows.iter().all(|row| !row.title.starts_with("查看全部")),
         "clipboard direct list must not collapse into 查看全部"
     );
-    // K2‴/K2⁴: a single hit category hides the whole tab bar.
+    // Tab entries always show; the clipboard chip exposes its full count even
+    // when only one category has hits.
     assert!(
-        primary_chips.is_empty(),
-        "single clipboard category hides the tab bar: {:?}",
+        primary_chips
+            .iter()
+            .any(|chip| chip.key == "clipboard" && !chip.empty),
+        "clipboard chip should remain visible: {:?}",
         primary_chips
             .iter()
             .map(|c| c.key.as_str())
@@ -934,6 +1052,9 @@ fn clipboard_bare_keyword_direct_list_is_not_truncated_and_chip_count_matches_en
         bundled: true,
         bundled_policy: None,
     };
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
     state.scope_registry =
         crate::scopes::ScopeRegistry::build(std::slice::from_ref(&agent), &state.settings);
     state.installed_plugins = vec![agent];
@@ -1080,14 +1201,39 @@ fn locked_non_clipboard_scopes_keep_their_keywords_as_filter_words() {
 }
 
 #[test]
-fn switching_tabs_reuses_the_search_counts_without_recomputing() {
-    let mut state = clipboard_state(true);
-    let mut results: Vec<SearchResult> = (0..10).map(|i| group_result(100 + i, "应用")).collect();
-    results.extend((0..10).map(|i| group_result(200 + i, "文件")));
-    state.full_results = results;
-    state.full_results_query = "abc".into();
+fn switching_tabs_recomputes_scope_specific_results_without_cross_scope_leaks() {
+    use crate::commands::{AppEntry, Catalog, FileEntry};
+    use crate::kernel::state::SearchBackend;
+    use std::path::PathBuf;
 
-    let view = |state: &mut KernelState, scope: &str| {
+    let mut state = clipboard_state(true);
+    let mut catalog = Catalog::new();
+    catalog.set_apps(
+        (0..10)
+            .map(|index| AppEntry {
+                id: 10 + index,
+                name: format!("abc app {index}"),
+                path: PathBuf::from(format!(r"C:\apps\app{index}.exe")),
+                group: "Test".into(),
+                icon: None,
+            })
+            .collect(),
+    );
+    catalog.set_files(
+        (0..10)
+            .map(|index| FileEntry {
+                id: 100 + index,
+                name: format!("abc file {index}.txt"),
+                path: PathBuf::from(format!(r"C:\src\abc file {index}.txt")),
+                group: "src".into(),
+                is_directory: false,
+                icon: None,
+            })
+            .collect(),
+    );
+    state.backend = SearchBackend::Commands(Box::new(catalog));
+
+    let view = |state: &mut KernelState, scope: &str, reuse: bool| {
         let resolved = state.scope_registry.parse_scoped_query("abc", scope);
         state.active_scope_id = scope.to_owned();
         compute_scoped_view(
@@ -1095,66 +1241,62 @@ fn switching_tabs_reuses_the_search_counts_without_recomputing() {
             "abc",
             &resolved,
             false,
-            true,
+            reuse,
             DynamicQueryMode::Immediate,
         )
     };
-    let (_, _, on_all, ..) = view(&mut state, "all");
-    let (_, rows_on_apps, on_apps, ..) = view(&mut state, "apps");
-    let (_, rows_on_files, on_files, ..) = view(&mut state, "files");
-    let as_pairs = |chips: &[pipit_protocol::view::SearchScopeChipItem]| {
-        chips
+    // 全部 defaults to hot sources only: apps are searched, files stay tab-only.
+    let (_, _, on_all, ..) = view(&mut state, "all", false);
+    assert_eq!(
+        on_all
             .iter()
-            .map(|chip| (chip.key.clone(), chip.count))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(keys_of(&on_all), vec!["all", "apps", "files"]);
-    assert_eq!(
-        as_pairs(&on_all),
-        as_pairs(&on_apps),
-        "selecting a tab must not change any count"
+            .find(|chip| chip.key == "apps")
+            .map(|c| c.count),
+        Some(10)
     );
     assert_eq!(
-        as_pairs(&on_all),
-        as_pairs(&on_files),
-        "selecting a tab must not change any count"
-    );
-    assert_eq!(
-        as_pairs(&on_all),
-        vec![
-            ("all".to_owned(), 20),
-            ("apps".to_owned(), 10),
-            ("files".to_owned(), 10)
-        ]
-    );
-    // The active marker moves with the selected tab only.
-    assert!(on_apps.iter().any(|chip| chip.key == "apps" && chip.active));
-    assert!(
-        on_files
-            .iter()
-            .all(|chip| !(chip.key == "apps" && chip.active))
-    );
-    // K2: a chip's count is exactly the number of rows when it is selected.
-    assert_eq!(
-        rows_on_files.len(),
-        on_files
+        on_all
             .iter()
             .find(|chip| chip.key == "files")
-            .expect("files chip")
-            .count
+            .map(|c| c.count),
+        Some(0)
     );
+
+    let (_, rows_on_apps, on_apps, ..) = view(&mut state, "apps", true);
+    assert_eq!(rows_on_apps.len(), 10);
     assert_eq!(
         rows_on_apps.len(),
         on_apps
             .iter()
             .find(|chip| chip.key == "apps")
-            .expect("apps chip")
-            .count
+            .map(|c| c.count)
+            .unwrap()
+    );
+    assert!(on_apps.iter().any(|chip| chip.key == "apps" && chip.active));
+
+    let (_, rows_on_files, on_files, ..) = view(&mut state, "files", true);
+    assert_eq!(
+        rows_on_files.len(),
+        10,
+        "locked files searches the file index"
+    );
+    assert_eq!(
+        rows_on_files.len(),
+        on_files
+            .iter()
+            .find(|chip| chip.key == "files")
+            .map(|c| c.count)
+            .unwrap()
+    );
+    assert!(
+        on_files
+            .iter()
+            .any(|chip| chip.key == "files" && chip.active)
     );
 }
 
 #[test]
-fn tab_counts_include_inline_hits_and_do_not_change_when_switching() {
+fn deep_plugin_inline_is_off_by_default_and_opt_in_restores_hits() {
     use crate::kernel::plugins::{
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
     };
@@ -1173,29 +1315,45 @@ fn tab_counts_include_inline_hits_and_do_not_change_when_switching() {
     let agent = installed(AGENT);
     let ide = installed(IDE);
     let mut state = test_kernel_state();
-    state.settings.scope_tabs_min_results = 10;
     state.scope_registry =
         crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &AppSettings::default());
     state.installed_plugins = vec![agent.clone(), ide.clone()];
-    let mut local: Vec<SearchResult> = (0..4).map(|i| group_result(1 + i, "应用")).collect();
-    local.extend((0..4).map(|i| group_result(20 + i, "文件")));
-    state.full_results = local;
-    state.full_results_query = "fix plugin".into();
 
     let query = "fix plugin";
-    let all_view = |state: &mut KernelState| {
-        let resolved = state.scope_registry.parse_scoped_query(query, "all");
-        state.active_scope_id = "all".into();
-        compute_scoped_view(
-            state,
-            query,
-            &resolved,
-            false,
-            true,
-            DynamicQueryMode::Immediate,
-        )
-    };
-    let _ = all_view(&mut state);
+    let resolved = state.scope_registry.parse_scoped_query(query, "all");
+    let (_, _, primary, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    // Agent / IDE sessions are deep sources: no worker/slot wakes in 全部 by default.
+    assert!(
+        state.inline_query.slots.is_empty(),
+        "deep plugin scopes must stay out of the global inline lane by default"
+    );
+    let agent_key = format!("{AGENT_ID}:agent-sessions");
+    let ide_key = format!("{IDE_ID}:ide-projects");
+    assert!(primary.iter().any(|c| c.key == agent_key && c.empty));
+    assert!(primary.iter().any(|c| c.key == ide_key && c.empty));
+
+    // Opting a deep source into default search restores global inline results.
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_IDE_PROJECTS, true);
+    let _ = compute_scoped_view(
+        &mut state,
+        query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
     for (plugin_id, raw_scope, title) in [
         (AGENT_ID, "agent-sessions", "Fix the inline nav bug"),
         (IDE_ID, "ide-projects", "Fix the inline nav project"),
@@ -1218,35 +1376,13 @@ fn tab_counts_include_inline_hits_and_do_not_change_when_switching() {
                 event_plugin_id: plugin_id,
                 event_raw_scope_id: raw_scope,
                 event_query: query,
-                event_items: vec![dynamic_item("s-1", title), dynamic_item("s-2", title)],
+                event_items: vec![dynamic_item("s-1", title)],
                 event_error: None,
             },
             std::time::Instant::now(),
         ));
     }
-    let as_pairs = |chips: &[pipit_protocol::view::SearchScopeChipItem]| {
-        chips
-            .iter()
-            .map(|chip| (chip.key.clone(), chip.count))
-            .collect::<Vec<_>>()
-    };
-
-    let (_, _, on_all, ..) = all_view(&mut state);
-    let all_chip = on_all.iter().find(|chip| chip.key == "all").expect("all");
-    assert_eq!(all_chip.count, 12, "all count includes both inline scopes");
-    let agent_key = format!("{AGENT_ID}:agent-sessions");
-    assert_eq!(
-        on_all
-            .iter()
-            .find(|chip| chip.key == agent_key)
-            .map(|chip| chip.count),
-        Some(2)
-    );
-
-    let resolved = state.scope_registry.parse_scoped_query(query, &agent_key);
-    assert_eq!(resolved.scope_id, agent_key);
-    state.active_scope_id = agent_key.clone();
-    let (_, rows_on_agent, on_agent, ..) = compute_scoped_view(
+    let (_, _, on_all, ..) = compute_scoped_view(
         &mut state,
         query,
         &resolved,
@@ -1255,24 +1391,44 @@ fn tab_counts_include_inline_hits_and_do_not_change_when_switching() {
         DynamicQueryMode::Immediate,
     );
     assert_eq!(
-        as_pairs(&on_all),
-        as_pairs(&on_agent),
-        "locking an inline scope must keep every tab count identical"
+        on_all
+            .iter()
+            .find(|chip| chip.key == "all")
+            .map(|c| c.count),
+        Some(2)
     );
     assert_eq!(
-        rows_on_agent.len(),
-        on_agent
+        on_all
             .iter()
             .find(|chip| chip.key == agent_key)
-            .expect("agent chip")
-            .count,
-        "locked inline scope rows equal its chip count"
+            .map(|c| c.count),
+        Some(1)
     );
-    let (_, _, on_all_again, ..) = all_view(&mut state);
     assert_eq!(
-        as_pairs(&on_all),
-        as_pairs(&on_all_again),
-        "returning to all keeps every tab count identical"
+        on_all
+            .iter()
+            .find(|chip| chip.key == ide_key)
+            .map(|c| c.count),
+        Some(1)
+    );
+
+    // Locking the deep tab cancels the global inline lane instead of keeping
+    // other plugins' workers alive; its scoped DynamicQuery handles the tab.
+    let agent_resolved = state.scope_registry.parse_scoped_query(query, &agent_key);
+    state.active_scope_id = agent_key.clone();
+    let (_, _, on_agent, ..) = compute_scoped_view(
+        &mut state,
+        query,
+        &agent_resolved,
+        false,
+        true,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(state.inline_query.slots.is_empty());
+    assert!(
+        on_agent
+            .iter()
+            .any(|chip| chip.key == agent_key && chip.active)
     );
 }
 
@@ -1300,16 +1456,15 @@ fn tab_counts_are_stable_when_locking_clipboard_and_files() {
             .collect::<Vec<_>>()
     };
     let all_counts = counts(&on_all);
+    let count_of = |chips: &[pipit_protocol::view::SearchScopeChipItem], key: &str| {
+        chips.iter().find(|chip| chip.key == key).map(|c| c.count)
+    };
+    assert_eq!(count_of(&on_all, "all"), Some(12));
+    assert_eq!(count_of(&on_all, "apps"), Some(6));
+    assert_eq!(count_of(&on_all, "files"), Some(6));
+    assert_eq!(count_of(&on_all, "clipboard"), Some(1));
+    assert_eq!(count_of(&on_all, "tools"), Some(0));
     assert!(on_all.iter().any(|chip| chip.key == "clipboard"));
-    assert_eq!(
-        all_counts,
-        vec![
-            ("all".to_owned(), 12),
-            ("apps".to_owned(), 6),
-            ("files".to_owned(), 6),
-            ("clipboard".to_owned(), 1),
-        ]
-    );
 
     let locked_clip = state
         .scope_registry
@@ -1324,23 +1479,28 @@ fn tab_counts_are_stable_when_locking_clipboard_and_files() {
         DynamicQueryMode::Immediate,
     );
     assert_eq!(
-        counts(&on_clip),
-        all_counts,
-        "locking clipboard keeps counts"
-    );
-    assert_eq!(
         clip_rows.len(),
         on_clip
             .iter()
             .find(|chip| chip.key == "clipboard")
             .expect("clipboard chip")
-            .count
+            .count,
+        "locked clipboard rows match its chip count"
+    );
+    assert_eq!(count_of(&on_clip, "clipboard"), Some(1));
+    assert_ne!(
+        counts(&on_clip),
+        all_counts,
+        "locked clipboard scope searches only its own source"
     );
 }
 
 #[test]
 fn all_chip_count_equals_all_rows_with_content_hits() {
     let mut state = clipboard_state(true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_CONTENT, true);
     let mut results: Vec<SearchResult> = (0..6).map(|i| group_result(1 + i, "应用")).collect();
     results.extend((0..6).map(|i| group_result(20 + i, "文件")));
     state.full_results = results;
@@ -1448,9 +1608,17 @@ fn content_hits_on_locked_files_keep_inline_counts_and_all_rows_in_sync() {
     let agent = installed(AGENT);
     let ide = installed(IDE);
     let mut state = test_kernel_state();
-    state.settings.scope_tabs_min_results = 2;
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_IDE_PROJECTS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_CONTENT, true);
     state.scope_registry =
-        crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &AppSettings::default());
+        crate::scopes::ScopeRegistry::build(&[agent.clone(), ide.clone()], &state.settings);
     state.installed_plugins = vec![agent.clone(), ide.clone()];
     let query = "fix plugin";
     state.full_results = vec![
@@ -1556,33 +1724,57 @@ fn content_hits_on_locked_files_keep_inline_counts_and_all_rows_in_sync() {
 }
 
 #[test]
-fn content_hits_land_under_all_and_clicking_files_keeps_every_count() {
-    let mut state = clipboard_state(true);
-    state.settings.scope_tabs_min_results = 2;
+fn content_hits_land_under_all_when_enabled_and_files_tab_searches_its_scope() {
+    use crate::commands::{AppEntry, Catalog, FileEntry};
+    use crate::kernel::state::SearchBackend;
+    use std::path::PathBuf;
+
+    let mut state = test_kernel_state();
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_CONTENT, true);
+    let mut catalog = Catalog::new();
+    catalog.set_apps(
+        (0..2)
+            .map(|index| AppEntry {
+                id: 10 + index,
+                name: format!("code app {index}"),
+                path: PathBuf::from(format!(r"C:\apps\app{index}.exe")),
+                group: "Test".into(),
+                icon: None,
+            })
+            .collect(),
+    );
+    catalog.set_files(
+        (0..2)
+            .map(|index| FileEntry {
+                id: 100 + index,
+                name: format!("code file {index}.txt"),
+                path: PathBuf::from(format!(r"C:\src\code file {index}.txt")),
+                group: "src".into(),
+                is_directory: false,
+                icon: None,
+            })
+            .collect(),
+    );
+    state.backend = SearchBackend::Commands(Box::new(catalog));
     let query = "code";
     state.query = query.into();
-    state.full_results_query = query.into();
-    state.full_results = vec![
-        group_result(1, "应用"),
-        group_result(2, "应用"),
-        group_result(3, "文件"),
-        group_result(4, "文件"),
-    ];
     let resolved_all = state.scope_registry.parse_scoped_query(query, "all");
     let (_, _, before, ..) = compute_scoped_view(
         &mut state,
         query,
         &resolved_all,
         false,
-        true,
+        false,
         DynamicQueryMode::Immediate,
     );
-    let files_before = before
-        .iter()
-        .find(|chip| chip.key == "files")
-        .expect("files chip")
-        .count;
-    assert_eq!(files_before, 2, "no content hits yet");
+    let count_of = |chips: &[pipit_protocol::view::SearchScopeChipItem], key: &str| {
+        chips.iter().find(|chip| chip.key == key).map(|c| c.count)
+    };
+    assert_eq!(count_of(&before, "apps"), Some(2));
+    assert_eq!(count_of(&before, "files"), Some(0), "files are tab-only");
+    let before_all = count_of(&before, "all").expect("all chip");
 
     // Query-level content scan finishes while 全部 is active (no tab clicked).
     let plan = apply_content_hits(
@@ -1605,31 +1797,15 @@ fn content_hits_land_under_all_and_clicking_files_keeps_every_count() {
         ],
     )
     .expect("content hits apply under all");
-    let counts = |chips: &[pipit_protocol::view::SearchScopeChipItem]| {
-        chips
-            .iter()
-            .map(|chip| (chip.key.clone(), chip.count))
-            .collect::<Vec<_>>()
-    };
-    let base_counts = counts(&plan.primary_chips);
+    assert_eq!(count_of(&plan.primary_chips, "files"), Some(2));
     assert_eq!(
-        plan.primary_chips
-            .iter()
-            .find(|chip| chip.key == "files")
-            .map(|chip| chip.count),
-        Some(4),
-        "files chip already includes content hits before clicking it"
-    );
-    assert_eq!(
-        plan.primary_chips
-            .iter()
-            .find(|chip| chip.key == "all")
-            .map(|chip| chip.count),
-        Some(6),
-        "all = local 4 + content 2"
+        count_of(&plan.primary_chips, "all"),
+        Some(before_all + 2),
+        "all = local results + content 2"
     );
 
-    // Clicking 文件 must leave every chip exactly as it was.
+    // Clicking 文件 recomputes local results for the files scope and keeps the
+    // content hits cached for that query.
     let resolved_files = state.scope_registry.parse_scoped_query(query, "files");
     state.active_scope_id = "files".into();
     let (_, files_rows, on_files, ..) = compute_scoped_view(
@@ -1640,19 +1816,8 @@ fn content_hits_land_under_all_and_clicking_files_keeps_every_count() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert_eq!(
-        counts(&on_files),
-        base_counts,
-        "tab click never changes counts"
-    );
-    assert_eq!(
-        files_rows.len(),
-        on_files
-            .iter()
-            .find(|chip| chip.key == "files")
-            .expect("files chip")
-            .count
-    );
+    assert_eq!(count_of(&on_files, "files"), Some(4));
+    assert_eq!(files_rows.len(), 4, "2 file names + 2 content hits");
 
     // Back in 全部 the count and rows still agree.
     state.active_scope_id = "all".into();
@@ -1664,16 +1829,12 @@ fn content_hits_land_under_all_and_clicking_files_keeps_every_count() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert_eq!(counts(&on_all), base_counts);
-    let all = on_all
-        .iter()
-        .find(|chip| chip.key == "all")
-        .expect("all chip");
-    assert_eq!(all_rows.len(), all.count);
+    assert_eq!(count_of(&on_all, "all"), Some(before_all + 2));
+    assert_eq!(all_rows.len(), before_all + 2);
 }
 
 #[test]
-fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
+fn zero_hit_locked_clipboard_keeps_active_empty_chip_label_and_placeholder() {
     let mut state = clipboard_state(true);
     let query = "zzzz-not-in-clipboard";
     let resolved = state.scope_registry.parse_scoped_query(query, "clipboard");
@@ -1687,7 +1848,11 @@ fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert!(primary.is_empty(), "zero-hit locked scope emits no chip");
+    assert!(
+        primary
+            .iter()
+            .any(|chip| chip.key == "clipboard" && chip.active && chip.empty)
+    );
     assert!(sub.is_empty());
     assert_eq!(active_label, "剪贴板");
     assert_eq!(
@@ -1702,9 +1867,8 @@ fn zero_hit_locked_clipboard_has_no_chips_but_keeps_label_and_placeholder() {
 }
 
 #[test]
-fn tab_bar_threshold_boundary_and_single_category_hide_the_bar() {
+fn tab_entries_stay_visible_below_legacy_threshold_and_single_category() {
     let mut state = clipboard_state(true);
-    // 9 hits across two categories -> hidden (default threshold 10).
     let mut nine: Vec<SearchResult> = (0..5).map(|i| group_result(1 + i, "应用")).collect();
     nine.extend((0..4).map(|i| group_result(20 + i, "文件")));
     state.full_results = nine;
@@ -1718,25 +1882,30 @@ fn tab_bar_threshold_boundary_and_single_category_hide_the_bar() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert!(chips.is_empty(), "9 hits below threshold hide the bar");
-
-    // 10 hits across two categories -> visible; no zero-hit chips exist.
-    let mut ten: Vec<SearchResult> = (0..5).map(|i| group_result(1 + i, "应用")).collect();
-    ten.extend((0..5).map(|i| group_result(20 + i, "文件")));
-    state.full_results = ten.clone();
-    let (_, _, chips, ..) = compute_scoped_view(
-        &mut state,
-        "abc",
-        &resolved,
-        false,
-        true,
-        DynamicQueryMode::Immediate,
+    assert_eq!(
+        keys_of(&chips),
+        vec![
+            "all",
+            "apps",
+            "files",
+            "tools",
+            "clipboard",
+            "system",
+            "web"
+        ]
     );
-    assert_eq!(keys_of(&chips), vec!["all", "apps", "files"]);
+    let count_of = |key: &str| chips.iter().find(|c| c.key == key).map(|c| c.count);
+    assert_eq!(count_of("all"), Some(9));
+    assert_eq!(count_of("apps"), Some(5));
+    assert_eq!(count_of("files"), Some(4));
+    assert_eq!(count_of("tools"), Some(0));
 
-    // Single category with 21 hits -> still hidden.
+    // A single hit category still keeps every entry tab, with empty chips
+    // marked empty instead of disappearing.
     let single: Vec<SearchResult> = (0..21).map(|i| group_result(1 + i, "文件")).collect();
     state.full_results = single;
+    state.full_results_query = "abc".into();
+    state.full_results_scope = "all".into();
     let (_, _, chips, ..) = compute_scoped_view(
         &mut state,
         "abc",
@@ -1745,11 +1914,11 @@ fn tab_bar_threshold_boundary_and_single_category_hide_the_bar() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert!(chips.is_empty(), "single category hides the bar");
+    assert!(chips.iter().any(|chip| chip.key == "files" && !chip.empty));
+    assert!(chips.iter().any(|chip| chip.key == "apps" && chip.empty));
 
-    // Raising the setting immediately re-gates the same 10-hit query.
-    state.full_results = ten;
-    state.settings.scope_tabs_min_results = 11;
+    // Legacy threshold setting no longer hides the bar.
+    state.settings.scope_tabs_min_results = 100;
     let (_, _, chips, ..) = compute_scoped_view(
         &mut state,
         "abc",
@@ -1758,7 +1927,7 @@ fn tab_bar_threshold_boundary_and_single_category_hide_the_bar() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert!(chips.is_empty(), "setting change applies immediately");
+    assert!(chips.len() >= 6);
 }
 
 #[test]
@@ -2009,10 +2178,12 @@ fn web_tool_shortcut_only_applies_to_unscoped_global_queries() {
             .map(|result| result.item.title.as_str())
             .collect::<Vec<_>>()
     );
-    // K2‴: a single hit category (web only) hides the tab bar; rows stay.
+    // Entry tabs stay visible; the locked web tab is active with web results.
     assert!(
-        primary.is_empty(),
-        "single web category hides the tab bar: {:?}",
+        primary
+            .iter()
+            .any(|chip| chip.key == "web" && chip.active && chip.count > 0),
+        "locked web tab must stay an active chip: {:?}",
         primary
             .iter()
             .map(|chip| chip.key.as_str())
@@ -2066,15 +2237,9 @@ fn web_tool_shortcut_only_applies_to_unscoped_global_queries() {
             .iter()
             .all(|result| result.item.title != "用 Google 搜索：rust")
     );
-    // K2: a locked ordinary scope still evaluates the query's inline counts,
-    // but the colon prefix never becomes a web tool there either.
-    assert!(
-        state
-            .inline_query
-            .slots
-            .iter()
-            .all(|slot| slot.request.query == "g:rust")
-    );
+    // Locked ordinary scopes never maintain the global inline lane, and the
+    // colon prefix never becomes a web tool there either.
+    assert!(state.inline_query.slots.is_empty());
 }
 
 #[test]
@@ -2083,6 +2248,9 @@ fn global_inline_history_results_use_browser_history_group() {
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
     };
     let mut state = web_search_state();
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY, true);
     let resolved = state.scope_registry.parse_scoped_query("rust", "all");
     let (_rows, _results, ..) = compute_scoped_view(
         &mut state,
@@ -2305,9 +2473,8 @@ fn scope_view_active_migration_writes_back_state_and_label() {
     assert_eq!(state.active_scope_id, "all");
     assert_eq!(label, "");
     assert_eq!(state.status_hint, "已切回 全部");
-    // No hits -> the display gate hides the bar; the active write-back still ran.
-    assert!(primary.is_empty());
-    assert!(state.visible_primary_scope_ids.is_empty());
+    assert!(primary.iter().any(|chip| chip.key == "all" && chip.active));
+    assert!(!primary.iter().any(|chip| chip.key == "clipboard"));
     assert_eq!(
         state.visible_primary_scope_ids,
         primary
@@ -2325,12 +2492,19 @@ fn zero_hit_active_scope_stays_active_with_empty_chip() {
     let mut results: Vec<SearchResult> = (0..8).map(|i| group_result(1 + i, "应用")).collect();
     results.extend((0..2).map(|i| group_result(20 + i, "文件")));
     let view = crate::scopes::ScopeView::compute(&reg, &settings, &results, &[], "system", false);
-    // K2⁴: a zero-hit active scope keeps its active state but gets no chip.
     assert!(!view.active_changed);
     assert_eq!(view.active_scope_id, "system");
-    assert_eq!(keys_of(&view.primary), vec!["all", "apps", "files"]);
-    assert!(view.primary.iter().all(|chip| !chip.empty));
-    assert_eq!(view.primary.iter().filter(|chip| chip.active).count(), 0);
+    assert_eq!(
+        keys_of(&view.primary),
+        vec!["all", "apps", "files", "tools", "system", "web"]
+    );
+    let system = view
+        .primary
+        .iter()
+        .find(|chip| chip.key == "system")
+        .expect("system chip");
+    assert!(system.active && system.empty && system.count == 0);
+    assert_eq!(view.primary.iter().filter(|chip| chip.active).count(), 1);
 }
 
 #[test]
@@ -2395,12 +2569,12 @@ fn keyword_triggered_builtin_scope_keeps_tab_counts_after_clicking_its_chip() {
     assert!(
         all_counts
             .iter()
-            .any(|(key, count)| key == "apps" && *count == 6),
-        "apps category must be counted: {all_counts:?}"
+            .any(|(key, count)| key == "apps" && *count == 0),
+        "scoped files query must not search apps: {all_counts:?}"
     );
 
     // Clicking the 文件 chip rewrites the query to its effective text (发票)
-    // and locks the files scope; every other tab keeps its count.
+    // and locks the files scope; only its own source is searched.
     let plan = plan_scope_selection(&state.scope_registry, "all", query, "files");
     assert!(plan.replaced_query);
     assert_eq!(plan.updated_query, "发票");
@@ -2416,19 +2590,22 @@ fn keyword_triggered_builtin_scope_keeps_tab_counts_after_clicking_its_chip() {
         true,
         DynamicQueryMode::Immediate,
     );
-    assert_eq!(
-        as_pairs(&on_files),
-        all_counts,
-        "clicking the files chip must keep every tab count unchanged"
-    );
     let files_chip = on_files
         .iter()
         .find(|chip| chip.key == "files")
         .expect("files chip");
+    assert_eq!(files_chip.count, 6);
     assert_eq!(
         results_files.len(),
         files_chip.count,
         "selected scope rows equal its chip count"
+    );
+    assert_eq!(
+        on_files
+            .iter()
+            .find(|chip| chip.key == "apps")
+            .map(|chip| chip.count),
+        Some(0)
     );
 }
 
@@ -2499,7 +2676,7 @@ fn accept_inline_items(
 }
 
 #[test]
-fn inline_hit_totals_gate_threshold_and_single_inline_scope_hides() {
+fn deep_inline_sources_need_opt_in_and_chips_always_show() {
     let as_pairs = |chips: &[pipit_protocol::view::SearchScopeChipItem]| {
         chips
             .iter()
@@ -2507,9 +2684,36 @@ fn inline_hit_totals_gate_threshold_and_single_inline_scope_hides() {
             .collect::<Vec<_>>()
     };
 
-    // base 0 + two inline scopes 5 each = total 10 -> visible, all = 10.
+    // Default: agent/ide are tab-only, no global inline slots are created.
     let (mut state, query, agent_id, ide_id) = inline_gate_state();
     let resolved = state.scope_registry.parse_scoped_query(&query, "all");
+    let (_, _, chips, ..) = compute_scoped_view(
+        &mut state,
+        &query,
+        &resolved,
+        false,
+        false,
+        DynamicQueryMode::Immediate,
+    );
+    assert!(state.inline_query.slots.is_empty());
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.key == format!("{agent_id}:agent-sessions") && chip.empty)
+    );
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.key == format!("{ide_id}:ide-projects") && chip.empty)
+    );
+
+    // Opting both deep sources in restores inline slots and counts.
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_AGENT_SESSIONS, true);
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_IDE_PROJECTS, true);
     let _ = compute_scoped_view(
         &mut state,
         &query,
@@ -2532,7 +2736,7 @@ fn inline_hit_totals_gate_threshold_and_single_inline_scope_hides() {
     assert_eq!(
         pairs.iter().find(|(key, _)| key == "all").map(|(_, c)| *c),
         Some(10),
-        "all count includes both inline scopes: {pairs:?}"
+        "all count includes both opted-in inline scopes: {pairs:?}"
     );
     assert_eq!(
         pairs
@@ -2548,60 +2752,6 @@ fn inline_hit_totals_gate_threshold_and_single_inline_scope_hides() {
             .map(|(_, c)| *c),
         Some(5)
     );
-
-    // base 4 + inline 5 = total 9 -> below the default threshold 10 -> hidden.
-    let (mut state, query, agent_id, _) = inline_gate_state();
-    let resolved = state.scope_registry.parse_scoped_query(&query, "all");
-    let _ = compute_scoped_view(
-        &mut state,
-        &query,
-        &resolved,
-        false,
-        false,
-        DynamicQueryMode::Immediate,
-    );
-    accept_inline_items(&mut state, &query, &agent_id, "agent-sessions", 5);
-    state.full_results = (0..4).map(|i| group_result(10 + i, "应用")).collect();
-    state.full_results_query = query.clone();
-    let (_, _, chips, ..) = compute_scoped_view(
-        &mut state,
-        &query,
-        &resolved,
-        false,
-        true,
-        DynamicQueryMode::Immediate,
-    );
-    assert!(
-        chips.is_empty(),
-        "4 local + 5 inline = 9 hits hides the bar: {:?}",
-        as_pairs(&chips)
-    );
-
-    // A single inline scope with 20 hits is still one category -> hidden.
-    let (mut state, query, agent_id, _) = inline_gate_state();
-    let resolved = state.scope_registry.parse_scoped_query(&query, "all");
-    let _ = compute_scoped_view(
-        &mut state,
-        &query,
-        &resolved,
-        false,
-        false,
-        DynamicQueryMode::Immediate,
-    );
-    accept_inline_items(&mut state, &query, &agent_id, "agent-sessions", 20);
-    let (_, _, chips, ..) = compute_scoped_view(
-        &mut state,
-        &query,
-        &resolved,
-        false,
-        true,
-        DynamicQueryMode::Immediate,
-    );
-    assert!(
-        chips.is_empty(),
-        "one inline category with 20 hits hides the bar: {:?}",
-        as_pairs(&chips)
-    );
 }
 
 #[test]
@@ -2610,7 +2760,9 @@ fn web_history_inline_counts_once_in_all_and_under_web_scope() {
         InlinePluginQueryAcceptContext, accept_and_cache_inline_plugin_query,
     };
     let mut state = web_search_state();
-    state.settings.scope_tabs_min_results = 1;
+    state
+        .settings
+        .set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_BROWSER_HISTORY, true);
     let query = "rust";
     let resolved = state.scope_registry.parse_scoped_query(query, "all");
     let _ = compute_scoped_view(

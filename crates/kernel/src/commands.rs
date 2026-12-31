@@ -39,6 +39,97 @@ pub fn is_clipboard_keyword(query: &str) -> bool {
     )
 }
 
+const SHELL_APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
+
+/// Windows Start-menu AppsFolder entries (UWP/MSIX and packaged Win32 apps)
+/// use a synthetic `shell:AppsFolder\<AppUserModelID>` path with no file on
+/// disk. File-only actions must be hidden for them.
+pub fn is_shell_app_path(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.get(..SHELL_APPS_FOLDER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SHELL_APPS_FOLDER_PREFIX))
+            && text.len() > SHELL_APPS_FOLDER_PREFIX.len()
+    })
+}
+
+/// Extra search aliases for installed apps whose common English brand name is
+/// not derivable from the shortcut title or pinyin (for example 微信→wechat,
+/// 夸克→quark, Visual Studio Code→vscode).
+fn app_alias_keywords(name: &str, path: &std::path::Path) -> Vec<String> {
+    let lower = name.trim().to_lowercase();
+    let mut aliases: Vec<String> = Vec::new();
+    const TABLE: &[(&str, &[&str])] = &[
+        ("微信", &["wechat", "weixin"]),
+        ("weixin", &["wechat", "微信"]),
+        ("wechat", &["weixin", "微信"]),
+        ("qq", &["tencent qq", "腾讯qq", "tim"]),
+        ("腾讯qq", &["qq", "tencent"]),
+        ("腾讯会议", &["tencent meeting", "wemeet"]),
+        ("酷狗音乐", &["kugou", "kugou music"]),
+        ("夸克", &["quark"]),
+        ("联想电脑管家", &["lenovo", "lenovo pc manager"]),
+        ("网易云音乐", &["netease", "cloudmusic"]),
+        ("钉钉", &["dingtalk"]),
+        ("飞书", &["feishu", "lark"]),
+        ("百度网盘", &["baidu netdisk", "baidudisk"]),
+        ("哔哩哔哩", &["bilibili"]),
+        ("腾讯视频", &["tencent video"]),
+        ("爱奇艺", &["iqiyi"]),
+        ("优酷", &["youku"]),
+        ("淘宝", &["taobao"]),
+        ("支付宝", &["alipay"]),
+        ("抖音", &["douyin", "tiktok"]),
+        ("小红书", &["xiaohongshu", "rednote"]),
+        ("剪映", &["capcut", "jianying"]),
+        ("迅雷", &["xunlei", "thunder"]),
+        ("向日葵", &["sunlogin"]),
+        ("设置", &["settings"]),
+        ("记事本", &["notepad"]),
+        ("计算器", &["calculator", "calc"]),
+        ("终端", &["terminal", "windows terminal"]),
+        ("命令提示符", &["cmd", "command prompt"]),
+        ("文件资源管理器", &["explorer", "file explorer"]),
+        ("任务管理器", &["task manager", "taskmgr"]),
+        ("控制面板", &["control panel"]),
+        ("画图", &["paint", "mspaint"]),
+        ("截图工具", &["snipping tool", "screenshot"]),
+        ("相机", &["camera"]),
+        ("照片", &["photos"]),
+        ("便笺", &["sticky notes"]),
+        ("时钟", &["clock"]),
+        ("天气", &["weather"]),
+        ("日历", &["calendar"]),
+        ("录音机", &["sound recorder", "recorder"]),
+        ("媒体播放器", &["media player"]),
+        ("windows 安全中心", &["windows security", "defender"]),
+        ("microsoft store", &["store"]),
+        ("microsoft edge", &["edge", "浏览器"]),
+        ("google chrome", &["chrome", "浏览器"]),
+        ("visual studio code", &["vscode", "vs code"]),
+        ("visual studio", &["vs"]),
+        ("wps office", &["wps", "kingsoft"]),
+        ("chatgpt", &["codex", "openai"]),
+        ("outlook", &["mail", "邮件"]),
+        ("microsoft to do", &["todo"]),
+    ];
+    for (key, values) in TABLE {
+        if lower == *key || (key.is_ascii() && key.contains(' ') && lower.contains(key)) {
+            aliases.extend(values.iter().map(|value| (*value).to_owned()));
+        }
+    }
+    if !is_shell_app_path(path)
+        && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+        && stem.is_ascii()
+        && stem.len() >= 3
+        && !stem.eq_ignore_ascii_case(&lower)
+    {
+        aliases.push(stem.to_ascii_lowercase());
+    }
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowLayout {
     Maximize,
@@ -372,6 +463,36 @@ impl Command {
             plugin_id: self.plugin_id.clone(),
             telemetry_id: self.telemetry_id.clone(),
             secondary_actions: self.secondary_actions.clone(),
+        }
+    }
+}
+
+/// Which host-owned dynamic sources participate in a catalog search. The
+/// global "全部" search uses the configured default-search toggles; locked
+/// scopes enable only their own sources so opening a tab can still search
+/// deep data without paying for every other source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogSourcePolicy {
+    pub apps: bool,
+    pub files: bool,
+    pub windows: bool,
+    pub processes: bool,
+}
+
+impl CatalogSourcePolicy {
+    pub const ALL: Self = Self {
+        apps: true,
+        files: true,
+        windows: true,
+        processes: true,
+    };
+
+    pub fn none() -> Self {
+        Self {
+            apps: false,
+            files: false,
+            windows: false,
+            processes: false,
         }
     }
 }
@@ -1520,6 +1641,10 @@ impl Catalog {
                     .next()
                     .map(|character| character.to_uppercase().collect::<String>())
                     .unwrap_or_else(|| "A".to_owned());
+                let mut keywords: Vec<String> =
+                    vec!["app".to_owned(), "应用".to_owned(), "程序".to_owned()];
+                keywords.extend(app_alias_keywords(&app.name, &app.path));
+                let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
                 Command::new(
                     LauncherItem {
                         id: app.id,
@@ -1538,7 +1663,7 @@ impl Catalog {
                         is_header: false,
                     },
                     Action::OpenPath(app.path),
-                    &["app", "应用", "程序"],
+                    &keyword_refs,
                     keyword_table,
                     35,
                 )
@@ -1914,6 +2039,16 @@ impl Catalog {
         frecency: &Frecency,
         settings: &AppSettings,
     ) -> Vec<SearchResult> {
+        self.search_with_source_policy(query, frecency, settings, CatalogSourcePolicy::ALL)
+    }
+
+    pub fn search_with_source_policy(
+        &self,
+        query: &str,
+        frecency: &Frecency,
+        settings: &AppSettings,
+        policy: CatalogSourcePolicy,
+    ) -> Vec<SearchResult> {
         // 保留原始形态：FillQuery 前缀靠尾空格区分「已填充、等待参数」与
         // 「用户正在搜索这个词」，一旦 trim 掉就再也分不出来。
         let raw_query = query;
@@ -1953,7 +2088,9 @@ impl Catalog {
         {
             return results;
         }
-        if let Some(results) = self.window_process_prefix_search_with_settings(query, settings) {
+        if let Some(results) =
+            self.window_process_prefix_search_with_settings(query, settings, policy)
+        {
             return results;
         }
 
@@ -1967,7 +2104,11 @@ impl Catalog {
                 .commands
                 .iter()
                 .filter(|command| self.command_allowed_in_search(command, settings))
-                .chain(self.apps.iter().filter(|_| settings.plugins.apps))
+                .chain(
+                    self.apps
+                        .iter()
+                        .filter(|_| settings.plugins.apps && policy.apps),
+                )
                 .filter(|command| !matches!(command.action, Action::Layout(..)))
                 .filter(|command| self.command_visible(command))
                 .map(|command| {
@@ -2013,11 +2154,27 @@ impl Catalog {
             .commands
             .iter()
             .filter(|command| self.command_allowed_in_search(command, settings))
-            .chain(self.apps.iter().filter(|_| settings.plugins.apps))
+            .chain(
+                self.apps
+                    .iter()
+                    .filter(|_| settings.plugins.apps && policy.apps),
+            )
             .chain(self.plugin_commands.iter())
-            .chain(self.files.iter().filter(|_| settings.plugins.files))
-            .chain(self.windows.iter().filter(|_| settings.plugins.windows))
-            .chain(self.processes.iter().filter(|_| settings.plugins.processes))
+            .chain(
+                self.files
+                    .iter()
+                    .filter(|_| settings.plugins.files && policy.files),
+            )
+            .chain(
+                self.windows
+                    .iter()
+                    .filter(|_| settings.plugins.windows && policy.windows),
+            )
+            .chain(
+                self.processes
+                    .iter()
+                    .filter(|_| settings.plugins.processes && policy.processes),
+            )
         {
             let order = entry_order;
             entry_order = entry_order.wrapping_add(1);
@@ -2237,7 +2394,10 @@ impl Catalog {
                 command,
             ));
         }
-        if settings.plugins.files && settings.suggestions.recent_files {
+        if settings.plugins.files
+            && settings.suggestions.recent_files
+            && settings.default_search_enabled(crate::settings::DEFAULT_SEARCH_SOURCE_FILES)
+        {
             for (file_index, file) in self.files.iter().take(10).enumerate() {
                 let used = has_frecency && frecency.has(file.item.id);
                 scored.push((
@@ -2282,6 +2442,14 @@ impl Catalog {
     /// landing view), this returns every visible entry so tabs such as
     /// 「软件设置」 or 「文件」 show their complete contents before typing.
     pub fn browse_with_settings(&self, settings: &AppSettings) -> Vec<SearchResult> {
+        self.browse_with_source_policy(settings, CatalogSourcePolicy::ALL)
+    }
+
+    pub fn browse_with_source_policy(
+        &self,
+        settings: &AppSettings,
+        policy: CatalogSourcePolicy,
+    ) -> Vec<SearchResult> {
         fn push<'a>(entries: &mut Vec<(u8, u64, &'a Command)>, priority: u8, command: &'a Command) {
             if matches!(command.action, Action::Layout(..)) {
                 return;
@@ -2297,7 +2465,7 @@ impl Catalog {
         {
             push(&mut entries, command.priority, command);
         }
-        if settings.plugins.apps {
+        if settings.plugins.apps && policy.apps {
             for command in self
                 .apps
                 .iter()
@@ -2309,7 +2477,7 @@ impl Catalog {
         for command in &self.plugin_commands {
             push(&mut entries, command.priority, command);
         }
-        if settings.plugins.files {
+        if settings.plugins.files && policy.files {
             for command in self
                 .files
                 .iter()
@@ -2318,12 +2486,12 @@ impl Catalog {
                 push(&mut entries, command.priority, command);
             }
         }
-        if settings.plugins.windows {
+        if settings.plugins.windows && policy.windows {
             for command in &self.windows {
                 push(&mut entries, command.priority, command);
             }
         }
-        if settings.plugins.processes {
+        if settings.plugins.processes && policy.processes {
             for command in &self.processes {
                 push(&mut entries, command.priority, command);
             }
@@ -2550,31 +2718,32 @@ impl Catalog {
         &self,
         query: &str,
         settings: &AppSettings,
+        policy: CatalogSourcePolicy,
     ) -> Option<Vec<SearchResult>> {
         let trimmed = query.trim();
         let lower = trimmed.to_lowercase();
         let (commands, filter, sort_by_match) = if let Some(rest) = lower.strip_prefix("win ") {
-            if !settings.plugins.windows {
+            if !settings.plugins.windows || !policy.windows {
                 return None;
             }
             (&self.windows, rest.trim(), false)
         } else if let Some(rest) = trimmed.strip_prefix("窗口 ") {
-            if !settings.plugins.windows {
+            if !settings.plugins.windows || !policy.windows {
                 return None;
             }
             (&self.windows, rest.trim(), false)
         } else if lower == "kill" || lower == "process" {
-            if !settings.plugins.processes {
+            if !settings.plugins.processes || !policy.processes {
                 return None;
             }
             (&self.processes, "", true)
         } else if let Some(rest) = lower.strip_prefix("kill ") {
-            if !settings.plugins.processes {
+            if !settings.plugins.processes || !policy.processes {
                 return None;
             }
             (&self.processes, rest.trim(), true)
         } else {
-            if !settings.plugins.processes {
+            if !settings.plugins.processes || !policy.processes {
                 return None;
             }
             let rest = lower.strip_prefix("process ")?;
@@ -4130,6 +4299,66 @@ mod tests {
     }
 
     #[test]
+    fn installed_apps_match_english_brand_aliases_and_shell_app_paths() {
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![
+            AppEntry {
+                id: (1_u64 << 63) | 43,
+                name: "微信".into(),
+                path: PathBuf::from(
+                    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\微信\微信.lnk",
+                ),
+                group: "微信".into(),
+                icon: None,
+            },
+            AppEntry {
+                id: (1_u64 << 63) | 44,
+                name: "夸克".into(),
+                path: PathBuf::from(
+                    r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\夸克.lnk",
+                ),
+                group: "Start Menu".into(),
+                icon: None,
+            },
+            AppEntry {
+                id: (1_u64 << 63) | 45,
+                name: "计算器".into(),
+                path: PathBuf::from(
+                    r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                ),
+                group: "Start Menu".into(),
+                icon: None,
+            },
+        ]);
+
+        for query in ["微信", "wx", "weixin", "wechat"] {
+            let results = catalog.search(query);
+            assert!(
+                results.iter().any(|result| result.item.title == "微信"),
+                "query {query:?} should find 微信: {results:?}"
+            );
+        }
+        assert!(
+            catalog
+                .search("quark")
+                .iter()
+                .any(|result| result.item.title == "夸克")
+        );
+        assert!(
+            catalog
+                .search("calculator")
+                .iter()
+                .any(|result| result.item.title == "计算器")
+        );
+        assert!(crate::commands::is_shell_app_path(std::path::Path::new(
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        )));
+        assert!(!crate::commands::is_shell_app_path(std::path::Path::new(
+            r"C:\Apps\demo.lnk"
+        )));
+    }
+
+    #[test]
     fn clipboard_history_requires_opt_in_and_supports_clip_prefix() {
         let mut catalog = Catalog::new();
         assert!(
@@ -4523,6 +4752,11 @@ mod tests {
         settings.suggestions.recent_files = true;
         settings.suggestions.limit = 5;
 
+        // Files are tab-only by default, so recent files stay out of home.
+        let results = catalog.home_suggestions_with_settings(&Frecency::default(), &settings);
+        assert!(results.is_empty());
+
+        settings.set_default_search_source(crate::settings::DEFAULT_SEARCH_SOURCE_FILES, true);
         let results = catalog.home_suggestions_with_settings(&Frecency::default(), &settings);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].item.title, "ProjectReadme");
@@ -4683,6 +4917,85 @@ mod tests {
             Action::OpenUri("https://doc.rust-lang.org/std/?search=vec".into())
         );
         assert_eq!(by_prefix[0].plugin_id.as_deref(), Some("com.test.docs"));
+    }
+
+    #[test]
+    fn source_policy_filters_deep_catalog_sources_per_scope() {
+        use crate::commands::CatalogSourcePolicy;
+        let mut catalog = Catalog::new();
+        catalog.set_apps(vec![AppEntry {
+            id: (1_u64 << 63) | 1,
+            name: "deep sample app".into(),
+            path: PathBuf::from(r"C:\Apps\Sample.lnk"),
+            group: "Start Menu".into(),
+            icon: None,
+        }]);
+        catalog.set_files(vec![FileEntry {
+            id: 501,
+            name: "deep sample file".into(),
+            path: PathBuf::from(r"C:\docs\deep sample file.txt"),
+            group: "Documents".into(),
+            is_directory: false,
+            icon: None,
+        }]);
+        catalog.set_windows(vec![WindowEntry {
+            hwnd: 77,
+            title: "deep sample window".into(),
+            process_name: "sample.exe".into(),
+        }]);
+        catalog.set_processes(vec![ProcessEntry {
+            pid: 5151,
+            name: "deep sample process".into(),
+        }]);
+        let settings = AppSettings::default();
+        let default_policy = CatalogSourcePolicy {
+            apps: true,
+            files: false,
+            windows: false,
+            processes: false,
+        };
+        let results = catalog.search_with_source_policy(
+            "deep sample",
+            &Frecency::default(),
+            &settings,
+            default_policy,
+        );
+        let titles: Vec<&str> = results.iter().map(|r| r.item.title.as_str()).collect();
+        assert!(titles.iter().any(|t| t.contains("app")), "{titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("file")), "{titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("window")), "{titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("process")), "{titles:?}");
+
+        let files_results = catalog.search_with_source_policy(
+            "deep sample",
+            &Frecency::default(),
+            &settings,
+            CatalogSourcePolicy {
+                apps: false,
+                files: true,
+                windows: false,
+                processes: false,
+            },
+        );
+        assert!(files_results.iter().any(|r| r.item.title.contains("file")));
+        assert!(files_results.iter().all(|r| !r.item.title.contains("app")));
+
+        let process_results = catalog.search_with_source_policy(
+            "deep sample process",
+            &Frecency::default(),
+            &settings,
+            CatalogSourcePolicy {
+                apps: false,
+                files: false,
+                windows: false,
+                processes: true,
+            },
+        );
+        assert!(
+            process_results
+                .iter()
+                .any(|r| matches!(r.action, Action::TerminateProcess { pid: 5151, .. }))
+        );
     }
 
     #[test]
@@ -5438,7 +5751,7 @@ title = Main Page
             catalog
                 .search("wechat")
                 .iter()
-                .all(|result| result.item.title != "微信")
+                .any(|result| result.item.title == "微信")
         );
         assert!(
             catalog

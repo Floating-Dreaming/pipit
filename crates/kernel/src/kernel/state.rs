@@ -77,10 +77,15 @@ pub struct KernelState {
     pub dynamic_query_cache: DynamicQueryCache,
     pub inline_query: InlineQueryState,
     pub full_results_query: String,
+    /// Scope the cached `full_results` snapshot was computed for. Empty keeps
+    /// legacy tests/fixtures that only seed `full_results_query` reusable.
+    pub full_results_scope: String,
     pub content_hit_count: usize,
     pub content_hits: Vec<SearchResult>,
     pub last_file_refresh: Option<Instant>,
     pub file_refresh_in_flight: Arc<AtomicBool>,
+    pub last_app_refresh: Option<Instant>,
+    pub app_refresh_in_flight: Arc<AtomicBool>,
     pub volatile_refresh_in_flight: Arc<AtomicBool>,
 }
 

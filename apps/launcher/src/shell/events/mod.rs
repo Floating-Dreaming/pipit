@@ -221,6 +221,9 @@ pub(crate) fn handle_ui_event(
         UiEvent::SettingsToggleHideEmptyTabs(enabled) => {
             settings::on_settings_toggle_hide_empty_tabs(weak_view, state, enabled)
         }
+        UiEvent::SettingsToggleDefaultSearchSource { key, enabled } => {
+            settings::on_settings_toggle_default_search_source(weak_view, state, key, enabled)
+        }
         UiEvent::SettingsToggleSourceHints(enabled) => {
             settings::on_settings_toggle_source_hints(weak_view, state, enabled)
         }

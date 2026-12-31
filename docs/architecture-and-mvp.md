@@ -81,7 +81,7 @@ sdk/rust -> 无外部依赖
 - `pipit_kernel::host::KernelHost`：kernel 访问 OS 服务的唯一出口——路径解析、密钥保护（Windows DPAPI / macOS Keychain）、图标提取/解码、进程指标采样、HTTP、通知、剪贴板写入、进程/终端启动、窗口/进程枚举与控制、确认框、系统动作、系统设置 URI，以及原子文件替换/可执行权限。启动器在 `run()` 起始安装 `ShellHost`；未安装时使用纯 std 且 OS 能力 fail-closed 的 `DefaultHost`（单元测试/嵌入调用）。
 - `pipit_kernel::kernel::effects::ActionEffects`：kernel 决定动作对应的 effect、参数、确认文案、启动策略与记录，shell 的 `ShellActionEffects` 执行 Slint 视图反馈与平台 OS 调用；视图/页面/导航/状态变更分支仍在 shell。
 - 插件运行时：`plugin_runtime` 管理懒启动的进程外 worker；每个激活插件一个 worker（WASM 为 `pipit-plugin-host`，native 为释放后的独立可执行文件），经 stdin/stdout 长度前缀二进制帧通信（RPC 帧上限 512 KiB、Init 帧 2 MiB）。最多 4 个活跃 lane（每 lane 独立线程 + 有界邮箱）、全局排队上限 64、空闲 30 秒回收；连续 3 次失败/30 秒熔断；查询超时默认 2 秒（V5 `query_timeout_ms` 1000..=8000，>2000 需声明 `network`）。WASM 实例内存上限 16 MiB、燃料预算 50,000,000、单次调用最多 32 次宿主能力；动态 scope 输入防抖 250–300 ms（`DYNAMIC_QUERY_DEBOUNCE = 300 ms`），会话缓存仅内存（8 项、总字节 ≤256 KiB、TTL 60 秒）。
-- 动态导航/查询：manifest 的 scope 树构成静态入口；进入动态 scope 后才提交 query；generation/request ID/插件/scope/query 校验丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。
+- 动态导航/查询：manifest 的 scope 树构成静态入口；所有已启用一级/二级 Tab 始终显示为入口（0 命中不显示计数），进入动态 scope 后才提交 query；generation/request ID/插件/scope/query 校验丢弃旧结果；第三方动态 Provider 只使用 `suggest`/`scoped`，不参与全局 `inline`。默认「全部」只搜索默认来源（应用/开发者工具/系统设置/网页与快捷链接/命令），文件、内容、窗口、进程、Agent 会话、IDE 项目、浏览器历史默认仅在对应 Tab 或显式开启来源时检索（ADR-0071）。
 - 可信首方 inline 通道：仅当 V5 `[scope.<id>] inline = true` 属于已启用、随附且校验通过的固定首方插件（`InstalledPlugin.bundled` + bundled policy，非声明式；`bundled` 要求已安装包字节与随附包逐字节一致，同 ID 伪造安装不获得信任）时才生效；第三方同名声明在解析/安装后于路由与接受阶段被忽略。全局未锁定 `all` query 先同步计算本地结果，再按防抖/缓存/有界批量向启用的首方 inline scope 异步提交 `DynamicQueryRequest`（同一插件多 scope 批量至多 16 项，单次会话最多 64 slot、每 scope 20 条）；缺失 `required` 设置或停用插件跳过且不启动 worker；结果必须匹配 generation/request ID/plugin/scope/query 才接受，过期丢弃、错误不入缓存，成功结果合并在本地结果之前。
 - 动态结果限制：每条结果最多 6 个次要动作；内嵌详情 `DynamicDetail { title, subtitle, blocks ≤24, actions ≤6 }` ≤16 KiB，纯文本块类型 `heading`/`paragraph`/`key_value`/`list`/`copyable`/`notice`；每查询最多 16 条带详情结果、总详情字节 ≤64 KiB；动态动作白名单为 `copy_text`/`open_url`/`notify`/`enter_scope`/`retry_query`/插件设置引导/`plugin_command`。查询结果最多 256 项。
 
@@ -240,7 +240,7 @@ ProviderDescriptor
 1. 热键显示已预热面板，提交空查询初始 Frame。
 2. 输入变化进入 `QuerySession`，先规范化 Unicode、大小写和搜索字段。
 3. Scope Router 匹配关键词、别名和显式前缀。
-4. 全局模式同步查询热目录，得到应用、静态对象、命令和宿主本地结果；未锁定 `all` query 随后经防抖/缓存/有界批量向已启用随附受信首方插件的 `inline = true` scope 异步发起查询（缺失 `required` 设置或停用插件跳过），成功结果校验 generation/request ID/插件/scope/query 后合并在本地结果之前。
+4. 全局模式同步查询热目录（按默认来源过滤，默认不扫文件/窗口/进程），得到应用、静态对象、命令和宿主本地结果；未锁定 `all` query 随后经防抖/缓存/有界批量向默认来源已开启的随附受信首方插件 `inline = true` scope 异步发起查询（默认开发者工具/系统设置；缺失 `required` 设置或停用插件跳过），成功结果校验 generation/request ID/插件/scope/query 后合并在本地结果之前。深度来源只在对应 Tab 进入后走 scoped 动态查询与按需刷新。
 5. Kernel 根据启用状态、固定状态、最近使用和来源提示生成一至三个轻量「在其他来源中搜索」入口。
 6. 用户选择提示后进入 Provider 作用域，输入文本继续保留。
 7. Supervisor 启动或复用该 Provider 的 Worker，异步返回结果批次。

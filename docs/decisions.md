@@ -1,5 +1,42 @@
 # 架构决策记录
 
+## ADR-0071：默认搜索分层、深度来源按 Tab 懒加载与可配置默认来源
+
+**状态：** 已接受（2027-01-01；Windows 11 x64 门禁与 real-catalog 20k 基准；macOS 仅单测/未真机验证）。
+
+**背景：** 用户反馈默认搜索连具体文件/文件名/进程都一起搜，且每输入一次就会触发进程/窗口枚举、隐式文件内容扫描和首方插件 worker 唤醒；同时希望 Agent 会话等深度插件只在进入对应 Tab（及其二级 Tab）后才启动插件查询，并允许配置哪些来源参与默认「全部」搜索；文件/文件夹/应用更新后也需要在进入对应范围或再次唤出时反映最新状态。
+
+**决策：**
+
+- **默认来源配置**（`crates/kernel/src/settings.rs`）：`AppSettings` 新增 `default_search_sources: HashMap<String, bool>`，持久化为 `search.default_source.<key>=true|false`（最多 32 条已知 key 覆盖，未知 key 忽略）。`DEFAULT_SEARCH_SOURCES` 定义并默认开启热来源：**应用、开发者工具、系统设置、网页与快捷链接**；默认关闭深度来源：**文件与文件夹、文件内容、运行中窗口、运行中进程、Agent 会话、IDE 项目、浏览器历史**。`default_search_enabled_for_plugin_scope` 将首方插件 scope 映射到这些 key（未知插件 inline scope 默认不参与）。
+- **宿主目录按来源过滤**（`crates/kernel/src/commands.rs`）：`Catalog::search_with_source_policy` / `browse_with_source_policy` 接受 `CatalogSourcePolicy { apps, files, windows, processes }`；全局 `全部` 只按默认来源开关启用来源，锁定的内置/插件 Tab 只启用自身来源（文件 Tab 仅文件、系统工具 › 进程/窗口 Tab 仅对应枚举、Agent/IDE 等插件 Tab 不搜宿主应用/文件/进程）。保留旧 `search_with_settings` 为全来源以便测试/基准。
+- **插件 inline 分流**（`crates/kernel/src/kernel/plugins.rs`、`query.rs`）：全局 `全部` 仅向默认来源开启的受信首方 inline scope 建 slot（默认开发者工具、系统设置参与；Agent 会话、IDE 项目、浏览器历史不参与）；显式 `g:`/网页工具前缀传 `scope_filter` 仍可查询浏览器历史。锁定任意非 `全部` Tab 时不再维护全局 inline lane，而是取消 inline 批次并走 scoped dynamic 查询；某来源在设置里重新开启后下一次刷新恢复 inline。
+- **深度来源按需刷新**（`crates/kernel/src/kernel/query.rs`、`apps/launcher/src/shell/*`）：
+  - 启动仅在默认来源开启时后台扫描文件索引；默认关闭时不读/不扫文件，也不枚举窗口/进程。
+  - 进入文件/文件夹/内容 Tab 时强制后台全量替换刷新文件索引（冷却 10s 与在途去重，删除/改名的条目会消失）；隐式内容扫描仅在 `files` / `files:content` 或显式开启「文件内容」默认来源时以 650ms debounce 启动，显式 `in:`/`find:`/`内容:` 始终可用。
+  - 窗口/进程只在 `com.pipit.system-tools:windows` / `processes` 子 Tab（或显式开启默认来源）枚举；进入通用「系统工具」顶层 Tab 或设置子 Tab 不再触发进程/窗口枚举；隐藏时清空 volatile，并在文件/内容未作为默认来源时释放文件快照与内容命中。
+  - 应用索引保持热来源：初始化带缓存加载，之后在唤出/进入应用 Tab 时经 10s 冷却后台重扫（开始菜单 + 桌面 + `AppsFolder`）；新装应用无需重启即可出现。
+- **Tab 始终作为入口**（`crates/kernel/src/scopes.rs`、`crates/ui/ui/launcher.slint`）：`ScopeView::compute` 不再按命中数/阈值隐藏一级或二级入口 Tab；所有已启用顶层 scope 及其可用子 scope 始终返回 chip，0 命中以 `empty=true` 表示且 UI 不显示计数、不灰掉激活项。`hide_empty_tabs` / `scope_tabs_min_results` 保留解析兼容但不再隐藏入口；设置页移除对应旧控件。空白首页也显示一级 Tab，「最近使用」标题与结果区随之下移（122px）。顶栏/二级栏在窄数量下仍由 UI `length > 2` / `> 1` 决定是否绘制。
+- **设置 UI 与协议**（`crates/protocol/src/view.rs`、`crates/ui/*`、`apps/launcher/src/shell/events/settings.rs`）：新增 `SettingsDefaultSourceItem` / `SettingsSnapshot.default_search_sources` 与 `SettingsDefaultSourceRow`；搜索 → 分类管理新增「默认搜索范围（全部）」列表（每个来源一个开关），切换后保存设置、清空作用域缓存并刷新当前视图，必要时立即启动对应来源的按需刷新（文件/内容/窗口/进程/应用）。
+- **缓存键**：`KernelState` 新增 `full_results_scope`，查询缓存按「查询文本 + resolved scope」复用，避免从 `全部` 切到深度 Tab 时复用错误来源集合的结果；旧测试手工写入 query-only 缓存时保持一次性兼容并在首次消费后锁定 scope。
+
+**后果：** 默认输入不再枚举进程/窗口、不扫描文件/内容、不唤醒 Agent/IDE/浏览器历史 worker，只保留应用、系统设置、开发者工具与本地命令/快速链接的热路径；用户仍可通过常驻一级/二级 Tab 或关键词进入深来源，并在设置中逐项把来源加入默认搜索。`settings.conf` 向后兼容（缺少新 key 时使用上述默认值）。验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1142 passed / 0 failed / 2 ignored**；真实 20k 目录基准见 `docs/benchmarks/2027-01-01-default-search-windows.md`（P95 0.456 ms，本机扫描 166 个应用）。**未验证边界：** macOS 真机行为未验证；旧 `hide_empty_tabs`/`scope_tabs_min_results` 配置不再影响 Tab 可见性。
+
+## ADR-0070：Windows 应用发现扩展、浏览器历史空查询、跨平台 Agent 会话路径与插件权限缺失自动停用
+
+**状态：** 已接受（2026-12-30；Windows 11 x64 本机验证；macOS 仅交叉/单测）。
+
+**背景：** 用户反馈 Windows 搜索微信及很多软件搜不到、浏览器历史记录搜不出、macOS Agent 会话搜不到，并提出插件缺少系统权限时应在插件页提醒并停用插件。现实现状：Windows 只扫描开始菜单 `.lnk/.url`，漏掉 UWP/MSIX/Store 应用与部分桌面快捷方式，且不支持常见英文品牌别名（如 `wechat`、`vscode`）；`web-search` 的 `history` scope 空查询直接返回空，运行中的浏览器锁库时直接返回空；`agent-sessions` 只读取 Linux 风格的 OpenCode 路径 `~/.local/share/opencode`；插件缺少系统权限（如 macOS 完全磁盘访问权限）时静默返回 0 条结果。
+
+**决策：**
+
+- **Windows 应用发现**（`crates/platform-windows/src/apps.rs`、`crates/kernel/src/commands.rs`）：在开始菜单之外扫描用户/公共桌面快捷方式，并通过 Shell `AppsFolder` 枚举补齐 UWP/MSIX/打包 Win32 应用；虚拟条目以合成路径 `shell:AppsFolder\<AppUserModelID>` 表示，`open_path` 仅对这种受校验前缀调用 `explorer.exe shell:AppsFolder\...` 启动，操作面板对虚拟路径隐藏仅适用于文件的动作。已安装应用追加品牌别名（微信→wechat/weixin、夸克→quark、Visual Studio Code→vscode 等）与可执行文件 stem 作为关键词；重名条目保留文件型快捷方式。
+- **浏览器历史**（`plugins/first-party/web-search/src/main.rs`）：`history` scope 空查询返回最近访问历史（按访问时间倒序、按 URL 去重、最多 10 条），使点击「浏览器历史」标签或输入 `history` 可直接浏览；`query_database_checked` 区分查询失败与无匹配，实时库被浏览器锁住/写入时回退到有界快照副本。
+- **Agent 会话**（`plugins/first-party/agent-sessions`）：OpenCode 数据库与旧版 JSON 会话目录按平台候选读取：Windows `~/AppData/Roaming/opencode`、macOS `~/Library/Application Support/opencode`，并保留 `~/.local/share/opencode` 兜底；全部候选精确写入 manifest `filesystem_read`（不扩父目录、不含 `auth.json`），逐个经宿主 `ResolveReadPath` 解析，缺失候选跳过。
+- **插件权限健康检查**（`KernelHost::plugin_permission_issues`、`plugin_packages::disable_plugins_missing_permissions`、设置页插件列表/详情）：宿主探测已声明 `filesystem_read` 根，路径不存在视为未安装跳过；存在但被 OS 拒绝读取（macOS TCC 以 `PermissionDenied`/EPERM 暴露，如 Full Disk Access 下的 Safari 历史目录）返回带系统设置指引的提醒。启动与插件重载时自动停用存在该问题的已启用插件并持久化停用状态，插件中心显示「缺少系统权限，插件已自动停用」原因；用户点击启用时重新检查并拒绝，授权后可重新启用。可选的辅助功能权限不自动停用插件（继续由窗口管理页提示），避免误停用 IDE/系统工具插件。
+
+**影响：** 不改变 `.pipitpkg` 格式、RPC/wire 协议、权限语义或第三方依赖；`SettingsInstalledPluginItem` 新增 `permission_issue` 展示字段。Windows `scan_installed_apps` 会额外枚举 Shell AppsFolder（单次启动后台线程、有界 2000 条），真实机器应用数由 95 提升到 166；`open_path` 对虚拟路径仅接受 `shell:AppsFolder\` 前缀且校验长度/控制字符/引号。macOS 真机权限拒绝/授权流程未在 Windows 主机验证。
+
 ## ADR-0069：剪贴板明文持久保存与内联标签页（去掉加密、二级页面与常驻预览栏）
 
 **状态：** 已接受（2026-12-30；Windows 11 x64 本机门禁与隔离实例真机验证；macOS 存储实现未在 Windows 运行）。

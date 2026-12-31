@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use pipit_protocol::plugin::PluginPermissions;
 use pipit_protocol::rpc::WindowControlAction;
 
 /// Plain raster returned by icon decoding/extraction.
@@ -173,6 +174,15 @@ pub trait KernelHost: Send + Sync {
     fn power_off_system(&self) -> Result<(), String>;
     fn log_off_user(&self) -> Result<(), String>;
     fn open_settings_uri(&self, uri: &str) -> Result<(), String>;
+
+    /// Returns user-facing messages for operating-system permissions required
+    /// by a plugin's declared capabilities that are not currently granted
+    /// (for example macOS Full Disk Access for a browser history database or
+    /// Accessibility for window control). Hosts without OS permission checks
+    /// return an empty list.
+    fn plugin_permission_issues(&self, _permissions: &PluginPermissions) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 static INSTALLED_HOST: OnceLock<Arc<dyn KernelHost>> = OnceLock::new();

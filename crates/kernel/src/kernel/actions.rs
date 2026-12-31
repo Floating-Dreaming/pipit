@@ -70,6 +70,7 @@ pub fn host_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
         }
         Action::OpenPath(path) => {
             let path_text = path.to_string_lossy().into_owned();
+            let shell_app = crate::commands::is_shell_app_path(path);
             options.push(action_option(
                 "打开",
                 path_text.clone(),
@@ -77,24 +78,26 @@ pub fn host_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                 0,
                 ActionKind::Primary(result.action.clone()),
             ));
-            options.push(action_option(
-                if cfg!(target_os = "macos") {
-                    "在访达中显示"
-                } else {
-                    "在资源管理器中显示"
-                },
-                "选中该文件或文件夹",
-                "显",
-                1,
-                ActionKind::Secondary(result.action.clone()),
-            ));
-            options.push(action_option(
-                "复制路径",
-                path_text.clone(),
-                "路",
-                2,
-                ActionKind::Primary(Action::CopyText(path_text.clone())),
-            ));
+            if !shell_app {
+                options.push(action_option(
+                    if cfg!(target_os = "macos") {
+                        "在访达中显示"
+                    } else {
+                        "在资源管理器中显示"
+                    },
+                    "选中该文件或文件夹",
+                    "显",
+                    1,
+                    ActionKind::Secondary(result.action.clone()),
+                ));
+                options.push(action_option(
+                    "复制路径",
+                    path_text.clone(),
+                    "路",
+                    2,
+                    ActionKind::Primary(Action::CopyText(path_text.clone())),
+                ));
+            }
             options.push(action_option(
                 "复制名称",
                 item.title.clone(),
@@ -102,7 +105,7 @@ pub fn host_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                 3,
                 ActionKind::Primary(Action::CopyText(item.title.clone())),
             ));
-            if item.group == "应用" && !cfg!(target_os = "macos") {
+            if item.group == "应用" && !cfg!(target_os = "macos") && !shell_app {
                 options.push(action_option(
                     "新开实例",
                     "忽略已有窗口，重新启动应用",
