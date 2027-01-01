@@ -302,6 +302,9 @@ pub fn snap_window_top_right(id: isize) -> Result<(), String> {
 pub fn center_window_on_monitor(id: isize) -> Result<(), String> {
     act(id, 8)
 }
+pub fn set_window_topmost(_id: isize, _topmost: bool) -> Result<(), String> {
+    Err("macOS 暂不支持窗口置顶".into())
+}
 
 pub fn confirm(title: &str, message: &str) -> bool {
     let (Ok(title), Ok(message)) = (CString::new(title), CString::new(message)) else {

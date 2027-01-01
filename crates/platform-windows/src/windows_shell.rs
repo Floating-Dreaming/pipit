@@ -253,9 +253,10 @@ mod win32 {
             WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindow,
                 GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-                IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWMAXIMIZED,
-                SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSENDCHANGING,
-                SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+                HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+                SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+                SetWindowPos, ShowWindow,
             },
         },
     };
@@ -496,6 +497,33 @@ mod win32 {
         // SAFETY: The handle was validated with IsWindow.
         unsafe {
             ShowWindow(handle, SW_RESTORE);
+        }
+        Ok(())
+    }
+
+    pub fn set_window_topmost(hwnd: isize, topmost: bool) -> Result<(), String> {
+        let handle = valid_window(hwnd).ok_or_else(|| "window handle is not valid".to_owned())?;
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: The handle was validated with IsWindow. SetWindowPos only
+        // changes the z-order; geometry and activation are explicitly left
+        // untouched via flags, and no caller memory is retained.
+        let ok = unsafe {
+            SetWindowPos(
+                handle,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            )
+        };
+        if ok == 0 {
+            return Err("SetWindowPos failed".to_owned());
         }
         Ok(())
     }
@@ -928,6 +956,10 @@ mod win32 {
         Err("window operations are only available on Windows".to_owned())
     }
 
+    pub fn set_window_topmost(_hwnd: isize, _topmost: bool) -> Result<(), String> {
+        Err("window operations are only available on Windows".to_owned())
+    }
+
     pub fn snap_window_left(_hwnd: isize) -> Result<(), String> {
         Err("window operations are only available on Windows".to_owned())
     }
@@ -1035,14 +1067,20 @@ pub use win32::{
     center_window_on_monitor, cursor_monitor_bounds, empty_recycle_bin, focus_window,
     foreground_window, is_foreground_window, list_processes, list_windows, lock_workstation,
     log_off_user, maximize_window, minimize_window, open_recycle_bin, power_off_system,
-    restart_system, restore_window, sleep_system, snap_window_left, snap_window_right,
-    snap_window_top_left, snap_window_top_right, terminate_process, window_exists,
-    window_monitor_bounds,
+    restart_system, restore_window, set_window_topmost, sleep_system, snap_window_left,
+    snap_window_right, snap_window_top_left, snap_window_top_right, terminate_process,
+    window_exists, window_monitor_bounds,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_window_topmost_rejects_invalid_handle() {
+        assert!(set_window_topmost(0, true).is_err());
+        assert!(set_window_topmost(0, false).is_err());
+    }
 
     #[test]
     fn match_window_by_process_names_matches_case_and_exe_suffix() {

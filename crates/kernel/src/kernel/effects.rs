@@ -147,7 +147,14 @@ pub fn execute_effect_action(
         }
         Action::Layout(hwnd, layout) => match effects.apply_window_layout(hwnd, layout) {
             Ok(()) => effects.hide(),
-            Err(error) => effects.show_error(format!("无法调整窗口：{error}")),
+            Err(error) => {
+                let verb = match layout {
+                    WindowLayout::Topmost => "无法置顶窗口",
+                    WindowLayout::UnpinTopmost => "无法取消窗口置顶",
+                    _ => "无法调整窗口",
+                };
+                effects.show_error(format!("{verb}：{error}"));
+            }
         },
         Action::FocusWindow(hwnd) => {
             history::record_successful_action(state, key);

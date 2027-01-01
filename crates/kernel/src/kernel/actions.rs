@@ -24,7 +24,7 @@ pub fn action_option(
         "移到回收站" | "删除这一条" | "结束进程" => "power",
         "生成二维码" => "qr",
         "切换到窗口" | "最大化窗口" | "最小化窗口" | "左半屏" | "右半屏" | "左上分屏"
-        | "右上分屏" | "窗口居中" => "window",
+        | "右上分屏" | "窗口居中" | "窗口置顶" | "取消置顶" => "window",
         _ => "clipboard",
     };
     ActionOption {
@@ -242,6 +242,20 @@ pub fn host_action_options_for(result: &SearchResult) -> Vec<ActionOption> {
                 ActionKind::Primary(result.action.clone()),
             ));
             for (title, subtitle, icon_text, accent, layout) in [
+                (
+                    "窗口置顶",
+                    "保持在其它窗口上方",
+                    "顶",
+                    2,
+                    WindowLayout::Topmost,
+                ),
+                (
+                    "取消置顶",
+                    "恢复普通窗口层级",
+                    "降",
+                    4,
+                    WindowLayout::UnpinTopmost,
+                ),
                 (
                     "最大化窗口",
                     "铺满当前屏幕",

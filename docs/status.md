@@ -1,3 +1,9 @@
+## 2027-01-01 快捷搜索窗口置顶
+
+- 全局搜索新增内置命令「窗口置顶」「取消窗口置顶」（`Action::Layout(0, WindowLayout::Topmost/UnpinTopmost)`，`hwnd = 0` 解析为打开 Pipit 前最后使用的窗口）；窗口结果的操作菜单（Ctrl+K / 右键）与窗口管理页工具栏新增对选中窗口的「窗口置顶」「取消置顶」。
+- Windows 平台新增 `set_window_topmost`（`SetWindowPos` + `HWND_TOPMOST` / `HWND_NOTOPMOST`，不改几何与激活状态），并在 `WindowLayout` / 启动器壳层 / 窗口页面动作接入；macOS 明确返回「暂不支持窗口置顶」。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test --workspace --locked` **1145 passed / 0 failed / 2 ignored**；新增命令搜索、窗口操作菜单、窗口页面动作与无效句柄单测。
+
 ## v0.13.5 自动发布准备（2027-01-02）
 
 - 版本：0.13.4 → 0.13.5；来源：origin/main 自 v0.13.4 起共 1 个提交。

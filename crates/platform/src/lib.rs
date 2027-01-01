@@ -57,7 +57,7 @@ pub use adapter::{
     activate_window, center_window_on_monitor, configure_frameless_window, cursor_monitor_bounds,
     find_window_by_process_names, focus_window, foreground_is_lock_screen, last_foreground_window,
     list_processes, list_windows, maximize_window, minimize_window, remember_foreground_window,
-    restore_window, snap_window_left, snap_window_right, snap_window_top_left,
+    restore_window, set_window_topmost, snap_window_left, snap_window_right, snap_window_top_left,
     snap_window_top_right, terminate_process,
 };
 

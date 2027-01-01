@@ -1333,15 +1333,27 @@ pub(crate) fn handle_clipboard_page_action(
 }
 
 pub(crate) fn apply_window_layout_result(hwnd: isize, layout: WindowLayout) -> Result<(), String> {
+    // hwnd == 0 is the quick-search/layout-plugin convention for "the window
+    // that was foreground before Pipit opened".
+    let target = if hwnd == 0 {
+        pipit_platform_windows::last_foreground_window()
+    } else {
+        hwnd
+    };
+    if target == 0 {
+        return Err("找不到可用于窗口操作的目标窗口".to_owned());
+    }
     match layout {
-        WindowLayout::Maximize => pipit_platform_windows::maximize_window(hwnd),
-        WindowLayout::Minimize => pipit_platform_windows::minimize_window(hwnd),
-        WindowLayout::Restore => pipit_platform_windows::restore_window(hwnd),
-        WindowLayout::Left => pipit_platform_windows::snap_window_left(hwnd),
-        WindowLayout::Right => pipit_platform_windows::snap_window_right(hwnd),
-        WindowLayout::TopLeft => pipit_platform_windows::snap_window_top_left(hwnd),
-        WindowLayout::TopRight => pipit_platform_windows::snap_window_top_right(hwnd),
-        WindowLayout::Center => pipit_platform_windows::center_window_on_monitor(hwnd),
+        WindowLayout::Maximize => pipit_platform_windows::maximize_window(target),
+        WindowLayout::Minimize => pipit_platform_windows::minimize_window(target),
+        WindowLayout::Restore => pipit_platform_windows::restore_window(target),
+        WindowLayout::Left => pipit_platform_windows::snap_window_left(target),
+        WindowLayout::Right => pipit_platform_windows::snap_window_right(target),
+        WindowLayout::TopLeft => pipit_platform_windows::snap_window_top_left(target),
+        WindowLayout::TopRight => pipit_platform_windows::snap_window_top_right(target),
+        WindowLayout::Center => pipit_platform_windows::center_window_on_monitor(target),
+        WindowLayout::Topmost => pipit_platform_windows::set_window_topmost(target, true),
+        WindowLayout::UnpinTopmost => pipit_platform_windows::set_window_topmost(target, false),
     }
 }
 
@@ -1387,6 +1399,8 @@ pub(crate) fn handle_windows_page_action(
         "top_left" => WindowLayout::TopLeft,
         "top_right" => WindowLayout::TopRight,
         "center" => WindowLayout::Center,
+        "topmost" => WindowLayout::Topmost,
+        "untopmost" => WindowLayout::UnpinTopmost,
         _ => return,
     };
     let Some(hwnd) = selected_window_hwnd(state) else {
@@ -1399,7 +1413,11 @@ pub(crate) fn handle_windows_page_action(
             let _ = view.hide();
         }
         Err(error) => {
-            let message = format!("无法调整窗口：{error}");
+            let message = match layout {
+                WindowLayout::Topmost => format!("无法置顶窗口：{error}"),
+                WindowLayout::UnpinTopmost => format!("无法取消窗口置顶：{error}"),
+                _ => format!("无法调整窗口：{error}"),
+            };
             set_page_status(view, state, &message);
         }
     }

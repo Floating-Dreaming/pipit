@@ -459,6 +459,8 @@ pub fn windows_page_actions_for(window_access: bool) -> Vec<PageActionItem> {
         page_action("right", "右半屏", false, false, false),
         page_action("top_left", "左上", false, false, false),
         page_action("top_right", "右上", false, false, false),
+        page_action("topmost", "置顶", false, false, false),
+        page_action("untopmost", "取消置顶", false, false, false),
         page_action("center", "居中", false, false, true),
     ]
 }
@@ -588,6 +590,21 @@ mod tests {
         state.clipboard_persist = persist;
         state.clipboard_entries = entries;
         state
+    }
+
+    #[test]
+    fn windows_page_actions_include_topmost_and_untopmost() {
+        let actions = windows_page_actions_for(true);
+        let keys: Vec<&str> = actions.iter().map(|action| action.key.as_str()).collect();
+        assert!(keys.contains(&"topmost"), "{keys:?}");
+        assert!(keys.contains(&"untopmost"), "{keys:?}");
+        // Without accessibility permission macOS only shows the settings shortcut.
+        let restricted_actions = windows_page_actions_for(false);
+        let restricted: Vec<&str> = restricted_actions
+            .iter()
+            .map(|action| action.key.as_str())
+            .collect();
+        assert_eq!(restricted, ["accessibility"]);
     }
 
     #[test]

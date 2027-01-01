@@ -1180,8 +1180,8 @@ pub use windows_shell::{
     ProcessInfo, WindowInfo, center_window_on_monitor, cursor_monitor_bounds, empty_recycle_bin,
     find_window_by_process_names, focus_window, foreground_is_lock_screen, foreground_window,
     list_processes, list_windows, lock_workstation, log_off_user, maximize_window, minimize_window,
-    open_recycle_bin, power_off_system, restart_system, restore_window, sleep_system,
-    snap_window_left, snap_window_right, snap_window_top_left, snap_window_top_right,
+    open_recycle_bin, power_off_system, restart_system, restore_window, set_window_topmost,
+    sleep_system, snap_window_left, snap_window_right, snap_window_top_left, snap_window_top_right,
     terminate_process,
 };
 

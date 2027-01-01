@@ -55,6 +55,31 @@ fn action_panel_places_view_detail_before_dynamic_secondary_actions() {
 }
 
 #[test]
+fn window_actions_offer_topmost_and_unpin_layouts() {
+    let options = host_action_options_for(&result(Action::FocusWindow(42), "Demo Window"));
+    let titles: Vec<&str> = options.iter().map(|o| o.ui.title.as_str()).collect();
+    let pin = options
+        .iter()
+        .find(|option| option.ui.title == "窗口置顶")
+        .unwrap_or_else(|| panic!("missing 窗口置顶 option: {titles:?}"));
+    assert!(matches!(
+        &pin.kind,
+        ActionKind::Primary(Action::Layout(42, crate::commands::WindowLayout::Topmost))
+    ));
+    let unpin = options
+        .iter()
+        .find(|option| option.ui.title == "取消置顶")
+        .unwrap_or_else(|| panic!("missing 取消置顶 option: {titles:?}"));
+    assert!(matches!(
+        &unpin.kind,
+        ActionKind::Primary(Action::Layout(
+            42,
+            crate::commands::WindowLayout::UnpinTopmost
+        ))
+    ));
+}
+
+#[test]
 fn file_actions_offer_open_reveal_and_copy_path() {
     let options = action_options_for(&result(
         Action::OpenPath("C:\\docs\\report.pdf".into()),

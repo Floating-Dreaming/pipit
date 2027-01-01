@@ -140,6 +140,10 @@ pub enum WindowLayout {
     TopLeft,
     TopRight,
     Center,
+    /// Keep the target window above normal windows (`HWND_TOPMOST`).
+    Topmost,
+    /// Restore the target window to the normal z-order (`HWND_NOTOPMOST`).
+    UnpinTopmost,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1315,6 +1319,54 @@ impl Catalog {
                 "win",
             ],
             50,
+        );
+        add(
+            &mut commands,
+            &mut keyword_table,
+            112,
+            "窗口置顶",
+            "将打开 Pipit 前的窗口保持在其它窗口上方",
+            "把打开 Pipit 前最后使用的窗口设为始终置顶（TopMost）。在窗口管理页选中具体窗口后，也可以在操作菜单里对任意窗口置顶或取消置顶。",
+            "窗口",
+            "顶",
+            2,
+            Action::Layout(0, WindowLayout::Topmost),
+            &[
+                "窗口置顶",
+                "置顶",
+                "置顶窗口",
+                "topmost",
+                "always on top",
+                "pin window",
+                "on top",
+                "zhiding",
+                "zdw",
+            ],
+            62,
+        );
+        add(
+            &mut commands,
+            &mut keyword_table,
+            113,
+            "取消窗口置顶",
+            "恢复打开 Pipit 前窗口的普通窗口层级",
+            "取消打开 Pipit 前最后使用的窗口的始终置顶状态（取消 TopMost），让它恢复为普通窗口。",
+            "窗口",
+            "降",
+            4,
+            Action::Layout(0, WindowLayout::UnpinTopmost),
+            &[
+                "取消窗口置顶",
+                "取消置顶",
+                "取消 topmost",
+                "untopmost",
+                "not topmost",
+                "unpin window",
+                "normal window",
+                "quxiao zhiding",
+                "quzd",
+            ],
+            61,
         );
         Self {
             commands,
@@ -4645,6 +4697,7 @@ mod tests {
 
     #[test]
     fn window_and_process_prefixes_are_explicit_and_bounded() {
+        use crate::commands::WindowLayout;
         let mut catalog = Catalog::new();
         catalog.set_windows(vec![
             WindowEntry {
@@ -4672,6 +4725,26 @@ mod tests {
             layout
                 .iter()
                 .any(|result| result.action == Action::OpenWindowsPage)
+        );
+
+        // Global quick commands pin/unpin the window that was foreground before
+        // Pipit opened; hwnd 0 resolves to last_foreground_window at execution.
+        let pin = catalog.search("置顶");
+        assert!(
+            pin.iter()
+                .any(|result| result.action == Action::Layout(0, WindowLayout::Topmost)),
+            "窗口置顶 command must be searchable globally: {pin:?}"
+        );
+        assert!(
+            pin.iter()
+                .any(|result| result.action == Action::Layout(0, WindowLayout::UnpinTopmost)),
+            "取消置顶 command must be searchable globally: {pin:?}"
+        );
+        let exact = catalog.search("窗口置顶");
+        assert_eq!(
+            exact[0].action,
+            Action::Layout(0, WindowLayout::Topmost),
+            "exact 窗口置顶 query should lead with the pin command"
         );
         assert!(
             !layout

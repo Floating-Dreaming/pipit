@@ -213,6 +213,10 @@ pub fn center_window_on_monitor(_window: isize) -> Result<(), String> {
     Err(UNSUPPORTED.to_owned())
 }
 
+pub fn set_window_topmost(_window: isize, _topmost: bool) -> Result<(), String> {
+    Err(UNSUPPORTED.to_owned())
+}
+
 pub fn cursor_monitor_bounds() -> Option<(i32, i32, i32, i32)> {
     None
 }
