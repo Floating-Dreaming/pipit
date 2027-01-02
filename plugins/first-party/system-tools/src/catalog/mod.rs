@@ -91,7 +91,9 @@ fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MACOS_PLUGIN_ID, WINDOWS_PLUGIN_ID, active, is_settings_uri};
+    #[cfg(any(windows, target_os = "macos"))]
+    use super::active;
+    use super::{MACOS_PLUGIN_ID, WINDOWS_PLUGIN_ID, is_settings_uri};
 
     fn assert_catalog_is_sound(
         platform: &str,
@@ -201,9 +203,10 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn active_plugin_matches_the_target_operating_system() {
-        let plugin = active().expect("windows and macOS inject a settings plugin");
+        let plugin = active().expect("Windows and macOS inject a settings plugin");
         if cfg!(target_os = "windows") {
             assert_eq!(plugin.id, WINDOWS_PLUGIN_ID);
         } else if cfg!(target_os = "macos") {

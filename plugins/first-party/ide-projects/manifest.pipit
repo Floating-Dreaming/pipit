@@ -16,7 +16,7 @@ window_control = list, focus
 
 [setting.vscode_program]
 label = VS Code 系列启动命令
-description = auto 使用各产品自身命令，显式选择 code / code-insiders / codium 会覆盖整个 VS Code 系列。
+description = 选择「自动」时使用各产品自己的启动方式；指定某一款后，VS Code 系列都会改用该启动方式。
 type = select
 options = auto, code, code-insiders, codium
 default = auto
@@ -66,105 +66,105 @@ keywords = sublime, sublime text, st4, sublimetext
 placeholder = 搜索 Sublime Text 的最近项目
 
 [context_action.open_vscode]
-label = Open in VS Code
+label = 在 VS Code 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 90
 
 [context_action.open_idea]
-label = Open in IntelliJ IDEA
+label = 在 IntelliJ IDEA 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 90
 
 [context_action.open_vscode_insiders]
-label = Open in VS Code Insiders
+label = 在 VS Code Insiders 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_vscodium]
-label = Open in VSCodium
+label = 在 VSCodium 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_pycharm]
-label = Open in PyCharm
+label = 在 PyCharm 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_webstorm]
-label = Open in WebStorm
+label = 在 WebStorm 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_goland]
-label = Open in GoLand
+label = 在 GoLand 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_clion]
-label = Open in CLion
+label = 在 CLion 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_rider]
-label = Open in Rider
+label = 在 Rider 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_rustrover]
-label = Open in RustRover
+label = 在 RustRover 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_phpstorm]
-label = Open in PhpStorm
+label = 在 PhpStorm 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_datagrip]
-label = Open in DataGrip
+label = 在 DataGrip 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_rubymine]
-label = Open in RubyMine
+label = 在 RubyMine 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 70
 
 [context_action.open_zed]
-label = Open in Zed
+label = 在 Zed 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos
 priority = 60
 
 [context_action.open_sublime]
-label = Open in Sublime Text
+label = 在 Sublime Text 中打开
 command = open_from_context
 targets = folder
 platforms = windows, macos

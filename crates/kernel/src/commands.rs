@@ -25,6 +25,36 @@ use crate::search_text::{
 use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
 
 const MAX_RESULTS: usize = 200;
+
+#[cfg(windows)]
+const QUICKLINKS_FILE_PATH: &str = "%LOCALAPPDATA%\\Pipit\\quicklinks.tsv";
+#[cfg(target_os = "macos")]
+const QUICKLINKS_FILE_PATH: &str = "~/Library/Application Support/Pipit/quicklinks.tsv";
+#[cfg(not(any(windows, target_os = "macos")))]
+const QUICKLINKS_FILE_PATH: &str = "~/.local/share/pipit/quicklinks.tsv";
+
+#[cfg(windows)]
+const QUICKLINKS_FILE_HINT: &str = "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv";
+#[cfg(target_os = "macos")]
+const QUICKLINKS_FILE_HINT: &str = "打开 ~/Library/Application Support/Pipit/quicklinks.tsv";
+#[cfg(not(any(windows, target_os = "macos")))]
+const QUICKLINKS_FILE_HINT: &str = "打开 ~/.local/share/pipit/quicklinks.tsv";
+
+#[cfg(windows)]
+const FOLDERS_FILE_HINT: &str = "打开 %LOCALAPPDATA%\\Pipit\\folders.txt";
+#[cfg(target_os = "macos")]
+const FOLDERS_FILE_HINT: &str = "打开 ~/Library/Application Support/Pipit/folders.txt";
+#[cfg(not(any(windows, target_os = "macos")))]
+const FOLDERS_FILE_HINT: &str = "打开 ~/.local/share/pipit/folders.txt";
+
+#[cfg(windows)]
+const DATA_DIR_HINT: &str =
+    "打开 %LOCALAPPDATA%\\Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
+#[cfg(target_os = "macos")]
+const DATA_DIR_HINT: &str = "打开 ~/Library/Application Support/Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
+#[cfg(not(any(windows, target_os = "macos")))]
+const DATA_DIR_HINT: &str =
+    "打开 ~/.local/share/pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
 const RULE_TIER: i32 = 100_000;
 const WINDOW_DEMOTION: i32 = RULE_TIER * 6;
 const PROCESS_DEMOTION: i32 = RULE_TIER * 8;
@@ -549,6 +579,7 @@ impl Catalog {
     pub fn new() -> Self {
         let mut commands = Vec::new();
         let mut keyword_table = KeywordTable::default();
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -571,6 +602,7 @@ impl Catalog {
             ],
             100,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -593,6 +625,7 @@ impl Catalog {
             ],
             95,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -607,6 +640,7 @@ impl Catalog {
             &["calculator", "calc", "计算器", "算数", "jisuanqi", "jsq"],
             85,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -621,6 +655,7 @@ impl Catalog {
             &["powershell", "terminal", "终端", "命令行", "shell", "zd"],
             80,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -642,6 +677,7 @@ impl Catalog {
             ],
             75,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -710,7 +746,7 @@ impl Catalog {
             &mut keyword_table,
             22,
             "编辑快捷链接",
-            "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv",
+            QUICKLINKS_FILE_HINT,
             "每行格式：keyword<TAB>title<TAB>https://example.com/search?q={query}。保存后重启 Pipit 生效。",
             "快捷链接",
             "链",
@@ -722,9 +758,9 @@ impl Catalog {
         for (id, title, subtitle, description, icon, accent, action, keywords, priority) in [
             (
                 19,
-                "锁定工作站",
-                "立即锁定当前 Windows 会话",
-                "锁定当前 Windows 会话，不退出应用，也不丢失未保存状态。",
+                "锁定屏幕",
+                "立即锁定屏幕",
+                "锁定当前屏幕，不退出应用，也不丢失未保存状态。",
                 "锁",
                 1,
                 Action::LockWorkstation,
@@ -752,7 +788,7 @@ impl Catalog {
             (
                 21,
                 "退出 Pipit",
-                "确认后注销热键并退出后台进程",
+                "完全关闭 Pipit",
                 "退出前显示原生确认框，避免误触导致托盘与热键退出。",
                 "退",
                 1,
@@ -882,7 +918,7 @@ impl Catalog {
             (
                 29,
                 "搜索文件夹配置",
-                "打开 %LOCALAPPDATA%\\Pipit\\folders.txt",
+                FOLDERS_FILE_HINT,
                 "每行写一个绝对目录路径，保存后重启 Pipit 或执行“刷新文件索引”即可搜索这些目录。",
                 "夹",
                 3,
@@ -894,7 +930,7 @@ impl Catalog {
                 30,
                 "打开 Pipit 数据目录",
                 "查看快捷链接、常用度与图标缓存",
-                "打开 %LOCALAPPDATA%\\Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。",
+                DATA_DIR_HINT,
                 "目",
                 4,
                 Action::OpenDataFolder,
@@ -1058,7 +1094,7 @@ impl Catalog {
             35,
             "性能监控",
             "实时查看 Pipit 内存、CPU、搜索延迟与插件状态",
-            "打开设置中的性能监控页：对照 M0 目标值监测内存、CPU、句柄、查询 P95 与插件熔断状态。",
+            "打开设置中的性能监控页，查看内存、CPU、搜索延迟与插件运行状态。",
             "Pipit",
             "监",
             2,
@@ -1206,7 +1242,7 @@ impl Catalog {
                 107,
                 "生成 UUID v4",
                 "填充 `uuid` 立即生成随机 UUID",
-                "本地生成 UUID v4，按 Enter 复制结果。",
+                "本地生成 UUID v4，按回车 复制结果。",
                 "uuid",
                 &["uuid", "guid", "id", "随机", "开发工具", "kfgj"][..],
                 40,
@@ -1248,9 +1284,9 @@ impl Catalog {
             &mut commands,
             &mut keyword_table,
             109,
-            "JSON 工具",
+            "JSON 格式化",
             "校验、格式化、压缩、转义与去转义",
-            "打开下方 JSON 工具页面：粘贴或输入 JSON，在页面中选择格式化、压缩、校验、转义或去转义，并可一键复制完整结果。",
+            "打开 JSON 格式化页面：粘贴或输入 JSON，可格式化、压缩、校验、转义或去转义，并复制完整结果。",
             "开发工具",
             "J",
             4,
@@ -1272,9 +1308,9 @@ impl Catalog {
             &mut commands,
             &mut keyword_table,
             110,
-            "文本 Diff",
+            "文本对比",
             "左右对比两段文本，逐行高亮新增与删除",
-            "打开下方文本 Diff 页面：左右粘贴原始文本与对比文本，逐行查看新增、删除与上下文，并统计变更数量。",
+            "打开文本对比页面：左右粘贴两段文本，逐行查看新增、删除与上下文，并统计变更数量。",
             "开发工具",
             "D",
             4,
@@ -1297,7 +1333,7 @@ impl Catalog {
             111,
             "窗口管理",
             "切换窗口并在页面中分屏、最大化或居中",
-            "打开由内置原生插件 builtin.windows 提供的窗口管理页面：选择任意已打开窗口后执行最大化、最小化、左右半屏、四分屏与居中。",
+            "打开窗口管理页面：选择任意已打开窗口后执行最大化、最小化、左右半屏、四分屏与居中。",
             "窗口",
             "窗",
             5,
@@ -1775,7 +1811,7 @@ impl Catalog {
                         id: file.id,
                         title: file.name,
                         subtitle: format!("{kind} · {}", file.group),
-                        description: format!("{} · 按 Enter 打开", file.path.display()),
+                        description: format!("{} · 按回车 打开", file.path.display()),
                         group: if file.is_directory {
                             "文件夹"
                         } else {
@@ -1860,7 +1896,7 @@ impl Catalog {
                     id: file.id,
                     title: file.name,
                     subtitle: format!("{kind} · {}", file.group),
-                    description: format!("{} · 按 Enter 打开", file.path.display()),
+                    description: format!("{} · 按回车 打开", file.path.display()),
                     group: if file.is_directory {
                         "文件夹"
                     } else {
@@ -2889,7 +2925,7 @@ impl Catalog {
                 item: LauncherItem {
                     id: u64::MAX - 5,
                     title: format!("保存快捷链接 {keyword}"),
-                    subtitle: "写入 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv".to_owned(),
+                    subtitle: format!("写入 {QUICKLINKS_FILE_PATH}"),
                     description: "将当前关键词和 URL 模板保存为个人快捷链接。关键词仅允许英文字母、数字、下划线和连字符。".to_owned(),
                     group: "快捷链接".to_owned(),
                     icon_text: "链".to_owned(),
@@ -3223,7 +3259,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
                 id: u64::MAX - 30,
                 title: "打开链接".to_owned(),
                 subtitle: trimmed.to_owned(),
-                description: "按 Enter 用默认浏览器打开这个链接。".to_owned(),
+                description: "按回车 用默认浏览器打开这个链接。".to_owned(),
                 group: "网页".to_owned(),
                 icon_text: "web".to_owned(),
                 icon_kind: "web".to_owned(),
@@ -3250,7 +3286,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
                 id: u64::MAX - 31,
                 title: name,
                 subtitle: trimmed.to_owned(),
-                description: "按 Enter 打开这个路径。".to_owned(),
+                description: "按回车 打开这个路径。".to_owned(),
                 group: "路径".to_owned(),
                 icon_text: "路".to_owned(),
                 icon_kind: if path.is_dir() { "folder" } else { "file" }.to_owned(),
@@ -3737,7 +3773,7 @@ fn fill_query_hint_result(prefix: &str) -> SearchResult {
         item: LauncherItem {
             id: u64::MAX - 60,
             title: format!("继续输入参数：{hint} …"),
-            subtitle: "已填充工具前缀 · 输入内容后按 Enter 执行".to_owned(),
+            subtitle: "已填充工具前缀 · 输入内容后按回车 执行".to_owned(),
             description: "该工具需要参数才能执行。".to_owned(),
             group: "开发工具".to_owned(),
             icon_text: "换".to_owned(),
@@ -3979,6 +4015,14 @@ mod tests {
     use crate::frecency::Frecency;
     use crate::settings::{AppSettings, MatchPriorityRule};
 
+    fn desktop_launch_title() -> Option<&'static str> {
+        if cfg!(windows) {
+            Some("打开记事本")
+        } else {
+            None
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_commands_open_bundles_instead_of_windows_executables() {
@@ -4039,7 +4083,9 @@ mod tests {
         let results = catalog.search("");
 
         assert!(results.len() >= 10);
-        assert_eq!(results[0].item.title, "打开记事本");
+        if let Some(title) = desktop_launch_title() {
+            assert_eq!(results[0].item.title, title);
+        }
         assert!(matches!(
             results.last().unwrap().action,
             Action::ConfirmQuit
@@ -4067,8 +4113,10 @@ mod tests {
     fn title_prefix_wins_and_keywords_match_english_or_chinese() {
         let catalog = Catalog::new();
 
-        assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
-        assert_eq!(catalog.search("记事本")[0].item.title, "打开记事本");
+        if cfg!(windows) {
+            assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
+            assert_eq!(catalog.search("记事本")[0].item.title, "打开记事本");
+        }
         assert!(
             catalog
                 .search("显示设置")
@@ -4082,24 +4130,26 @@ mod tests {
     fn pinyin_initials_and_full_pinyin_match_chinese_titles() {
         let catalog = Catalog::new();
 
-        let by_initials = catalog.search("jsb");
-        assert!(
-            by_initials
-                .iter()
-                .any(|result| result.item.title == "打开记事本")
-        );
-        let by_full = catalog.search("jishiben");
-        assert!(
-            by_full
-                .iter()
-                .any(|result| result.item.title == "打开记事本")
-        );
-        let by_shortcut = catalog.search("jsq");
-        assert!(
-            by_shortcut
-                .iter()
-                .any(|result| result.item.title == "打开计算器")
-        );
+        if cfg!(windows) {
+            let by_initials = catalog.search("jsb");
+            assert!(
+                by_initials
+                    .iter()
+                    .any(|result| result.item.title == "打开记事本")
+            );
+            let by_full = catalog.search("jishiben");
+            assert!(
+                by_full
+                    .iter()
+                    .any(|result| result.item.title == "打开记事本")
+            );
+            let by_shortcut = catalog.search("jsq");
+            assert!(
+                by_shortcut
+                    .iter()
+                    .any(|result| result.item.title == "打开计算器")
+            );
+        }
     }
 
     #[test]
@@ -4644,6 +4694,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn live_process_enumeration_feeds_search() {
         let processes = pipit_processes::list(64);
@@ -4684,7 +4735,9 @@ mod tests {
         let catalog = Catalog::new();
         let home = catalog.home_suggestions(&Frecency::default());
         assert_eq!(home.len(), 10);
-        assert_eq!(home[0].item.title, "打开记事本");
+        if let Some(title) = desktop_launch_title() {
+            assert_eq!(home[0].item.title, title);
+        }
         let settings_rows = home
             .iter()
             .filter(|result| result.item.group == "系统设置")
@@ -4908,7 +4961,9 @@ mod tests {
     fn web_search_rows_are_not_appended_to_global_queries() {
         let catalog = Catalog::new();
         let results = catalog.search("notepad");
-        assert_eq!(results[0].item.title, "打开记事本");
+        if cfg!(windows) {
+            assert_eq!(results[0].item.title, "打开记事本");
+        }
         assert!(
             results.iter().all(|r| r.item.group != "网页"),
             "ordinary global queries must not append web links: {results:?}"
@@ -6365,9 +6420,9 @@ title = Main Page
             .expect("url result");
         assert!(catalog.host_context_target_for(&url_result).is_none());
         let command_result = catalog
-            .search("notepad")
+            .search("性能监控")
             .into_iter()
-            .find(|result| matches!(result.action, Action::Launch(_)))
+            .find(|result| matches!(result.action, Action::OpenMonitor))
             .expect("command result");
         assert!(catalog.host_context_target_for(&command_result).is_none());
         let mut window_result = file_result.clone();

@@ -53,6 +53,14 @@ impl PluginRuntime {
             Self::Native => "native",
         }
     }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Declarative => "声明式",
+            Self::Wasm => "沙箱模块",
+            Self::Native => "本地程序",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

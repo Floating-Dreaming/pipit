@@ -152,7 +152,7 @@ pub fn json_page(
 ) -> LauncherPage {
     LauncherPage {
         kind: "json".to_owned(),
-        title: "JSON 工具".to_owned(),
+        title: "JSON 格式化".to_owned(),
         subtitle: "本地处理 · 不上传内容 · 校验、格式化、压缩、转义与去转义".to_owned(),
         input_a: input,
         output,
@@ -182,8 +182,8 @@ pub fn diff_page(
 ) -> LauncherPage {
     LauncherPage {
         kind: "diff".to_owned(),
-        title: "文本 / 文件 Diff".to_owned(),
-        subtitle: "git diff 统一差异视图 · 双栏行号 · 复制输出标准 patch".to_owned(),
+        title: "文本对比".to_owned(),
+        subtitle: "逐行对比 · 双栏行号 · 可复制对比结果".to_owned(),
         input_a,
         input_b,
         output,
@@ -261,7 +261,7 @@ pub fn clipboard_page_model(
     let default_status = if state.clipboard_entries.is_empty() {
         "暂无记录 · 在任意应用复制文本或图片后会自动出现".to_owned()
     } else if filter.trim().is_empty() {
-        format!("共 {} 条 · Enter 复制 · 右键固定或取消固定", rows.len())
+        format!("共 {} 条 · 回车复制 · 右键固定或取消固定", rows.len())
     } else {
         format!("筛选到 {} 条", rows.len())
     };
@@ -275,7 +275,7 @@ pub fn clipboard_page_model(
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or(default_status),
-        note: "Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".to_owned(),
+        note: "回车复制 · 右键固定/取消固定 · ↑↓ 选择".to_owned(),
         actions: clipboard_page_actions(state.clipboard_entries.len(), pinned_count),
         rows,
         blocks,
@@ -424,7 +424,7 @@ fn clipboard_entry_blocks(
                 LauncherPageBlock {
                     kind: "paragraph".to_owned(),
                     label: "说明".to_owned(),
-                    text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".to_owned(),
+                    text: "图片仅本地暂存，退出清空；按 回车复制回剪贴板。".to_owned(),
                     ..LauncherPageBlock::default()
                 },
             ],
@@ -518,7 +518,7 @@ pub fn windows_page_model_for_rows(
     let default_status = if rows.is_empty() {
         "未检测到可管理窗口 · 打开应用后会自动刷新".to_owned()
     } else if filter.trim().is_empty() {
-        format!("{} 个窗口 · Enter 切换 · 右键最大化", rows.len())
+        format!("{} 个窗口 · 回车切换 · 右键最大化", rows.len())
     } else {
         format!("筛选到 {} 个窗口", rows.len())
     };
@@ -530,17 +530,14 @@ pub fn windows_page_model_for_rows(
     let page = LauncherPage {
         kind: "windows".to_owned(),
         title: "窗口管理".to_owned(),
-        subtitle: format!(
-            "首方内置原生插件 builtin.windows · {} 个可管理窗口",
-            total_windows
-        ),
+        subtitle: format!("{} 个可管理窗口", total_windows),
         filter: filter.to_owned(),
         placeholder_filter: "筛选窗口标题或进程名…".to_owned(),
         status: status
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or(default_status),
-        note: "Enter 切换 · 右键最大化 · ↑↓ 选择".to_owned(),
+        note: "回车切换 · 右键最大化 · ↑↓ 选择".to_owned(),
         primary_key: "maximize".to_owned(),
         actions: windows_page_actions_for(window_access),
         rows,

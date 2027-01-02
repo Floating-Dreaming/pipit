@@ -27,8 +27,8 @@ pub fn build_tray_quick_items(
 
     let builtins = [
         ("builtin.clipboard", "剪贴板历史", true, true),
-        ("builtin.json", "JSON 工具", developer_tools_enabled, true),
-        ("builtin.diff", "文本 Diff", developer_tools_enabled, true),
+        ("builtin.json", "JSON 格式化", developer_tools_enabled, true),
+        ("builtin.diff", "文本对比", developer_tools_enabled, true),
         (
             "builtin.windows",
             "窗口管理",

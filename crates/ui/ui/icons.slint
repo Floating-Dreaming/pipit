@@ -10,58 +10,58 @@ export component SemanticIcon inherits Rectangle {
     height: size;
     border-radius: max(5px, size * 0.24);
     property <color> base-fg: root.kind == "folder"
-        ? (Theme.is-light ? #b45309 : #f4be64)
+        ? Theme.icon-folder
         : root.kind == "file" || root.kind == "content"
-            ? (Theme.is-light ? #1d4ed8 : #88b4ff)
+            ? Theme.icon-file
             : root.kind == "settings"
-                ? (Theme.is-light ? #475569 : #c9cdd8)
+                ? Theme.icon-settings
                 : root.kind == "system"
-                    ? (Theme.is-light ? #475569 : #b4bccd)
+                    ? Theme.icon-system
                     : root.kind == "power"
-                        ? (Theme.is-light ? #dc2626 : #ff9288)
+                        ? Theme.icon-power
                         : root.kind == "clipboard"
-                            ? (Theme.is-light ? #6d28d9 : #baa9ff)
+                            ? Theme.icon-clipboard
                             : root.kind == "window"
-                                ? (Theme.is-light ? #0e7490 : #7cdbea)
+                                ? Theme.icon-window
                                 : root.kind == "process" || root.kind == "monitor"
-                                    ? (Theme.is-light ? #047857 : #6cdbb0)
+                                    ? Theme.icon-process
                                     : root.kind == "theme"
-                                        ? (Theme.is-light ? #be185d : #f9a8d4)
+                                        ? Theme.icon-theme
                                         : root.kind == "calc"
-                                            ? (Theme.is-light ? #047857 : #6cdbb0)
+                                            ? Theme.icon-process
                                             : root.kind == "unit" || root.kind == "convert"
-                                                ? (Theme.is-light ? #0369a1 : #7cdbea)
+                                                ? Theme.icon-convert
                                                 : root.kind == "link" || root.kind == "web"
-                                                    ? (Theme.is-light ? #2563eb : #85b2ff)
+                                                    ? Theme.icon-web
                                                     : root.kind == "app"
-                                                        ? (Theme.is-light ? #3730a3 : #9cb4ff)
+                                                        ? Theme.icon-app
                                                     : root.kind == "plugin"
-                                                        ? (Theme.is-light ? #6d28d9 : #c4b5fd)
+                                                        ? Theme.icon-plugin
                                                         : root.kind == "json" || root.kind == "code"
-                                                            ? (Theme.is-light ? #0f766e : #7dd3c7)
+                                                            ? Theme.icon-code
                                                             : root.kind == "diff"
-                                                                ? (Theme.is-light ? #be185d : #f9a8d4)
+                                                                ? Theme.icon-diff
                                                                 : root.kind == "currency"
-                                                                    ? (Theme.is-light ? #a16207 : #f7cf6b)
+                                                                    ? Theme.icon-currency
                                                                     : root.kind == "theme-ice"
-                                                                        ? (Theme.is-light ? #0284c7 : #70d4fa)
+                                                                        ? Theme.icon-theme-ice
                                                                         : root.kind == "theme-iris"
-                                                                            ? (Theme.is-light ? #7c3aed : #b7a4ff)
+                                                                            ? Theme.icon-theme-iris
                                                                             : root.kind == "theme-warm"
-                                                                                ? (Theme.is-light ? #b45309 : #f5bd72)
+                                                                                ? Theme.icon-theme-warm
                                                                                 : root.kind == "search" || root.kind == "history"
-                                                                                    ? (Theme.is-light ? #475569 : #b9c3d6)
+                                                                                    ? Theme.icon-search
                                                         : accent == 0
-                                                            ? (Theme.is-light ? #1d4ed8 : #85b2ff)
+                                                            ? Theme.icon-accent-0
                                                             : accent == 1
-                                                                ? (Theme.is-light ? #dc2626 : #ff9a91)
+                                                                ? Theme.icon-accent-1
                                                                 : accent == 2
-                                                                    ? (Theme.is-light ? #047857 : #6fdcb0)
+                                                                    ? Theme.icon-accent-2
                                                                     : accent == 3
-                                                                        ? (Theme.is-light ? #b45309 : #f6c470)
+                                                                        ? Theme.icon-accent-3
                                                                         : accent == 4
-                                                                            ? (Theme.is-light ? #6d28d9 : #bbadff)
-                                                                            : (Theme.is-light ? #0e7490 : #86dcea);
+                                                                            ? Theme.icon-accent-4
+                                                                            : Theme.icon-accent-5;
 
     background: root.base-fg.with-alpha(Theme.is-light ? 0.13 : 0.16);
     border-width: 1px;

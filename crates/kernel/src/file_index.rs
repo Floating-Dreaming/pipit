@@ -378,10 +378,19 @@ mod tests {
         let root = std::env::temp_dir();
         let added = add_folder_to_list(&existing, &root.to_string_lossy()).unwrap();
         assert_eq!(added.len(), 2);
-        let deduped = add_folder_to_list(&added, &root.to_string_lossy().to_uppercase()).unwrap();
-        assert_eq!(deduped.len(), 2);
-        let removed = remove_folder_from_list(&deduped, &root.to_string_lossy());
-        assert_eq!(removed, vec!["C:\\Windows"]);
+        #[cfg(windows)]
+        {
+            let deduped =
+                add_folder_to_list(&added, &root.to_string_lossy().to_uppercase()).unwrap();
+            assert_eq!(deduped.len(), 2);
+            let removed = remove_folder_from_list(&deduped, &root.to_string_lossy());
+            assert_eq!(removed, vec!["C:\\Windows"]);
+        }
+        #[cfg(not(windows))]
+        {
+            let removed = remove_folder_from_list(&added, &root.to_string_lossy());
+            assert_eq!(removed, vec!["C:\\Windows"]);
+        }
     }
 
     #[test]

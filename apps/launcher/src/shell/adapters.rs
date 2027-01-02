@@ -2206,14 +2206,14 @@ pub(crate) fn execute_action(
             } else {
                 apply_plain_query(view, state, &prefix);
                 refresh_current_view(view, state);
-                view.set_status("已填充查询 · 继续输入或按 Enter 执行");
+                view.set_status("已填充查询 · 继续输入或按回车 执行");
                 view.request_redraw();
             }
         }
         Action::FillSearchQuery(query) => {
             apply_plain_query(view, state, &query);
             refresh_current_view(view, state);
-            view.set_status("已填入搜索词 · 按 Enter 执行");
+            view.set_status("已填入搜索词 · 按回车 执行");
             view.request_redraw();
         }
         Action::DeleteSearchHistory(query) => {

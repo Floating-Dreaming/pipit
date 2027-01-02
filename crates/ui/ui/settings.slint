@@ -22,6 +22,7 @@ export struct SettingsPluginSettingRow {
     setting-type: string,
     value: string,
     options: [string],
+    option-labels: [string],
     placeholder: string,
     secret: bool,
     has-secret: bool,
@@ -46,6 +47,7 @@ export struct SettingsInstalledPluginRow {
     enabled: bool,
     bundled: bool,
     bundled-optional: bool,
+    shown: bool,
     icon-kind: string,
     icon-text: string,
     accent: int,
@@ -125,8 +127,9 @@ component ToggleSwitch inherits Rectangle {
     width: 38px;
     height: 22px;
     border-radius: 11px;
-    background: root.checked ? Theme.accent : Theme.pill-bg;
-    border-width: 0px;
+    background: root.checked ? Theme.accent : Theme.toggle-off-bg;
+    border-width: root.checked ? 0px : 1px;
+    border-color: root.checked ? transparent : Theme.toggle-off-border;
 
     animate background { duration: 110ms; }
 
@@ -136,7 +139,7 @@ component ToggleSwitch inherits Rectangle {
         width: 16px;
         height: 16px;
         border-radius: 8px;
-        background: #ffffff;
+        background: Theme.toggle-thumb;
 
         animate x { duration: 110ms; }
     }
@@ -184,7 +187,7 @@ component NavTab inherits Rectangle {
         height: parent.height;
         text: root.label;
         color: root.active ? Theme.text-primary : Theme.text-secondary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 12.5px;
         font-weight: root.active ? 600 : 400;
         vertical-alignment: center;
@@ -197,7 +200,7 @@ component NavTab inherits Rectangle {
         height: parent.height;
         text: root.badge;
         color: root.active ? Theme.accent-text : Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         font-weight: root.active ? 600 : 400;
         horizontal-alignment: right;
@@ -235,7 +238,7 @@ component SettingToggleRow inherits Rectangle {
         width: parent.width - 2px;
         height: 24px;
         border-radius: max(1px, parent.border-radius - 1px);
-        background: @linear-gradient(180deg, #ffffff22 0%, transparent 100%);
+        background: @linear-gradient(180deg, Theme.card-sheen 0%, transparent 100%);
         opacity: Theme.is-light ? 0.8 : 1.0;
     }
 
@@ -260,7 +263,7 @@ component SettingToggleRow inherits Rectangle {
         height: 18px;
         text: root.title;
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 12.5px;
         font-weight: 500;
         vertical-alignment: center;
@@ -274,7 +277,7 @@ component SettingToggleRow inherits Rectangle {
         height: 16px;
         text: root.subtitle;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
         overflow: elide;
@@ -311,7 +314,7 @@ component SettingInfoRow inherits Rectangle {
         height: 18px;
         text: root.title;
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 12.5px;
         font-weight: 500;
         vertical-alignment: center;
@@ -325,7 +328,7 @@ component SettingInfoRow inherits Rectangle {
         height: 16px;
         text: root.subtitle;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
         overflow: elide;
@@ -344,8 +347,8 @@ component SettingInfoRow inherits Rectangle {
         badge-text := Text {
             text: root.badge;
             color: Theme.text-muted;
-            font-family: "Microsoft YaHei UI";
-            font-size: 9.5px;
+            font-family: Theme.font-ui;
+            font-size: Theme.font-xs;
             font-weight: 500;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -375,11 +378,11 @@ component ActionButton inherits Rectangle {
     btn-text := Text {
         text: root.label;
         color: root.primary
-            ? #ffffff
+            ? Theme.accent-foreground
             : root.danger
                 ? Theme.danger-text
                 : Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11.5px;
         font-weight: 500;
         horizontal-alignment: center;
@@ -412,7 +415,7 @@ component PillButton inherits Rectangle {
     pill-text := Text {
         text: root.label;
         color: root.active ? Theme.accent-text : Theme.text-secondary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11px;
         font-weight: root.active ? 600 : 400;
         horizontal-alignment: center;
@@ -453,7 +456,7 @@ component SectionTab inherits Rectangle {
         height: parent.height;
         text: root.label;
         color: root.active ? Theme.accent-text : Theme.text-secondary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11.5px;
         font-weight: root.active ? 600 : 400;
         horizontal-alignment: center;
@@ -494,7 +497,7 @@ component LaunchRuleCard inherits Rectangle {
         height: 18px;
         text: root.title;
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 12.5px;
         font-weight: 500;
         vertical-alignment: center;
@@ -507,7 +510,7 @@ component LaunchRuleCard inherits Rectangle {
         height: 16px;
         text: root.subtitle;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
         overflow: elide;
@@ -546,9 +549,9 @@ component TagBadge inherits Rectangle {
 
     badge-text := Text {
         text: root.label;
-        color: root.accent ? Theme.accent-text : Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
-        font-size: 9.5px;
+        color: root.accent ? Theme.accent-text : Theme.text-secondary;
+        font-family: Theme.font-ui;
+        font-size: Theme.font-xs;
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -585,8 +588,6 @@ component PluginCard inherits Rectangle {
         clicked => {
             if (root.configurable) {
                 root.configure();
-            } else {
-                root.toggled(!root.checked);
             }
         }
     }
@@ -621,7 +622,7 @@ component PluginCard inherits Rectangle {
             max-width: root.tag-label.is-empty ? root.text-area-width : max(40px, root.text-area-width - 54px);
             text: root.title;
             color: Theme.text-primary;
-            font-family: "Microsoft YaHei UI";
+            font-family: Theme.font-ui;
             font-size: 12.5px;
             font-weight: 500;
             vertical-alignment: center;
@@ -644,7 +645,7 @@ component PluginCard inherits Rectangle {
         height: 16px;
         text: root.subtitle;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
         overflow: elide;
@@ -678,7 +679,7 @@ component ToolDocCard inherits Rectangle {
     in property <string> trigger;
     in property <string> desc;
 
-    height: 44px;
+    min-height: 44px;
     border-radius: 9px;
     background: Theme.card-bg;
     border-width: 1px;
@@ -691,7 +692,7 @@ component ToolDocCard inherits Rectangle {
         height: 16px;
         text: root.title;
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11.5px;
         font-weight: 500;
         vertical-alignment: center;
@@ -701,13 +702,13 @@ component ToolDocCard inherits Rectangle {
         x: 12px;
         y: 23px;
         width: parent.width - 160px;
-        height: 15px;
+        height: 28px;
         text: root.desc;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10px;
         vertical-alignment: center;
-        overflow: elide;
+        wrap: word-wrap;
     }
 
     Rectangle {
@@ -723,7 +724,7 @@ component ToolDocCard inherits Rectangle {
         Text {
             text: root.trigger;
             color: Theme.accent-text;
-            font-family: "Consolas";
+            font-family: Theme.font-mono;
             font-size: 10px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -750,7 +751,7 @@ component MetricCard inherits Rectangle {
         height: 15px;
         text: root.label;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
     }
@@ -762,7 +763,7 @@ component MetricCard inherits Rectangle {
         height: 26px;
         text: root.value;
         color: root.healthy ? Theme.text-primary : Theme.warning-text;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 19px;
         font-weight: 700;
         vertical-alignment: center;
@@ -775,8 +776,8 @@ component MetricCard inherits Rectangle {
         height: 14px;
         text: root.target;
         color: root.healthy ? Theme.success-text : Theme.warning-text;
-        font-family: "Microsoft YaHei UI";
-        font-size: 9.5px;
+        font-family: Theme.font-ui;
+        font-size: Theme.font-xs;
         vertical-alignment: center;
     }
 }
@@ -802,7 +803,7 @@ component DarkTextField inherits Rectangle {
         height: parent.height;
         text: root.placeholder;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11.5px;
         vertical-alignment: center;
     }
@@ -813,7 +814,7 @@ component DarkTextField inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11.5px;
         vertical-alignment: center;
         text <=> root.text;
@@ -933,6 +934,7 @@ export component PipitSettings inherits Rectangle {
     in property <[SettingsPriorityRow]> match-priority;
     in property <[SettingsQuickLinkRow]> quicklinks;
     in-out property <string> new-folder-path: "";
+    in property <string> folder-path-placeholder: "输入要索引的绝对目录路径，例如 /home/user/code";
     in-out property <string> new-link-keyword: "";
     in-out property <string> new-link-title: "";
     in-out property <string> new-link-url: "";
@@ -1115,11 +1117,11 @@ export component PipitSettings inherits Rectangle {
                 height: parent.height;
                 background: @linear-gradient(
                     135deg,
-                    #ffffff0e 0%,
+                    Theme.sheen-strong 0%,
                     transparent 34%,
-                    #ffffff07 52%,
+                    Theme.sheen-mid 52%,
                     transparent 76%,
-                    #00000018 100%
+                    Theme.panel-shade 100%
                 );
             }
 
@@ -1130,11 +1132,11 @@ export component PipitSettings inherits Rectangle {
                 height: parent.height;
                 background: @linear-gradient(
                     135deg,
-                    #ffffff38 0%,
+                    Theme.sheen-strong 0%,
                     transparent 34%,
-                    #ffffff1e 52%,
+                    Theme.sheen-mid 52%,
                     transparent 76%,
-                    #0000000a 100%
+                    Theme.panel-shade 100%
                 );
             }
 
@@ -1155,7 +1157,7 @@ export component PipitSettings inherits Rectangle {
                     y: 0;
                     width: parent.width;
                     height: 96px;
-                    background: @linear-gradient(180deg, #ffffff1c 0%, transparent 100%);
+                    background: @linear-gradient(180deg, Theme.sheen-soft 0%, transparent 100%);
                     opacity: Theme.is-light ? 0.8 : 1.0;
                 }
 
@@ -1173,7 +1175,7 @@ export component PipitSettings inherits Rectangle {
                         height: parent.height;
                         text: "Pipit 设置";
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 16px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -1242,7 +1244,7 @@ export component PipitSettings inherits Rectangle {
                     height: 20px;
                     text: "Esc 关闭 · v\{root.app-version}";
                     color: Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 10px;
                     vertical-alignment: center;
                 }
@@ -1273,7 +1275,7 @@ export component PipitSettings inherits Rectangle {
                     height: parent.height;
                     text: root.feedback-text;
                     color: root.feedback-error ? Theme.danger-text : Theme.success-text;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 11px;
                     horizontal-alignment: right;
                     vertical-alignment: center;
@@ -1298,7 +1300,7 @@ export component PipitSettings inherits Rectangle {
                     Text {
                         text: "×";
                         color: close-touch.has-hover ? Theme.text-primary : Theme.text-muted;
-                        font-family: "Segoe UI";
+                        font-family: Theme.font-ui;
                         font-size: 16px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -1327,7 +1329,7 @@ export component PipitSettings inherits Rectangle {
                         height: 26px;
                         text: "常规";
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 17px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -1338,9 +1340,9 @@ export component PipitSettings inherits Rectangle {
                         y: 33px;
                         width: parent.width - 44px;
                         height: 17px;
-                        text: "界面、启动、空白页与结果展示";
+                        text: "界面、启动、首页与结果展示";
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         vertical-alignment: center;
                     }
@@ -1381,7 +1383,7 @@ export component PipitSettings inherits Rectangle {
                                 }
                             }
                             SectionTab {
-                                label: "空白页与建议";
+                                label: "首页与建议";
                                 active: root.general-section == 2;
                                 clicked => {
                                     root.general-section = 2;
@@ -1427,7 +1429,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "显示模式与交互";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
@@ -1446,7 +1448,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: "启动器显示模式";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12.5px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -1459,7 +1461,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 16px;
                                 text: "单搜索框模式仅显示输入框，输入后自动展开列表";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
                             }
@@ -1535,15 +1537,15 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "任务栏 / 菜单栏快捷入口";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
 
                         Text {
-                            text: "右键 Windows 任务栏托盘或点击 macOS 菜单栏图标时显示的快捷工具；第三方插件也可通过 [tray.*] 注入。";
+                            text: "右键 Windows 任务栏托盘或点击 macOS 菜单栏图标时显示的快捷工具；第三方插件也可以添加自己的快捷入口。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1576,7 +1578,7 @@ export component PipitSettings inherits Rectangle {
                                         Text {
                                             text: item.title;
                                             color: Theme.text-primary;
-                                            font-family: "Microsoft YaHei UI";
+                                            font-family: Theme.font-ui;
                                             font-size: 12px;
                                             font-weight: 500;
                                             vertical-alignment: center;
@@ -1606,7 +1608,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "全局唤起快捷键";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
@@ -1625,7 +1627,7 @@ export component PipitSettings inherits Rectangle {
                                 height: parent.height;
                                 text: root.recording-hotkey ? "请按下组合键（Esc 取消）…" : "当前热键：" + root.current-hotkey;
                                 color: root.recording-hotkey ? Theme.accent-text : Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -1650,7 +1652,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: root.hotkey-status-text;
                             color: root.hotkey-registered ? Theme.text-muted : Theme.danger-text;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1658,7 +1660,7 @@ export component PipitSettings inherits Rectangle {
                         if !root.hotkey-warning.is-empty : Text {
                             text: root.hotkey-warning;
                             color: Theme.danger-text;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1680,17 +1682,17 @@ export component PipitSettings inherits Rectangle {
                             alignment: start;
 
                         Text {
-                            text: "空白面板与搜索历史";
+                            text: "首页与搜索历史";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
 
                         Text {
-                            text: "打开空白面板时，优先展示你的搜索历史（最常搜与最近搜）；条目不足时，再按常用度从下方勾选项补位。";
+                            text: "打开首页时，优先展示你的搜索历史（最常搜与最近搜）；条目不足时，再按常用度从下方勾选项补位。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1705,9 +1707,9 @@ export component PipitSettings inherits Rectangle {
                         }
 
                         Text {
-                            text: "空面板补位内容";
+                            text: "首页补位内容";
                             color: Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11.5px;
                             font-weight: 500;
                         }
@@ -1717,13 +1719,13 @@ export component PipitSettings inherits Rectangle {
                         SettingToggleRow { title: "常用文件夹"; subtitle: "下载、文档、桌面等高频目录"; icon-kind: "folder"; icon-accent: 2; checked: root.suggest-folders; toggled(v) => { root.toggle-suggestion("folders", v); } }
                         SettingToggleRow { title: "系统动作"; subtitle: "锁屏、回收站与电源命令"; icon-kind: "system"; icon-accent: 1; checked: root.suggest-system; toggled(v) => { root.toggle-suggestion("system_commands", v); } }
                         SettingToggleRow { title: "Pipit 快捷项"; subtitle: "设置入口、性能监控、个人快捷链接"; icon-kind: "settings"; icon-accent: 4; checked: root.suggest-pipit; toggled(v) => { root.toggle-suggestion("pipit_commands", v); } }
-                        SettingToggleRow { title: "最近索引文件"; subtitle: "在空白面板补位展示文件索引中的文档"; icon-kind: "file"; icon-accent: 5; checked: root.suggest-files; toggled(v) => { root.toggle-suggestion("recent_files", v); } }
+                        SettingToggleRow { title: "最近索引文件"; subtitle: "在首页补位展示文件索引中的文档"; icon-kind: "file"; icon-accent: 5; checked: root.suggest-files; toggled(v) => { root.toggle-suggestion("recent_files", v); } }
                         SettingToggleRow { title: "剪贴板记录"; subtitle: "需在「插件 → 剪贴板历史」中启用监听"; icon-kind: "clipboard"; icon-accent: 4; checked: root.suggest-clipboard; toggled(v) => { root.toggle-suggestion("clipboard", v); } }
 
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            Text { text: "空白面板展示上限："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
+                            Text { text: "首页展示上限："; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11.5px; vertical-alignment: center; }
                             PillButton { label: "5"; active: root.suggestion-limit == 5; clicked => { root.set-suggestion-limit(5); } }
                             PillButton { label: "8"; active: root.suggestion-limit == 8; clicked => { root.set-suggestion-limit(8); } }
                             PillButton { label: "10"; active: root.suggestion-limit == 10; clicked => { root.set-suggestion-limit(10); } }
@@ -1738,15 +1740,15 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "搜索结果与分类";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
 
                         Text {
-                            text: "历史记录和空白页建议使用上面的数量；实际搜索再单独限制总量，并在结果跨分类时先显示每类摘要。";
+                            text: "历史记录和首页建议使用上面的数量；实际搜索再单独限制总量，并在结果跨分类时先显示每类摘要。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1754,7 +1756,7 @@ export component PipitSettings inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            Text { text: "单次最多显示："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
+                            Text { text: "单次最多显示："; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11.5px; vertical-alignment: center; }
                             PillButton { label: "10"; active: root.result-limit == 10; clicked => { root.set-result-limit(10); } }
                             PillButton { label: "20"; active: root.result-limit == 20; clicked => { root.set-result-limit(20); } }
                             PillButton { label: "50"; active: root.result-limit == 50; clicked => { root.set-result-limit(50); } }
@@ -1763,7 +1765,7 @@ export component PipitSettings inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            Text { text: "每个分类先显示："; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; vertical-alignment: center; }
+                            Text { text: "每个分类先显示："; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11.5px; vertical-alignment: center; }
                             PillButton { label: "3"; active: root.section-limit == 3; clicked => { root.set-section-limit(3); } }
                             PillButton { label: "5"; active: root.section-limit == 5; clicked => { root.set-section-limit(5); } }
                             PillButton { label: "8"; active: root.section-limit == 8; clicked => { root.set-section-limit(8); } }
@@ -1775,7 +1777,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "匹配优先级";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
@@ -1783,7 +1785,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "越靠上越优先；规则都生效，只改变命中后的排序层级，可上下调整。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -1806,7 +1808,7 @@ export component PipitSettings inherits Rectangle {
                                 Text {
                                     text: "\{index + 1}";
                                     color: Theme.accent-text;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -1821,7 +1823,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: priority.label;
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -1835,7 +1837,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: priority.description;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -1927,9 +1929,23 @@ export component PipitSettings inherits Rectangle {
                         alignment: start;
 
                         Text {
+                            text: "外观";
+                            color: Theme.text-primary;
+                            font-family: Theme.font-ui;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "配色、面板材质与主题";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-ui;
+                            font-size: Theme.font-sm;
+                        }
+
+                        Text {
                             text: "配色模式";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
@@ -1950,7 +1966,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: "明暗外观";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12.5px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -1963,7 +1979,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 16px;
                                 text: "支持暗色、亮色或自动跟随系统";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
                             }
@@ -1983,13 +1999,13 @@ export component PipitSettings inherits Rectangle {
                         }
 
                         Rectangle {
-                            height: 54px;
+                            height: 62px;
                             border-radius: 10px;
                             background: Theme.card-bg;
                             border-width: 1px;
                             border-color: Theme.card-border;
 
-                            SemanticIcon { x: 12px; y: 13px; size: 28px; kind: "theme-ice"; }
+                            SemanticIcon { x: 12px; y: 17px; size: 28px; kind: "theme-ice"; }
 
                             Text {
                                 x: 50px;
@@ -1998,7 +2014,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: "面板材质风格";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12.5px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -2007,14 +2023,14 @@ export component PipitSettings inherits Rectangle {
                             Text {
                                 x: 50px;
                                 y: 27px;
-                                width: 240px;
-                                height: 16px;
-                                text: "统一控制透明度、折射描边与圆角（高不透明度保证文字清晰）";
+                                width: parent.width - 270px;
+                                height: 28px;
+                                text: "统一控制透明度、折射描边与圆角";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
-                                overflow: elide;
+                                wrap: word-wrap;
                             }
 
                             HorizontalLayout {
@@ -2065,7 +2081,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "主题与主题插件";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                         }
@@ -2073,7 +2089,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "包含内置主题与已安装的 .pipitpkg 主题插件，点击卡片即时切换；第三方主题可直接在此安装或卸载。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                         }
 
@@ -2109,7 +2125,7 @@ export component PipitSettings inherits Rectangle {
                                 border-radius: 9px;
                                 background: t.preview-bg;
                                 border-width: 1px;
-                                border-color: t.is-light ? #00000018 : #ffffff28;
+                                border-color: Theme.preview-border;
 
                                 SemanticIcon {
                                     x: 5px;
@@ -2141,7 +2157,7 @@ export component PipitSettings inherits Rectangle {
                                     max-width: max(40px, theme-title-row.width - 54px);
                                     text: t.name;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12.5px;
                                     font-weight: 500;
                                     vertical-alignment: center;
@@ -2164,7 +2180,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 17px;
                                 text: t.description;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2209,7 +2225,7 @@ export component PipitSettings inherits Rectangle {
                         height: 26px;
                         text: "搜索";
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 17px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -2222,7 +2238,7 @@ export component PipitSettings inherits Rectangle {
                         height: 17px;
                         text: "分类范围、文件目录、启动策略与网页直达";
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         vertical-alignment: center;
                     }
@@ -2315,12 +2331,12 @@ export component PipitSettings inherits Rectangle {
                             toggled(value) => { root.toggle-source-hints(value); }
                         }
 
-                        Text { text: "默认搜索范围（全部）"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "默认搜索范围（全部）"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13px; font-weight: 600; }
 
                         Text {
                             text: "开启后参与「全部」搜索；关闭后仍可从顶部 Tab 进入，只在进入该分类或使用显式前缀时检索。文件、内容、进程与插件深度搜索默认关闭，避免每次按键扫描。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             wrap: word-wrap;
                         }
@@ -2339,7 +2355,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 18px;
                                 text: src.label;
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12px;
                                 font-weight: 500;
                                 vertical-alignment: center;
@@ -2353,7 +2369,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 16px;
                                 text: src.description;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2367,12 +2383,12 @@ export component PipitSettings inherits Rectangle {
                             }
                         }
 
-                        Text { text: "分类范围"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "分类范围"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13px; font-weight: 600; }
 
                         Text {
                             text: "顶部 Tab 始终显示已启用的分类，可直接进入按需搜索；输入「快捷前缀 + 空格」也可锁定到分类。其余分类可排序、固定或停用。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             wrap: word-wrap;
                         }
@@ -2399,7 +2415,7 @@ export component PipitSettings inherits Rectangle {
                                     Text {
                                         text: "快捷前缀有重叠";
                                         color: Theme.warning-text;
-                                        font-family: "Microsoft YaHei UI";
+                                        font-family: Theme.font-ui;
                                         font-size: 11.5px;
                                         font-weight: 600;
                                         vertical-alignment: center;
@@ -2408,7 +2424,7 @@ export component PipitSettings inherits Rectangle {
                                 Text {
                                     text: "以下前缀同时属于多个主分类：" + root.keyword-conflicts-summary + "。内联输入时只会命中排在前面的分类，请给其中一个分类换一个前缀。";
                                     color: Theme.text-secondary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10px;
                                     wrap: word-wrap;
                                 }
@@ -2443,7 +2459,7 @@ export component PipitSettings inherits Rectangle {
                                     max-width: max(40px, scope-title-row.width - 54px);
                                     text: sc.label;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12.5px;
                                     font-weight: 500;
                                     vertical-alignment: center;
@@ -2466,7 +2482,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 16px;
                                 text: sc.keywords.is-empty ? "未设置快捷前缀" : "快捷前缀：" + sc.keywords;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2489,7 +2505,7 @@ export component PipitSettings inherits Rectangle {
                                     Text {
                                         text: "↑";
                                         color: Theme.text-secondary;
-                                        font-family: "Microsoft YaHei UI";
+                                        font-family: Theme.font-ui;
                                         font-size: 11px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -2510,7 +2526,7 @@ export component PipitSettings inherits Rectangle {
                                     Text {
                                         text: "↓";
                                         color: Theme.text-secondary;
-                                        font-family: "Microsoft YaHei UI";
+                                        font-family: Theme.font-ui;
                                         font-size: 11px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -2546,7 +2562,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 17px;
                                 text: "当前匹配规则";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11.5px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -2558,7 +2574,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 17px;
                                 text: "中文：支持完整拼音与拼音首字母。";
                                 color: Theme.text-secondary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2570,7 +2586,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 17px;
                                 text: "英文：连续片段或单词首字母；1–2 个字符只命中词首、词尾或首字母。";
                                 color: Theme.text-secondary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2582,7 +2598,7 @@ export component PipitSettings inherits Rectangle {
                                 height: 17px;
                                 text: "文件名：主文件名与后缀分别匹配，不会拼成额外的组合缩写。";
                                 color: Theme.text-secondary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -2594,14 +2610,15 @@ export component PipitSettings inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
 
-                        Text { text: "文件索引目录"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "文件索引目录"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13px; font-weight: 600; }
 
                         HorizontalLayout {
                             spacing: 8px;
                             DarkTextField {
                                 horizontal-stretch: 1;
+                                min-width: 120px;
                                 text <=> root.new-folder-path;
-                                placeholder: "输入要索引的绝对目录路径，例如 D:\\code\\my-app";
+                                placeholder: root.folder-path-placeholder;
                                 accepted => { root.add-folder(root.new-folder-path); }
                             }
                             ActionButton { label: "添加目录"; primary: true; clicked => { root.add-folder(root.new-folder-path); } }
@@ -2619,7 +2636,7 @@ export component PipitSettings inherits Rectangle {
                             Text {
                                 x: 38px; y: 0; width: parent.width - 118px; height: parent.height;
                                 text: folder.path; color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI"; font-size: 11px; vertical-alignment: center; overflow: elide;
+                                font-family: Theme.font-ui; font-size: 11px; vertical-alignment: center; overflow: elide;
                             }
                             ActionButton { x: parent.width - 72px; y: 4px; label: "移除"; danger: true; clicked => { root.remove-folder(folder.path); } }
                         }
@@ -2629,7 +2646,7 @@ export component PipitSettings inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
 
-                        Text { text: "应用启动策略"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "应用启动策略"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13px; font-weight: 600; }
 
                         LaunchRuleCard { title: "微信 (WeChat)"; subtitle: "已运行微信时，回车是切换已有窗口还是重开应用"; focus-existing: root.wechat-focus-existing; selected(b) => { root.set-launch-behavior("wechat", b); } }
                         LaunchRuleCard { title: "QQ"; subtitle: "已运行 QQ 时，回车是切换已有窗口还是重开应用"; focus-existing: root.qq-focus-existing; selected(b) => { root.set-launch-behavior("qq", b); } }
@@ -2640,7 +2657,7 @@ export component PipitSettings inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
 
-                        Text { text: "网页搜索与快捷链接"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
+                        Text { text: "网页搜索与快捷链接"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13px; font-weight: 600; }
 
                         SettingToggleRow { title: "在搜索结果底部附加网页搜索"; subtitle: "输入关键词时，在本地结果下方展示「用 Edge / Google 搜索…」"; icon-kind: "web"; icon-accent: 0; checked: root.web-show-in-results; toggled(v) => { root.toggle-web-engine("show_in_results", v); } }
 
@@ -2654,7 +2671,7 @@ export component PipitSettings inherits Rectangle {
                             PillButton { label: "维基百科"; active: root.web-wiki; clicked => { root.toggle-web-engine("wiki", !root.web-wiki); } }
                         }
 
-                        Text { text: "个人快捷链接"; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 500; }
+                        Text { text: "个人快捷链接"; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11.5px; font-weight: 500; }
 
                         HorizontalLayout {
                             spacing: 6px;
@@ -2676,8 +2693,8 @@ export component PipitSettings inherits Rectangle {
                             border-width: 1px;
                             border-color: Theme.card-border;
                             SemanticIcon { x: 10px; y: 10px; size: 20px; kind: "link"; accent: 4; }
-                            Text { x: 38px; y: 3px; width: parent.width - 118px; height: 17px; text: link.keyword + "  ·  " + link.title; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 500; vertical-alignment: center; overflow: elide; }
-                            Text { x: 38px; y: 20px; width: parent.width - 118px; height: 15px; text: link.url-template; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { x: 38px; y: 3px; width: parent.width - 118px; height: 17px; text: link.keyword + "  ·  " + link.title; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 11.5px; font-weight: 500; vertical-alignment: center; overflow: elide; }
+                            Text { x: 38px; y: 20px; width: parent.width - 118px; height: 15px; text: link.url-template; color: Theme.text-muted; font-family: Theme.font-ui; font-size: 10px; vertical-alignment: center; overflow: elide; }
                             ActionButton { x: parent.width - 72px; y: 6px; label: "删除"; danger: true; clicked => { root.remove-quicklink(link.keyword); } }
                         }
                         }
@@ -2697,12 +2714,12 @@ export component PipitSettings inherits Rectangle {
                         spacing: 10px;
                         alignment: start;
 
-                        Text { text: "插件中心"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 600; }
-                        Text { text: "统一管理内置能力与第三方功能插件（.pipitpkg V1/V2/V3）；主题插件请在「外观」中管理。"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; }
+                        Text { text: "插件中心"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: Theme.font-lg; font-weight: 600; }
+                        Text { text: "按用途管理基础功能、可选功能与第三方插件；主题请在「外观」中切换。"; color: Theme.text-muted; font-family: Theme.font-ui; font-size: Theme.font-sm; }
                         if !root.bundled-plugin-warning.is-empty : Text {
                             text: root.bundled-plugin-warning;
                             color: Theme.danger-text;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -2723,8 +2740,9 @@ export component PipitSettings inherits Rectangle {
                             spacing: 8px;
                             alignment: start;
                             PillButton { label: "全部"; active: root.plugin-filter == "all"; clicked => { root.plugin-filter = "all"; } }
-                            PillButton { label: "内置"; active: root.plugin-filter == "builtin"; clicked => { root.plugin-filter = "builtin"; } }
-                            PillButton { label: "第三方"; active: root.plugin-filter == "command"; clicked => { root.plugin-filter = "command"; } }
+                            PillButton { label: "基础功能"; active: root.plugin-filter == "basic" || root.plugin-filter == "builtin"; clicked => { root.plugin-filter = "basic"; } }
+                            PillButton { label: "可选功能"; active: root.plugin-filter == "optional"; clicked => { root.plugin-filter = "optional"; } }
+                            PillButton { label: "第三方插件"; active: root.plugin-filter == "thirdparty" || root.plugin-filter == "command"; clicked => { root.plugin-filter = "thirdparty"; } }
                         }
 
                         DarkTextField {
@@ -2733,54 +2751,44 @@ export component PipitSettings inherits Rectangle {
                             edited(text) => { root.ext-search-edited(text); }
                         }
 
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-apps : PluginCard {
+                        if (root.plugin-filter == "all" || root.plugin-filter == "basic" || root.plugin-filter == "builtin") && root.show-ext-apps : PluginCard {
                             title: "应用搜索";
                             subtitle: "支持英文名、中文名、全拼与简写（如 wx → 微信）";
-                            tag-label: "内置";
+                            tag-label: "基础";
                             icon-kind: "app"; icon-accent: 0;
                             checked: root.apps-enabled;
                             toggled(v) => { root.toggle-plugin("builtin.apps", v); }
                         }
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-files : PluginCard {
+                        if (root.plugin-filter == "all" || root.plugin-filter == "basic" || root.plugin-filter == "builtin") && root.show-ext-files : PluginCard {
                             title: "文件搜索";
                             subtitle: "按文件名、目录与文本内容搜索（可在「搜索」中管理目录）";
-                            tag-label: "内置";
+                            tag-label: "基础";
                             icon-kind: "file"; icon-accent: 2;
                             checked: root.files-enabled;
                             toggled(v) => { root.toggle-plugin("builtin.files", v); }
                         }
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-web : PluginCard {
-                            title: "网页搜索";
-                            subtitle: "支持前缀 g / b / bd / gh / yt / w 与个人快捷链接";
-                            tag-label: "内置";
+                        if (root.plugin-filter == "all" || root.plugin-filter == "basic" || root.plugin-filter == "builtin") && root.show-ext-web : PluginCard {
+                            title: "网页搜索与快捷链接";
+                            subtitle: "用 g / b / bd 等前缀打开网页搜索，并支持个人快捷链接";
+                            tag-label: "基础";
                             icon-kind: "web"; icon-accent: 5;
                             checked: root.web-enabled;
                             toggled(v) => { root.toggle-plugin("builtin.web", v); }
                         }
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-devtools : PluginCard {
-                            title: "开发者工具";
-                            subtitle: "计算器、单位与汇率换算、编解码、颜色、时间戳、JSON 与 Git Diff";
-                            tag-label: "内置";
-                            icon-kind: "convert"; icon-accent: 5;
-                            configurable: true;
-                            checked: root.transforms-enabled;
-                            configure => { root.open-extension("devtools"); }
-                            toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); }
-                        }
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-clipboard : PluginCard {
+                        if (root.plugin-filter == "all" || root.plugin-filter == "basic" || root.plugin-filter == "builtin") && root.show-ext-clipboard : PluginCard {
                             title: "剪贴板历史";
                             subtitle: "记录新复制的文本，跳过敏感标记，可选跨重启保存";
-                            tag-label: "内置";
+                            tag-label: "基础";
                             icon-kind: "clipboard"; icon-accent: 4;
                             configurable: true;
                             checked: root.clipboard-enabled;
                             configure => { root.open-extension("clipboard"); }
                             toggled(v) => { root.toggle-plugin("builtin.clipboard", v); }
                         }
-                        if (root.plugin-filter == "all" || root.plugin-filter == "builtin") && root.show-ext-system-tools : PluginCard {
+                        if (root.plugin-filter == "all" || root.plugin-filter == "basic" || root.plugin-filter == "builtin") && root.show-ext-system-tools : PluginCard {
                             title: "系统工具";
-                            subtitle: "窗口分屏管理、进程搜索与结束、系统设置直达、锁屏与电源动作";
-                            tag-label: "内置";
+                            subtitle: "窗口切换与分屏、进程搜索与结束、系统设置直达、锁屏与电源动作";
+                            tag-label: "基础";
                             icon-kind: "system"; icon-accent: 1;
                             configurable: true;
                             checked: root.windows-enabled || root.processes-enabled || root.system-settings-enabled || root.system-enabled;
@@ -2792,32 +2800,42 @@ export component PipitSettings inherits Rectangle {
                                 root.toggle-third-party-plugin("com.pipit.system-tools", v);
                             }
                         }
+                        if (root.plugin-filter == "all" || root.plugin-filter == "optional") && root.show-ext-devtools : PluginCard {
+                            title: "开发者工具";
+                            subtitle: "计算器、单位与汇率换算、编解码、颜色、时间戳、JSON 格式化与文本对比";
+                            tag-label: "可选";
+                            icon-kind: "convert"; icon-accent: 5;
+                            configurable: true;
+                            checked: root.transforms-enabled;
+                            configure => { root.open-extension("devtools"); }
+                            toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); }
+                        }
 
-                        if root.plugin-filter == "command" && root.functional-plugins-count == 0 : Rectangle {
+                        if (root.plugin-filter == "thirdparty" || root.plugin-filter == "command") && root.functional-plugins-count == 0 : Rectangle {
                             height: 110px;
-                            border-radius: 11px;
+                            border-radius: Theme.radius-lg;
                             background: Theme.card-bg;
                             border-width: 1px;
                             border-color: Theme.card-border;
                             VerticalLayout {
-                                padding: 20px;
+                                padding: Theme.space-5;
                                 spacing: 6px;
                                 alignment: center;
-                                Text { text: "暂未安装第三方功能插件包"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; }
-                                Text { text: "可在上方点击「浏览…」安装，或运行 pipit plugin install <pkg>"; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 10.5px; horizontal-alignment: center; }
+                                Text { text: "暂未安装第三方插件"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: Theme.font-md; font-weight: 600; horizontal-alignment: center; }
+                                Text { text: "可在上方点击「浏览…」安装插件包"; color: Theme.text-muted; font-family: Theme.font-ui; font-size: Theme.font-sm; horizontal-alignment: center; }
                             }
                         }
 
-                        if (root.plugin-filter == "all" || root.plugin-filter == "command") && root.functional-plugins-count > 0 : VerticalLayout {
+                        if root.plugin-filter == "all" || root.plugin-filter == "optional" || root.plugin-filter == "thirdparty" || root.plugin-filter == "command" : VerticalLayout {
                             spacing: 0px;
                             for plugin in root.installed-plugins : VerticalLayout {
                                 spacing: 0px;
-                                if plugin.kind != "theme" : VerticalLayout {
+                                if plugin.kind != "theme" && plugin.shown && plugin.id != "com.pipit.developer-tools" && plugin.id != "com.pipit.system-tools" && ((root.plugin-filter == "all") || ((root.plugin-filter == "optional") && plugin.bundled) || ((root.plugin-filter == "thirdparty" || root.plugin-filter == "command") && !plugin.bundled)) : VerticalLayout {
                                     padding-bottom: 10px;
                                     PluginCard {
                                         title: plugin.name;
-                                        subtitle: plugin.permission-issue.is-empty ? (plugin.description.is-empty ? plugin.id : plugin.description) : ("⚠ 缺少系统权限，已停用：" + plugin.permission-issue);
-                                        tag-label: plugin.bundled ? (plugin.bundled-optional ? "随附可选" : "随附首方") : "第三方";
+                                        subtitle: plugin.permission-issue.is-empty ? (plugin.description.is-empty ? "打开详情查看可用操作" : plugin.description) : ("缺少系统权限，已停用：" + plugin.permission-issue);
+                                        tag-label: plugin.bundled ? "可选" : "第三方";
                                         tag-accent: true;
                                         icon-kind: plugin.icon-kind;
                                         icon-text: plugin.icon-text;
@@ -2840,16 +2858,16 @@ export component PipitSettings inherits Rectangle {
                             spacing: 6px;
                             padding-top: 6px;
                             Text {
-                                text: "已卸载的内置插件";
+                                text: "已卸载的可选功能";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 12px;
                                 font-weight: 600;
                             }
                             Text {
-                                text: "这些内置插件可随时恢复；恢复后会重新启用，已清除的设置与密钥需要重新填写。";
+                                text: "这些可选功能可随时恢复；恢复后会重新启用，已清除的设置与密钥需要重新填写。";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                             }
                             for restorable in root.restorable-bundled-plugins : Rectangle {
@@ -2865,7 +2883,7 @@ export component PipitSettings inherits Rectangle {
                                     height: 18px;
                                     text: restorable.name;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12px;
                                     font-weight: 500;
                                     vertical-alignment: center;
@@ -2876,9 +2894,9 @@ export component PipitSettings inherits Rectangle {
                                     y: 25px;
                                     width: parent.width - 110px;
                                     height: 15px;
-                                    text: restorable.id + " · v" + restorable.version;
+                                    text: "版本 " + restorable.version;
                                     color: Theme.text-muted;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10.5px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -2901,11 +2919,11 @@ export component PipitSettings inherits Rectangle {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "剪贴板历史"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "基础"; } } }
                         SettingToggleRow { title: "启用剪贴板监听"; subtitle: "只记录开启后复制的文本，忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
                         SettingToggleRow { title: "持久保存剪贴板历史"; subtitle: "重启后保留最多 100 条文本历史，明文保存在本机数据目录（不加密；图片仅当前会话有效）"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
-                        ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪切板、剪贴板，或加关键词过滤。"; }
-                        ToolDocCard { title: "剪贴板标签页"; trigger: "剪贴板 Tab"; desc: "在搜索框下方切到「剪贴板」标签即可筛选、复制、固定和删除历史；短文本直接展示，长文本或图片点击弹出预览。"; }
+                        ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪贴板，或加关键词过滤。"; }
+                        ToolDocCard { title: "剪贴板标签页"; trigger: "剪贴板 Tab"; desc: "切到「剪贴板」分类即可筛选、复制、固定和删除历史；长文本或图片可点开预览。"; }
                         HorizontalLayout { alignment: start; ActionButton { label: "清空当前剪贴板历史"; danger: true; clicked => { root.clear-clipboard(); } } }
                     }
                 }
@@ -2915,22 +2933,22 @@ export component PipitSettings inherits Rectangle {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 8px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "开发者工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
-                        SettingToggleRow { title: "启用开发者工具插件"; subtitle: "由随附 com.pipit.developer-tools 插件提供计算、换算、编解码、生成与 JSON/Diff 的全局内联搜索与页面工具"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "开发者工具"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "可选"; } } }
+                        SettingToggleRow { title: "启用开发者工具"; subtitle: "在搜索中直接计算、换算、编解码，并打开 JSON 格式化与文本对比页面"; icon-kind: "convert"; icon-accent: 5; checked: root.transforms-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.developer-tools", v); } }
                         Rectangle { height: 2px; background: transparent; }
                         ToolDocCard { title: "四则与括号运算"; trigger: "(12+8)*3"; desc: "支持 + - * / ^ %、sqrt()、abs()、round()"; }
                         ToolDocCard { title: "单位换算示例"; trigger: "10 km to mi"; desc: "也支持中文：20C 转 华氏、1024 MB to GB"; }
-                        ToolDocCard { title: "汇率换算（离线快照）"; trigger: "100 USD to CNY"; desc: "支持 USD/CNY/EUR/JPY/GBP 等 30 种币种及中文名称；使用 2026-12-18 ECB 参考汇率快照，非实时交易价"; }
+                        ToolDocCard { title: "汇率换算（离线快照）"; trigger: "100 USD to CNY"; desc: "支持常用币种及中文名称；使用离线参考汇率，非实时交易价"; }
                         ToolDocCard { title: "Base64 编码"; trigger: "base64 <文本>"; desc: "也可输入 b64 或搜索 bm 唤起前缀填充"; }
-                        ToolDocCard { title: "Base64 解码"; trigger: "b64d <密文>"; desc: "也可输入 base64 decode 或 unbase64"; }
+                        ToolDocCard { title: "Base64 解码"; trigger: "b64d <Base64 文本>"; desc: "也可输入 base64 decode 或 unbase64"; }
                         ToolDocCard { title: "URL 编码"; trigger: "urlencode <文本>"; desc: "百分号编码，保留标准安全字符"; }
                         ToolDocCard { title: "URL 解码"; trigger: "urldecode <文本>"; desc: "还原 UTF-8 百分号编码字符串"; }
                         ToolDocCard { title: "Hex 编码 / 解码"; trigger: "hex / unhex"; desc: "UTF-8 文本与十六进制字节互转"; }
                         ToolDocCard { title: "颜色格式转换"; trigger: "color #ff8800"; desc: "支持 #RGB、#RRGGBB、rgb(r,g,b) 互转 HEX / RGB / HSL"; }
                         ToolDocCard { title: "生成 UUID v4"; trigger: "uuid"; desc: "回车直接复制随机生成的 UUID v4"; }
                         ToolDocCard { title: "时间戳转换"; trigger: "ts [秒或毫秒]"; desc: "输入 ts 查看当前 Unix 秒数，或输入 ts 1700000000 转 UTC"; }
-                        ToolDocCard { title: "JSON 工具（页面）"; trigger: "json / JSON 工具"; desc: "在下方页面中输入 JSON，支持校验、格式化、压缩、转义与去转义，并可复制完整结果"; }
-                        ToolDocCard { title: "文本 Diff（页面）"; trigger: "diff / 文本对比"; desc: "左右粘贴两段文本，按标准 git diff -U3 展示双栏行号与变更统计"; }
+                        ToolDocCard { title: "JSON 格式化（页面）"; trigger: "json / JSON 格式化"; desc: "在下方页面中输入 JSON，支持校验、格式化、压缩、转义与去转义，并可复制完整结果"; }
+                        ToolDocCard { title: "文本对比（页面）"; trigger: "diff / 文本对比"; desc: "左右粘贴两段文本，按行展示差异、行号与变更统计"; }
                     }
                 }
 
@@ -2939,11 +2957,11 @@ export component PipitSettings inherits Rectangle {
                     height: content.height;
                     VerticalLayout {
                         padding: 20px; padding-right: 18px; spacing: 10px; alignment: start;
-                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "系统工具"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "内置"; } } }
-                        SettingToggleRow { title: "启用窗口管理"; subtitle: "切换已打开窗口，并通过操作面板或窗口页面进行分屏布局（builtin.windows）"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
-                        SettingToggleRow { title: "启用进程管理"; subtitle: "结束进程前强制弹出原生确认框，拒绝结束系统关键进程（builtin.processes）"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
-                        SettingToggleRow { title: "启用系统设置搜索"; subtitle: "由随附 com.pipit.system-tools 插件提供当前平台的系统设置页搜索，不加载其它平台条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.system-tools", v); } }
-                        SettingToggleRow { title: "启用系统与电源动作"; subtitle: "包含锁屏、回收站、睡眠、重启、关机与注销（builtin.system）"; icon-kind: "system"; icon-accent: 1; checked: root.system-enabled; toggled(v) => { root.toggle-plugin("builtin.system", v); } }
+                        HorizontalLayout { spacing: 8px; alignment: start; ActionButton { label: "‹ 返回插件中心"; clicked => { root.back-requested(); } } Text { text: "系统工具"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 13.5px; font-weight: 600; vertical-alignment: center; } VerticalLayout { alignment: center; TagBadge { label: "基础"; } } }
+                        SettingToggleRow { title: "启用窗口管理"; subtitle: "由 Pipit 切换已打开窗口，并通过操作面板或窗口页面进行分屏布局"; icon-kind: "window"; icon-accent: 3; checked: root.windows-enabled; toggled(v) => { root.toggle-plugin("builtin.windows", v); } }
+                        SettingToggleRow { title: "启用进程管理"; subtitle: "由 Pipit 搜索运行中进程；结束前会弹出确认框，并拒绝结束系统关键进程"; icon-kind: "process"; icon-accent: 1; checked: root.processes-enabled; toggled(v) => { root.toggle-plugin("builtin.processes", v); } }
+                        SettingToggleRow { title: "启用系统设置搜索"; subtitle: "搜索当前系统的设置页并直接打开，不会混入其他系统的条目"; icon-kind: "settings"; icon-accent: 1; checked: root.system-settings-enabled; toggled(v) => { root.toggle-third-party-plugin("com.pipit.system-tools", v); } }
+                        SettingToggleRow { title: "启用系统与电源动作"; subtitle: "由 Pipit 提供锁屏、回收站、睡眠、重启、关机与注销"; icon-kind: "system"; icon-accent: 1; checked: root.system-enabled; toggled(v) => { root.toggle-plugin("builtin.system", v); } }
                         Rectangle { height: 2px; background: transparent; }
                         ToolDocCard { title: "窗口管理与分屏"; trigger: "窗口管理 / win"; desc: "进入下方窗口页面选择窗口；也可在操作面板（Ctrl+K）使用最大化、左右半屏、四分屏与居中。"; }
                         ToolDocCard { title: "搜索与结束进程"; trigger: "kill <进程名>"; desc: "也可使用 process <进程名> 搜索；结束前弹出原生确认框。"; }
@@ -2971,7 +2989,7 @@ export component PipitSettings inherits Rectangle {
                             Text {
                                 text: "插件详情";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 13.5px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -3000,7 +3018,7 @@ export component PipitSettings inherits Rectangle {
                                             Text {
                                                 text: plugin.name;
                                                 color: Theme.text-primary;
-                                                font-family: "Microsoft YaHei UI";
+                                                font-family: Theme.font-ui;
                                                 font-size: 14px;
                                                 font-weight: 600;
                                                 vertical-alignment: center;
@@ -3015,22 +3033,22 @@ export component PipitSettings inherits Rectangle {
                                             }
                                             if plugin.bundled : VerticalLayout {
                                                 alignment: center;
-                                                TagBadge { label: plugin.bundled-optional ? "随附可选" : "随附首方"; accent: true; }
+                                                TagBadge { label: plugin.bundled-optional ? "可选" : "随应用提供"; accent: true; }
                                             }
                                         }
 
-                                        if plugin.bundled && !plugin.bundled-optional : Text { text: "随应用提供，可停用，不随用户卸载。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
-                                        if plugin.bundled && plugin.bundled-optional : Text { text: "随应用提供，可停用或卸载；卸载后不会自动重新安装，可在插件中心「已卸载的内置插件」恢复。"; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
-                                        Text { text: "ID：" + plugin.id + "    作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    模式：" + plugin.runtime + (plugin.host-api.is-empty ? "" : "    API：" + plugin.host-api); color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
-                                        Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; wrap: word-wrap; }
+                                        if plugin.bundled && !plugin.bundled-optional : Text { text: "随应用提供，可随时停用。"; color: Theme.accent-text; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
+                                        if plugin.bundled && plugin.bundled-optional : Text { text: "随应用提供，可停用或卸载；卸载后可在插件中心底部恢复。"; color: Theme.accent-text; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
+                                        Text { text: "作者：" + (plugin.author.is-empty ? "未署名" : plugin.author) + "    运行方式：" + plugin.runtime; color: Theme.text-muted; font-family: Theme.font-ui; font-size: Theme.font-sm; wrap: word-wrap; }
+                                        Text { text: plugin.description.is-empty ? "无插件简介。" : plugin.description; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11.5px; wrap: word-wrap; }
 
-                                        if !plugin.permission-issue.is-empty : Text { text: "⚠ 缺少系统权限，插件已自动停用：" + plugin.permission-issue + "。授权后可在本页重新启用。"; color: Theme.danger-text; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
-                                        if !plugin.permissions-summary.is-empty : Text { text: "权限：" + plugin.permissions-summary; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
+                                        if !plugin.permission-issue.is-empty : Text { text: "⚠ 缺少系统权限，插件已自动停用：" + plugin.permission-issue + "。授权后可在本页重新启用。"; color: Theme.danger-text; font-family: Theme.font-ui; font-size: 11px; wrap: word-wrap; }
+                                        if !plugin.permissions-summary.is-empty : Text { text: "权限：" + plugin.permissions-summary; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
                                         if !plugin.commands-summary.is-empty : Rectangle { height: 1px; background: Theme.divider; }
-                                        if !plugin.commands-summary.is-empty : Text { text: "提供命令："; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 11.5px; font-weight: 600; }
-                                        if !plugin.commands-summary.is-empty : Text { text: plugin.commands-summary; color: Theme.accent-text; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
-                                        if !plugin.scopes-summary.is-empty : Text { text: "注册作用域：" + plugin.scopes-summary; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
-                                        if !plugin.pages-summary.is-empty : Text { text: "声明式页面：" + plugin.pages-summary; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
+                                        if !plugin.commands-summary.is-empty : Text { text: "提供命令："; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 11.5px; font-weight: 600; }
+                                        if !plugin.commands-summary.is-empty : Text { text: plugin.commands-summary; color: Theme.accent-text; font-family: Theme.font-ui; font-size: 11px; wrap: word-wrap; }
+                                        if !plugin.scopes-summary.is-empty : Text { text: "注册作用域：" + plugin.scopes-summary; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
+                                        if !plugin.pages-summary.is-empty : Text { text: "声明式页面：" + plugin.pages-summary; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
 
                                         Rectangle { height: 4px; background: transparent; }
 
@@ -3086,20 +3104,16 @@ export component PipitSettings inherits Rectangle {
                                                         Text {
                                                             text: setting.label;
                                                             color: Theme.text-primary;
-                                                            font-family: "Microsoft YaHei UI";
+                                                            font-family: Theme.font-ui;
                                                             font-size: 12px;
                                                             font-weight: 500;
                                                             vertical-alignment: center;
-                                                        }
-                                                        VerticalLayout {
-                                                            alignment: center;
-                                                            TagBadge { label: setting.key; }
                                                         }
                                                     }
                                                     if !setting.description.is-empty : Text {
                                                         text: setting.description;
                                                         color: Theme.text-muted;
-                                                        font-family: "Microsoft YaHei UI";
+                                                        font-family: Theme.font-ui;
                                                         font-size: 10.5px;
                                                         wrap: word-wrap;
                                                     }
@@ -3119,14 +3133,10 @@ export component PipitSettings inherits Rectangle {
                                                 Text {
                                                     text: setting.label;
                                                     color: Theme.text-primary;
-                                                    font-family: "Microsoft YaHei UI";
+                                                    font-family: Theme.font-ui;
                                                     font-size: 12px;
                                                     font-weight: 500;
                                                     vertical-alignment: center;
-                                                }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TagBadge { label: setting.key; }
                                                 }
                                                 if setting.secret : VerticalLayout {
                                                     alignment: center;
@@ -3140,7 +3150,7 @@ export component PipitSettings inherits Rectangle {
                                             if setting.setting-type != "bool" && !setting.description.is-empty : Text {
                                                 text: setting.description;
                                                 color: Theme.text-muted;
-                                                font-family: "Microsoft YaHei UI";
+                                                font-family: Theme.font-ui;
                                                 font-size: 10.5px;
                                                 wrap: word-wrap;
                                             }
@@ -3148,10 +3158,10 @@ export component PipitSettings inherits Rectangle {
                                             if setting.setting-type == "select" : HorizontalLayout {
                                                 spacing: 6px;
                                                 alignment: start;
-                                                for opt in setting.options : PillButton {
+                                                for opt[index] in setting.option-labels : PillButton {
                                                     label: opt;
-                                                    active: setting.value == opt;
-                                                    clicked => { root.save-plugin-setting(setting.plugin-id, setting.key, opt); }
+                                                    active: setting.value == setting.options[index];
+                                                    clicked => { root.save-plugin-setting(setting.plugin-id, setting.key, setting.options[index]); }
                                                 }
                                             }
 
@@ -3202,7 +3212,7 @@ export component PipitSettings inherits Rectangle {
                                 horizontal-stretch: 1;
                                 text: "整体性能监控";
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 13px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -3215,7 +3225,7 @@ export component PipitSettings inherits Rectangle {
                         Text {
                             text: "仅在停留此页时每秒采样一次，离开或关闭即停止。设置窗关闭后销毁组件树，窗口与进程快照在隐藏后自动释放。";
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             wrap: word-wrap;
                         }
@@ -3242,9 +3252,9 @@ export component PipitSettings inherits Rectangle {
                             VerticalLayout {
                                 padding: 12px;
                                 spacing: 4px;
-                                Text { text: "查询与索引概览"; color: Theme.text-primary; font-family: "Microsoft YaHei UI"; font-size: 12px; font-weight: 600; }
-                                Text { text: root.perf-query-detail; color: Theme.text-secondary; font-family: "Microsoft YaHei UI"; font-size: 11px; wrap: word-wrap; }
-                                Text { text: root.perf-inventory; color: Theme.text-muted; font-family: "Microsoft YaHei UI"; font-size: 10.5px; wrap: word-wrap; }
+                                Text { text: "查询与索引概览"; color: Theme.text-primary; font-family: Theme.font-ui; font-size: 12px; font-weight: 600; }
+                                Text { text: root.perf-query-detail; color: Theme.text-secondary; font-family: Theme.font-ui; font-size: 11px; wrap: word-wrap; }
+                                Text { text: root.perf-inventory; color: Theme.text-muted; font-family: Theme.font-ui; font-size: 10.5px; wrap: word-wrap; }
                             }
                         }
                     }

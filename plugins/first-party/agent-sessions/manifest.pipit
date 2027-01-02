@@ -4,7 +4,7 @@ id = com.pipit.agent-sessions
 name = Agent 会话
 version = 0.5.0
 author = Pipit
-description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按配置在终端恢复、在 IDE 打开项目或启动桌面端；自动检测本机已安装的终端、IDE 与 CLI，缺少首选目标时回退或给出明确提示。
+description = 搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按你的偏好在终端、IDE 或桌面端打开。
 icon = code
 runtime = native
 host_api = ^1
@@ -62,12 +62,12 @@ default = claude
 
 [setting.opencode_desktop_program]
 label = OpenCode 桌面端程序
-description = OpenCode 使用桌面端模式时启动的程序名（Windows 只匹配 .exe 程序，不会拉起 CLI 脚本垫片）。
+description = OpenCode 使用桌面端模式时启动的程序名。Windows 会启动桌面应用本身。
 default = opencode-desktop
 
 [setting.ide_program]
 label = IDE 程序
-description = IDE 模式使用的程序。auto 优先使用检测到的第一个 IDE（VS Code 优先于 Cursor）；配置的 IDE 未安装时回退到另一个已检测到的 IDE。
+description = 选择「自动」时优先使用已检测到的 IDE（VS Code 优先于 Cursor）；指定的 IDE 未安装时，会改用另一个已检测到的 IDE。
 type = select
 options = auto, code, cursor
 default = auto

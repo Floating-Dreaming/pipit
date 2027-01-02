@@ -565,7 +565,7 @@ fn optional_uninstall_confirmation_message_lists_consequences() {
         "AppKey/AppSecret",
         "设置",
         "缓存",
-        "已卸载的内置插件",
+        "已卸载的可选功能",
         "恢复",
     ] {
         assert!(message.contains(needle), "missing {needle}: {message}");

@@ -1,10 +1,10 @@
 PIPIT-PLUGIN-V5
 [plugin]
 id = com.pipit.web-search
-name = 网页搜索
+name = 浏览器历史
 version = 0.1.0
 author = Pipit
-description = 只读搜索本机浏览器历史记录，并按 Google、Bing、百度、GitHub 或维基百科打开网页搜索。
+description = 搜索本机浏览器历史记录；也可在对应分类中用 Google、Bing、百度等打开网页。
 icon = web
 runtime = native
 host_api = ^1

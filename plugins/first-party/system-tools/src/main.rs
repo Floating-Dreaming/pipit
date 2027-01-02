@@ -238,8 +238,8 @@ fn power_items(needle: &str, limit: usize) -> Vec<QueryItem> {
     const ACTIONS: &[(&str, &str, &str, &[&str])] = &[
         (
             "lock",
-            "锁定工作站",
-            "立即锁定当前 Windows 会话",
+            "锁定屏幕",
+            "立即锁定屏幕",
             &["lock", "锁屏", "锁定", "suoping"],
         ),
         (
@@ -342,7 +342,7 @@ fn apply_layout(action: &str, system: &impl SystemHost) -> Result<String, String
 
 fn apply_system_action(action: &str, system: &impl SystemHost) -> Result<String, String> {
     let (action, status) = match action {
-        "lock" => (host::SystemAction::Lock, "已锁定工作站"),
+        "lock" => (host::SystemAction::Lock, "已锁定屏幕"),
         "recycle_bin" => (host::SystemAction::RecycleBin, "已打开回收站"),
         "empty_recycle_bin" => (host::SystemAction::EmptyRecycleBin, "回收站已清空"),
         "sleep" => (host::SystemAction::Sleep, "已将电脑置于睡眠状态"),

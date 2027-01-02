@@ -45,7 +45,7 @@ pub fn warn_bundled_sync(report: &bundled_plugins::BundledSyncReport) {
 
 pub fn optional_uninstall_confirmation_message(name: &str) -> String {
     format!(
-        "确定卸载内置插件「{name}」吗？\n\n卸载后，该插件的入口与搜索来源会立即消失，且不会再随应用启动自动安装；本机已保存的 AppKey/AppSecret、设置与缓存数据会一并清除。\n\n之后可在插件中心底部的「已卸载的内置插件」中恢复，恢复后需要重新配置。"
+        "确定卸载「{name}」吗？\n\n卸载后，该功能的入口与搜索来源会立即消失，且不会再随应用启动自动安装；本机已保存的 AppKey/AppSecret、设置与缓存数据会一并清除。\n\n之后可在插件中心底部的「已卸载的可选功能」中恢复，恢复后需要重新配置。"
     )
 }
 

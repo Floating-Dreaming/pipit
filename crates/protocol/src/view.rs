@@ -368,6 +368,7 @@ pub struct SettingsPluginSettingItem {
     pub setting_type: String,
     pub value: String,
     pub options: Vec<String>,
+    pub option_labels: Vec<String>,
     pub placeholder: String,
     pub secret: bool,
     pub has_secret: bool,

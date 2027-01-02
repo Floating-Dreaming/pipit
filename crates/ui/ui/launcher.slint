@@ -120,8 +120,8 @@ component KeyCap inherits Rectangle {
     label-text := Text {
         text: root.label;
         color: Theme.text-secondary;
-        font-family: "Microsoft YaHei UI";
-        font-size: 9.5px;
+        font-family: Theme.font-ui;
+        font-size: Theme.font-xs;
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -148,7 +148,7 @@ component Hint inherits Rectangle {
         height: 20px;
         text: root.action-label;
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 11px;
         vertical-alignment: center;
     }
@@ -210,7 +210,7 @@ component PageTextEdit inherits Rectangle {
         width: parent.width - 24px;
         text: root.placeholder;
         color: Theme.text-muted.with-alpha(0.72);
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: root.font-size * 1px;
         wrap: word-wrap;
     }
@@ -324,7 +324,7 @@ component PageBlocksCard inherits Rectangle {
                 width: blocks-col.width;
                 text: "（此详情暂无内容）";
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 12px;
                 horizontal-alignment: center;
             }
@@ -337,7 +337,7 @@ component PageBlocksCard inherits Rectangle {
                     width: parent.width;
                     text: block.text;
                     color: Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 11px;
                     font-weight: 600;
                     wrap: word-wrap;
@@ -351,7 +351,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.label;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -361,7 +361,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.text;
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
@@ -375,7 +375,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.label;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -385,7 +385,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.text;
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
@@ -399,7 +399,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.title;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -409,7 +409,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: "• " + entry;
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
@@ -423,7 +423,7 @@ component PageBlocksCard inherits Rectangle {
                         width: parent.width;
                         text: block.label;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -443,7 +443,7 @@ component PageBlocksCard inherits Rectangle {
                             width: parent.width - 86px;
                             text: block.text;
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
@@ -461,7 +461,7 @@ component PageBlocksCard inherits Rectangle {
                             Text {
                                 text: "复制";
                                 color: copyable-copy-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 font-weight: 500;
                                 horizontal-alignment: center;
@@ -497,7 +497,7 @@ component PageBlocksCard inherits Rectangle {
                         color: block.tone == "error"
                             ? Theme.danger-text
                             : (block.tone == "warning" ? Theme.warning-text : Theme.accent-text);
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11.5px;
                         wrap: word-wrap;
                     }
@@ -551,7 +551,7 @@ component ClipboardPreviewDialog inherits Rectangle {
         height: 20px;
         text: root.has-preview-image ? "图片预览" : "文本预览";
         color: Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 14.5px;
         font-weight: 600;
         vertical-alignment: center;
@@ -562,10 +562,10 @@ component ClipboardPreviewDialog inherits Rectangle {
         y: 28px;
         height: 17px;
         text: root.has-preview-image
-            ? "图片仅当前会话有效 · Enter 复制并关闭"
-            : "长文本预览 · Enter 复制并关闭";
+            ? "图片仅当前会话有效 · 回车复制并关闭"
+            : "长文本预览 · 回车复制并关闭";
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
         overflow: elide;
@@ -582,7 +582,7 @@ component ClipboardPreviewDialog inherits Rectangle {
         Text {
             text: "Esc";
             color: Theme.text-secondary;
-            font-family: "Segoe UI";
+            font-family: Theme.font-ui;
             font-size: 10.5px;
             font-weight: 500;
             horizontal-alignment: center;
@@ -620,7 +620,7 @@ component ClipboardPreviewDialog inherits Rectangle {
             dialog-meta-text := Text {
                 text: block.text;
                 color: Theme.text-secondary;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 10.5px;
                 font-weight: 500;
                 horizontal-alignment: center;
@@ -673,7 +673,7 @@ component ClipboardPreviewDialog inherits Rectangle {
                     width: parent.width;
                     text: block.text;
                     color: Theme.text-primary;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 12.5px;
                     wrap: word-wrap;
                 }
@@ -705,7 +705,7 @@ component ClipboardPreviewDialog inherits Rectangle {
                 width: parent.width;
                 text: block.text;
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 10.5px;
                 wrap: word-wrap;
             }
@@ -724,9 +724,9 @@ component ClipboardPreviewDialog inherits Rectangle {
         x: 18px;
         y: parent.height - 54px;
         height: 54px;
-        text: "Enter 复制并关闭";
+        text: "回车复制并关闭";
         color: Theme.text-muted;
-        font-family: "Microsoft YaHei UI";
+        font-family: Theme.font-ui;
         font-size: 10.5px;
         vertical-alignment: center;
     }
@@ -748,7 +748,7 @@ component ClipboardPreviewDialog inherits Rectangle {
             Text {
                 text: "关闭";
                 color: Theme.text-secondary;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 11.5px;
                 font-weight: 500;
                 horizontal-alignment: center;
@@ -768,8 +768,8 @@ component ClipboardPreviewDialog inherits Rectangle {
 
             Text {
                 text: "复制并关闭";
-                color: #ffffff;
-                font-family: "Microsoft YaHei UI";
+                color: Theme.accent-foreground;
+                font-family: Theme.font-ui;
                 font-size: 11.5px;
                 font-weight: 600;
                 horizontal-alignment: center;
@@ -805,8 +805,8 @@ component AboutButton inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: root.primary ? #ffffff : Theme.text-primary;
-        font-family: "Microsoft YaHei UI";
+        color: root.primary ? Theme.accent-foreground : Theme.text-primary;
+        font-family: Theme.font-ui;
         font-size: 12px;
         font-weight: 500;
         horizontal-alignment: center;
@@ -883,7 +883,7 @@ component PipitAbout inherits Rectangle {
                 height: 28px;
                 text: "Pipit";
                 color: Theme.text-primary;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 21px;
                 font-weight: 700;
                 vertical-alignment: center;
@@ -896,7 +896,7 @@ component PipitAbout inherits Rectangle {
                 height: 20px;
                 text: "轻快一步，即刻抵达。 · v\{root.app-version}";
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 12px;
                 vertical-alignment: center;
             }
@@ -905,7 +905,7 @@ component PipitAbout inherits Rectangle {
                 x: 28px;
                 y: 76px;
                 width: parent.width - 56px;
-                height: 104px;
+                height: root.update-supported ? 104px : 64px;
                 border-radius: 12px;
                 background: Theme.card-bg;
                 border-width: 1px;
@@ -915,10 +915,10 @@ component PipitAbout inherits Rectangle {
                     x: 14px;
                     y: 10px;
                     width: parent.width - 28px;
-                    height: 36px;
+                    height: root.update-supported ? 36px : 44px;
                     text: root.update-status;
                     color: root.update-error ? Theme.danger-text : Theme.text-secondary;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 12px;
                     vertical-alignment: center;
                     wrap: word-wrap;
@@ -931,6 +931,7 @@ component PipitAbout inherits Rectangle {
                     height: 30px;
                     spacing: 8px;
                     alignment: start;
+                    visible: root.update-supported;
 
                     if !root.update-busy && !root.update-staged : AboutButton {
                         label: "检查更新";
@@ -963,7 +964,7 @@ component PipitAbout inherits Rectangle {
                     if root.update-downloading : Text {
                         text: "请保持网络连接，完成后即可重启生效";
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11px;
                         vertical-alignment: center;
                     }
@@ -972,19 +973,39 @@ component PipitAbout inherits Rectangle {
 
             Rectangle {
                 x: 28px;
-                y: 188px;
+                y: root.update-supported ? 188px : 148px;
                 width: parent.width - 56px;
-                height: parent.height - 236px;
+                height: parent.height - (root.update-supported ? 236px : 196px);
                 border-radius: 12px;
                 background: Theme.card-bg;
                 border-width: 1px;
                 border-color: Theme.card-border;
 
-                AboutSlint {
+                about-logo := Rectangle {
                     x: 10px;
                     y: 8px;
                     width: parent.width - 20px;
-                    height: parent.height - 16px;
+                    height: 72px;
+                    clip: true;
+
+                    AboutSlint {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 140px;
+                    }
+                }
+
+                Text {
+                    x: 10px;
+                    y: 84px;
+                    width: parent.width - 20px;
+                    height: 36px;
+                    text: "Version 1.19.1\nhttps://slint.dev/";
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-ui;
+                    font-size: 10px;
+                    horizontal-alignment: center;
                 }
             }
 
@@ -995,7 +1016,7 @@ component PipitAbout inherits Rectangle {
                 height: 20px;
                 text: "点击上方 Slint 标识可访问 slint.dev";
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 11px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -1233,6 +1254,7 @@ export component LauncherUi inherits Window {
     in property <string> settings-perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
     in property <string> settings-perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
     in-out property <string> settings-new-folder-path: "";
+    in property <string> settings-folder-path-placeholder: "输入要索引的绝对目录路径，例如 /home/user/code";
     in-out property <string> settings-new-link-keyword: "";
     in-out property <string> settings-new-link-title: "";
     in-out property <string> settings-new-link-url: "";
@@ -1769,11 +1791,11 @@ export component LauncherUi inherits Window {
                 height: parent.height;
                 background: @linear-gradient(
                     135deg,
-                    #ffffff0c 0%,
+                    Theme.sheen-soft 0%,
                     transparent 36%,
-                    #ffffff06 54%,
+                    Theme.sheen-mid 54%,
                     transparent 78%,
-                    #00000018 100%
+                    Theme.panel-shade 100%
                 );
             }
 
@@ -1784,11 +1806,11 @@ export component LauncherUi inherits Window {
                 height: parent.height;
                 background: @linear-gradient(
                     135deg,
-                    #ffffff40 0%,
+                    Theme.sheen-strong 0%,
                     transparent 36%,
-                    #ffffff1c 54%,
+                    Theme.sheen-soft 54%,
                     transparent 78%,
-                    #0f172a08 100%
+                    Theme.panel-shade 100%
                 );
             }
 
@@ -1852,7 +1874,7 @@ export component LauncherUi inherits Window {
                         height: parent.height;
                         text: root.active-scope-label;
                         color: Theme.accent-text;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11.5px;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -1865,7 +1887,7 @@ export component LauncherUi inherits Window {
                         height: parent.height;
                         text: "×";
                         color: Theme.accent-text;
-                        font-family: "Segoe UI";
+                        font-family: Theme.font-ui;
                         font-size: 13px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -1896,9 +1918,9 @@ export component LauncherUi inherits Window {
                         y: 0;
                         width: parent.width - self.x;
                         height: parent.height;
-                        text: root.tool-token-active ? "输入参数后按 Enter 执行…" : root.search-placeholder;
+                        text: root.tool-token-active ? "输入参数后按回车执行…" : root.search-placeholder;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 18px;
                         vertical-alignment: center;
                     }
@@ -1921,7 +1943,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: root.active-tool-label;
                             color: Theme.accent-text;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -1947,7 +1969,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: "×";
                             color: tool-dismiss-touch.has-hover ? Theme.text-primary : Theme.accent-text;
-                            font-family: "Segoe UI";
+                            font-family: Theme.font-ui;
                             font-size: 14px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -1990,7 +2012,7 @@ export component LauncherUi inherits Window {
                                 text-cursor-width: root.nav-zone == 0 ? 1px : 0px;
                                 vertical-alignment: center;
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 18px;
                                 font-weight: 400;
                                 text <=> root.query-text;
@@ -2152,7 +2174,7 @@ export component LauncherUi inherits Window {
                     Text {
                         text: "×";
                         color: Theme.text-secondary;
-                        font-family: "Segoe UI";
+                        font-family: Theme.font-ui;
                         font-size: 15px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -2189,7 +2211,7 @@ export component LauncherUi inherits Window {
                         Text {
                             text: "‹ 返回";
                             color: page-back-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             font-weight: 500;
                             horizontal-alignment: center;
@@ -2224,7 +2246,7 @@ export component LauncherUi inherits Window {
                         height: 20px;
                         text: root.page-title;
                         color: Theme.text-primary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 14.5px;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -2238,7 +2260,7 @@ export component LauncherUi inherits Window {
                         height: 17px;
                         text: root.page-subtitle;
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -2273,7 +2295,7 @@ export component LauncherUi inherits Window {
                                 width: 8px;
                                 height: 8px;
                                 border-radius: 4px;
-                                background: #ffffff;
+                                background: Theme.toggle-thumb;
                             }
                         }
 
@@ -2283,7 +2305,7 @@ export component LauncherUi inherits Window {
                             height: 28px;
                             text: "持久保存";
                             color: root.page-persist-enabled ? Theme.accent-text : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             font-weight: root.page-persist-enabled ? 600 : 500;
                             vertical-alignment: center;
@@ -2306,7 +2328,7 @@ export component LauncherUi inherits Window {
                         Text {
                             text: "Esc 关闭";
                             color: page-close-touch.has-hover ? Theme.text-primary : Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -2357,9 +2379,9 @@ export component LauncherUi inherits Window {
                             page-left-text := Text {
                                 text: action.label;
                                 color: action.primary
-                                    ? #ffffff
+                                    ? Theme.accent-foreground
                                     : (action.danger ? Theme.danger-text : Theme.text-secondary);
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11px;
                                 font-weight: action.primary ? 600 : 500;
                                 horizontal-alignment: center;
@@ -2399,9 +2421,9 @@ export component LauncherUi inherits Window {
                             page-right-text := Text {
                                 text: action.label;
                                 color: action.primary
-                                    ? #ffffff
+                                    ? Theme.accent-foreground
                                     : (action.danger ? Theme.danger-text : Theme.text-secondary);
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11px;
                                 font-weight: action.primary ? 600 : 500;
                                 horizontal-alignment: center;
@@ -2440,7 +2462,7 @@ export component LauncherUi inherits Window {
                             color: action.danger
                                 ? Theme.danger-text
                                 : (clip-act-touch.has-hover ? Theme.text-primary : Theme.text-secondary);
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             font-weight: 500;
                             horizontal-alignment: center;
@@ -2481,7 +2503,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: root.page-kind == "json" ? "JSON 输入" : "原始文本";
                             color: Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -2538,7 +2560,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: "对比文本";
                             color: Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -2593,7 +2615,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: "结果 · 可选中复制";
                             color: root.page-output-is-error ? Theme.danger-text : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -2649,7 +2671,7 @@ export component LauncherUi inherits Window {
                             height: parent.height;
                             text: "git diff · 统一差异视图";
                             color: Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -2667,12 +2689,12 @@ export component LauncherUi inherits Window {
                                 width: diff-add-badge.preferred-width + 12px;
                                 height: 18px;
                                 border-radius: 5px;
-                                background: Theme.is-light ? #dafbe1 : #2ea04328;
+                                background: Theme.diff-add-bg;
 
                                 diff-add-badge := Text {
                                     text: "+" + root.page-diff-added;
-                                    color: Theme.is-light ? #1a7f37 : #56d364;
-                                    font-family: "Cascadia Mono";
+                                    color: Theme.diff-add-text;
+                                    font-family: Theme.font-mono;
                                     font-size: 10.5px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -2684,12 +2706,12 @@ export component LauncherUi inherits Window {
                                 width: diff-del-badge.preferred-width + 12px;
                                 height: 18px;
                                 border-radius: 5px;
-                                background: Theme.is-light ? #ffebe9 : #f8514928;
+                                background: Theme.diff-del-bg;
 
                                 diff-del-badge := Text {
                                     text: "-" + root.page-diff-removed;
-                                    color: Theme.is-light ? #cf222e : #ff7b72;
-                                    font-family: "Cascadia Mono";
+                                    color: Theme.diff-del-text;
+                                    font-family: Theme.font-mono;
                                     font-size: 10.5px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -2712,9 +2734,9 @@ export component LauncherUi inherits Window {
                         y: 30px;
                         width: parent.width;
                         height: parent.height - 30px;
-                        text: "在上方粘贴原文与对比文本，按 Ctrl+Enter 或点击「对比」生成 git diff";
+                        text: "在上方粘贴原文与对比文本，按 Ctrl+回车 或点击「对比」生成对比结果";
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -2740,11 +2762,11 @@ export component LauncherUi inherits Window {
                                 width: page-diff-col.width;
                                 height: 22px;
                                 background: line.tone == "added"
-                                    ? (Theme.is-light ? #dafbe1 : #2ea04322)
+                                    ? (Theme.diff-add-bg)
                                     : line.tone == "removed"
-                                        ? (Theme.is-light ? #ffebe9 : #f8514924)
+                                        ? (Theme.diff-del-bg)
                                         : line.tone == "hunk"
-                                            ? (Theme.is-light ? #ddf4ff : #388bfd20)
+                                            ? (Theme.diff-hunk-bg)
                                             : line.tone == "meta"
                                                 ? Theme.header-bg
                                                 : transparent;
@@ -2756,9 +2778,9 @@ export component LauncherUi inherits Window {
                                     width: 38px;
                                     height: parent.height;
                                     background: line.tone == "added"
-                                        ? (Theme.is-light ? #ccffd8 : #2ea04338)
+                                        ? (Theme.diff-add-bg-strong)
                                         : line.tone == "removed"
-                                            ? (Theme.is-light ? #ffd7d5 : #f8514938)
+                                            ? (Theme.diff-del-bg-strong)
                                             : transparent;
 
                                     Text {
@@ -2768,9 +2790,9 @@ export component LauncherUi inherits Window {
                                         height: parent.height;
                                         text: line.old-line;
                                         color: line.tone == "removed"
-                                            ? (Theme.is-light ? #a40e26 : #ffa198)
+                                            ? (Theme.diff-del-text-strong)
                                             : Theme.text-muted;
-                                        font-family: "Cascadia Mono";
+                                        font-family: Theme.font-mono;
                                         font-size: 10.5px;
                                         horizontal-alignment: right;
                                         vertical-alignment: center;
@@ -2791,9 +2813,9 @@ export component LauncherUi inherits Window {
                                     width: 38px;
                                     height: parent.height;
                                     background: line.tone == "added"
-                                        ? (Theme.is-light ? #ccffd8 : #2ea04338)
+                                        ? (Theme.diff-add-bg-strong)
                                         : line.tone == "removed"
-                                            ? (Theme.is-light ? #ffd7d5 : #f8514938)
+                                            ? (Theme.diff-del-bg-strong)
                                             : transparent;
 
                                     Text {
@@ -2803,9 +2825,9 @@ export component LauncherUi inherits Window {
                                         height: parent.height;
                                         text: line.new-line;
                                         color: line.tone == "added"
-                                            ? (Theme.is-light ? #116329 : #7ee787)
+                                            ? (Theme.diff-add-text-strong)
                                             : Theme.text-muted;
-                                        font-family: "Cascadia Mono";
+                                        font-family: Theme.font-mono;
                                         font-size: 10.5px;
                                         horizontal-alignment: right;
                                         vertical-alignment: center;
@@ -2825,12 +2847,12 @@ export component LauncherUi inherits Window {
                                     y: 0;
                                     width: 76px;
                                     height: parent.height;
-                                    background: Theme.is-light ? #ccebff : #388bfd30;
+                                    background: Theme.json-key-bg;
 
                                     Text {
                                         text: "⋯";
-                                        color: Theme.is-light ? #0550ae : #79c0ff;
-                                        font-family: "Cascadia Mono";
+                                        color: Theme.json-key;
+                                        font-family: Theme.font-mono;
                                         font-size: 12px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -2844,11 +2866,11 @@ export component LauncherUi inherits Window {
                                     height: parent.height;
                                     text: line.marker;
                                     color: line.tone == "added"
-                                        ? (Theme.is-light ? #1a7f37 : #56d364)
+                                        ? (Theme.diff-add-text)
                                         : line.tone == "removed"
-                                            ? (Theme.is-light ? #cf222e : #ff7b72)
+                                            ? (Theme.diff-del-text)
                                             : Theme.text-muted;
-                                    font-family: "Cascadia Mono";
+                                    font-family: Theme.font-mono;
                                     font-size: 11.5px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
@@ -2864,15 +2886,15 @@ export component LauncherUi inherits Window {
                                     height: parent.height;
                                     text: line.text;
                                     color: line.tone == "added"
-                                        ? (Theme.is-light ? #116329 : #e6ffec)
+                                        ? (Theme.diff-add-inline)
                                         : line.tone == "removed"
-                                            ? (Theme.is-light ? #82071e : #ffdcd7)
+                                            ? (Theme.diff-del-inline)
                                             : line.tone == "hunk"
-                                                ? (Theme.is-light ? #0550ae : #79c0ff)
+                                                ? (Theme.json-key)
                                                 : line.tone == "meta"
                                                     ? Theme.text-muted
                                                     : Theme.text-secondary;
-                                    font-family: "Cascadia Mono";
+                                    font-family: Theme.font-mono;
                                     font-size: 11px;
                                     font-weight: line.tone == "meta" ? 600 : 400;
                                     vertical-alignment: center;
@@ -2964,7 +2986,7 @@ export component LauncherUi inherits Window {
                         Text {
                             text: "×";
                             color: Theme.text-secondary;
-                            font-family: "Segoe UI";
+                            font-family: Theme.font-ui;
                             font-size: 11px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -2988,7 +3010,7 @@ export component LauncherUi inherits Window {
                     height: 34px;
                     text: root.page-note;
                     color: Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 10.5px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -3061,7 +3083,7 @@ export component LauncherUi inherits Window {
                                     height: 19px;
                                     text: row.title;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12px;
                                     font-weight: row.selected ? 600 : 400;
                                     vertical-alignment: center;
@@ -3075,7 +3097,7 @@ export component LauncherUi inherits Window {
                                     height: 17px;
                                     text: row.subtitle;
                                     color: Theme.text-muted;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -3093,8 +3115,8 @@ export component LauncherUi inherits Window {
                                     Text {
                                         text: "固定";
                                         color: Theme.accent-text;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 9.5px;
+                                        font-family: Theme.font-ui;
+                                        font-size: Theme.font-xs;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -3136,7 +3158,7 @@ export component LauncherUi inherits Window {
                             ? "当前没有可管理的窗口"
                             : "没有匹配的条目";
                         color: Theme.text-muted;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11.5px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -3225,7 +3247,7 @@ export component LauncherUi inherits Window {
                                     height: 19px;
                                     text: row.title;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12.5px;
                                     font-weight: row.selected ? 600 : 500;
                                     vertical-alignment: center;
@@ -3239,7 +3261,7 @@ export component LauncherUi inherits Window {
                                     height: 16px;
                                     text: row.subtitle;
                                     color: Theme.text-muted;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10.5px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -3256,8 +3278,8 @@ export component LauncherUi inherits Window {
                                     Text {
                                         text: "固定";
                                         color: Theme.accent-text;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 9px;
+                                        font-family: Theme.font-ui;
+                                        font-size: Theme.font-xs;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -3275,8 +3297,8 @@ export component LauncherUi inherits Window {
                                     Text {
                                         text: "预览";
                                         color: Theme.text-secondary;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 9px;
+                                        font-family: Theme.font-ui;
+                                        font-size: Theme.font-xs;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -3354,7 +3376,7 @@ export component LauncherUi inherits Window {
                                 ? "还没有剪贴板记录"
                                 : "没有匹配的剪贴板记录";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 14px;
                             font-weight: 600;
                             horizontal-alignment: center;
@@ -3371,7 +3393,7 @@ export component LauncherUi inherits Window {
                                         : "复制文本或截图后会自动出现在这里。\n默认仅内存保存、退出清空；开启持久保存可跨重启保留文本。")
                                     : "试试更短的关键词，或清空筛选条件查看全部历史。";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11.5px;
                                 horizontal-alignment: center;
                                 wrap: word-wrap;
@@ -3392,7 +3414,7 @@ export component LauncherUi inherits Window {
                                 Text {
                                     text: "开启持久保存";
                                     color: Theme.accent-text;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 11px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -3419,7 +3441,7 @@ export component LauncherUi inherits Window {
                                 Text {
                                     text: "清空筛选";
                                     color: Theme.text-secondary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 11px;
                                     font-weight: 500;
                                     horizontal-alignment: center;
@@ -3466,7 +3488,7 @@ export component LauncherUi inherits Window {
                             width: parent.width;
                             text: root.page-output.is-empty ? "（此页面暂无正文内容）" : root.page-output;
                             color: root.page-output-is-error ? Theme.danger-text : Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
@@ -3504,7 +3526,7 @@ export component LauncherUi inherits Window {
                 height: 18px;
                 text: "最近使用";
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 11px;
                 font-weight: 600;
                 vertical-alignment: center;
@@ -3518,7 +3540,7 @@ export component LauncherUi inherits Window {
                 height: 18px;
                 text: "\{root.rows.length} 项";
                 color: Theme.text-muted;
-                font-family: "Microsoft YaHei UI";
+                font-family: Theme.font-ui;
                 font-size: 11px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
@@ -3568,7 +3590,7 @@ export component LauncherUi inherits Window {
                                 color: chip.active
                                     ? Theme.accent-text
                                     : (chip.empty ? Theme.text-muted : Theme.text-secondary);
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11.5px;
                                 font-weight: chip.active ? 600 : 400;
                                 horizontal-alignment: center;
@@ -3634,7 +3656,7 @@ export component LauncherUi inherits Window {
                                 color: sub.active
                                     ? Theme.accent-text
                                     : (sub.empty ? Theme.text-muted : Theme.text-secondary);
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11.5px;
                                 font-weight: sub.active ? 600 : 500;
                                 vertical-alignment: center;
@@ -3650,7 +3672,7 @@ export component LauncherUi inherits Window {
                                 color: sub.active
                                     ? Theme.accent-text.with-alpha(0.78)
                                     : Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 font-weight: sub.active ? 600 : 500;
                                 vertical-alignment: center;
@@ -3716,7 +3738,7 @@ export component LauncherUi inherits Window {
                                 height: 18px;
                                 text: row.title;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -3776,7 +3798,7 @@ export component LauncherUi inherits Window {
                                 height: parent.height;
                                 text: row.title;
                                 color: Theme.text-primary;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 13px;
                                 font-weight: row.selected ? 600 : 400;
                                 vertical-alignment: center;
@@ -3790,7 +3812,7 @@ export component LauncherUi inherits Window {
                                 height: parent.height;
                                 text: root.query-blank ? row.subtitle : row.group;
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 10px;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -3848,7 +3870,7 @@ export component LauncherUi inherits Window {
                         ? "输入以开始搜索"
                         : (root.tool-token-active ? "输入参数以执行工具" : "当前筛选下没有匹配结果");
                     color: Theme.text-secondary;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 13px;
                     font-weight: 600;
                     horizontal-alignment: center;
@@ -3866,7 +3888,7 @@ export component LauncherUi inherits Window {
                             : "试试应用名、简写（wx / jqb），或输入 = 计算")
                         : "按 Tab 切换筛选分类，或按 Esc 回到「全部」";
                     color: Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 11px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -3891,7 +3913,7 @@ export component LauncherUi inherits Window {
                     height: 28px;
                     text: root.clipboard-tab-summary;
                     color: Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 10.5px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -3931,7 +3953,7 @@ export component LauncherUi inherits Window {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
-                                background: #ffffff;
+                                background: Theme.toggle-thumb;
                             }
                         }
 
@@ -3941,7 +3963,7 @@ export component LauncherUi inherits Window {
                             height: 26px;
                             text: "持久保存";
                             color: root.clipboard-tab-persist-enabled ? Theme.accent-text : Theme.text-secondary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10px;
                             font-weight: root.clipboard-tab-persist-enabled ? 600 : 500;
                             vertical-alignment: center;
@@ -3965,7 +3987,7 @@ export component LauncherUi inherits Window {
                             color: action.danger
                                 ? Theme.danger-text
                                 : (tab-action-touch.has-hover ? Theme.text-primary : Theme.text-secondary);
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10.5px;
                             font-weight: 500;
                             horizontal-alignment: center;
@@ -4059,7 +4081,7 @@ export component LauncherUi inherits Window {
                                     height: 19px;
                                     text: row.title;
                                     color: Theme.text-primary;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 12.5px;
                                     font-weight: index == root.clipboard-tab-selected-row ? 600 : 500;
                                     vertical-alignment: center;
@@ -4073,7 +4095,7 @@ export component LauncherUi inherits Window {
                                     height: 16px;
                                     text: row.subtitle;
                                     color: Theme.text-muted;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10.5px;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4090,8 +4112,8 @@ export component LauncherUi inherits Window {
                                     Text {
                                         text: "固定";
                                         color: Theme.accent-text;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 9px;
+                                        font-family: Theme.font-ui;
+                                        font-size: Theme.font-xs;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -4109,8 +4131,8 @@ export component LauncherUi inherits Window {
                                     Text {
                                         text: "预览";
                                         color: Theme.text-secondary;
-                                        font-family: "Microsoft YaHei UI";
-                                        font-size: 9px;
+                                        font-family: Theme.font-ui;
+                                        font-size: Theme.font-xs;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -4192,7 +4214,7 @@ export component LauncherUi inherits Window {
                         Text {
                             text: root.query-blank ? "还没有剪贴板记录" : "没有匹配的剪贴板记录";
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 13.5px;
                             font-weight: 600;
                             horizontal-alignment: center;
@@ -4209,7 +4231,7 @@ export component LauncherUi inherits Window {
                                         : "复制文本或截图后会自动出现在这里。\n默认仅内存保存、退出清空；开启持久保存可跨重启保留文本。")
                                     : "试试更短的关键词，或清空搜索框查看全部历史。";
                                 color: Theme.text-muted;
-                                font-family: "Microsoft YaHei UI";
+                                font-family: Theme.font-ui;
                                 font-size: 11px;
                                 horizontal-alignment: center;
                                 wrap: word-wrap;
@@ -4230,7 +4252,7 @@ export component LauncherUi inherits Window {
                                 Text {
                                     text: "开启持久保存";
                                     color: Theme.accent-text;
-                                    font-family: "Microsoft YaHei UI";
+                                    font-family: Theme.font-ui;
                                     font-size: 10.5px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -4283,7 +4305,7 @@ export component LauncherUi inherits Window {
                         height: parent.height;
                         text: "操作 · " + root.selected-title;
                         color: Theme.text-secondary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 11px;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -4344,7 +4366,7 @@ export component LauncherUi inherits Window {
                             height: 18px;
                             text: action.title;
                             color: Theme.text-primary;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 12px;
                             font-weight: action.selected ? 600 : 400;
                             vertical-alignment: center;
@@ -4358,7 +4380,7 @@ export component LauncherUi inherits Window {
                             height: 16px;
                             text: action.subtitle;
                             color: Theme.text-muted;
-                            font-family: "Microsoft YaHei UI";
+                            font-family: Theme.font-ui;
                             font-size: 10px;
                             vertical-alignment: center;
                             overflow: elide;
@@ -4412,7 +4434,7 @@ export component LauncherUi inherits Window {
                             ? (root.has-selection ? root.selected-subtitle : "Pipit")
                             : root.status-text);
                     color: root.page-open && root.page-output-is-error ? Theme.danger-text : Theme.text-muted;
-                    font-family: "Microsoft YaHei UI";
+                    font-family: Theme.font-ui;
                     font-size: 10.5px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -4435,7 +4457,7 @@ export component LauncherUi inherits Window {
                     Text {
                         text: "设置";
                         color: settings-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
-                        font-family: "Microsoft YaHei UI";
+                        font-family: Theme.font-ui;
                         font-size: 10.5px;
                         font-weight: 500;
                         horizontal-alignment: center;
@@ -4584,7 +4606,7 @@ export component LauncherUi inherits Window {
                     y: 0;
                     width: 100%;
                     height: 100%;
-                    background: Theme.is-light ? #0f172a52 : #000000a6;
+                    background: Theme.modal-backdrop;
 
                     preview-backdrop-touch := TouchArea {
                         clicked => { root.close-clipboard-preview(); }
@@ -4640,7 +4662,7 @@ export component LauncherUi inherits Window {
                     y: 0;
                     width: 100%;
                     height: 100%;
-                    background: Theme.is-light ? #0f172a52 : #000000a6;
+                    background: Theme.modal-backdrop;
 
                     clipboard-tab-preview-backdrop := TouchArea {
                         clicked => { root.close-clipboard-tab-preview(); }
@@ -4775,6 +4797,7 @@ export component LauncherUi inherits Window {
         perf-query-detail: root.settings-perf-query-detail;
         perf-inventory: root.settings-perf-inventory;
         new-folder-path <=> root.settings-new-folder-path;
+        folder-path-placeholder: root.settings-folder-path-placeholder;
         new-link-keyword <=> root.settings-new-link-keyword;
         new-link-title <=> root.settings-new-link-title;
         new-link-url <=> root.settings-new-link-url;

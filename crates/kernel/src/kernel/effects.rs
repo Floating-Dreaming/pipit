@@ -187,7 +187,7 @@ pub fn execute_effect_action(
         Action::LockWorkstation => {
             effects.hide();
             if let Err(error) = effects.lock_workstation() {
-                effects.show_error(format!("无法锁定工作站：{error}"));
+                effects.show_error(format!("无法锁定屏幕：{error}"));
             } else {
                 history::record_successful_action(state, key);
             }
@@ -262,8 +262,10 @@ pub fn execute_effect_action(
             }
         }
         Action::ConfirmQuit => {
-            if effects.confirm("Pipit", "确定退出 Pipit？注销热键后需要重新启动。")
-            {
+            if effects.confirm(
+                "Pipit",
+                "确定完全关闭 Pipit？关闭后需要重新启动才能再次使用。",
+            ) {
                 effects.quit();
             }
         }
