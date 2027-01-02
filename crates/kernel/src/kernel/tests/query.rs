@@ -279,7 +279,7 @@ fn source_hints_append_after_local_results_without_using_result_limit() {
     );
     let hint_row = &rows[hint_index];
     assert_eq!(hint_row.title, "翻译 “你好”");
-    assert_eq!(hint_row.subtitle, "Enter 进入「翻译」");
+    assert_eq!(hint_row.subtitle, "回车进入「翻译」");
     assert_eq!(hint_row.group, "翻译");
     assert!(!hint_row.is_header);
     assert!(

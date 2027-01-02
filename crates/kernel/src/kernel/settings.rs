@@ -206,6 +206,12 @@ pub fn build_settings_snapshot_for(
                     setting_type: spec.setting_type.label().to_owned(),
                     value,
                     options: spec.setting_type.options(),
+                    option_labels: spec
+                        .setting_type
+                        .options()
+                        .into_iter()
+                        .map(|option| plugin_setting_option_label(&option))
+                        .collect(),
                     placeholder: spec.placeholder.clone(),
                     secret: spec.secret,
                     has_secret,
@@ -245,15 +251,17 @@ pub fn build_settings_snapshot_for(
             let permission_issue = crate::host::host()
                 .plugin_permission_issues(&pkg.permissions)
                 .join("；");
+            let (display_name, display_description) =
+                plugin_center_display_copy(&pkg.id, &pkg.name, &pkg.description);
             SettingsInstalledPluginItem {
                 id: pkg.id,
-                name: pkg.name,
+                name: display_name,
                 version: pkg.version,
                 author: pkg.author,
-                description: pkg.description,
+                description: display_description,
                 kind: pkg.kind.label().to_owned(),
                 kind_label: pkg.kind.display_label().to_owned(),
-                runtime: pkg.runtime.label().to_owned(),
+                runtime: pkg.runtime.display_label().to_owned(),
                 host_api,
                 permissions_summary,
                 permission_issue,
@@ -280,9 +288,16 @@ pub fn build_settings_snapshot_for(
                 version: package.version,
             })
             .collect();
+    let optional_bundled_count = installed_plugins
+        .iter()
+        .filter(|plugin| plugin.kind != "theme" && plugin.bundled)
+        .filter(|plugin| {
+            plugin.id != "com.pipit.developer-tools" && plugin.id != "com.pipit.system-tools"
+        })
+        .count();
     let functional_plugins_count = installed_plugins
         .iter()
-        .filter(|p| p.kind != "theme")
+        .filter(|plugin| plugin.kind != "theme" && !plugin.bundled)
         .count();
     let hotkey = state.settings.hotkey;
     let platform = HotkeyPlatform::current();
@@ -328,7 +343,7 @@ pub fn build_settings_snapshot_for(
             ),
             search_history_enabled: state.settings.search_history_enabled,
             search_history_count: state.search_history.len(),
-            builtin_extensions_count: 6,
+            builtin_extensions_count: 6 + optional_bundled_count,
             functional_plugins_count,
             wechat_focus_existing: state.settings.wechat_launch_behavior
                 == LaunchBehavior::FocusExisting,
@@ -409,6 +424,61 @@ pub fn build_settings_snapshot_for(
     }
 }
 
+fn plugin_center_display_copy(id: &str, name: &str, description: &str) -> (String, String) {
+    match id {
+        "com.pipit.web-search" => (
+            "浏览器历史".to_owned(),
+            "搜索本机浏览器历史记录；也可在对应分类中用 Google、Bing、百度等打开网页。".to_owned(),
+        ),
+        "com.pipit.developer-tools" => (
+            "开发者工具".to_owned(),
+            "计算、换算、编解码、生成，以及 JSON 格式化与文本对比。".to_owned(),
+        ),
+        "com.pipit.system-tools" => (
+            "系统设置搜索".to_owned(),
+            "搜索并打开当前系统的设置页。窗口、进程与电源动作在「系统工具」中管理。".to_owned(),
+        ),
+        "com.pipit.agent-sessions" => (
+            name.to_owned(),
+            "搜索 Codex、Claude Code 与 OpenCode 的本地会话，并按你的偏好打开。".to_owned(),
+        ),
+        "com.pipit.ide-projects" => (
+            name.to_owned(),
+            "搜索 VS Code、JetBrains、Zed 与 Sublime Text 的最近项目，并快速打开。".to_owned(),
+        ),
+        "com.pipit.translate" => (
+            name.to_owned(),
+            "在应用内翻译文本；需要填写你自己的有道智云密钥。".to_owned(),
+        ),
+        _ => (name.to_owned(), description.to_owned()),
+    }
+}
+
+fn plugin_setting_option_label(value: &str) -> String {
+    match value {
+        "terminal" => "终端",
+        "ide" => "IDE",
+        "desktop" => "桌面端",
+        "smart" => "智能选择",
+        "zh-CHS" => "简体中文",
+        "zh-CHT" => "繁体中文",
+        "en" => "英语",
+        "ja" => "日语",
+        "ko" => "韩语",
+        "fr" => "法语",
+        "es" => "西班牙语",
+        "auto" => "自动",
+        "code" => "VS Code",
+        "code-insiders" => "VS Code Insiders",
+        "codium" => "VSCodium",
+        "cursor" => "Cursor",
+        "idea" => "IDEA",
+        "idea64" => "IDEA 64 位",
+        other => other,
+    }
+    .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +528,16 @@ mod tests {
         assert!(snapshot.base.update_auto_check);
         assert_eq!(snapshot.update.status, "尚未检查更新");
         assert!(!snapshot.update.available && !snapshot.update.error);
+    }
+
+    #[test]
+    fn plugin_setting_option_labels_are_human_readable() {
+        assert_eq!(plugin_setting_option_label("terminal"), "终端");
+        assert_eq!(plugin_setting_option_label("ide"), "IDE");
+        assert_eq!(plugin_setting_option_label("desktop"), "桌面端");
+        assert_eq!(plugin_setting_option_label("smart"), "智能选择");
+        assert_eq!(plugin_setting_option_label("zh-CHS"), "简体中文");
+        assert_eq!(plugin_setting_option_label("auto"), "自动");
+        assert_eq!(plugin_setting_option_label("stable"), "stable");
     }
 }

@@ -124,7 +124,7 @@ fn build_hint(candidate: &SuggestScopeCandidate, query: &str, idx: usize) -> Sou
     SourceHint {
         row_id: HINT_ROW_ID_BASE - idx as u64,
         title: truncate_title(&raw_title),
-        subtitle: format!("Enter 进入「{}」", candidate.scope_label),
+        subtitle: format!("回车进入「{}」", candidate.scope_label),
         group: candidate.scope_label.clone(),
         target_scope_id: candidate.scope_id.clone(),
         plugin_id: candidate.plugin_id.clone(),
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(hints.len(), 1);
         let hint = &hints[0];
         assert_eq!(hint.title, "翻译 “你好”");
-        assert_eq!(hint.subtitle, "Enter 进入「翻译」");
+        assert_eq!(hint.subtitle, "回车进入「翻译」");
         assert_eq!(hint.group, "翻译");
         assert_eq!(hint.target_scope_id, "com.pipit.translate:translate");
         assert_eq!(hint.plugin_id, "com.pipit.translate");

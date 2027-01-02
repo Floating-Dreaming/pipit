@@ -3224,8 +3224,6 @@ fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_popup_bg(color_from_argb(p.popup_bg));
     theme.set_panel_border(color_from_argb(p.panel_border));
     theme.set_divider(color_from_argb(p.divider));
-    theme.set_glass_rim_top(color_from_argb(p.glass_rim_top));
-    theme.set_glass_rim_bottom(color_from_argb(p.glass_rim_bottom));
     theme.set_glass_sheen(color_from_argb(p.glass_sheen));
     theme.set_shadow_color(color_from_argb(p.shadow_color));
     theme.set_text_primary(color_from_argb(p.text_primary));
@@ -3241,8 +3239,6 @@ fn apply_palette_to_global(theme: Theme<'_>, p: &UiThemePalette) {
     theme.set_danger_text(color_from_argb(p.danger_text));
     theme.set_success_text(color_from_argb(p.success_text));
     theme.set_warning_text(color_from_argb(p.warning_text));
-    theme.set_scrollbar_thumb(color_from_argb(p.scrollbar_thumb));
-    theme.set_scrollbar_thumb_hover(color_from_argb(p.scrollbar_thumb_hover));
     theme.set_panel_radius(p.panel_radius);
     theme.set_row_radius(p.row_radius);
 }
@@ -3415,7 +3411,7 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
                 "文件搜索 files file wj folder wjj 文件夹 内容 content 目录 索引",
             ));
             ui.set_settings_show_ext_web(hit(
-                "网页搜索 web wy google bing baidu github wiki 快捷链接 quicklink",
+                "网页搜索与快捷链接 web wy google bing baidu github wiki 快捷链接 quicklink",
             ));
             ui.set_settings_show_ext_devtools(hit(
                 "开发者工具 开发转换工具 计算与单位换算 devtools transforms calculator units calc kfgj base64 b64 b64d url urlencode urldecode hex unhex 颜色 color rgb hsl uuid guid 时间戳 ts timestamp bm jm ys sjc json diff 校验 格式化 转义 对比 km mi gb mb 温度 华氏 摄氏 算式 汇率 货币 currency exchange usd cny eur jpy gbp",
@@ -3426,6 +3422,20 @@ fn wire_settings_callbacks(ui: &LauncherUi, state: &Rc<LauncherState>) {
             ui.set_settings_show_ext_system_tools(hit(
                 "系统工具 窗口管理 进程管理 系统设置搜索 系统与电源动作 windows win maximize left right center 窗口 分屏 贴靠 processes kill process 进程 结束 system settings power sz zd hsz sp gj cq 锁屏 回收站 睡眠 重启 关机 注销 显示 声音 网络 蓝牙 隐私 更新 键盘 鼠标 设置",
             ));
+            let plugins = ui.get_settings_installed_plugins();
+            let mut rows = Vec::new();
+            for index in 0..plugins.row_count() {
+                if let Some(mut plugin) = plugins.row_data(index) {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        plugin.name, plugin.description, plugin.id, plugin.kind_label
+                    )
+                    .to_lowercase();
+                    plugin.shown = hit(&hay);
+                    rows.push(plugin);
+                }
+            }
+            ui.set_settings_installed_plugins(ModelRc::new(VecModel::from(rows)));
         }
     });
     ui.on_settings_add_folder(emit_event!(state, |path| {
@@ -3642,6 +3652,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
                 enabled: plugin.enabled,
                 bundled: plugin.bundled,
                 bundled_optional: plugin.bundled_optional,
+                shown: true,
                 icon_kind: plugin.icon_kind.into(),
                 icon_text: plugin.icon_text.into(),
                 accent: i32::from(plugin.accent),
@@ -3672,6 +3683,14 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
                 .into_iter()
                 .map(SharedString::from)
                 .collect::<Vec<_>>();
+            let option_labels = if s.option_labels.is_empty() {
+                options.clone()
+            } else {
+                s.option_labels
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect::<Vec<_>>()
+            };
             SettingsPluginSettingRow {
                 plugin_id: s.plugin_id.into(),
                 key: s.key.into(),
@@ -3680,6 +3699,7 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
                 setting_type: s.setting_type.into(),
                 value: s.value.into(),
                 options: ModelRc::new(VecModel::from(options)),
+                option_labels: ModelRc::new(VecModel::from(option_labels)),
                 placeholder: s.placeholder.into(),
                 secret: s.secret,
                 has_secret: s.has_secret,
@@ -5543,12 +5563,19 @@ mod tests {
         let settings = include_str!("../ui/settings.slint");
         assert!(settings.contains("bundled-optional: bool"));
         assert!(settings.contains("export struct SettingsRestorableBundledPluginRow"));
-        assert!(settings.contains("\"随附可选\""));
-        assert!(settings.contains("\"随附首方\""));
+        assert!(settings.contains("\"可选\""));
+        assert!(settings.contains("\"基础功能\""));
+        assert!(settings.contains("\"可选功能\""));
+        assert!(settings.contains("\"第三方插件\""));
+        assert!(settings.contains("\"网页搜索与快捷链接\""));
+        assert!(settings.contains("plugin.id != \"com.pipit.developer-tools\""));
+        assert!(settings.contains("plugin.id != \"com.pipit.system-tools\""));
         assert!(settings.contains("uninstallable: !plugin.bundled || plugin.bundled-optional;"));
         assert!(settings.contains("if !plugin.bundled || plugin.bundled-optional : ActionButton"));
-        assert!(settings.contains("已卸载的内置插件"));
+        assert!(settings.contains("已卸载的可选功能"));
         assert!(settings.contains("restore-bundled-plugin(restorable.id)"));
+        assert!(!settings.contains("builtin.windows）"));
+        assert!(!settings.contains("com.pipit.developer-tools 插件"));
     }
 
     #[test]
@@ -6631,7 +6658,7 @@ mod tests {
                 kind: "paragraph".into(),
                 label: "说明".into(),
                 title: String::new().into(),
-                text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".into(),
+                text: "图片仅本地暂存，退出清空；按回车复制回剪贴板。".into(),
                 tone: String::new().into(),
                 copyable: false,
                 items: ModelRc::new(VecModel::from(Vec::<SharedString>::new())),
@@ -7340,7 +7367,7 @@ mod tests {
             kind: "clipboard".into(),
             title: "剪贴板历史".into(),
             subtitle: "内置剪贴板插件 · 1 条文本 · 1 张图片".into(),
-            status: "共 1 条 · Enter 复制 · 右键固定或取消固定".into(),
+            status: "共 1 条 · 回车复制 · 右键固定或取消固定".into(),
             rows,
             blocks,
             selected_row,
@@ -7413,7 +7440,7 @@ mod tests {
             LauncherPageBlock {
                 kind: "paragraph".into(),
                 label: "说明".into(),
-                text: "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。".into(),
+                text: "图片仅本地暂存，退出清空；按回车复制回剪贴板。".into(),
                 ..Default::default()
             },
         ]
@@ -7581,7 +7608,7 @@ mod tests {
         assert_eq!(blocks.row_data(2).unwrap().kind, "paragraph");
         assert_eq!(
             blocks.row_data(2).unwrap().text,
-            "图片仅本地暂存，退出清空；按 Enter 复制回剪贴板。"
+            "图片仅本地暂存，退出清空；按回车复制回剪贴板。"
         );
 
         // Clear resets preview image, blocks and persistence state.

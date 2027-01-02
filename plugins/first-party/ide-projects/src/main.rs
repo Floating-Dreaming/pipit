@@ -1224,7 +1224,7 @@ mod tests {
             vscode_setting.get("default").map(String::as_str),
             Some("auto")
         );
-        assert!(vscode_setting["description"].contains("auto"));
+        assert!(vscode_setting["description"].contains("自动"));
         let idea_setting = &manifest.settings["idea_program"];
         assert_eq!(
             idea_setting.get("options").map(String::as_str),
@@ -1286,21 +1286,21 @@ mod tests {
         }
 
         let expected_actions: [(&str, &str, &str); 15] = [
-            ("open_vscode", "Open in VS Code", "90"),
-            ("open_idea", "Open in IntelliJ IDEA", "90"),
-            ("open_vscode_insiders", "Open in VS Code Insiders", "70"),
-            ("open_vscodium", "Open in VSCodium", "70"),
-            ("open_pycharm", "Open in PyCharm", "70"),
-            ("open_webstorm", "Open in WebStorm", "70"),
-            ("open_goland", "Open in GoLand", "70"),
-            ("open_clion", "Open in CLion", "70"),
-            ("open_rider", "Open in Rider", "70"),
-            ("open_rustrover", "Open in RustRover", "70"),
-            ("open_phpstorm", "Open in PhpStorm", "70"),
-            ("open_datagrip", "Open in DataGrip", "70"),
-            ("open_rubymine", "Open in RubyMine", "70"),
-            ("open_zed", "Open in Zed", "60"),
-            ("open_sublime", "Open in Sublime Text", "60"),
+            ("open_vscode", "在 VS Code 中打开", "90"),
+            ("open_idea", "在 IntelliJ IDEA 中打开", "90"),
+            ("open_vscode_insiders", "在 VS Code Insiders 中打开", "70"),
+            ("open_vscodium", "在 VSCodium 中打开", "70"),
+            ("open_pycharm", "在 PyCharm 中打开", "70"),
+            ("open_webstorm", "在 WebStorm 中打开", "70"),
+            ("open_goland", "在 GoLand 中打开", "70"),
+            ("open_clion", "在 CLion 中打开", "70"),
+            ("open_rider", "在 Rider 中打开", "70"),
+            ("open_rustrover", "在 RustRover 中打开", "70"),
+            ("open_phpstorm", "在 PhpStorm 中打开", "70"),
+            ("open_datagrip", "在 DataGrip 中打开", "70"),
+            ("open_rubymine", "在 RubyMine 中打开", "70"),
+            ("open_zed", "在 Zed 中打开", "60"),
+            ("open_sublime", "在 Sublime Text 中打开", "60"),
         ];
         assert_eq!(manifest.context_actions.len(), 15);
         assert!(manifest.context_actions.len() <= 24);

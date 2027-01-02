@@ -19,6 +19,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu \
+            --profile minimal --component llvm-tools-preview
+          rustup default 1.100.1-x86_64-unknown-linux-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Install cargo-llvm-cov
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cargo-llvm-cov --locked
+
+      - name: Install Linux UI build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev libxcb1-dev
+
+      - name: Collect coverage summary
+        shell: bash
+        continue-on-error: true
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p target/coverage
+          cargo llvm-cov --workspace --locked --summary-only | tee target/coverage/summary.txt
+          cargo llvm-cov --workspace --locked --html --output-dir target/coverage/html
+          {
+            echo "## Pre-release coverage"
+            echo
+            echo '```'
+            cat target/coverage/summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipit-coverage-${{ github.sha }}
+          path: |
+            target/coverage/summary.txt
+            target/coverage/html
+          if-no-files-found: warn
+
   windows-x64:
     runs-on: windows-latest
     timeout-minutes: 45

@@ -112,7 +112,7 @@ const BUILTIN_PLUGINS: [PluginDescriptor; 10] = [
     PluginDescriptor {
         id: BuiltinPluginId::Transforms,
         name: "开发转换工具",
-        description: "Base64、URL 编解码、JSON、文本 Diff、时间戳、UUID、颜色与二维码",
+        description: "Base64、URL 编解码、JSON 格式化、文本对比、时间戳、UUID、颜色与二维码",
         runtime_label: "内置热路径",
         keywords_label: "b64 · url · uuid · ts",
         default_enabled: true,

@@ -176,7 +176,7 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
                 r#"{"name":"Pipit","version":"0.1.0","features":["搜索","计算","窗口管理"]}"#;
             let output = "{\n  \"name\": \"Pipit\",\n  \"version\": \"0.1.0\",\n  \"features\": [\n    \"搜索\",\n    \"计算\",\n    \"窗口管理\"\n  ]\n}";
             ui.set_page_kind("json".into());
-            ui.set_page_title("JSON 工具".into());
+            ui.set_page_title("JSON 格式化".into());
             ui.set_page_subtitle("本地处理 · 不上传内容 · 校验、格式化、压缩、转义与去转义".into());
             ui.set_page_input_a(input.into());
             ui.set_page_output(output.into());
@@ -221,8 +221,8 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
             })
             .collect::<Vec<_>>();
             ui.set_page_kind("diff".into());
-            ui.set_page_title("文本 / 文件 Diff".into());
-            ui.set_page_subtitle("git diff 统一差异视图 · 双栏行号 · 复制输出标准 patch".into());
+            ui.set_page_title("文本对比".into());
+            ui.set_page_subtitle("逐行对比 · 双栏行号 · 可复制对比结果".into());
             ui.set_page_input_a(left.into());
             ui.set_page_input_b(right.into());
             ui.set_page_placeholder_a("粘贴原始文本，或点击「读取原文」选择文件…".into());
@@ -245,8 +245,8 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
             ui.set_page_title("剪贴板历史".into());
             ui.set_page_subtitle("4 条文本 · 1 张图片 · 仅内存 · 退出清空".into());
             ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
-            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
-            ui.set_page_status("共 5 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_note("回车复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_status("共 5 条 · 回车复制 · 右键固定或取消固定".into());
             ui.set_page_persist_enabled(false);
             ui.set_page_preview_has_image(false);
             ui.set_page_preview_image(slint::Image::default());
@@ -324,8 +324,8 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
             ui.set_page_title("剪贴板历史".into());
             ui.set_page_subtitle("4 条文本 · 1 张图片 · 已开启持久保存".into());
             ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
-            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
-            ui.set_page_status("共 5 条 · Enter 复制 · 右键固定或取消固定".into());
+            ui.set_page_note("回车复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_status("共 5 条 · 回车复制 · 右键固定或取消固定".into());
             ui.set_page_persist_enabled(true);
             ui.set_page_preview_has_image(false);
             ui.set_page_preview_image(slint::Image::default());
@@ -395,7 +395,7 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
             ui.set_page_title("剪贴板历史".into());
             ui.set_page_subtitle("0 条文本 · 0 张图片 · 仅内存 · 退出清空".into());
             ui.set_page_placeholder_filter("筛选剪贴板内容…".into());
-            ui.set_page_note("Enter 复制 · 右键固定/取消固定 · ↑↓ 选择".into());
+            ui.set_page_note("回车复制 · 右键固定/取消固定 · ↑↓ 选择".into());
             ui.set_page_status("暂无记录 · 在任意应用复制文本或图片后会自动出现".into());
             ui.set_page_persist_enabled(false);
             ui.set_page_preview_has_image(false);
@@ -484,11 +484,11 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
         "page-windows" => {
             ui.set_page_kind("windows".into());
             ui.set_page_title("窗口管理".into());
-            ui.set_page_subtitle("首方内置原生插件 builtin.windows · 4 个可管理窗口".into());
+            ui.set_page_subtitle("窗口管理 · 4 个可管理窗口".into());
             ui.set_page_placeholder_filter("筛选窗口标题或进程名…".into());
-            ui.set_page_note("Enter 切换 · 右键最大化 · ↑↓ 选择".into());
+            ui.set_page_note("回车切换 · 右键最大化 · ↑↓ 选择".into());
             ui.set_page_primary_key("maximize".into());
-            ui.set_page_status("4 个窗口 · Enter 切换 · 右键最大化".into());
+            ui.set_page_status("4 个窗口 · 回车切换 · 右键最大化".into());
             ui.set_page_actions(ModelRc::new(VecModel::from(vec![
                 page_action("maximize", "最大化", true, false, false),
                 page_action("minimize", "最小化", false, false, false),
@@ -569,8 +569,6 @@ fn apply_preview_light_theme(theme: &Theme<'_>, glass: bool) {
     theme.set_pill_active_border(slint::Color::from_argb_u8(0x48, 0x25, 0x63, 0xEB));
     theme.set_panel_border(slint::Color::from_argb_u8(0x18, 0x0F, 0x17, 0x2A));
     theme.set_divider(slint::Color::from_argb_u8(0x0B, 0x0F, 0x17, 0x2A));
-    theme.set_glass_rim_top(slint::Color::from_argb_u8(0xCC, 0xFF, 0xFF, 0xFF));
-    theme.set_glass_rim_bottom(slint::Color::from_argb_u8(0x12, 0x0F, 0x17, 0x2A));
     theme.set_glass_sheen(slint::Color::from_argb_u8(0x2C, 0xFF, 0xFF, 0xFF));
     theme.set_shadow_color(slint::Color::from_argb_u8(0x52, 0x0F, 0x17, 0x2A));
     theme.set_text_primary(slint::Color::from_argb_u8(0xFF, 0x11, 0x18, 0x27));
@@ -584,8 +582,6 @@ fn apply_preview_light_theme(theme: &Theme<'_>, glass: bool) {
     theme.set_danger_border(slint::Color::from_argb_u8(0x36, 0xDC, 0x26, 0x26));
     theme.set_danger_text(slint::Color::from_argb_u8(0xFF, 0xB9, 0x1C, 0x1C));
     theme.set_success_text(slint::Color::from_argb_u8(0xFF, 0x04, 0x78, 0x57));
-    theme.set_scrollbar_thumb(slint::Color::from_argb_u8(0x00, 0x0F, 0x17, 0x2A));
-    theme.set_scrollbar_thumb_hover(slint::Color::from_argb_u8(0x00, 0x0F, 0x17, 0x2A));
     theme.set_panel_radius(if glass { 16.0 } else { 12.0 });
     theme.set_row_radius(8.0);
 }
@@ -746,6 +742,7 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
             enabled: true,
             bundled: true,
             bundled_optional: false,
+            shown: true,
             icon_kind: "code".into(),
             icon_text: "R".into(),
             accent: 4,
@@ -771,6 +768,7 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
             enabled: true,
             bundled: false,
             bundled_optional: false,
+            shown: true,
             icon_kind: "theme-nord".into(),
             icon_text: "北".into(),
             accent: 1,
@@ -790,6 +788,11 @@ fn render_settings(out: PathBuf, tab: i32, subpage: Option<String>, section: i32
                 "stable".into(),
                 "beta".into(),
                 "nightly".into(),
+            ])),
+            option_labels: ModelRc::new(VecModel::from(vec![
+                "稳定版".into(),
+                "测试版".into(),
+                "每夜版".into(),
             ])),
             placeholder: "".into(),
             secret: false,

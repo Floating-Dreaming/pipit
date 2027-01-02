@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-pub use pipit_protocol::hotkey::{HotkeyKey, HotkeySpec};
+pub use pipit_protocol::hotkey::HotkeySpec;
+pub use pipit_protocol::view::ClipboardCapture;
 
 const UNSUPPORTED: &str = "this desktop capability is not implemented on Linux yet";
 
@@ -18,16 +19,10 @@ pub struct InstalledApp {
     pub group: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClipboardText {
-    pub sequence: u64,
-    pub text: String,
-}
-
 pub struct ClipboardWatcher;
 
 pub fn start_clipboard_watcher(
-    _callback: impl Fn(ClipboardText) + Send + 'static,
+    _callback: impl Fn(ClipboardCapture) + Send + 'static,
 ) -> Result<ClipboardWatcher, String> {
     Err(UNSUPPORTED.to_owned())
 }
@@ -108,6 +103,10 @@ pub mod icons {
 
     pub fn load_or_extract_icon(path: &Path, _key: u64) -> Result<IconRaster, String> {
         extract_icon_raster(path)
+    }
+
+    pub fn decode_and_normalize_png(_bytes: &[u8]) -> Result<IconRaster, String> {
+        Err("plugin icon decoding is not implemented on Linux yet".to_owned())
     }
 }
 

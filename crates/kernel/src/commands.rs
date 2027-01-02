@@ -722,7 +722,7 @@ impl Catalog {
         for (id, title, subtitle, description, icon, accent, action, keywords, priority) in [
             (
                 19,
-                "锁定工作站",
+                "锁定屏幕",
                 "立即锁定当前 Windows 会话",
                 "锁定当前 Windows 会话，不退出应用，也不丢失未保存状态。",
                 "锁",
@@ -752,7 +752,7 @@ impl Catalog {
             (
                 21,
                 "退出 Pipit",
-                "确认后注销热键并退出后台进程",
+                "完全关闭 Pipit",
                 "退出前显示原生确认框，避免误触导致托盘与热键退出。",
                 "退",
                 1,
@@ -1058,7 +1058,7 @@ impl Catalog {
             35,
             "性能监控",
             "实时查看 Pipit 内存、CPU、搜索延迟与插件状态",
-            "打开设置中的性能监控页：对照 M0 目标值监测内存、CPU、句柄、查询 P95 与插件熔断状态。",
+            "打开设置中的性能监控页，查看内存、CPU、搜索延迟与插件运行状态。",
             "Pipit",
             "监",
             2,
@@ -1206,7 +1206,7 @@ impl Catalog {
                 107,
                 "生成 UUID v4",
                 "填充 `uuid` 立即生成随机 UUID",
-                "本地生成 UUID v4，按 Enter 复制结果。",
+                "本地生成 UUID v4，按回车 复制结果。",
                 "uuid",
                 &["uuid", "guid", "id", "随机", "开发工具", "kfgj"][..],
                 40,
@@ -1248,9 +1248,9 @@ impl Catalog {
             &mut commands,
             &mut keyword_table,
             109,
-            "JSON 工具",
+            "JSON 格式化",
             "校验、格式化、压缩、转义与去转义",
-            "打开下方 JSON 工具页面：粘贴或输入 JSON，在页面中选择格式化、压缩、校验、转义或去转义，并可一键复制完整结果。",
+            "打开 JSON 格式化页面：粘贴或输入 JSON，可格式化、压缩、校验、转义或去转义，并复制完整结果。",
             "开发工具",
             "J",
             4,
@@ -1272,9 +1272,9 @@ impl Catalog {
             &mut commands,
             &mut keyword_table,
             110,
-            "文本 Diff",
+            "文本对比",
             "左右对比两段文本，逐行高亮新增与删除",
-            "打开下方文本 Diff 页面：左右粘贴原始文本与对比文本，逐行查看新增、删除与上下文，并统计变更数量。",
+            "打开文本对比页面：左右粘贴两段文本，逐行查看新增、删除与上下文，并统计变更数量。",
             "开发工具",
             "D",
             4,
@@ -1297,7 +1297,7 @@ impl Catalog {
             111,
             "窗口管理",
             "切换窗口并在页面中分屏、最大化或居中",
-            "打开由内置原生插件 builtin.windows 提供的窗口管理页面：选择任意已打开窗口后执行最大化、最小化、左右半屏、四分屏与居中。",
+            "打开窗口管理页面：选择任意已打开窗口后执行最大化、最小化、左右半屏、四分屏与居中。",
             "窗口",
             "窗",
             5,
@@ -1775,7 +1775,7 @@ impl Catalog {
                         id: file.id,
                         title: file.name,
                         subtitle: format!("{kind} · {}", file.group),
-                        description: format!("{} · 按 Enter 打开", file.path.display()),
+                        description: format!("{} · 按回车 打开", file.path.display()),
                         group: if file.is_directory {
                             "文件夹"
                         } else {
@@ -1860,7 +1860,7 @@ impl Catalog {
                     id: file.id,
                     title: file.name,
                     subtitle: format!("{kind} · {}", file.group),
-                    description: format!("{} · 按 Enter 打开", file.path.display()),
+                    description: format!("{} · 按回车 打开", file.path.display()),
                     group: if file.is_directory {
                         "文件夹"
                     } else {
@@ -3223,7 +3223,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
                 id: u64::MAX - 30,
                 title: "打开链接".to_owned(),
                 subtitle: trimmed.to_owned(),
-                description: "按 Enter 用默认浏览器打开这个链接。".to_owned(),
+                description: "按回车 用默认浏览器打开这个链接。".to_owned(),
                 group: "网页".to_owned(),
                 icon_text: "web".to_owned(),
                 icon_kind: "web".to_owned(),
@@ -3250,7 +3250,7 @@ fn direct_target_result(query: &str) -> Option<SearchResult> {
                 id: u64::MAX - 31,
                 title: name,
                 subtitle: trimmed.to_owned(),
-                description: "按 Enter 打开这个路径。".to_owned(),
+                description: "按回车 打开这个路径。".to_owned(),
                 group: "路径".to_owned(),
                 icon_text: "路".to_owned(),
                 icon_kind: if path.is_dir() { "folder" } else { "file" }.to_owned(),
@@ -3737,7 +3737,7 @@ fn fill_query_hint_result(prefix: &str) -> SearchResult {
         item: LauncherItem {
             id: u64::MAX - 60,
             title: format!("继续输入参数：{hint} …"),
-            subtitle: "已填充工具前缀 · 输入内容后按 Enter 执行".to_owned(),
+            subtitle: "已填充工具前缀 · 输入内容后按回车 执行".to_owned(),
             description: "该工具需要参数才能执行。".to_owned(),
             group: "开发工具".to_owned(),
             icon_text: "换".to_owned(),
@@ -4644,6 +4644,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn live_process_enumeration_feeds_search() {
         let processes = pipit_processes::list(64);

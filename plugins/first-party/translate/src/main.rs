@@ -18,12 +18,12 @@ const ICON_KIND: &str = "convert";
 const TRANSLATION_ID: &str = "translation";
 const ERROR_ID: &str = "translation-error";
 const GUIDE_ID: &str = "translation-setup";
-const DEFAULT_ERROR_SUBTITLE: &str = "按 Enter 重试或检查设置";
+const DEFAULT_ERROR_SUBTITLE: &str = "按回车 重试或检查设置";
 const TOO_LONG_SUBTITLE: &str = "输入超过 5000 字符，请缩短后重试";
 const GUIDE_TITLE: &str = "未配置翻译密钥";
 const GUIDE_TEXT: &str = "在 设置 → 插件 → 翻译 中填写 AppKey 与 AppSecret";
 const PRIMARY_LABEL: &str = "复制译文";
-const TRUNCATION_NOTICE: &str = "内容过长，详情已截断；完整译文可按 Enter 复制";
+const TRUNCATION_NOTICE: &str = "内容过长，详情已截断；完整译文可按回车 复制";
 const COPYABLE_LABEL_BYTES: usize = 6;
 const MAX_DETAIL_TOTAL_CHUNKS: usize = 20;
 

@@ -36,8 +36,6 @@ export global Theme {
     in-out property <color> panel-border: #ffffff22;
     in-out property <color> divider: #ffffff0c;
 
-    in-out property <color> glass-rim-top: #ffffff2c;
-    in-out property <color> glass-rim-bottom: #ffffff0c;
     in-out property <color> glass-sheen: #ffffff0e;
     in-out property <color> shadow-color: #000000cc;
 
@@ -49,6 +47,7 @@ export global Theme {
     in-out property <color> accent-hover: #2563eb;
     in-out property <color> accent-text: #7cb4ff;
     in-out property <color> accent-soft: #3b82f620;
+    in-out property <color> accent-foreground: #ffffff;
 
     in-out property <color> danger-bg: #ef444422;
     in-out property <color> danger-hover: #ef444436;
@@ -57,9 +56,78 @@ export global Theme {
     in-out property <color> success-text: #4ade80;
     in-out property <color> warning-text: #fbbf24;
 
-    in-out property <color> scrollbar-thumb: #ffffff00;
-    in-out property <color> scrollbar-thumb-hover: #ffffff00;
+    in-out property <color> toggle-thumb: #ffffff;
+    in-out property <color> modal-backdrop: is-light ? #0f172a52 : #000000a6;
+    in-out property <color> sheen-strong: is-light ? #ffffff38 : #ffffff0e;
+    in-out property <color> sheen-mid: is-light ? #ffffff1e : #ffffff07;
+    in-out property <color> sheen-soft: is-light ? #ffffff1c : #ffffff0c;
+    in-out property <color> panel-shade: is-light ? #0f172a08 : #00000018;
+    in-out property <color> preview-border: is-light ? #00000018 : #ffffff28;
+    in-out property <color> card-sheen: is-light ? #ffffff38 : #ffffff22;
+
+    in-out property <color> diff-add-bg: is-light ? #dafbe1 : #2ea04328;
+    in-out property <color> diff-add-text: is-light ? #1a7f37 : #56d364;
+    in-out property <color> diff-del-bg: is-light ? #ffebe9 : #f8514928;
+    in-out property <color> diff-del-text: is-light ? #cf222e : #ff7b72;
+    in-out property <color> diff-hunk-bg: is-light ? #ddf4ff : #388bfd20;
+    in-out property <color> diff-add-bg-strong: is-light ? #ccffd8 : #2ea04338;
+    in-out property <color> diff-del-bg-strong: is-light ? #ffd7d5 : #f8514938;
+    in-out property <color> diff-add-text-strong: is-light ? #116329 : #7ee787;
+    in-out property <color> diff-del-text-strong: is-light ? #a40e26 : #ffa198;
+    in-out property <color> diff-add-inline: is-light ? #116329 : #e6ffec;
+    in-out property <color> diff-del-inline: is-light ? #82071e : #ffdcd7;
+    in-out property <color> json-key: is-light ? #0550ae : #79c0ff;
+    in-out property <color> json-key-bg: is-light ? #ccebff : #388bfd30;
+    in-out property <color> json-string: is-light ? #1a7f37 : #56d364;
+    in-out property <color> json-number: is-light ? #0550ae : #79c0ff;
+
+    in-out property <color> icon-folder: is-light ? #b45309 : #f4be64;
+    in-out property <color> icon-file: is-light ? #1d4ed8 : #88b4ff;
+    in-out property <color> icon-settings: is-light ? #475569 : #c9cdd8;
+    in-out property <color> icon-system: is-light ? #475569 : #b4bccd;
+    in-out property <color> icon-power: is-light ? #dc2626 : #ff9288;
+    in-out property <color> icon-clipboard: is-light ? #6d28d9 : #baa9ff;
+    in-out property <color> icon-window: is-light ? #0e7490 : #7cdbea;
+    in-out property <color> icon-process: is-light ? #047857 : #6cdbb0;
+    in-out property <color> icon-theme: is-light ? #be185d : #f9a8d4;
+    in-out property <color> icon-web: is-light ? #2563eb : #85b2ff;
+    in-out property <color> icon-app: is-light ? #3730a3 : #9cb4ff;
+    in-out property <color> icon-plugin: is-light ? #6d28d9 : #c4b5fd;
+    in-out property <color> icon-code: is-light ? #0f766e : #7dd3c7;
+    in-out property <color> icon-diff: is-light ? #be185d : #f9a8d4;
+    in-out property <color> icon-currency: is-light ? #a16207 : #f7cf6b;
+    in-out property <color> icon-theme-ice: is-light ? #0284c7 : #70d4fa;
+    in-out property <color> icon-theme-iris: is-light ? #7c3aed : #b7a4ff;
+    in-out property <color> icon-theme-warm: is-light ? #b45309 : #f5bd72;
+    in-out property <color> icon-search: is-light ? #475569 : #b9c3d6;
+    in-out property <color> icon-accent-0: is-light ? #1d4ed8 : #85b2ff;
+    in-out property <color> icon-accent-1: is-light ? #dc2626 : #ff9a91;
+    in-out property <color> icon-accent-2: is-light ? #047857 : #6fdcb0;
+    in-out property <color> icon-accent-3: is-light ? #b45309 : #f6c470;
+    in-out property <color> icon-accent-4: is-light ? #6d28d9 : #bbadff;
+    in-out property <color> icon-accent-5: is-light ? #0e7490 : #86dcea;
+    in-out property <color> icon-convert: is-light ? #0369a1 : #7cdbea;
 
     in-out property <length> panel-radius: 12px;
     in-out property <length> row-radius: 8px;
+    in-out property <length> radius-sm: 6px;
+    in-out property <length> radius-md: 8px;
+    in-out property <length> radius-lg: 12px;
+
+    in-out property <length> space-1: 4px;
+    in-out property <length> space-2: 8px;
+    in-out property <length> space-3: 12px;
+    in-out property <length> space-4: 16px;
+    in-out property <length> space-5: 20px;
+
+    in-out property <length> font-xs: 10px;
+    in-out property <length> font-sm: 11px;
+    in-out property <length> font-md: 12px;
+    in-out property <length> font-lg: 13px;
+    in-out property <length> font-xl: 14px;
+    in-out property <length> row-height: 56px;
+    in-out property <length> control-height: 30px;
+
+    in-out property <string> font-ui: "Microsoft YaHei UI";
+    in-out property <string> font-mono: "Cascadia Mono";
 }

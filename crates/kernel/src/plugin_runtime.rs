@@ -3653,7 +3653,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn known_windows_program_candidates_mirror_detection_paths() {
         let env = |key: &str| -> Option<std::ffi::OsString> {

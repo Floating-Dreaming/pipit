@@ -184,6 +184,7 @@ pub struct HotkeyCapture {
 }
 
 impl HotkeyCapture {
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     fn new(stop: Box<dyn FnOnce()>) -> Self {
         Self { stop: Some(stop) }
     }
