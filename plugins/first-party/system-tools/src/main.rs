@@ -239,7 +239,7 @@ fn power_items(needle: &str, limit: usize) -> Vec<QueryItem> {
         (
             "lock",
             "锁定屏幕",
-            "立即锁定当前 Windows 会话",
+            "立即锁定屏幕",
             &["lock", "锁屏", "锁定", "suoping"],
         ),
         (

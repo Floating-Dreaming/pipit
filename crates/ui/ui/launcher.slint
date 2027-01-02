@@ -981,11 +981,31 @@ component PipitAbout inherits Rectangle {
                 border-width: 1px;
                 border-color: Theme.card-border;
 
-                AboutSlint {
+                about-logo := Rectangle {
                     x: 10px;
                     y: 8px;
                     width: parent.width - 20px;
-                    height: parent.height - 16px;
+                    height: 72px;
+                    clip: true;
+
+                    AboutSlint {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 140px;
+                    }
+                }
+
+                Text {
+                    x: 10px;
+                    y: 84px;
+                    width: parent.width - 20px;
+                    height: 36px;
+                    text: "Version 1.19.1\nhttps://slint.dev/";
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-ui;
+                    font-size: 10px;
+                    horizontal-alignment: center;
                 }
             }
 

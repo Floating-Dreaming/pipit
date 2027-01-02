@@ -25,6 +25,36 @@ use crate::search_text::{
 use crate::settings::{AppSettings, MAX_SUGGESTION_LIMIT, MIN_SUGGESTION_LIMIT, MatchPriorityRule};
 
 const MAX_RESULTS: usize = 200;
+
+#[cfg(windows)]
+const QUICKLINKS_FILE_PATH: &str = "%LOCALAPPDATA%\\Pipit\\quicklinks.tsv";
+#[cfg(target_os = "macos")]
+const QUICKLINKS_FILE_PATH: &str = "~/Library/Application Support/Pipit/quicklinks.tsv";
+#[cfg(not(any(windows, target_os = "macos")))]
+const QUICKLINKS_FILE_PATH: &str = "~/.local/share/pipit/quicklinks.tsv";
+
+#[cfg(windows)]
+const QUICKLINKS_FILE_HINT: &str = "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv";
+#[cfg(target_os = "macos")]
+const QUICKLINKS_FILE_HINT: &str = "打开 ~/Library/Application Support/Pipit/quicklinks.tsv";
+#[cfg(not(any(windows, target_os = "macos")))]
+const QUICKLINKS_FILE_HINT: &str = "打开 ~/.local/share/pipit/quicklinks.tsv";
+
+#[cfg(windows)]
+const FOLDERS_FILE_HINT: &str = "打开 %LOCALAPPDATA%\\Pipit\\folders.txt";
+#[cfg(target_os = "macos")]
+const FOLDERS_FILE_HINT: &str = "打开 ~/Library/Application Support/Pipit/folders.txt";
+#[cfg(not(any(windows, target_os = "macos")))]
+const FOLDERS_FILE_HINT: &str = "打开 ~/.local/share/pipit/folders.txt";
+
+#[cfg(windows)]
+const DATA_DIR_HINT: &str =
+    "打开 %LOCALAPPDATA%\\Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
+#[cfg(target_os = "macos")]
+const DATA_DIR_HINT: &str = "打开 ~/Library/Application Support/Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
+#[cfg(not(any(windows, target_os = "macos")))]
+const DATA_DIR_HINT: &str =
+    "打开 ~/.local/share/pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。";
 const RULE_TIER: i32 = 100_000;
 const WINDOW_DEMOTION: i32 = RULE_TIER * 6;
 const PROCESS_DEMOTION: i32 = RULE_TIER * 8;
@@ -716,7 +746,7 @@ impl Catalog {
             &mut keyword_table,
             22,
             "编辑快捷链接",
-            "打开 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv",
+            QUICKLINKS_FILE_HINT,
             "每行格式：keyword<TAB>title<TAB>https://example.com/search?q={query}。保存后重启 Pipit 生效。",
             "快捷链接",
             "链",
@@ -729,8 +759,8 @@ impl Catalog {
             (
                 19,
                 "锁定屏幕",
-                "立即锁定当前 Windows 会话",
-                "锁定当前 Windows 会话，不退出应用，也不丢失未保存状态。",
+                "立即锁定屏幕",
+                "锁定当前屏幕，不退出应用，也不丢失未保存状态。",
                 "锁",
                 1,
                 Action::LockWorkstation,
@@ -888,7 +918,7 @@ impl Catalog {
             (
                 29,
                 "搜索文件夹配置",
-                "打开 %LOCALAPPDATA%\\Pipit\\folders.txt",
+                FOLDERS_FILE_HINT,
                 "每行写一个绝对目录路径，保存后重启 Pipit 或执行“刷新文件索引”即可搜索这些目录。",
                 "夹",
                 3,
@@ -900,7 +930,7 @@ impl Catalog {
                 30,
                 "打开 Pipit 数据目录",
                 "查看快捷链接、常用度与图标缓存",
-                "打开 %LOCALAPPDATA%\\Pipit，其中包含 quicklinks.tsv、folders.txt、frecency.tsv 和 icons。",
+                DATA_DIR_HINT,
                 "目",
                 4,
                 Action::OpenDataFolder,
@@ -2895,7 +2925,7 @@ impl Catalog {
                 item: LauncherItem {
                     id: u64::MAX - 5,
                     title: format!("保存快捷链接 {keyword}"),
-                    subtitle: "写入 %LOCALAPPDATA%\\Pipit\\quicklinks.tsv".to_owned(),
+                    subtitle: format!("写入 {QUICKLINKS_FILE_PATH}"),
                     description: "将当前关键词和 URL 模板保存为个人快捷链接。关键词仅允许英文字母、数字、下划线和连字符。".to_owned(),
                     group: "快捷链接".to_owned(),
                     icon_text: "链".to_owned(),
