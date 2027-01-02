@@ -1,5 +1,19 @@
 # 架构决策记录
 
+## ADR-0073：Linux 发布包使用免安装 tar.gz，并允许用 workflow_dispatch 重建已有 tag
+
+**状态：** 已接受（2027-01-02）。
+
+**背景：** v0.13.7 已打 tag，但当时的 `Release package` 只产出 Windows 安装程序和 macOS 磁盘映像。Linux 启动器按「可执行文件旁边的 `plugin-packages`」发现随附插件，仓库里也还没有 Linux 安装器。tag 触发的工作流会使用 tag 上的旧 YAML；`workflow_dispatch` 则使用所选分支上的工作流文件，但仍应按 tag 检出源码。
+
+**决策：**
+- Linux 发布资产定为 `Pipit-<tag>-linux-x86_64.tar.gz`，内含 `pipit`、`pipit-plugin-host`、五个 Required 随附插件、README 与许可文件。不随附 Windows 专用的翻译插件。
+- Linux 打包步骤放在 `tools/build-linux.sh`。发布作业从工作流提交检出该脚本，从 tag 检出源码，这样已有 tag 可以在不改 tag 的情况下补打 Linux 包。
+- `publish-release` 从工作流提交读取发布说明，以便 `workflow_dispatch` 使用 tag 之后补写的说明和 Linux 校验和占位符。
+- 已发布 tag 的重建走 main 上的 `workflow_dispatch`，不移动、不重打 tag。
+
+**后果：** 合并后要发布 v0.13.7 的三平台资产，应在 main 上手动运行 `Release package` 并填入 `v0.13.7`。重跑 tag 当时失败的那次工作流仍会使用旧 YAML，不会产出 Linux 包。Linux 包仍是实验性的：全局快捷键和多数桌面能力尚未实现。
+
 ## ADR-0072：插件中心按用户功能分组，不暴露宿主与插件包装拆分
 
 **状态：** 已接受（2027-01-02）。

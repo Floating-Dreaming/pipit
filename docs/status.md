@@ -1,3 +1,9 @@
+## Linux 发布包与三平台发布说明（2027-01-02）
+
+- `Release package` 增加 `linux-x64` 作业，产出 `Pipit-<tag>-linux-x86_64.tar.gz`（`pipit`、`pipit-plugin-host`、五个 Required 随附插件）。`publish-release` 同时上传 Windows / macOS / Linux 三个资产。
+- 打包脚本在工作流提交上检出，构建源码仍按 tag 检出。已有 tag `v0.13.7` 不必移动；合并后在 main 上对 `v0.13.7` 做 `workflow_dispatch` 即可重跑发布。不要重跑 tag 当时那次失败的旧工作流。
+- README 与 `docs/release-notes/v0.13.7.md` 写明三平台下载与 Linux 当前限制。版本号仍为 0.13.7。
+
 ## v0.13.7 发布准备（2027-01-02）
 
 - 版本：0.13.6 → 0.13.7；来源：相对 v0.13.6 的插件中心整理、Linux 实机验收修复与关于页/文案打磨（`d3206ac`、`703fe42`、`50218f0`）。
