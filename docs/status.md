@@ -1,3 +1,9 @@
+## v0.13.6 发布准备（2027-01-02）
+
+- 版本：0.13.5 → 0.13.6；来源：origin/main 自 v0.13.5 起共 1 个提交（`7a600e1`）。
+- 发布说明：`docs/release-notes/v0.13.6.md`；发布资产仍为 Windows 安装程序（`Pipit-v0.13.6-windows-x64-Setup.exe`）与 macOS DMG（`Pipit-v0.13.6-macOS-arm64.dmg`）。
+- 门禁：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`git diff --check` 通过；打包、静默安装验证与最终 SHA-256 由 tag `v0.13.6` 触发的 `Release package` 工作流完成。
+
 ## 2027-01-01 快捷搜索窗口置顶
 
 - 全局搜索新增内置命令「窗口置顶」「取消窗口置顶」（`Action::Layout(0, WindowLayout::Topmost/UnpinTopmost)`，`hwnd = 0` 解析为打开 Pipit 前最后使用的窗口）；窗口结果的操作菜单（Ctrl+K / 右键）与窗口管理页工具栏新增对选中窗口的「窗口置顶」「取消置顶」。
