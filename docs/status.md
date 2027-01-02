@@ -1,3 +1,9 @@
+## 合并 main 并补齐关于页与 Linux 文案（2027-01-02）
+
+- 将 `origin/main` 的 v0.13.6 发布收口记录合并进本分支。
+- 关于页 Slint 版本与链接改用主题次要文字色，深色模式下可读。
+- 「锁定屏幕」说明改为中性文案；Linux 文件夹/数据目录帮助不再出现 `%LOCALAPPDATA%`。
+
 ## Linux 实机验收缺陷修复（2027-01-02）
 
 - 设置「文件目录」行在 780×576 下完整显示「刷新索引」；目录占位按平台显示 Windows 或 Unix 路径示例。
@@ -15,9 +21,19 @@
 - 发布工作流增加非阻塞 `cargo-llvm-cov` 覆盖率步骤；本地可用 `scripts/coverage.sh` / `scripts/coverage.ps1`。
 - macOS `set_window_topmost` 已由 `windows_shell` 再导出（v0.13.6 构建阻断修复，已在 main）。
 
+## v0.13.6 正式发布收口（2027-01-02）
+
+- Tag `v0.13.6` → commit `26e5c5ded00fe7019653fc1e50b4be6dd5dca9ec`（包含 `set_window_topmost` 的 macOS 导出修复；首次 `fa6a118` 触发的流水线因 macOS 构建缺少该导出失败且未发布 Release，确认无 Release 后移动 tag 重试）。
+- 工作流：[Release package run 53271374523](https://github.com/Floating-Dreaming/pipit/actions/runs/53271374523)，成功（windows-x64 18m17s，macos-arm64 12m26s，publish-release success）。
+- Release：[Pipit v0.13.6](https://github.com/Floating-Dreaming/pipit/releases/tag/v0.13.6)，正式版（非 draft、非 prerelease），2027-01-02T08:38:01Z 发布，正文无未替换占位符。
+- 资产核验（下载后 SHA-256 与 Release 正文及 API digest 一致）：
+  - `Pipit-v0.13.6-windows-x64-Setup.exe`：9,973,642 字节，`7ad8de0b2814d796d4f9dde02f462ea3e083fe0a32ad87a742cd600bd232f815`
+  - `Pipit-v0.13.6-macOS-arm64.dmg`：16,341,392 字节，`15c7eb2bb26439c65557c531b3feb9a608ea677af2ae4d280e74f9f4a4f060d3`
+- 未验证边界：macOS 真机窗口行为与安装体验未验收；Windows 安装程序未代码签名。
+
 ## v0.13.6 发布准备（2027-01-02）
 
-- 版本：0.13.5 → 0.13.6；来源：origin/main 自 v0.13.5 起共 1 个提交（`7a600e1`）。
+- 版本：0.13.5 → 0.13.6；来源：origin/main 自 v0.13.5 起共 2 个提交（`7a600e1`、`26e5c5d`）。
 - 发布说明：`docs/release-notes/v0.13.6.md`；发布资产仍为 Windows 安装程序（`Pipit-v0.13.6-windows-x64-Setup.exe`）与 macOS DMG（`Pipit-v0.13.6-macOS-arm64.dmg`）。
 - 门禁：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`git diff --check` 通过；打包、静默安装验证与最终 SHA-256 由 tag `v0.13.6` 触发的 `Release package` 工作流完成。
 
