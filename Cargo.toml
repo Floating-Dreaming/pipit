@@ -28,7 +28,7 @@ members = [
 exclude = ["plugins/examples/wasm-hello"]
 
 [workspace.package]
-version = "0.13.6"
+version = "0.13.7"
 edition = "2024"
 rust-version = "1.95"
 publish = false

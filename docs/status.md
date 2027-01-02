@@ -1,3 +1,9 @@
+## v0.13.7 发布准备（2027-01-02）
+
+- 版本：0.13.6 → 0.13.7；来源：相对 v0.13.6 的插件中心整理、Linux 实机验收修复与关于页/文案打磨（`d3206ac`、`703fe42`、`50218f0`）。
+- 发布说明：`docs/release-notes/v0.13.7.md`；发布资产仍为 Windows 安装程序（`Pipit-v0.13.7-windows-x64-Setup.exe`）与 macOS DMG（`Pipit-v0.13.7-macOS-arm64.dmg`）。
+- 门禁：`cargo fmt --all -- --check`、`cargo test --workspace --locked` 通过；打包、静默安装验证与最终 SHA-256 由 tag `v0.13.7` 触发的 `Release package` 工作流完成。本次只准备版本号，不推送 tag。
+
 ## 合并 main 并补齐关于页与 Linux 文案（2027-01-02）
 
 - 将 `origin/main` 的 v0.13.6 发布收口记录合并进本分支。
