@@ -18,8 +18,8 @@ pub struct ProcessInfo {
 
 pub use crate::macos::{
     center_window_on_monitor, focus_window, foreground_window, list_windows, maximize_window,
-    minimize_window, restore_window, snap_window_left, snap_window_right, snap_window_top_left,
-    snap_window_top_right,
+    minimize_window, restore_window, set_window_topmost, snap_window_left, snap_window_right,
+    snap_window_top_left, snap_window_top_right,
 };
 
 pub fn foreground_is_lock_screen() -> bool {
