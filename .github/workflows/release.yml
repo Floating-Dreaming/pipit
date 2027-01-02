@@ -484,12 +484,9 @@ jobs:
     with:
       ref: ${{ inputs.tag || github.ref }}
 
-  publish-release:
-    needs:
-      - windows-x64
-      - macos-arm64
+  linux-x64:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -497,6 +494,125 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.ref }}
+          path: source
+
+      # Packaging helpers live on the workflow commit so an existing tag can be
+      # rebuilt with workflow_dispatch without moving the tag.
+      - name: Checkout packaging scripts
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu \
+            --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.1-x86_64-unknown-linux-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Install Linux UI build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev
+
+      - name: Check formatting and lints
+        shell: bash
+        working-directory: source
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        shell: bash
+        working-directory: source
+        run: cargo test --workspace --locked
+
+      - name: Package Linux tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export PIPIT_PACKAGE_LABEL="$RELEASE_TAG"
+          export PIPIT_ROOT="$PWD/source"
+          bash "$PWD/workflow/tools/build-linux.sh"
+
+      - name: Verify Linux package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          tarball="source/dist/Pipit-${tag}-linux-x86_64.tar.gz"
+          test -f "$tarball"
+          extract=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pipit-linux-verify.XXXXXX")
+          cleanup() { rm -rf "$extract"; }
+          trap cleanup EXIT
+          tar -tzf "$tarball"
+          tar -xzf "$tarball" -C "$extract"
+          root="$extract/Pipit-${tag}-linux-x86_64"
+          test -x "$root/pipit"
+          test -x "$root/pipit-plugin-host"
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools com.pipit.web-search; do
+            test -f "$root/plugin-packages/$id.pipitpkg"
+          done
+          if [[ -e "$root/plugin-packages/com.pipit.translate.pipitpkg" ]]; then
+            echo "Linux package must not include com.pipit.translate" >&2
+            exit 1
+          fi
+          version_out=$("$root/pipit" --version)
+          expected_version="${tag#v}"
+          if [[ "$version_out" != "pipit ${expected_version}"* ]]; then
+            echo "Unexpected version output: $version_out" >&2
+            exit 1
+          fi
+          temporary=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pipit-linux-home.XXXXXX")
+          trap 'rm -rf "$extract" "$temporary"' EXIT
+          list=$(HOME="$temporary" "$root/pipit" plugin list)
+          for id in com.pipit.agent-sessions com.pipit.developer-tools com.pipit.ide-projects com.pipit.system-tools com.pipit.web-search; do
+            printf '%s\n' "$list" | awk -F '\t' -v id="$id" '$1==id && $3=="enabled" && $7=="bundled=required" && $8=="source=bundled"{ok=1} END{exit !ok}'
+          done
+          if printf '%s\n' "$list" | grep -q "^com\.pipit\.translate"; then
+            echo "Linux first-run sync must not include com.pipit.translate" >&2
+            exit 1
+          fi
+          smoke=$(HOME="$temporary" "$root/pipit" plugin smoke com.pipit.developer-tools encode --query "base64 hello" --limit 10)
+          printf '%s\n' "$smoke" | grep -q "GVsbG8="
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-linux-x86_64
+          path: source/dist/Pipit-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs:
+      - windows-x64
+      - macos-arm64
+      - linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      # Notes come from the workflow commit. Tag pushes still see the tagged
+      # notes; workflow_dispatch rebuilds can use notes updated after the tag.
+      - name: Checkout release notes
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
 
       - name: Download Windows package
         uses: actions/download-artifact@v4
@@ -509,6 +625,12 @@ jobs:
         with:
           name: Pipit-${{ github.sha }}-macOS-arm64
           path: release-macos
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: Pipit-${{ github.sha }}-linux-x86_64
+          path: release-linux
 
       - name: Update GitHub release
         shell: bash
@@ -529,7 +651,8 @@ jobs:
 
           windows_setup="release-windows/Pipit-${tag}-windows-x64-Setup.exe"
           macos_dmg="release-macos/Pipit-${tag}-macOS-arm64.dmg"
-          for required in "$windows_setup" "$macos_dmg"; do
+          linux_tarball="release-linux/Pipit-${tag}-linux-x86_64.tar.gz"
+          for required in "$windows_setup" "$macos_dmg" "$linux_tarball"; do
             if [[ ! -f "$required" ]]; then
               echo "Missing release asset: $required" >&2
               exit 1
@@ -539,11 +662,16 @@ jobs:
           hash() { sha256sum "$1" | awk '{print $1}'; }
           setup_hash="$(hash "$windows_setup")"
           macos_dmg_hash="$(hash "$macos_dmg")"
+          linux_tarball_hash="$(hash "$linux_tarball")"
 
           body="$(cat "$notes_path")"
           body="${body//'{{TAG}}'/$tag}"
           body="${body//'{{SETUP_SHA256}}'/$setup_hash}"
           body="${body//'{{MACOS_DMG_SHA256}}'/$macos_dmg_hash}"
+          body="${body//'{{LINUX_TARBALL_SHA256}}'/$linux_tarball_hash}"
+          if [[ "$body" != *"$linux_tarball_hash"* ]]; then
+            body+=$'\n\n'"Linux x86_64 压缩包 \`Pipit-${tag}-linux-x86_64.tar.gz\` 的 SHA-256：\`${linux_tarball_hash}\`"
+          fi
           if [[ "$body" == *"{{"* ]]; then
             echo "Unreplaced placeholder remains in release notes" >&2
             exit 1
@@ -563,12 +691,14 @@ jobs:
           expected_asset_names=(
             "Pipit-${tag}-windows-x64-Setup.exe"
             "Pipit-${tag}-macOS-arm64.dmg"
+            "Pipit-${tag}-linux-x86_64.tar.gz"
           )
 
           upload_assets() {
             gh release upload "$tag" --repo "$repo" --clobber \
               "$windows_setup" \
-              "$macos_dmg"
+              "$macos_dmg" \
+              "$linux_tarball"
           }
 
           verify_uploaded_assets() {

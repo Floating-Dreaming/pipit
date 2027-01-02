@@ -2,11 +2,11 @@
 
 **轻快一步，即刻抵达。**
 
-Pipit 是一个给 Windows 用的桌面启动器：按一下快捷键，输入几个字，回车就能打开你想要的东西——应用、文件、系统设置、计算结果、之前复制过的文字，以及装好的插件。它用 Rust 编写，不打包浏览器，所以很小、很快、很安静。（macOS Apple Silicon 也有实验性版本，详见下方安装说明。）
+Pipit 是一个给 Windows 用的桌面启动器：按一下快捷键，输入几个字，回车就能打开你想要的东西——应用、文件、系统设置、计算结果、之前复制过的文字，以及装好的插件。它用 Rust 编写，不打包浏览器，所以很小、很快、很安静。macOS Apple Silicon 和 Linux x86_64 也有实验性版本，能做什么、还缺什么，见下方安装说明。
 
 ## 能帮你做什么
 
-按 `Alt + Space` 唤起 Pipit（macOS 为 `Option + Space`），开始打字；`↑` `↓` 选择，`Enter` 执行，`Esc` 隐藏。
+按 `Alt + Space` 唤起 Pipit（macOS 为 `Option + Space`），开始打字；`↑` `↓` 选择，`Enter` 执行，`Esc` 隐藏。Linux 版目前还不能注册全局快捷键，需要直接运行程序打开窗口。
 
 **打开应用和文件**
 输入 `wx` 打开微信，输入 `jsb` 打开记事本——中文、拼音、拼音首字母都能匹配。桌面、文档、下载、图片、视频、音乐、OneDrive 里的文件也能直接搜到，`Enter` 打开，`Ctrl + K` 还能复制路径、在资源管理器里显示、移到回收站、用管理员身份运行等。
@@ -72,7 +72,7 @@ Windows 版目前没有代码签名，第一次运行安装程序时 SmartScreen
 
 **卸载**：打开 Windows 的「设置 → 应用 → 已安装的应用」，找到 Pipit 点卸载（也可以运行安装目录里的 `unins000.exe`）。卸载只删除程序，你的设置、常用度和插件数据仍保留在 `%LOCALAPPDATA%\Pipit\`；想彻底清空的话，卸载后手动删除这个文件夹即可。
 
-本版发布页只提供 Windows 安装程序与 macOS 磁盘映像（以及 GitHub 自动生成的源码压缩包），不再发布便携 zip、单独的二进制文件、插件包、更新清单或校验表。想核对下载的文件，可以对照发布说明中列出的安装程序 SHA-256（在 PowerShell 里执行 `Get-FileHash <文件> -Algorithm SHA256` 即可对比）。
+本版发布页提供 Windows 安装程序、macOS 磁盘映像和 Linux 压缩包（以及 GitHub 自动生成的源码压缩包），不再发布 Windows 便携 zip、单独的二进制文件、插件包、更新清单或校验表。想核对下载的文件，可以对照发布说明中列出的 SHA-256（Windows 可在 PowerShell 里执行 `Get-FileHash <文件> -Algorithm SHA256`）。
 
 **第一次用，记住这几件事：**
 
@@ -96,18 +96,41 @@ xattr -dr com.apple.quarantine /Applications/Pipit.app
 
 功能上暂未随附翻译插件；支持检查新版本并提示下载，暂不支持应用内自动安装（更新时手动下载新版 DMG 覆盖 `Pipit.app`）。配置和记录保存在 `~/Library/Application Support/Pipit`。
 
+### Linux x86_64（实验性）
+
+到 GitHub Release 下载 `Pipit-v0.13.7-linux-x86_64.tar.gz`（发布说明中列出其 SHA-256，可用 `sha256sum` 核对）。这是一份免安装压缩包，解开后目录里要同时有 `pipit`、`pipit-plugin-host` 和 `plugin-packages`，不要只拷走其中一个文件。
+
+```bash
+tar -xzf Pipit-v0.13.7-linux-x86_64.tar.gz
+cd Pipit-v0.13.7-linux-x86_64
+./pipit
+```
+
+需要带图形界面的桌面（X11 或 Wayland），以及系统里常见的字体和窗口库。当前 Linux 版还不能注册全局快捷键，启动后会直接打开窗口，状态栏会提示热键不可用。关掉窗口后，再运行一次 `./pipit` 即可。
+
+Linux 版目前能打开搜索窗口、改设置、使用开发者工具，以及处理随附插件的安装和查询。下面这些还做不到，或只能做到一半：
+
+- 全局快捷键、托盘、开机自动启动、单实例唤醒。
+- 扫描并打开已安装应用；打开文件、文件夹和网页时，系统侧的打开动作也还没接上。
+- 剪贴板历史监听、窗口切换和窗口布局、结束进程、锁屏/睡眠/关机等系统动作。
+- 翻译插件不随附。IDE 项目和浏览器历史目前只查找 Windows、macOS 上的数据位置，在 Linux 上通常搜不到本机记录。
+- 不检查、也不安装更新。需要新版本时，重新下载压缩包并替换整个目录。
+
+配置在 `~/.config/pipit`，数据和日志在 `~/.local/share/pipit`，缓存位于 `~/.cache/pipit`。删掉程序目录不会自动清除这些数据。
+
 ## 更新
 
-从 v0.12.0 起，发布页只提供 Windows 安装程序（`Pipit-v0.13.7-windows-x64-Setup.exe`）和 macOS 磁盘映像（`Pipit-v0.13.7-macOS-arm64.dmg`），不再发布更新清单与便携更新包：
+从本版起，发布页提供 Windows 安装程序（`Pipit-v0.13.7-windows-x64-Setup.exe`）、macOS 磁盘映像（`Pipit-v0.13.7-macOS-arm64.dmg`）和 Linux 压缩包（`Pipit-v0.13.7-linux-x86_64.tar.gz`），不再发布更新清单与便携更新包：
 
 - **Windows**：应用内自动更新暂时停用。「关于 Pipit」会显示「自动更新暂不可用，请到 GitHub Releases 下载安装程序」，检查/下载按钮禁用；启动时不检查更新。命令行 `pipit update check` / `pipit update install` 返回同样的提示。
 - **macOS**：支持检查是否有新版本。「关于 Pipit」里可点「检查更新」（默认也会在启动时检查，可在设置里关闭）；发现新版本时提示「前往下载」，点击后打开 GitHub Releases 下载页，下载新版 DMG 覆盖 `Pipit.app` 即可。暂不支持应用内自动下载或安装。命令行 `pipit update check` 会输出版本与下载页链接，`pipit update install` 会提示暂不支持应用内安装。
-- 需要更新时，下载新版安装程序直接运行（Windows）或下载新版 DMG 覆盖应用（macOS）即可；设置、插件状态与历史数据保存在本机，不受影响。
+- **Linux**：不检查更新，也不支持应用内安装。需要新版本时，下载新的压缩包，解开后替换原来的程序目录。
+- 需要更新时，下载新版安装程序直接运行（Windows）、下载新版 DMG 覆盖应用（macOS），或替换 Linux 程序目录即可；设置、插件状态与历史数据保存在本机，不受影响。
 - 更新器代码与测试仍保留在仓库中，等发布资产重新包含 `update-manifest.txt` 与便携包时可在 `crates/kernel/src/update.rs` 重新启用。
 
 ## 隐私与安全
 
-- **本地优先**：不联网也能正常搜索、计算、打开应用和文件；除 macOS 更新检查（见下）外，只有你主动使用网页搜索、打开网页、触发翻译，或使用需要联网的插件时才会联网。
+- **本地优先**：不联网也能正常搜索、计算、打开应用和文件；除 macOS 更新检查（见下）外，只有你主动使用网页搜索、打开网页、触发翻译，或使用需要联网的插件时才会联网。Linux 版目前不会做更新检查。
 - **无账号、无遥测**：不需要注册，没有云同步，不会上传你的搜索内容或使用数据。
 - **剪贴板历史默认关闭**：开启后在搜索框下方切到「剪贴板」标签即可浏览（最多 100 条文本），短文本直接展示、长文本或图片点击预览；可在剪贴板标签工具栏或设置里一键开启「持久保存」（文本明文写入本机数据目录，不加密，重启后保留；图片仅当前会话）；系统标记为敏感的内容会跳过，也不会写进日志。
 - **插件互相隔离**：插件始终在独立进程里运行，不会加载进主程序，一个插件卡死或崩溃不会拖慢主搜索。第三方 WASM 插件运行在受限沙箱中，不能直接访问文件、进程或注册表；需要联网、读文件、启动程序等能力时，都要经过主程序检查，联网也只允许插件声明的域名。内置和受信的原生插件同样以独立进程运行，权限由主程序把关。
@@ -124,15 +147,15 @@ Pipit 可以用插件扩展能力：在「设置 → 插件」里管理，开关
 - **IDE 项目**：搜索 15 款 IDE 的最近项目，按对应 IDE 打开。
 - **系统工具**：系统设置各项的快速入口。
 - **网页搜索**：浏览器历史搜索（`历史` / `history`）与搜索引擎前缀（`g:`、`b:`、`bd:`、`gh:`、`wiki:`），网页链接只在显式前缀或「网页」作用域出现。
-- **翻译**（仅 Windows，属于可选内置插件，默认启用，可停用或卸载）：需要自己填写有道智云的 AppKey / AppSecret，只有你主动进入翻译时才会联网；macOS 暂不随附。
+- **翻译**（仅 Windows，属于可选内置插件，默认启用，可停用或卸载）：需要自己填写有道智云的 AppKey / AppSecret，只有你主动进入翻译时才会联网；macOS 和 Linux 暂不随附。
 
 ## 常见问题
 
 - **快捷键和别的软件冲突了怎么办？** 到「设置 → 常规」换一个预设，或者自己录一个组合键；Pipit 不会悄悄改掉你的键，遇到冲突时会说明原因并保留原来的热键。
-- **插件需要另外安装吗？** 内置插件会在第一次启动时自动准备好并启用，不用手动安装；macOS 版内置 5 个，不含翻译。
-- **剪贴板历史会一直记录吗？** 默认关闭，需要你在设置里手动开启；开启后在「剪贴板」标签里浏览和筛选，关闭或清空会删除已保存的内容；开启「持久保存」后文本历史以明文保存在本机数据目录，重启后保留。
-- **我的数据存在哪里？** 都在本机 `%LOCALAPPDATA%\Pipit\`（macOS 为 `~/Library/Application Support/Pipit`），不会上传；卸载 Pipit 不会删除这些数据，想彻底清空的话，卸载后手动删除这个文件夹即可。
-- **怎么关掉开机自动启动？** 到「设置 → 常规」关掉「开机自动启动」即可（安装向导里也可以取消勾选）。
+- **插件需要另外安装吗？** 内置插件会在第一次启动时自动准备好并启用，不用手动安装；macOS 和 Linux 版内置 5 个，不含翻译。Linux 请保持 `plugin-packages` 和 `pipit` 在同一目录。
+- **剪贴板历史会一直记录吗？** 默认关闭，需要你在设置里手动开启；开启后在「剪贴板」标签里浏览和筛选，关闭或清空会删除已保存的内容；开启「持久保存」后文本历史以明文保存在本机数据目录，重启后保留。Linux 版目前还不能监听系统剪贴板。
+- **我的数据存在哪里？** Windows 在 `%LOCALAPPDATA%\Pipit\`，macOS 在 `~/Library/Application Support/Pipit`，Linux 的配置在 `~/.config/pipit`、数据在 `~/.local/share/pipit`。这些都不会上传；卸载或删除程序不会自动清掉这些数据，想彻底清空的话，再手动删除对应文件夹即可。
+- **怎么关掉开机自动启动？** 到「设置 → 常规」关掉「开机自动启动」即可（安装向导里也可以取消勾选）。Linux 版目前没有开机自动启动。
 
 ## 给想深入了解的人
 
@@ -152,7 +175,7 @@ cargo test --workspace
 cargo build --release -p pipit -p pipit-plugin-host
 ```
 
-生成的文件在 `target\release\pipit.exe` 和 `target\release\pipit-plugin-host.exe`，需要放在同一目录。macOS 可用 `./tools/build-macos.sh` 构建实验性应用包。仓库里的 `tools/install.ps1` 和 `tools/uninstall.ps1` 是给本地开发和自动化测试用的开发脚本（`uninstall.ps1 -RemoveData` 可一并删除 `%LOCALAPPDATA%\Pipit\` 下的数据），普通用户请使用上面的安装程序。
+生成的文件在 `target\release\pipit.exe` 和 `target\release\pipit-plugin-host.exe`，需要放在同一目录。macOS 可用 `./tools/build-macos.sh` 构建实验性应用包。Linux 可用 `./tools/build-linux.sh` 打出 `dist/Pipit-v<版本>-linux-x86_64.tar.gz`，构建前需要 Rust 1.100.1，以及 `pkg-config`、`libfontconfig1-dev`、`libfreetype6-dev`、`libxkbcommon-dev`、`libwayland-dev`、`libxcb1-dev` 等开发包。仓库里的 `tools/install.ps1` 和 `tools/uninstall.ps1` 是给本地开发和自动化测试用的开发脚本（`uninstall.ps1 -RemoveData` 可一并删除 `%LOCALAPPDATA%\Pipit\` 下的数据），普通用户请使用上面的安装程序。
 
 ## 许可证
 
