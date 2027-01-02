@@ -120,7 +120,7 @@ pub fn bundled_plugin_packages_dir(os: HostOs, executable: &Path) -> Option<Path
             }
             Some(contents.join("Resources").join("plugin-packages"))
         }
-        HostOs::Linux => None,
+        HostOs::Linux => Some(executable.parent()?.join("plugin-packages")),
     }
 }
 
@@ -282,7 +282,11 @@ mod tests {
         );
         assert_eq!(
             bundled_plugin_packages_dir(HostOs::Linux, Path::new("/usr/bin/pipit")),
-            None
+            Some(std::path::PathBuf::from("/usr/bin/plugin-packages"))
+        );
+        assert_eq!(
+            bundled_plugin_packages_dir(HostOs::Linux, Path::new("/tmp/pipit-dev/pipit")),
+            Some(std::path::PathBuf::from("/tmp/pipit-dev/plugin-packages"))
         );
     }
 

@@ -905,7 +905,7 @@ component PipitAbout inherits Rectangle {
                 x: 28px;
                 y: 76px;
                 width: parent.width - 56px;
-                height: 104px;
+                height: root.update-supported ? 104px : 64px;
                 border-radius: 12px;
                 background: Theme.card-bg;
                 border-width: 1px;
@@ -915,7 +915,7 @@ component PipitAbout inherits Rectangle {
                     x: 14px;
                     y: 10px;
                     width: parent.width - 28px;
-                    height: 36px;
+                    height: root.update-supported ? 36px : 44px;
                     text: root.update-status;
                     color: root.update-error ? Theme.danger-text : Theme.text-secondary;
                     font-family: Theme.font-ui;
@@ -931,6 +931,7 @@ component PipitAbout inherits Rectangle {
                     height: 30px;
                     spacing: 8px;
                     alignment: start;
+                    visible: root.update-supported;
 
                     if !root.update-busy && !root.update-staged : AboutButton {
                         label: "检查更新";
@@ -972,9 +973,9 @@ component PipitAbout inherits Rectangle {
 
             Rectangle {
                 x: 28px;
-                y: 188px;
+                y: root.update-supported ? 188px : 148px;
                 width: parent.width - 56px;
-                height: parent.height - 236px;
+                height: parent.height - (root.update-supported ? 236px : 196px);
                 border-radius: 12px;
                 background: Theme.card-bg;
                 border-width: 1px;
@@ -1233,6 +1234,7 @@ export component LauncherUi inherits Window {
     in property <string> settings-perf-query-detail: "最近 0.0 ms · 平均 0.0 ms · 共 0 次";
     in property <string> settings-perf-inventory: "应用 0 · 文件 0 · 文件夹 0 · 命令 0 · 插件命令 0 · 剪贴板 0";
     in-out property <string> settings-new-folder-path: "";
+    in property <string> settings-folder-path-placeholder: "输入要索引的绝对目录路径，例如 /home/user/code";
     in-out property <string> settings-new-link-keyword: "";
     in-out property <string> settings-new-link-title: "";
     in-out property <string> settings-new-link-url: "";
@@ -4775,6 +4777,7 @@ export component LauncherUi inherits Window {
         perf-query-detail: root.settings-perf-query-detail;
         perf-inventory: root.settings-perf-inventory;
         new-folder-path <=> root.settings-new-folder-path;
+        folder-path-placeholder: root.settings-folder-path-placeholder;
         new-link-keyword <=> root.settings-new-link-keyword;
         new-link-title <=> root.settings-new-link-title;
         new-link-url <=> root.settings-new-link-url;

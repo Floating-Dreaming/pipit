@@ -530,7 +530,7 @@ pub fn windows_page_model_for_rows(
     let page = LauncherPage {
         kind: "windows".to_owned(),
         title: "窗口管理".to_owned(),
-        subtitle: format!("窗口管理 · {} 个可管理窗口", total_windows),
+        subtitle: format!("{} 个可管理窗口", total_windows),
         filter: filter.to_owned(),
         placeholder_filter: "筛选窗口标题或进程名…".to_owned(),
         status: status

@@ -484,7 +484,7 @@ fn apply_page_preview(ui: &LauncherUi, demo: &str) {
         "page-windows" => {
             ui.set_page_kind("windows".into());
             ui.set_page_title("窗口管理".into());
-            ui.set_page_subtitle("窗口管理 · 4 个可管理窗口".into());
+            ui.set_page_subtitle("4 个可管理窗口".into());
             ui.set_page_placeholder_filter("筛选窗口标题或进程名…".into());
             ui.set_page_note("回车切换 · 右键最大化 · ↑↓ 选择".into());
             ui.set_page_primary_key("maximize".into());

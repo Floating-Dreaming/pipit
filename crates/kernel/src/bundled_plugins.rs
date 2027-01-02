@@ -646,7 +646,7 @@ fn uninstall_optional_bundled_plugin_in(
     let path = plugin_packages::package_file_path_in(installed_dir, id)
         .ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
     if !path.exists() {
-        return Err(format!("未找到已安装的插件 `{id}`"));
+        return Err(plugin_packages::missing_plugin_package_message(id));
     }
     let previous = plugin_packages::load_plugin_state_in(installed_dir);
     let mut next = previous.clone();

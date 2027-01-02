@@ -549,6 +549,7 @@ impl Catalog {
     pub fn new() -> Self {
         let mut commands = Vec::new();
         let mut keyword_table = KeywordTable::default();
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -571,6 +572,7 @@ impl Catalog {
             ],
             100,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -593,6 +595,7 @@ impl Catalog {
             ],
             95,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -607,6 +610,7 @@ impl Catalog {
             &["calculator", "calc", "计算器", "算数", "jisuanqi", "jsq"],
             85,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -621,6 +625,7 @@ impl Catalog {
             &["powershell", "terminal", "终端", "命令行", "shell", "zd"],
             80,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -642,6 +647,7 @@ impl Catalog {
             ],
             75,
         );
+        #[cfg(windows)]
         add(
             &mut commands,
             &mut keyword_table,
@@ -3979,6 +3985,14 @@ mod tests {
     use crate::frecency::Frecency;
     use crate::settings::{AppSettings, MatchPriorityRule};
 
+    fn desktop_launch_title() -> Option<&'static str> {
+        if cfg!(windows) {
+            Some("打开记事本")
+        } else {
+            None
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_commands_open_bundles_instead_of_windows_executables() {
@@ -4039,7 +4053,9 @@ mod tests {
         let results = catalog.search("");
 
         assert!(results.len() >= 10);
-        assert_eq!(results[0].item.title, "打开记事本");
+        if let Some(title) = desktop_launch_title() {
+            assert_eq!(results[0].item.title, title);
+        }
         assert!(matches!(
             results.last().unwrap().action,
             Action::ConfirmQuit
@@ -4067,8 +4083,10 @@ mod tests {
     fn title_prefix_wins_and_keywords_match_english_or_chinese() {
         let catalog = Catalog::new();
 
-        assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
-        assert_eq!(catalog.search("记事本")[0].item.title, "打开记事本");
+        if cfg!(windows) {
+            assert_eq!(catalog.search("notepad")[0].item.title, "打开记事本");
+            assert_eq!(catalog.search("记事本")[0].item.title, "打开记事本");
+        }
         assert!(
             catalog
                 .search("显示设置")
@@ -4082,24 +4100,26 @@ mod tests {
     fn pinyin_initials_and_full_pinyin_match_chinese_titles() {
         let catalog = Catalog::new();
 
-        let by_initials = catalog.search("jsb");
-        assert!(
-            by_initials
-                .iter()
-                .any(|result| result.item.title == "打开记事本")
-        );
-        let by_full = catalog.search("jishiben");
-        assert!(
-            by_full
-                .iter()
-                .any(|result| result.item.title == "打开记事本")
-        );
-        let by_shortcut = catalog.search("jsq");
-        assert!(
-            by_shortcut
-                .iter()
-                .any(|result| result.item.title == "打开计算器")
-        );
+        if cfg!(windows) {
+            let by_initials = catalog.search("jsb");
+            assert!(
+                by_initials
+                    .iter()
+                    .any(|result| result.item.title == "打开记事本")
+            );
+            let by_full = catalog.search("jishiben");
+            assert!(
+                by_full
+                    .iter()
+                    .any(|result| result.item.title == "打开记事本")
+            );
+            let by_shortcut = catalog.search("jsq");
+            assert!(
+                by_shortcut
+                    .iter()
+                    .any(|result| result.item.title == "打开计算器")
+            );
+        }
     }
 
     #[test]
@@ -4685,7 +4705,9 @@ mod tests {
         let catalog = Catalog::new();
         let home = catalog.home_suggestions(&Frecency::default());
         assert_eq!(home.len(), 10);
-        assert_eq!(home[0].item.title, "打开记事本");
+        if let Some(title) = desktop_launch_title() {
+            assert_eq!(home[0].item.title, title);
+        }
         let settings_rows = home
             .iter()
             .filter(|result| result.item.group == "系统设置")
@@ -4909,7 +4931,9 @@ mod tests {
     fn web_search_rows_are_not_appended_to_global_queries() {
         let catalog = Catalog::new();
         let results = catalog.search("notepad");
-        assert_eq!(results[0].item.title, "打开记事本");
+        if cfg!(windows) {
+            assert_eq!(results[0].item.title, "打开记事本");
+        }
         assert!(
             results.iter().all(|r| r.item.group != "网页"),
             "ordinary global queries must not append web links: {results:?}"
@@ -6366,9 +6390,9 @@ title = Main Page
             .expect("url result");
         assert!(catalog.host_context_target_for(&url_result).is_none());
         let command_result = catalog
-            .search("notepad")
+            .search("性能监控")
             .into_iter()
-            .find(|result| matches!(result.action, Action::Launch(_)))
+            .find(|result| matches!(result.action, Action::OpenMonitor))
             .expect("command result");
         assert!(catalog.host_context_target_for(&command_result).is_none());
         let mut window_result = file_result.clone();

@@ -38,6 +38,23 @@ pub struct MaterializedWorker {
     pub created: bool,
 }
 
+pub fn missing_plugin_package_message(id: &str) -> String {
+    let name = match id {
+        "com.pipit.developer-tools" => "开发者工具",
+        "com.pipit.system-tools" => "系统工具",
+        "com.pipit.web-search" => "浏览器历史",
+        "com.pipit.agent-sessions" => "Agent 会话",
+        "com.pipit.ide-projects" => "IDE 项目",
+        "com.pipit.translate" => "翻译",
+        _ => "",
+    };
+    if name.is_empty() {
+        "尚未安装该插件包，请先安装后再启用".to_owned()
+    } else {
+        format!("尚未安装「{name}」，请先安装后再启用")
+    }
+}
+
 pub fn installed_plugins_dir() -> Option<PathBuf> {
     crate::host::host().installed_plugins_dir()
 }
@@ -874,7 +891,7 @@ pub fn uninstall_package_in(
     let path =
         package_file_path_in(installed_dir, id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
     if !path.exists() {
-        return Err(format!("未找到已安装的插件 `{id}`"));
+        return Err(missing_plugin_package_message(id));
     }
     remove_installed_package_artifacts_in(id, installed_dir, worker_dir, data_dir)?;
     let mut state = load_plugin_state_in(installed_dir);
@@ -1067,7 +1084,7 @@ pub fn set_plugin_enabled_in(installed_dir: &Path, id: &str, enabled: bool) -> R
     let path =
         package_file_path_in(installed_dir, id).ok_or_else(|| format!("插件 ID `{id}` 非法"))?;
     if !path.exists() {
-        return Err(format!("未找到已安装的插件 `{id}`"));
+        return Err(missing_plugin_package_message(id));
     }
     let mut state = load_plugin_state_in(installed_dir);
     if enabled {

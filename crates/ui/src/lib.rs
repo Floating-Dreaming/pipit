@@ -2731,10 +2731,17 @@ fn apply_route_transition(
         state.emit(UiEvent::SettingsCancelHotkeyRecording);
         ui.set_settings_recording_hotkey(false);
     }
+    let previous_page = ui.get_app_page();
     ui.invoke_clear_page_focus();
     mutate(&mut state.route.borrow_mut());
     sync_route_to_ui(ui, state);
-    sync_launcher_window_size(ui);
+    if ui.get_app_page() == 1 {
+        ui.set_settings_feedback_text(SharedString::default());
+        ui.set_settings_feedback_error(false);
+    }
+    if previous_page != ui.get_app_page() {
+        sync_launcher_window_size(ui);
+    }
     ui.window().request_redraw();
     ui.invoke_focus_current_page();
 }
@@ -3782,7 +3789,16 @@ fn apply_base_settings_snapshot(ui: &LauncherUi, snapshot: pipit_protocol::view:
     ui.set_settings_quicklinks(ModelRc::new(VecModel::from(quicklink_rows)));
 }
 
+fn folder_path_placeholder() -> &'static str {
+    if cfg!(windows) {
+        "输入要索引的绝对目录路径，例如 D:\\code\\my-app"
+    } else {
+        "输入要索引的绝对目录路径，例如 /home/user/code"
+    }
+}
+
 fn apply_settings_snapshot(ui: &LauncherUi, snapshot: SettingsSnapshot) {
+    ui.set_settings_folder_path_placeholder(folder_path_placeholder().into());
     let SettingsSnapshot {
         base,
         hotkey,
@@ -5570,6 +5586,10 @@ mod tests {
         assert!(settings.contains("\"网页搜索与快捷链接\""));
         assert!(settings.contains("plugin.id != \"com.pipit.developer-tools\""));
         assert!(settings.contains("plugin.id != \"com.pipit.system-tools\""));
+        assert!(settings.contains("text: \"外观\""));
+        assert!(settings.contains("folder-path-placeholder"));
+        assert!(settings.contains("if (root.configurable)"));
+        assert!(!settings.contains("root.toggled(!root.checked);\n            }\n        }\n    }\n\n    if root.has-icon-image"));
         assert!(settings.contains("uninstallable: !plugin.bundled || plugin.bundled-optional;"));
         assert!(settings.contains("if !plugin.bundled || plugin.bundled-optional : ActionButton"));
         assert!(settings.contains("已卸载的可选功能"));

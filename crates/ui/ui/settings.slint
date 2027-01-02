@@ -127,8 +127,9 @@ component ToggleSwitch inherits Rectangle {
     width: 38px;
     height: 22px;
     border-radius: 11px;
-    background: root.checked ? Theme.accent : Theme.pill-bg;
-    border-width: 0px;
+    background: root.checked ? Theme.accent : Theme.toggle-off-bg;
+    border-width: root.checked ? 0px : 1px;
+    border-color: root.checked ? transparent : Theme.toggle-off-border;
 
     animate background { duration: 110ms; }
 
@@ -548,7 +549,7 @@ component TagBadge inherits Rectangle {
 
     badge-text := Text {
         text: root.label;
-        color: root.accent ? Theme.accent-text : Theme.text-muted;
+        color: root.accent ? Theme.accent-text : Theme.text-secondary;
         font-family: Theme.font-ui;
         font-size: Theme.font-xs;
         font-weight: 500;
@@ -587,8 +588,6 @@ component PluginCard inherits Rectangle {
         clicked => {
             if (root.configurable) {
                 root.configure();
-            } else {
-                root.toggled(!root.checked);
             }
         }
     }
@@ -680,7 +679,7 @@ component ToolDocCard inherits Rectangle {
     in property <string> trigger;
     in property <string> desc;
 
-    height: 44px;
+    min-height: 44px;
     border-radius: 9px;
     background: Theme.card-bg;
     border-width: 1px;
@@ -703,13 +702,13 @@ component ToolDocCard inherits Rectangle {
         x: 12px;
         y: 23px;
         width: parent.width - 160px;
-        height: 15px;
+        height: 28px;
         text: root.desc;
         color: Theme.text-muted;
         font-family: Theme.font-ui;
         font-size: 10px;
         vertical-alignment: center;
-        overflow: elide;
+        wrap: word-wrap;
     }
 
     Rectangle {
@@ -935,6 +934,7 @@ export component PipitSettings inherits Rectangle {
     in property <[SettingsPriorityRow]> match-priority;
     in property <[SettingsQuickLinkRow]> quicklinks;
     in-out property <string> new-folder-path: "";
+    in property <string> folder-path-placeholder: "输入要索引的绝对目录路径，例如 /home/user/code";
     in-out property <string> new-link-keyword: "";
     in-out property <string> new-link-title: "";
     in-out property <string> new-link-url: "";
@@ -1929,6 +1929,20 @@ export component PipitSettings inherits Rectangle {
                         alignment: start;
 
                         Text {
+                            text: "外观";
+                            color: Theme.text-primary;
+                            font-family: Theme.font-ui;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "配色、面板材质与主题";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-ui;
+                            font-size: Theme.font-sm;
+                        }
+
+                        Text {
                             text: "配色模式";
                             color: Theme.text-primary;
                             font-family: Theme.font-ui;
@@ -1985,13 +1999,13 @@ export component PipitSettings inherits Rectangle {
                         }
 
                         Rectangle {
-                            height: 54px;
+                            height: 62px;
                             border-radius: 10px;
                             background: Theme.card-bg;
                             border-width: 1px;
                             border-color: Theme.card-border;
 
-                            SemanticIcon { x: 12px; y: 13px; size: 28px; kind: "theme-ice"; }
+                            SemanticIcon { x: 12px; y: 17px; size: 28px; kind: "theme-ice"; }
 
                             Text {
                                 x: 50px;
@@ -2009,14 +2023,14 @@ export component PipitSettings inherits Rectangle {
                             Text {
                                 x: 50px;
                                 y: 27px;
-                                width: 240px;
-                                height: 16px;
-                                text: "统一控制透明度、折射描边与圆角（高不透明度保证文字清晰）";
+                                width: parent.width - 270px;
+                                height: 28px;
+                                text: "统一控制透明度、折射描边与圆角";
                                 color: Theme.text-muted;
                                 font-family: Theme.font-ui;
                                 font-size: 10.5px;
                                 vertical-alignment: center;
-                                overflow: elide;
+                                wrap: word-wrap;
                             }
 
                             HorizontalLayout {
@@ -2602,8 +2616,9 @@ export component PipitSettings inherits Rectangle {
                             spacing: 8px;
                             DarkTextField {
                                 horizontal-stretch: 1;
+                                min-width: 120px;
                                 text <=> root.new-folder-path;
-                                placeholder: "输入要索引的绝对目录路径，例如 D:\\code\\my-app";
+                                placeholder: root.folder-path-placeholder;
                                 accepted => { root.add-folder(root.new-folder-path); }
                             }
                             ActionButton { label: "添加目录"; primary: true; clicked => { root.add-folder(root.new-folder-path); } }
@@ -2908,7 +2923,7 @@ export component PipitSettings inherits Rectangle {
                         SettingToggleRow { title: "启用剪贴板监听"; subtitle: "只记录开启后复制的文本，忽略密码管理器标记等敏感格式"; icon-kind: "clipboard"; icon-accent: 4; checked: root.clipboard-enabled; toggled(v) => { root.toggle-plugin("builtin.clipboard", v); } }
                         SettingToggleRow { title: "持久保存剪贴板历史"; subtitle: "重启后保留最多 100 条文本历史，明文保存在本机数据目录（不加密；图片仅当前会话有效）"; icon-kind: "clipboard"; icon-accent: 2; checked: root.clipboard-persist; toggled(v) => { root.toggle-clipboard-persist(v); } }
                         ToolDocCard { title: "快捷唤起与搜索"; trigger: "jqb / clip"; desc: "支持输入 jqb、jtb、clip、剪贴板，或加关键词过滤。"; }
-                        ToolDocCard { title: "剪贴板标签页"; trigger: "剪贴板 Tab"; desc: "在搜索框下方切到「剪贴板」标签即可筛选、复制、固定和删除历史；短文本直接展示，长文本或图片点击弹出预览。"; }
+                        ToolDocCard { title: "剪贴板标签页"; trigger: "剪贴板 Tab"; desc: "切到「剪贴板」分类即可筛选、复制、固定和删除历史；长文本或图片可点开预览。"; }
                         HorizontalLayout { alignment: start; ActionButton { label: "清空当前剪贴板历史"; danger: true; clicked => { root.clear-clipboard(); } } }
                     }
                 }
@@ -2923,7 +2938,7 @@ export component PipitSettings inherits Rectangle {
                         Rectangle { height: 2px; background: transparent; }
                         ToolDocCard { title: "四则与括号运算"; trigger: "(12+8)*3"; desc: "支持 + - * / ^ %、sqrt()、abs()、round()"; }
                         ToolDocCard { title: "单位换算示例"; trigger: "10 km to mi"; desc: "也支持中文：20C 转 华氏、1024 MB to GB"; }
-                        ToolDocCard { title: "汇率换算（离线快照）"; trigger: "100 USD to CNY"; desc: "支持 USD/CNY/EUR/JPY/GBP 等 30 种币种及中文名称；使用 2026-12-18 ECB 参考汇率快照，非实时交易价"; }
+                        ToolDocCard { title: "汇率换算（离线快照）"; trigger: "100 USD to CNY"; desc: "支持常用币种及中文名称；使用离线参考汇率，非实时交易价"; }
                         ToolDocCard { title: "Base64 编码"; trigger: "base64 <文本>"; desc: "也可输入 b64 或搜索 bm 唤起前缀填充"; }
                         ToolDocCard { title: "Base64 解码"; trigger: "b64d <Base64 文本>"; desc: "也可输入 base64 decode 或 unbase64"; }
                         ToolDocCard { title: "URL 编码"; trigger: "urlencode <文本>"; desc: "百分号编码，保留标准安全字符"; }
